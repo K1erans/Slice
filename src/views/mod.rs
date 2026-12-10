@@ -1,0 +1,17 @@
+pub mod add_repo;
+pub mod api_bot;
+pub mod branch;
+pub mod changes;
+pub mod conflicts;
+pub mod diff;
+pub mod history;
+pub mod overlays;
+pub mod pull_requests;
+pub mod review;
+pub mod settings;
+pub mod sidebar;
+pub mod stashes;
+pub mod tags;
+pub mod toolbar;
+pub mod welcome;
+pub mod autowiki;

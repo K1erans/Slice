@@ -1,0 +1,109 @@
+//! Custom themes on disk: one `<id>.theme` file each (the [`super::to_text`] format) in
+//! `$XDG_CONFIG_HOME/mila/themes/` (or `~/.config/mila/themes/`), and the chosen theme's
+//! id in `$XDG_CONFIG_HOME/mila/theme`. `MILA_CONFIG_DIR` overrides the folder.
+//!
+//! Every call is best effort: a missing folder or an unreadable file is skipped, so a
+//! broken theme file can never stop Mila starting. Tests never touch the disk.
+
+use std::path::PathBuf;
+
+use super::{Theme, from_text, to_text};
+
+/// Mila's config folder, or `None` in tests and when there's no home folder.
+pub fn config_dir() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    env("MILA_CONFIG_DIR")
+        .or_else(|| env("XDG_CONFIG_HOME").map(|d| d.join("mila")))
+        .or_else(|| env("HOME").map(|d| d.join(".config/mila")))
+}
+
+/// Where custom theme files live.
+pub fn themes_dir() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("themes"))
+}
+
+/// `themes_dir` for showing to people: `~` for the home folder.
+pub fn themes_dir_label() -> String {
+    let Some(dir) = themes_dir() else { return "~/.config/mila/themes".into() };
+    let dir = dir.to_string_lossy().into_owned();
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && dir.starts_with(&home) => format!("~{}", &dir[home.len()..]),
+        _ => dir,
+    }
+}
+
+/// Every readable custom theme, by name.
+pub fn load_custom() -> Vec<Theme> {
+    let Some(dir) = themes_dir() else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut out: Vec<Theme> = entries
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            if path.extension()? != "theme" {
+                return None;
+            }
+            let id = path.file_stem()?.to_str()?.to_owned();
+            let mut t = from_text(&std::fs::read_to_string(&path).ok()?).ok()?;
+            t.id = id;
+            Some(t)
+        })
+        .collect();
+    out.sort_by_key(|t| t.name.to_lowercase());
+    out
+}
+
+/// Writes `t` to its file.
+pub fn save_custom(t: &Theme) {
+    let Some(dir) = themes_dir() else { return };
+    if t.id.is_empty() || std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let _ = std::fs::write(dir.join(format!("{}.theme", t.id)), to_text(t));
+}
+
+/// Removes custom theme `id`'s file.
+pub fn delete_custom(id: &str) {
+    if let Some(dir) = themes_dir().filter(|_| !id.is_empty()) {
+        let _ = std::fs::remove_file(dir.join(format!("{id}.theme")));
+    }
+}
+
+/// The chosen theme's id, as last saved.
+pub fn load_active() -> Option<String> {
+    let id = std::fs::read_to_string(config_dir()?.join("theme")).ok()?;
+    Some(id.trim().to_owned()).filter(|id| !id.is_empty())
+}
+
+/// Remembers `id` as the chosen theme.
+pub fn save_active(id: &str) {
+    let Some(dir) = config_dir() else { return };
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join("theme"), format!("{id}\n"));
+    }
+}
+
+/// A file-name-safe id from `name`, not in `taken`.
+pub fn unique_id(name: &str, taken: &[&str]) -> String {
+    let mut slug: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .split('-')
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    if slug.is_empty() {
+        slug = "theme".into();
+    }
+    // Never shadow a built-in id, or a file could replace a preset.
+    let clash = |id: &str| taken.contains(&id) || super::preset(id).is_some();
+    if !clash(&slug) {
+        return slug;
+    }
+    (2..).map(|n| format!("{slug}-{n}")).find(|id| !clash(id)).expect("a free id")
+}

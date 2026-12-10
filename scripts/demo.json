@@ -1,0 +1,390 @@
+{
+ "events": [
+  {
+   "type": "tap",
+   "key": "changes/file/1",
+   "t": 0.8
+  },
+  {
+   "type": "tap",
+   "key": "changes/file/2",
+   "t": 1.8
+  },
+  {
+   "type": "tap",
+   "key": "toolbar/diff-mode",
+   "t": 2.8
+  },
+  {
+   "type": "tap",
+   "key": "toolbar/diff-mode",
+   "t": 4.4
+  },
+  {
+   "type": "tap",
+   "key": "changes/summary",
+   "t": 5.2
+  },
+  {
+   "type": "type",
+   "text": "Make ledger timeout configurable",
+   "every": 0.035,
+   "t": 5.5
+  },
+  {
+   "type": "tap",
+   "key": "changes/commit",
+   "t": 6.9
+  },
+  {
+   "type": "tap",
+   "key": "toolbar/sync",
+   "t": 8.3
+  },
+  {
+   "type": "tap",
+   "key": "sidebar/history",
+   "t": 10.9
+  },
+  {
+   "type": "tap",
+   "key": "history/commit/5edbdc7bad98fe41360b06b41080b46328f3c5da",
+   "t": 12.1
+  },
+  {
+   "type": "tap",
+   "key": "sidebar/prs/waiting",
+   "t": 13.7
+  },
+  {
+   "type": "tap",
+   "key": "prs/row/1482",
+   "t": 14.7
+  },
+  {
+   "type": "tap",
+   "key": "prs/guided-review",
+   "t": 16.5
+  },
+  {
+   "type": "tap",
+   "key": "review/carry/9001/resolve",
+   "t": 24.4
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 25.9
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 26.02
+  },
+  {
+   "type": "tap",
+   "key": "review/wb/quiz-button",
+   "t": 29.7
+  },
+  {
+   "type": "tap",
+   "key": "review/wb/quiz/0/option/0",
+   "t": 31.1
+  },
+  {
+   "type": "tap",
+   "key": "review/wb/quiz/next",
+   "t": 32.7
+  },
+  {
+   "type": "key",
+   "name": "Escape",
+   "t": 33.7
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 34.7
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 34.82
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 34.94
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 35.06
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 35.18
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 35.3
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 35.42
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 35.54
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 35.66
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 35.78
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 37.78
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 37.9
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 38.02
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 38.14
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 38.26
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 38.38
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 38.5
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 38.62
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 38.74
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 38.86
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 40.86
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 40.98
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 41.1
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 41.22
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 41.34
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 41.46
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 41.58
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 41.7
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 41.82
+  },
+  {
+   "type": "wheel",
+   "x": 900,
+   "y": 520,
+   "dy": -240,
+   "t": 41.94
+  },
+  {
+   "type": "tap",
+   "key": "review/post",
+   "t": 43.54
+  },
+  {
+   "t": 44.94,
+   "type": "tap",
+   "key": "review/submit/summary"
+  },
+  {
+   "t": 45.24,
+   "type": "type",
+   "text": "Ledger is the right source of truth. Please keep the old table for one release.",
+   "every": 0.03
+  },
+  {
+   "type": "tap",
+   "key": "review/submit/post",
+   "t": 47.94
+  },
+  {
+   "type": "tap",
+   "key": "sidebar/stashes",
+   "t": 50.94
+  },
+  {
+   "type": "tap",
+   "key": "stashes/stash/1",
+   "t": 52.14
+  },
+  {
+   "type": "tap",
+   "key": "sidebar/tags",
+   "t": 53.74
+  },
+  {
+   "type": "tap",
+   "key": "tags/tag/2",
+   "t": 54.94
+  },
+  {
+   "type": "tap",
+   "key": "sidebar/settings",
+   "t": 56.54
+  },
+  {
+   "type": "tap",
+   "key": "settings/tab/git",
+   "t": 57.94
+  },
+  {
+   "type": "tap",
+   "key": "settings/tab/guide",
+   "t": 59.34
+  },
+  {
+   "type": "tap",
+   "key": "settings/tab/appearance",
+   "t": 60.74
+  },
+  {
+   "type": "tap",
+   "key": "settings/tab/shortcuts",
+   "t": 62.14
+  },
+  {
+   "type": "key",
+   "name": "Escape",
+   "t": 63.74
+  }
+ ]
+}

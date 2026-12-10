@@ -1,0 +1,789 @@
+//! AutoWiki (Route::AutoWiki): the repository's pages, GitHub-wiki style.
+//!
+//! Middle list: a filter and "New page" over the pages, grouped ("Start here",
+//! "Engineering", …), the open page highlighted; while filtering, matching pages with
+//! the line that matched. Detail: the page read (title, "last edited by", the Markdown
+//! drawn by [`markup`], a contents rail when there is room), its History
+//! ([`history`]), or the editor ([`editor`]).
+//!
+//! All mock: Save adds an `AutoWikiRevision`, Restore saves an old revision's text as a
+//! new one, Delete (after a confirmation) removes the page. `[[Page name]]` links open
+//! pages; a link to a page nobody wrote yet offers to create it.
+//!
+//! Keys (`app::on_key` routes here): E edit, H history, / find a page, Ctrl+S save,
+//! Esc cancel / back. Single letters never fire while a text field has focus.
+
+mod editor;
+mod history;
+pub mod markup;
+
+use rune::{El, Key, KeyEvent, ScrollSpec, Span, TextEdit, Tx, col, el, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, TextInput};
+
+pub use editor::{Editor, Tab};
+
+use crate::app::keys;
+use crate::icons;
+use crate::mock_autowiki::{NEW_SECTION, SECTIONS};
+use crate::state::*;
+use crate::theme::{mila, size, ty};
+use crate::ui;
+
+/// The contents rail shows when the detail pane is at least this wide.
+const RAIL_FROM: f32 = 860.0;
+/// Width of the contents rail.
+const RAIL_W: f32 = 200.0;
+/// Below this detail width the editor's bar drops its inline keycap.
+const NARROW_BELOW: f32 = 600.0;
+
+/// Read the page or look through its History.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Read,
+    History,
+}
+
+/// A confirmation waiting on the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Confirm {
+    /// Close the editor and lose its changes.
+    Discard,
+    /// Delete the page with this id.
+    Delete(u32),
+    /// A link named a page that doesn't exist: create it?
+    Create(String),
+}
+
+/// View-local state for this area (embedded in `State`).
+#[derive(Default)]
+pub struct AutoWikiUi {
+    /// Id of the page on show; `None` (or a deleted page) shows the first one.
+    pub current: Option<u32>,
+    /// Filter over titles and text.
+    pub search: TextEdit,
+    pub mode: Mode,
+    /// Revision picked in History; `None` picks the newest.
+    pub revision: Option<u32>,
+    /// The open editor, over whatever the detail showed.
+    pub editor: Option<Editor>,
+    pub confirm: Option<Confirm>,
+    /// Width of the detail pane, as last laid out (0 before the first layout).
+    pub detail_w: f32,
+}
+
+impl AutoWikiUi {
+    fn query(&self) -> String {
+        self.search.text.trim().to_lowercase()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pages
+
+/// A page name as links match it: case, spaces, `-` and `_` don't matter.
+pub fn normalize(name: &str) -> String {
+    name.split(|c: char| c.is_whitespace() || c == '-' || c == '_').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// The page a link named `name` opens.
+pub fn find<'a>(s: &'a State, name: &str) -> Option<&'a AutoWikiPage> {
+    let n = normalize(name);
+    s.autowiki.iter().find(|p| normalize(p.title()) == n)
+}
+
+fn section_rank(section: &str) -> usize {
+    SECTIONS.iter().position(|x| *x == section).unwrap_or(SECTIONS.len())
+}
+
+/// Every page in list order: by group, then position, then title.
+pub fn ordered(s: &State) -> Vec<&AutoWikiPage> {
+    let mut v: Vec<&AutoWikiPage> = s.autowiki.iter().collect();
+    v.sort_by(|a, b| {
+        (section_rank(&a.section), &a.section, a.order, a.title().to_lowercase()).cmp(&(section_rank(&b.section), &b.section, b.order, b.title().to_lowercase()))
+    });
+    v
+}
+
+/// The page on show.
+pub fn current(s: &State) -> Option<&AutoWikiPage> {
+    let id = s.autowiki_ui.current;
+    s.autowiki.iter().find(|p| Some(p.id) == id).or_else(|| ordered(s).into_iter().next())
+}
+
+/// Pages passing the filter: title matches first, then text matches, each in list order.
+pub fn visible(s: &State) -> Vec<&AutoWikiPage> {
+    let q = s.autowiki_ui.query();
+    let in_title = |p: &AutoWikiPage| p.title().to_lowercase().contains(&q);
+    let mut v: Vec<&AutoWikiPage> = ordered(s).into_iter().filter(|p| q.is_empty() || in_title(p) || p.body().to_lowercase().contains(&q)).collect();
+    v.sort_by_key(|p| !in_title(p));
+    v
+}
+
+/// The first line of `body` holding `q` (lower-case), trimmed of Markdown marks.
+fn snippet(body: &str, q: &str) -> Option<String> {
+    let line = body.lines().find(|l| l.to_lowercase().contains(q))?;
+    let t = line.trim().trim_start_matches(['#', '>', '-', '*', '|', ' ']);
+    Some(markup::inline(t).text)
+}
+
+fn page_mut(s: &mut State, id: u32) -> Option<&mut AutoWikiPage> {
+    s.autowiki.iter_mut().find(|p| p.id == id)
+}
+
+fn next_revision_id(s: &State) -> u32 {
+    s.autowiki.iter().flat_map(|p| p.revisions.iter().map(|r| r.id)).max().unwrap_or(0) + 1
+}
+
+/// Whether the detail pane is narrow (the editor's bar gets compact).
+pub fn is_narrow(s: &State) -> bool {
+    let w = s.autowiki_ui.detail_w;
+    w > 0.0 && w < NARROW_BELOW
+}
+
+fn has_rail(s: &State) -> bool {
+    s.autowiki_ui.detail_w >= RAIL_FROM
+}
+
+/// Whether a diff is on screen (History), so the toolbar offers Split | Unified.
+pub fn shows_diff(s: &State) -> bool {
+    s.autowiki_ui.editor.is_none() && s.autowiki_ui.mode == Mode::History && current(s).is_some()
+}
+
+/// Why the editor's title can't be saved (`None`: it can).
+pub fn title_error(s: &State, e: &Editor) -> Option<String> {
+    let t = e.title.text.trim();
+    if t.is_empty() {
+        return e.page.map(|_| "A page needs a title".to_owned());
+    }
+    if t.contains("[[") || t.contains("]]") || t.contains('|') {
+        return Some("Titles can't contain [[, ]] or |".into());
+    }
+    match find(s, t) {
+        Some(p) if Some(p.id) != e.page => Some(format!("A page named “{}” already exists", p.title())),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Actions (mock)
+
+/// Show a page (reading it).
+pub fn open_page(s: &mut State, id: u32) {
+    let ui = &mut s.autowiki_ui;
+    ui.current = Some(id);
+    ui.mode = Mode::Read;
+    ui.revision = None;
+}
+
+/// A link was pressed (its [`markup::Target::id`]): open the page, offer to create a
+/// missing one, or "open" a URL.
+pub fn open_link(s: &mut State, id: &str, tx: &mut Tx) {
+    match markup::Target::from_id(id) {
+        Some(markup::Target::Page(name)) => match find(s, &name).map(|p| p.id) {
+            Some(pid) => open_page(s, pid),
+            None => s.autowiki_ui.confirm = Some(Confirm::Create(name)),
+        },
+        Some(markup::Target::Url(url)) => s.toast(format!("Would open {url}"), false, tx),
+        None => {}
+    }
+}
+
+/// Edit the page on show (E), caret in the text.
+pub fn start_edit(s: &mut State, tx: &mut Tx) {
+    if s.autowiki_ui.editor.is_some() {
+        return;
+    }
+    let Some(e) = current(s).map(Editor::edit) else { return };
+    s.autowiki_ui.editor = Some(e);
+    tx.focus(BODY_KEY, false);
+}
+
+/// Open the editor on a new page, titled when a link named it (caret in the text),
+/// else caret in the title.
+pub fn start_new(s: &mut State, title: Option<&str>, tx: &mut Tx) {
+    s.autowiki_ui.confirm = None;
+    s.autowiki_ui.editor = Some(Editor::new_page(title));
+    tx.focus(if title.is_some() { BODY_KEY } else { TITLE_KEY }, false);
+}
+
+/// Keys of the editor's title and text fields.
+const TITLE_KEY: &str = "autowiki/editor/title";
+const BODY_KEY: &str = "autowiki/editor/body";
+
+/// Cancel / Esc in the editor: close it, asking first when there are unsaved changes.
+pub fn cancel_edit(s: &mut State, _tx: &mut Tx) {
+    match &s.autowiki_ui.editor {
+        Some(e) if e.dirty() => s.autowiki_ui.confirm = Some(Confirm::Discard),
+        Some(_) => s.autowiki_ui.editor = None,
+        None => {}
+    }
+}
+
+/// Close the editor without saving.
+fn discard(s: &mut State) {
+    s.autowiki_ui.editor = None;
+    s.autowiki_ui.confirm = None;
+}
+
+/// Save the editor: a new revision of its page, or a new page. No-op while it can't.
+pub fn save(s: &mut State, tx: &mut Tx) {
+    let Some(e) = s.autowiki_ui.editor.as_ref() else { return };
+    if !e.changed() {
+        if e.page.is_some() {
+            s.toast("Nothing to save: the page is unchanged", false, tx);
+        }
+        return;
+    }
+    if let Some(err) = title_error(s, e) {
+        s.toast(err, true, tx);
+        return;
+    }
+    let title = e.title.text.trim().to_owned();
+    let mut body = e.body.text.clone();
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    let typed = e.summary.text.trim().to_owned();
+    let editing = e.page;
+    let rev = AutoWikiRevision {
+        id: next_revision_id(s),
+        title: title.clone(),
+        body,
+        author: s.account.login.clone(),
+        author_initials: s.account.initials.clone(),
+        age: "just now".into(),
+        summary: String::new(),
+    };
+    let id = match editing {
+        Some(id) => {
+            let Some(p) = page_mut(s, id) else { return };
+            let renamed = p.title() != title;
+            let summary = if !typed.is_empty() {
+                typed
+            } else if renamed {
+                format!("Rename to {title}")
+            } else {
+                format!("Update {title}")
+            };
+            p.revisions.push(AutoWikiRevision { summary, ..rev });
+            s.toast(format!("Saved {title}"), false, tx);
+            id
+        }
+        None => {
+            let id = s.autowiki.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+            let order = s.autowiki.iter().filter(|p| p.section == NEW_SECTION).map(|p| p.order + 1).max().unwrap_or(0);
+            let summary = if typed.is_empty() { format!("Create {title}") } else { typed };
+            s.autowiki.push(AutoWikiPage { id, section: NEW_SECTION.into(), order, revisions: vec![AutoWikiRevision { summary, ..rev }] });
+            s.toast(format!("Created {title}"), false, tx);
+            id
+        }
+    };
+    s.autowiki_ui.editor = None;
+    s.autowiki_ui.confirm = None;
+    open_page(s, id);
+}
+
+/// Save revision `rev`'s text as the page's newest revision.
+pub fn restore(s: &mut State, rev: u32, tx: &mut Tx) {
+    let next = next_revision_id(s);
+    let (login, initials) = (s.account.login.clone(), s.account.initials.clone());
+    let Some(p) = s.autowiki.iter_mut().find(|p| p.revisions.iter().any(|r| r.id == rev)) else { return };
+    let Some(n) = p.revisions.iter().position(|r| r.id == rev) else { return };
+    if n + 1 == p.revisions.len() {
+        return;
+    }
+    let old = p.revisions[n].clone();
+    p.revisions.push(AutoWikiRevision {
+        id: next,
+        summary: format!("Restore revision {} ({}, {})", n + 1, old.author, old.age),
+        author: login,
+        author_initials: initials,
+        age: "just now".into(),
+        ..old
+    });
+    let title = p.title().to_owned();
+    s.autowiki_ui.revision = Some(next);
+    s.toast(format!("Restored revision {} of {title}", n + 1), false, tx);
+}
+
+/// Confirmed Delete: remove the page; the list's next page shows.
+fn delete(s: &mut State, tx: &mut Tx) {
+    let Some(Confirm::Delete(id)) = s.autowiki_ui.confirm.take() else { return };
+    let Some(i) = s.autowiki.iter().position(|p| p.id == id) else { return };
+    let title = s.autowiki.remove(i).title().to_owned();
+    let ui = &mut s.autowiki_ui;
+    ui.current = None;
+    ui.mode = Mode::Read;
+    ui.revision = None;
+    s.toast(format!("Deleted {title}"), false, tx);
+}
+
+/// Show the page's History (H).
+pub fn show_history(s: &mut State) {
+    if current(s).is_some() {
+        s.autowiki_ui.mode = Mode::History;
+        s.autowiki_ui.revision = None;
+    }
+}
+
+/// From History back to the page (Esc).
+pub fn back_to_page(s: &mut State) {
+    s.autowiki_ui.mode = Mode::Read;
+    s.autowiki_ui.revision = None;
+}
+
+/// `/`: focus the page filter.
+fn focus_search(tx: &mut Tx) {
+    tx.focus("autowiki/search", true);
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+
+/// The AutoWiki's keys (`app::on_key` routes here on Route::AutoWiki, after the app's
+/// own chords; a focused control gets its keys first). Ctrl+S saves even while typing;
+/// E, H and / never fire while a text field has focus or a dialog is open.
+pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let m = ev.mods;
+    if ev.key == Key::Command('s') && m.cmd && !m.shift && !m.alt {
+        if s.autowiki_ui.editor.is_some() {
+            save(s, tx);
+            return true;
+        }
+        return false;
+    }
+    if s.autowiki_ui.confirm.is_some() {
+        return false;
+    }
+    let plain = !(m.cmd || m.ctrl || m.alt);
+    if ev.key == Key::Escape && plain && !m.shift {
+        if s.autowiki_ui.editor.is_some() {
+            cancel_edit(s, tx);
+            return true;
+        }
+        if s.autowiki_ui.mode == Mode::History {
+            back_to_page(s);
+            return true;
+        }
+        return false;
+    }
+    if tx.text_focused() || !plain || s.autowiki_ui.editor.is_some() {
+        return false;
+    }
+    let Key::Text(t) = &ev.key else { return false };
+    match t.to_lowercase().as_str() {
+        "e" if current(s).is_some() => start_edit(s, tx),
+        "h" if current(s).is_some() => {
+            if s.autowiki_ui.mode == Mode::History {
+                back_to_page(s);
+            } else {
+                show_history(s);
+            }
+        }
+        "/" => focus_search(tx),
+        _ => return false,
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// View
+
+pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    dialogs(s, k, layer);
+    let m = mila();
+    let detail = if let Some(e) = &s.autowiki_ui.editor {
+        editor::view(s, e, k)
+    } else {
+        match current(s) {
+            None => empty_wiki(k),
+            Some(p) if s.autowiki_ui.mode == Mode::History => history::view(s, p, k),
+            Some(p) => read(s, p, k),
+        }
+    };
+    let detail = col()
+        .key("autowiki/detail")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(m.bg)
+        .on_layout(|s: &mut State, rect: [f32; 4]| {
+            if (s.autowiki_ui.detail_w - rect[2]).abs() > 0.5 {
+                s.autowiki_ui.detail_w = rect[2];
+            }
+        })
+        .child(detail);
+    row().key("autowiki").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(list_pane(s, k)).child(detail)
+}
+
+// ----- Middle list
+
+fn list_pane(s: &State, k: &Kit) -> El {
+    let m = mila();
+    let mut input = TextInput::new(&s.autowiki_ui.search)
+        .placeholder("Find a page")
+        .label("Find a page")
+        .leading_icon(&icons::SEARCH)
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.autowiki_ui.search)
+        .on_key(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| {
+            if ev.key == Key::Escape && !s.autowiki_ui.search.text.is_empty() {
+                s.autowiki_ui.search.clear();
+                return true;
+            }
+            false
+        });
+    if !s.autowiki_ui.search.text.is_empty() {
+        input = input.clear_button();
+    }
+    let new = Button::new("New page")
+        .icon(&icons::PLUS)
+        .control_size(ControlSize::Small)
+        .help("Start a new AutoWiki page")
+        .on_press(|s: &mut State, tx: &mut Tx| start_new(s, None, tx))
+        .build(k)
+        .key("autowiki/new");
+    let header = ui::list_header("autowiki/list-header").px(8.0).child(input.build(k).key("autowiki/search").grow(1.0).shrink().min_w(0.0)).child(new);
+    col()
+        .key("autowiki/list-pane")
+        .w(size::LIST_W)
+        .h_full()
+        .min_h(0.0)
+        .fill(m.pane)
+        .border_sides([0.0, 1.0, 0.0, 0.0], m.border)
+        .child(header)
+        .child(page_list(s, k))
+}
+
+fn page_list(s: &State, k: &Kit) -> El {
+    if s.autowiki.is_empty() {
+        // The detail pane carries the empty state and its call to action.
+        return col().key("autowiki/list-empty").grow(1.0);
+    }
+    let q = s.autowiki_ui.query();
+    let vis = visible(s);
+    if vis.is_empty() {
+        let typed = s.autowiki_ui.search.text.trim().to_owned();
+        let create = Button::new(format!("Create “{typed}”"))
+            .icon(&icons::PLUS)
+            .on_press(move |s: &mut State, tx: &mut Tx| start_new(s, Some(&typed), tx))
+            .build(k)
+            .key("autowiki/search-create");
+        return ui::empty_state(
+            "autowiki/no-results",
+            ui::EmptyKind::List,
+            &icons::SEARCH,
+            &format!("No pages match “{}”", s.autowiki_ui.search.text.trim()),
+            "Try another word, or start the page.",
+            Some(create),
+        );
+    }
+    // Composing a new page: nothing in the list is the page on screen.
+    let open = match &s.autowiki_ui.editor {
+        Some(ed) if ed.page.is_none() => None,
+        _ => current(s).map(|p| p.id),
+    };
+    let mut list = ui::list_body("autowiki/pages", "AutoWiki pages");
+    if q.is_empty() {
+        let mut last: Option<&str> = None;
+        for p in vis {
+            if last != Some(p.section.as_str()) {
+                list = list.child(
+                    row()
+                        .key(format!("autowiki/group/{}", p.section))
+                        .w_full()
+                        .px(8.0)
+                        .pt(if last.is_none() { 4.0 } else { 14.0 })
+                        .pb(4.0)
+                        .child(ui::eyebrow(&p.section)),
+                );
+                last = Some(p.section.as_str());
+            }
+            list = list.child(page_row(p, Some(p.id) == open, None, k));
+        }
+    } else {
+        for p in vis {
+            let snip = if p.title().to_lowercase().contains(&q) { None } else { snippet(p.body(), &q) };
+            list = list.child(page_row(p, Some(p.id) == open, snip.map(|t| (t, q.clone())), k));
+        }
+    }
+    list
+}
+
+/// A page row: icon, title, age; while filtering, the line that matched below.
+fn page_row(p: &AutoWikiPage, selected: bool, snippet: Option<(String, String)>, k: &Kit) -> El {
+    let m = mila();
+    let id = p.id;
+    let top = row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(rune::icon(&icons::FILE_TEXT, 14.0).color(if selected { m.fg } else { m.fg_muted }))
+        .child(text(p.title().to_owned()).font(if selected { ty::LABEL_MEDIUM } else { ty::LABEL }).color(m.fg).truncate().grow(1.0).shrink().min_w(0.0))
+        .child(text(p.current().age.clone()).font(ty::META).color(m.fg_faint).nowrap());
+    let mut e = col().key(format!("autowiki/page/{id}")).label(p.title().to_owned()).w_full().px(8.0).py(6.0).gap(2.0).child(top);
+    if let Some((line, q)) = snippet {
+        let mut t = text(line.clone()).font(ty::META).color(m.fg_muted).truncate();
+        // Lowercasing can shift byte offsets outside ASCII; only mark a clean hit.
+        let lower = line.to_lowercase();
+        if let Some(at) = lower.find(&q).filter(|_| lower.len() == line.len()) {
+            if line.is_char_boundary(at) && line.is_char_boundary(at + q.len()) {
+                t = t.spans(vec![Span::new(at, at + q.len()).color(m.fg).weight(600.0)]);
+            }
+        }
+        e = e.child(row().w_full().pl(22.0).child(t.grow(1.0).shrink().min_w(0.0)));
+    }
+    ui::pages_list_option(e, k, selected).press_on_return().on_press(move |s: &mut State| open_page(s, id))
+}
+
+// ----- Reading a page
+
+fn read(s: &State, p: &AutoWikiPage, k: &Kit) -> El {
+    let m = mila();
+    let exists = |name: &str| find(s, name).is_some();
+    let rev = p.current();
+    let n = p.revisions.len();
+    let id = p.id;
+
+    let meta = row()
+        .key("autowiki/meta")
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .flex_wrap()
+        .child(ui::avatar(&rev.author_initials, 20.0, true))
+        .child(text(format!("Last edited by {}", rev.author)).font(ty::LABEL_MEDIUM).color(m.fg))
+        .child(dot())
+        .child(text(rev.age.clone()).font(ty::LABEL).color(m.fg_muted))
+        .child(dot())
+        .child({
+            let label = format!("{n} revision{}", if n == 1 { "" } else { "s" });
+            let underline = vec![Span::new(0, label.len()).underline(m.fg_faint)];
+            let link = row()
+                .key("autowiki/revisions-link")
+                .role("button")
+                .label(format!("{label}: show History"))
+                .px(4.0)
+                .radius(size::RADIUS_SM)
+                .on_press(|s: &mut State| show_history(s))
+                .child(text(label).font(ty::LABEL).color(m.fg_muted).spans(underline));
+            ui::pressable(link, k)
+        });
+    let actions = row()
+        .key("autowiki/actions")
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(Button::new("Edit").icon(&icons::PENCIL).shortcut(keys::AUTOWIKI_EDIT).show_shortcut().on_press(|s: &mut State, tx: &mut Tx| start_edit(s, tx)).build(k).key("autowiki/edit"))
+        .child(Button::new("History").icon(&icons::HISTORY).variant(ButtonVariant::Ghost).shortcut(keys::AUTOWIKI_HISTORY).on_press(|s: &mut State| show_history(s)).build(k).key("autowiki/history-button"))
+        .child(spacer())
+        .child(
+            Button::new("Delete…")
+                .icon(&icons::TRASH_2)
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut State| s.autowiki_ui.confirm = Some(Confirm::Delete(id)))
+                .build(k)
+                .key("autowiki/delete"),
+        );
+    let article = col()
+        .key(format!("autowiki/article/{id}"))
+        .w_full()
+        .max_w(size::READING_W)
+        .min_w(0.0)
+        .gap(18.0)
+        .child(
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(ui::eyebrow(&p.section))
+                .child(text(p.title().to_owned()).font(ty::H1).color(m.fg).wrap().selectable(true).role("heading"))
+                .child(meta),
+        )
+        .child(actions)
+        .child(Divider::horizontal().build(k))
+        .child(if p.body().trim().is_empty() {
+            text("This page is empty. Press Edit to write it.").font(ty::BODY).color(m.fg_faint)
+        } else {
+            markup::render("autowiki/body", p.body(), &exists, open_link, k)
+        });
+    let scroll = col()
+        .key(format!("autowiki/page/{id}/scroll"))
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(col().w_full().px(size::DETAIL_PX).pt(size::DETAIL_PT).pb(48.0).child(article));
+    let mut r = row().key("autowiki/read").w_full().grow(1.0).min_h(0.0).child(scroll);
+    let heads = markup::headings(p.body());
+    if has_rail(s) && heads.len() >= 2 {
+        r = r.child(contents(&heads, k));
+    }
+    r
+}
+
+/// "On this page": the page's headings; pressing one scrolls to it.
+fn contents(heads: &[(u8, String)], k: &Kit) -> El {
+    let m = mila();
+    let top = heads.iter().map(|(l, _)| *l).min().unwrap_or(1);
+    let mut c = col()
+        .key("autowiki/contents")
+        .role("navigation")
+        .label("On this page")
+        .w(RAIL_W)
+        .h_full()
+        .min_h(0.0)
+        .pt(size::DETAIL_PT + 4.0)
+        .pr(16.0)
+        .pl(4.0)
+        .gap(2.0)
+        .child(row().gap(6.0).items_center().pl(8.0).pb(6.0).child(rune::icon(&icons::LIST, 12.0).color(m.fg_muted)).child(ui::eyebrow("On this page")));
+    for (i, (level, t)) in heads.iter().enumerate() {
+        let target = format!("autowiki/body/h/{i}");
+        let indent = (level.saturating_sub(top)) as f32 * 12.0;
+        let e = row()
+            .key(format!("autowiki/toc/{i}"))
+            .role("link")
+            .label(t.clone())
+            .w_full()
+            .min_h(26.0)
+            .pl(8.0 + indent)
+            .pr(6.0)
+            .items_center()
+            .radius(size::RADIUS_SM)
+            .child(text(t.clone()).font(if *level <= top { ty::LABEL } else { ty::META.lh(18.0) }).color(m.fg_muted).truncate())
+            .on_press(move |_: &mut State, tx: &mut Tx| tx.scroll_into_view(target.clone()));
+        c = c.child(ui::pressable(e, k));
+    }
+    c
+}
+
+/// 3pt separator dot for meta lines.
+fn dot() -> El {
+    el().size(3.0, 3.0).radius(1.5).fill(mila().fg_faint)
+}
+
+fn empty_wiki(k: &Kit) -> El {
+    let action = Button::new("Create the first page")
+        .variant(ButtonVariant::Neutral)
+        .icon(&icons::PLUS)
+        .on_press(|s: &mut State, tx: &mut Tx| start_new(s, Some("Home"), tx))
+        .build(k)
+        .key("autowiki/empty-create");
+    ui::empty_state(
+        "autowiki/empty",
+        ui::EmptyKind::Detail,
+        &icons::BOOK_TEXT,
+        "This AutoWiki is empty",
+        "Write down what the code doesn't say: how to set up, how it fits together, how you ship. Pages link to each other with [[Page\u{a0}name]].",
+        Some(action),
+    )
+}
+
+// ----- Dialogs
+
+fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
+    let close = |s: &mut State| s.autowiki_ui.confirm = None;
+    match &s.autowiki_ui.confirm {
+        None => {}
+        Some(Confirm::Discard) => {
+            let what = match s.autowiki_ui.editor.as_ref().and_then(|e| e.page).and_then(|id| s.autowiki.iter().find(|p| p.id == id)) {
+                Some(p) => format!("Your edits to {} haven't been saved.", p.title()),
+                None => "This new page hasn't been saved.".to_owned(),
+            };
+            ui::confirm_dialog("autowiki/discard", "Discard your changes?", "Discard", ui::ConfirmTone::Danger)
+                .description(what)
+                .on_confirm(discard)
+                .build(close, k, layer);
+        }
+        Some(Confirm::Delete(id)) => {
+            let Some(p) = s.autowiki.iter().find(|p| p.id == *id) else { return };
+            let n = p.revisions.len();
+            let linking = s.autowiki.iter().filter(|o| o.id != p.id && markup::page_links(o.body()).iter().any(|l| normalize(l) == normalize(p.title()))).count();
+            let mut d = format!("The page and its {n} revision{} leave the AutoWiki.", if n == 1 { "" } else { "s" });
+            if linking > 0 {
+                d.push_str(&format!(" Links to it on {linking} other page{} will show as missing.", if linking == 1 { "" } else { "s" }));
+            }
+            ui::confirm_dialog("autowiki/delete-dialog", format!("Delete “{}”?", p.title()), "Delete page", ui::ConfirmTone::Danger)
+                .description(d)
+                .on_confirm(delete)
+                .build(close, k, layer);
+        }
+        Some(Confirm::Create(name)) => {
+            let title = name.clone();
+            ui::confirm_dialog("autowiki/create-dialog", format!("Create “{name}”?"), "Create page", ui::ConfirmTone::Primary)
+                .description(format!("No page is called “{name}” yet. Start it now and every link to it works once you save."))
+                .on_confirm(move |s: &mut State, tx: &mut Tx| start_new(s, Some(&title), tx))
+                .build(close, k, layer);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless scenes (registered in `app::SCENES`)
+
+fn scene_page(s: &mut State, title: &str) -> u32 {
+    s.route = Route::AutoWiki;
+    let id = find(s, title).map(|p| p.id).expect("mock page");
+    open_page(s, id);
+    id
+}
+
+/// Getting started, in the editor, with a line added.
+pub fn scene_edit(s: &mut State) {
+    scene_page(s, "Getting started");
+    if let Some(e) = current(s).map(Editor::edit) {
+        s.autowiki_ui.editor = Some(e);
+    }
+    if let Some(e) = s.autowiki_ui.editor.as_mut() {
+        let text = e.body.text.replace("## Run the service", "Ask in #payments-dev if Docker gives you trouble.\n\n## Run the service");
+        e.body = TextEdit::new(text);
+        e.body.focused = true;
+        e.summary = TextEdit::new("Point Docker questions at #payments-dev");
+    }
+}
+
+/// The same edit, on the Preview tab.
+pub fn scene_preview(s: &mut State) {
+    scene_edit(s);
+    if let Some(e) = s.autowiki_ui.editor.as_mut() {
+        e.tab = Tab::Preview;
+        e.body.focused = false;
+    }
+}
+
+/// The refunds runbook's History, an older revision picked.
+pub fn scene_history(s: &mut State) {
+    let id = scene_page(s, "Runbook: Refund failures");
+    s.autowiki_ui.mode = Mode::History;
+    s.autowiki_ui.revision = s.autowiki.iter().find(|p| p.id == id).map(|p| p.revisions[1].id);
+}
+
+/// New page, from the "New page" button.
+pub fn scene_new(s: &mut State) {
+    scene_page(s, "Home");
+    s.autowiki_ui.editor = Some(Editor::new_page(None));
+}
+
+/// No pages at all.
+pub fn scene_empty(s: &mut State) {
+    s.route = Route::AutoWiki;
+    s.autowiki.clear();
+}
+
+/// A filter that matches nothing.
+pub fn scene_search_empty(s: &mut State) {
+    scene_page(s, "Home");
+    s.autowiki_ui.search = TextEdit::new("kubernetes");
+}
+
+/// Getting started's link to the Local ledger sandbox (not written yet) pressed.
+pub fn scene_missing_link(s: &mut State) {
+    scene_page(s, "Getting started");
+    s.autowiki_ui.confirm = Some(Confirm::Create("Local ledger sandbox".into()));
+}
+
+#[cfg(test)]
+mod tests;

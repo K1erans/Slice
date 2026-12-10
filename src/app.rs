@@ -1,0 +1,318 @@
+//! Root view: sidebar | (toolbar / section), plus overlays and toasts.
+//!
+//! Layout ("three panes, like Mail"), see docs/DESIGN.md:
+//!   sidebar 220 (surface, right border)
+//!   | toolbar 52 spanning list + detail
+//!   | section = middle list 320 (pane, right border) + detail (bg, grows)
+//!
+//! Each section's `view` returns the list + detail row. Overlays (popovers,
+//! menus, dialogs) are pushed onto `layer` and mounted above everything by
+//! `rune_kit::root`.
+
+use rune::{Chord, Cx, El, KeyEvent, Tx, col, row};
+
+use crate::state::{DiffMode, PrFilter, Route, State};
+use crate::theme::{self, size};
+use crate::views;
+
+/// Headless scenes: `target/debug/mila --snap out.png --scene <name>`.
+/// Areas may append their own scenes here (keep names prefixed by area).
+pub const SCENES: &[(&str, fn(&mut State))] = &[
+    ("changes", |s| s.route = Route::Changes),
+    ("history", |s| s.route = Route::History),
+    ("branch", |s| s.route = Route::Branch(0)),
+    ("branch-other", |s| s.route = Route::Branch(2)),
+    ("branch-ahead-no-changes", views::branch::scene_ahead_no_changes),
+    ("branch-create-pr", views::branch::scene_create_pr),
+    ("branch-has-pr", views::branch::scene_has_pr),
+    ("branch-menu", views::branch::scene_menu),
+    ("branch-rename", views::branch::scene_rename),
+    ("branch-delete", views::branch::scene_delete),
+    ("branch-details", views::branch::scene_details),
+    ("prs-waiting", |s| s.route = Route::PullRequests(PrFilter::WaitingOnYou)),
+    ("prs-yours", |s| s.route = Route::PullRequests(PrFilter::Yours)),
+    ("prs-files", views::pull_requests::scene_files),
+    ("prs-review", views::pull_requests::scene_review),
+    ("prs-reviewed", views::pull_requests::scene_reviewed),
+    ("prs-empty", views::pull_requests::scene_empty),
+    ("split-diff", |s| s.diff_mode = DiffMode::Split),
+    ("no-sidebar", |s| s.sidebar_visible = false),
+    ("sidebar-repo-picker", views::sidebar::scene_repo_picker),
+    ("sidebar-new-branch", views::sidebar::scene_new_branch),
+    ("history-search", views::history::scene_search),
+    ("history-no-results", views::history::scene_no_results),
+    ("history-unpushed", views::history::scene_unpushed),
+    ("history-pushed", views::history::scene_pushed),
+    ("history-revert-dialog", views::history::scene_revert_dialog),
+    ("toolbar-branch-picker", views::toolbar::scene_branch_picker),
+    ("toolbar-pushing", views::toolbar::scene_pushing),
+    ("toolbar-push-primary", views::toolbar::scene_push_primary),
+    ("toolbar-idle", views::toolbar::scene_idle),
+    ("toolbar-toast", views::toolbar::scene_toast),
+    ("changes-empty", views::changes::scene_empty),
+    ("changes-menu", views::changes::scene_menu),
+    ("changes-discard-dialog", views::changes::scene_discard_dialog),
+    ("changes-commit-ready", views::changes::scene_commit_ready),
+    ("changes-split", views::changes::scene_split),
+    ("changes-expanded", views::diff::scene_changes_expanded),
+    ("changes-expanded-split", views::diff::scene_changes_expanded_split),
+    ("prs-line-comment", views::pull_requests::scene_line_comment),
+    // --- review shell (views/review.rs) ---
+    ("review", |s| s.route = Route::Review),
+    ("review-idle", views::review::scene_idle),
+    ("review-fetching", views::review::scene_fetching),
+    ("review-generating", views::review::scene_generating),
+    ("review-error", views::review::scene_error),
+    ("review-ready", views::review::scene_ready_pr),
+    ("review-local", views::review::scene_local),
+    ("review-done-posted", views::review::scene_done_posted),
+    ("review-done-printed", views::review::scene_done_printed),
+    ("review-stack-banner", views::review::scene_stack_banner),
+    // --- review frame: one screen at a time (views/review/frame.rs) ---
+    ("review-briefing", views::review::frame::scene_briefing),
+    ("review-briefing-whiteboard", views::review::frame::scene_briefing_whiteboard),
+    ("review-briefing-last-review", views::review::frame::scene_briefing_last_review),
+    ("review-picker", views::review::frame::scene_picker),
+    ("review-oneway-understand", views::review::frame::scene_oneway_understand),
+    ("review-oneway-code", views::review::frame::scene_oneway_code),
+    ("review-oneway-explain", views::review::frame::scene_oneway_explain),
+    ("review-twoway", views::review::frame::scene_twoway),
+    ("review-whiteboard-beside-code", views::review::frame::scene_whiteboard_beside_code),
+    // --- review chapters (views/review/chapters.rs) ---
+    ("review-chapters", views::review::chapters::scene_chapters),
+    ("review-line-comment", views::review::chapters::scene_line_comment),
+    ("review-range-comment", views::review::chapters::scene_range_comment),
+    ("review-chapter-comments", views::review::chapters::scene_chapter_comments),
+    ("review-tests-card", views::review::chapters::scene_tests_card),
+    ("review-split-diff", views::review::chapters::scene_split_diff),
+    ("review-global-comment", views::review::chapters::scene_global_comment),
+    ("review-client-code", views::review::chapters::lines::scene_client_code),
+    ("review-expanded", views::review::chapters::lines::scene_expanded),
+    ("review-drag-range", views::review::chapters::lines::scene_drag_range),
+    // --- review whiteboard + deep read (views/review/{whiteboard,deep_read}.rs) ---
+    ("review-whiteboard", views::review::whiteboard::scene_whiteboard),
+    ("review-quiz", views::review::whiteboard::scene_quiz),
+    ("review-quiz-answered", views::review::whiteboard::scene_quiz_answered),
+    ("review-misread-confirm", views::review::whiteboard::scene_misread_confirm),
+    ("review-deep-read", views::review::deep_read::scene_deep_read),
+    ("review-skim", views::review::deep_read::scene_skim),
+    ("review-check-answered", views::review::deep_read::scene_check_answered),
+    ("review-written-prompt", views::review::deep_read::scene_written_prompt),
+    ("review-jev-verdict", views::review::deep_read::scene_jev_verdict),
+    // --- review dialogs + memory (views/review/{dialogs,memory}.rs) ---
+    ("review-open-pr-dialog", views::review::dialogs::scene_open_pr),
+    ("review-open-pr-error", views::review::dialogs::scene_open_pr_error),
+    ("review-submit-dialog", views::review::dialogs::scene_submit),
+    ("review-submit-request-changes", views::review::dialogs::scene_submit_request_changes),
+    ("review-submit-posting", views::review::dialogs::scene_submit_posting),
+    ("review-regenerate-dialog", views::review::dialogs::scene_regenerate),
+    ("review-carry-over", views::review::memory::scene_carry_over),
+    ("review-carry-over-resolved", views::review::memory::scene_carry_over_resolved),
+    ("review-carry-over-unsent", views::review::memory::scene_carry_over_unsent),
+    ("review-pr-evidence", views::review::dialogs::scene_pr_evidence),
+    ("review-posted-nothing-new", views::review::dialogs::scene_posted_nothing_new),
+    ("review-posted-followup", views::review::dialogs::scene_posted_followup),
+    ("review-followup-dialog", views::review::dialogs::scene_followup_dialog),
+    // --- stashes / tags / conflicts ---
+    ("stashes", |s| s.route = Route::Stashes),
+    ("tags", |s| s.route = Route::Tags),
+    ("conflicts", |s| {
+        s.merge = Some(crate::mock::merge_conflicts());
+        s.route = Route::Conflicts;
+    }),
+    ("stashes-selected", views::stashes::scene_selected),
+    ("stashes-empty", views::stashes::scene_empty),
+    ("stashes-drop-dialog", views::stashes::scene_drop_dialog),
+    ("tags-selected", views::tags::scene_selected),
+    ("tags-create-dialog", views::tags::scene_create_dialog),
+    ("tags-empty", views::tags::scene_empty),
+    ("conflicts-partial", views::conflicts::scene_partial),
+    ("conflicts-resolved", views::conflicts::scene_resolved),
+    ("conflicts-empty", views::conflicts::scene_empty),
+    // --- settings / welcome / add repository ---
+    ("settings", |s| s.route = Route::Settings(crate::state::SettingsTab::Account)),
+    ("welcome", |s| {
+        s.signed_in = false;
+        s.route = Route::Welcome;
+    }),
+    ("settings-account", views::settings::scene_account),
+    ("settings-git", views::settings::scene_git),
+    ("settings-guide", views::settings::scene_guide),
+    ("settings-appearance", views::settings::scene_appearance),
+    ("settings-theme-editor", views::settings::scene_theme_editor),
+    ("theme-light", |s| s.settings.theme_id = "mila-light".into()),
+    ("theme-sand-history", |s| {
+        s.settings.theme_id = "sand".into();
+        s.route = Route::History;
+    }),
+    ("theme-midnight-review", |s| {
+        s.settings.theme_id = "midnight".into();
+        views::review::scene_idle(s);
+    }),
+    ("settings-shortcuts", views::settings::scene_shortcuts),
+    ("welcome-device-code", views::welcome::scene_device_code),
+    ("welcome-waiting", views::welcome::scene_waiting),
+    ("welcome-choose-repo", views::welcome::scene_choose_repo),
+    ("welcome-sign-in-failed", views::welcome::scene_failed),
+    ("add-repo-clone", views::add_repo::scene_clone),
+    ("add-repo-local-error", views::add_repo::scene_local_error),
+    ("add-repo-create", views::add_repo::scene_create),
+    ("add-repo-cloning", views::add_repo::scene_cloning),
+    // --- AutoWiki (views/autowiki.rs) ---
+    ("autowiki", |s| s.route = Route::AutoWiki),
+    ("autowiki-edit", views::autowiki::scene_edit),
+    ("autowiki-preview", views::autowiki::scene_preview),
+    ("autowiki-history", views::autowiki::scene_history),
+    ("autowiki-new", views::autowiki::scene_new),
+    ("autowiki-empty", views::autowiki::scene_empty),
+    ("autowiki-search-empty", views::autowiki::scene_search_empty),
+    ("autowiki-missing-link", views::autowiki::scene_missing_link),
+    // --- API Bot (views/api_bot.rs) ---
+    ("api-bot", views::api_bot::scene),
+];
+
+pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
+    // Settings → Appearance: the theme every colour below reads this frame.
+    theme::apply(&s.settings.theme().palette);
+    // Settings → Appearance: diff font size and whitespace, for every diff this frame.
+    views::diff::set_display(s.settings.diff_font_size, s.settings.show_whitespace);
+    let k = theme::kit();
+    let m = theme::mila();
+    let mut layer: Vec<El> = Vec::new();
+
+    // Welcome takes the whole window.
+    if s.route == Route::Welcome {
+        let page = views::welcome::view(s, &k, &mut layer);
+        views::add_repo::overlays(s, &k, &mut layer);
+        layer.push(views::overlays::toasts(s, &k));
+        return rune_kit::root(row().key("shell").w_full().h_full().fill(m.bg).child(page), layer);
+    }
+
+    // Pages with their own header (no toolbar) vs. pages under the toolbar.
+    let (section, own_header) = match s.route {
+        Route::Changes => (views::changes::view(s, &k, &mut layer), false),
+        Route::History => (views::history::view(s, &k, &mut layer), false),
+        Route::Branch(i) => (views::branch::view(s, i, &k, &mut layer), false),
+        Route::PullRequests(f) => (views::pull_requests::view(s, f, &k, &mut layer), false),
+        Route::Stashes => (views::stashes::view(s, &k, &mut layer), false),
+        Route::Tags => (views::tags::view(s, &k, &mut layer), false),
+        Route::AutoWiki => (views::autowiki::view(s, &k, &mut layer), false),
+        Route::ApiBot => (views::api_bot::view(s, &k, &mut layer), false),
+        Route::Conflicts => (views::conflicts::view(s, &k, &mut layer), false),
+        Route::Review => (views::review::view(s, &k, &mut layer), true),
+        Route::Settings(_) => (views::settings::view(s, &k, &mut layer), true),
+        Route::Welcome => unreachable!(),
+    };
+
+    let mut main = col().key("main").grow(1.0).min_w(0.0).h_full().min_h(0.0);
+    if !own_header {
+        main = main.child(views::toolbar::view(s, &k, &mut layer));
+    }
+    let main = main.child(row().key("section").grow(1.0).min_h(0.0).w_full().child(section));
+
+    let mut shell = row().key("shell").w_full().h_full().fill(m.bg);
+    if s.sidebar_visible {
+        shell = shell.child(
+            col()
+                .key("sidebar-frame")
+                .w(size::SIDEBAR_W)
+                .h_full()
+                .min_h(0.0)
+                .fill(m.surface)
+                .border_sides([0.0, 1.0, 0.0, 0.0], m.border)
+                .child(views::sidebar::view(s, &k, &mut layer)),
+        );
+    }
+    shell = shell.child(main);
+
+    views::add_repo::overlays(s, &k, &mut layer);
+    layer.push(views::overlays::toasts(s, &k));
+    rune_kit::root(shell, layer)
+}
+
+fn chord(spec: &str) -> Chord {
+    Chord::parse(spec).expect("valid chord")
+}
+
+/// Global shortcuts (Ctrl where the Mac design shows ⌘). Returns true if handled.
+/// Areas expose the handlers; this only routes keys to them.
+pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let is = |spec: &str| chord(spec).matches(ev);
+    if is("mod+1") {
+        s.navigate(Route::Changes);
+    } else if is("mod+2") {
+        s.navigate(Route::History);
+    } else if is("mod+3") {
+        s.navigate(Route::PullRequests(PrFilter::WaitingOnYou));
+    } else if is("mod+4") {
+        s.navigate(Route::PullRequests(PrFilter::Yours));
+    } else if is("mod+backslash") {
+        s.sidebar_visible = !s.sidebar_visible;
+    } else if is("mod+shift+d") {
+        s.diff_mode = match s.diff_mode {
+            DiffMode::Unified => DiffMode::Split,
+            DiffMode::Split => DiffMode::Unified,
+        };
+    } else if is("mod+t") {
+        views::sidebar::open_repo_picker(s, tx);
+    } else if is("mod+b") {
+        views::sidebar::show_branches(s, tx);
+    } else if is("mod+shift+n") {
+        views::sidebar::start_new_branch(s, tx);
+    } else if is("mod+shift+p") {
+        views::toolbar::pull(s, tx);
+    } else if is("mod+p") {
+        views::toolbar::push(s, tx);
+    } else if is("mod+shift+t") {
+        views::toolbar::fetch(s, tx);
+    } else if is("mod+enter") {
+        views::changes::commit(s, tx);
+    } else if is("mod+r") {
+        if s.review.is_some() {
+            s.navigate(Route::Review);
+        } else {
+            views::review::start(s, crate::guide::ReviewTarget::LocalChanges, tx);
+        }
+    } else if is("mod+comma") {
+        views::settings::open(s, crate::state::SettingsTab::Account);
+    } else if is("mod+q") {
+        tx.quit();
+    } else if s.route == Route::Review {
+        // J / K or ] / [ chapter, H / L or the arrows screen, W whiteboard,
+        // Esc back. `review::on_key` keeps typing away from these keys.
+        return views::review::on_key(s, ev, tx);
+    } else if s.route == Route::AutoWiki {
+        // E edit, H history, / find, Ctrl+S save, Esc cancel; never while typing.
+        return views::autowiki::on_key(s, ev, tx);
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Keycap labels for the shortcuts above, for `Keybind` / button shortcuts.
+/// Kept complete even where a label is not shown yet.
+#[allow(dead_code)]
+pub mod keys {
+    pub const CHANGES: &str = "Ctrl 1";
+    pub const HISTORY: &str = "Ctrl 2";
+    pub const WAITING_PRS: &str = "Ctrl 3";
+    pub const YOUR_PRS: &str = "Ctrl 4";
+    pub const TOGGLE_SIDEBAR: &str = "Ctrl \\";
+    pub const SWITCH_REPO: &str = "Ctrl T";
+    pub const BRANCHES: &str = "Ctrl B";
+    pub const NEW_BRANCH: &str = "Ctrl ⇧ N";
+    pub const PUSH: &str = "Ctrl P";
+    pub const PULL: &str = "Ctrl ⇧ P";
+    pub const FETCH: &str = "Ctrl ⇧ T";
+    pub const COMMIT: &str = "Ctrl ↵";
+    pub const DIFF_MODE: &str = "Ctrl ⇧ D";
+    pub const REVIEW: &str = "Ctrl R";
+    pub const SETTINGS: &str = "Ctrl ,";
+    // AutoWiki page keys (`views::autowiki::on_key`).
+    pub const AUTOWIKI_EDIT: &str = "E";
+    pub const AUTOWIKI_HISTORY: &str = "H";
+    pub const AUTOWIKI_FIND: &str = "/";
+    pub const AUTOWIKI_SAVE: &str = "Ctrl S";
+    pub const AUTOWIKI_CANCEL: &str = "Esc";
+}

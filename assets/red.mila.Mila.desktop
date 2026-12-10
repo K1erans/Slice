@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Mila
+GenericName=Git Client
+Comment=A git desktop app
+Exec=mila %F
+Icon=red.mila.Mila
+Terminal=false
+Categories=Development;RevisionControl;
+Keywords=git;version control;diff;commit;
+StartupWMClass=red.mila.Mila

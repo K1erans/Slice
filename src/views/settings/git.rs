@@ -1,0 +1,168 @@
+//! Settings → Git: identity (name and email, applied on Enter or when the field loses
+//! focus, with inline email validation), default branch, clone folder and the
+//! confirmations. Settings Mila can't act on yet are disabled with "Coming later".
+
+use rune::{El, Tx, col};
+use rune_kit::{Callout, Field, Kit, Select, SelectAppearance, TextInput};
+
+use super::{group, page_title, setting_row, setting_row_later, switch, switch_later};
+use crate::state::*;
+
+const BRANCHES: &[&str] = &["main", "master", "trunk", "develop"];
+const SELECT_BRANCH: &str = "settings/git/default-branch";
+/// Width of the right-hand controls.
+pub(super) const CONTROL_W: f32 = 240.0;
+
+/// Why the typed email can't be used (`None`: it can, or it's empty).
+fn email_error(s: &State) -> Option<&'static str> {
+    let email = s.settings_ui.git_email.text.trim();
+    (!email.is_empty() && !email.contains('@')).then_some("That email address is missing an @")
+}
+
+/// Apply the identity edits (Enter, or leaving a field). An invalid email stays in the
+/// field with its inline error and isn't applied.
+pub(super) fn apply_identity(s: &mut State, _tx: &mut Tx) {
+    s.settings.git_name = s.settings_ui.git_name.text.trim().to_owned();
+    if email_error(s).is_none() {
+        s.settings.git_email = s.settings_ui.git_email.text.trim().to_owned();
+    }
+}
+
+pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let st = &s.settings;
+    let ui = &s.settings_ui;
+    let missing = st.git_name.is_empty() || st.git_email.is_empty();
+
+    let name = TextInput::new(&ui.git_name)
+        .label("Name")
+        .placeholder("Your Name")
+        .width(Some(CONTROL_W))
+        .on_edit(|s: &mut State| &mut s.settings_ui.git_name)
+        .on_submit(apply_identity)
+        .on_blur(apply_identity)
+        .build(k)
+        .key("settings/git/name");
+    let err = email_error(s);
+    let email = col().w(CONTROL_W).child(
+        Field::new()
+            .control(
+                TextInput::new(&ui.git_email)
+                    .label("Email")
+                    .placeholder("you@example.com")
+                    .width(None)
+                    .invalid(err.is_some())
+                    .on_edit(|s: &mut State| &mut s.settings_ui.git_email)
+                    .on_submit(apply_identity)
+                    .on_blur(apply_identity)
+                    .build(k)
+                    .key("settings/git/email"),
+            )
+            .error_opt(err)
+            .build(k),
+    );
+
+    let identity = group(
+        "settings/git/identity",
+        "Identity",
+        vec![
+            setting_row("settings/git/name-row", "Name", Some("user.name"), Some("Shown as the author of your commits."), name),
+            setting_row(
+                "settings/git/email-row",
+                "Email",
+                Some("user.email"),
+                Some("Use the address on your GitHub account so commits link to you."),
+                email,
+            ),
+        ],
+    );
+
+    let branch = Select::new(SELECT_BRANCH, BRANCHES)
+        .current(Some(st.default_branch.as_str()))
+        .label("Default branch")
+        .appearance(SelectAppearance::Field)
+        .width(CONTROL_W)
+        .open(ui.open_select == Some(SELECT_BRANCH))
+        .on_toggle(|s: &mut State| {
+            let ui = &mut s.settings_ui;
+            ui.open_select = if ui.open_select == Some(SELECT_BRANCH) { None } else { Some(SELECT_BRANCH) };
+        })
+        .on_close(|s: &mut State| s.settings_ui.open_select = None)
+        .on_choose(|s: &mut State, v: &str, _: &mut Tx| {
+            s.settings.default_branch = v.to_owned();
+            s.settings_ui.open_select = None;
+        })
+        .build(k, layer);
+    let clone_dir = TextInput::new(&ui.clone_dir)
+        .label("Clone folder")
+        .placeholder("~/Code")
+        .leading_icon(&crate::icons::FOLDER)
+        .text_style(crate::theme::ty::MONO)
+        .width(Some(CONTROL_W))
+        .on_edit(|s: &mut State| &mut s.settings_ui.clone_dir)
+        .on_change(|s: &mut State, _: &mut Tx| s.settings.clone_dir = s.settings_ui.clone_dir.text.trim().to_owned())
+        .build(k)
+        .key("settings/git/clone-dir");
+
+    let repos = group(
+        "settings/git/repositories",
+        "Repositories",
+        vec![
+            setting_row(
+                "settings/git/default-branch-row",
+                "Default branch",
+                Some("init.defaultBranch"),
+                Some("The first branch of repositories you create."),
+                branch,
+            ),
+            setting_row("settings/git/clone-dir-row", "Clone folder", None, Some("Where Add repository → Clone puts new clones."), clone_dir),
+            setting_row_later(
+                k,
+                "settings/git/auto-fetch-row",
+                "Fetch automatically",
+                None,
+                Some("Fetch origin in the background every 5 minutes."),
+                switch_later(k, "settings/git/auto-fetch", "Fetch automatically", st.auto_fetch),
+            ),
+        ],
+    );
+    let confirm = group(
+        "settings/git/confirmations",
+        "Ask before",
+        vec![
+            setting_row(
+                "settings/git/confirm-discard-row",
+                "Discarding changes",
+                None,
+                Some("Discarded changes cannot be brought back."),
+                switch(k, "settings/git/confirm-discard", "Confirm before discarding changes", st.confirm_discard, |s| {
+                    s.settings.confirm_discard = !s.settings.confirm_discard
+                }),
+            ),
+            setting_row_later(
+                k,
+                "settings/git/confirm-force-push-row",
+                "Force pushing",
+                None,
+                Some("A force push rewrites the branch on origin for everyone."),
+                switch_later(k, "settings/git/confirm-force-push", "Confirm before force pushing", st.confirm_force_push),
+            ),
+        ],
+    );
+
+    let warning = missing.then(|| {
+        Callout::warning()
+            .title("Commits need a name and an email")
+            .description("Git records them as the author of every commit. Mila won't commit until both are set.")
+            .build(k)
+            .key("settings/git/warning")
+    });
+
+    col()
+        .w_full()
+        .gap(28.0)
+        .child(page_title("Git", "Your identity and how Mila works with repositories."))
+        .children(warning)
+        .child(identity)
+        .child(repos)
+        .child(confirm)
+}

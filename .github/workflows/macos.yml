@@ -1,0 +1,63 @@
+name: Mila for Mac
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mila-mac-main
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and verify Apple Silicon app
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MILA_BUILD_NUMBER: ${{ github.run_number }}
+      MILA_BUILD_SHA: ${{ github.sha }}
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select stable Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Cache locked dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+          key: macos-15-arm64-v1-${{ hashFiles('Cargo.lock') }}
+      - name: Build Mila
+        run: cargo build --release --locked
+      - name: Package and sign
+        run: bash scripts/macos/package.sh
+      - name: Exercise the updater on disposable app bundles
+        env:
+          MILA_TEST_PACKAGE: ${{ github.workspace }}/target/mac-package
+        run: "cargo test --locked --release updates::"
+      - name: Upload Mila
+        id: artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Mila-macOS-arm64
+          path: target/mac-package/Mila.zip
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+      - name: Install instructions
+        env:
+          ARTIFACT: ${{ steps.artifact.outputs.artifact-url }}
+        run: |
+          echo "[Download Mila for Apple Silicon]($ARTIFACT)" >> "$GITHUB_STEP_SUMMARY"
+          echo 'Extract the artifact and Mila.zip, then move Mila.app to ~/Applications once. See [setup](https://github.com/K1erans/mila/blob/main/docs/MACOS.md).' >> "$GITHUB_STEP_SUMMARY"

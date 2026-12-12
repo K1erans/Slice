@@ -53,6 +53,8 @@ pub enum SettingsTab {
     GuidedReview,
     Appearance,
     Shortcuts,
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    Updates,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -784,6 +786,8 @@ impl State {
 /// `AppSpec::poll`: expire toasts and complete due mock ops.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = crate::local::poll(s, now, tx);
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    { changed |= crate::updates::poll(now, tx); }
     let before = s.toasts.len();
     s.toasts.retain(|t| t.until > now);
     changed |= s.toasts.len() != before;

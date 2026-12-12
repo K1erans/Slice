@@ -17,6 +17,8 @@ mod state;
 mod theme;
 mod ui;
 mod views;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod updates;
 
 use rune::AppSpec;
 
@@ -44,6 +46,8 @@ fn spec() -> AppSpec<State> {
 const APP_ID: &str = "red.mila.Mila";
 
 fn main() {
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    if updates::start() { return; }
     rune::set_app_id(APP_ID);
     rune::run(spec());
 }

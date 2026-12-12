@@ -1622,6 +1622,7 @@ dependencies = [
  "rune-kit",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

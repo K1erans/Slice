@@ -60,6 +60,8 @@ const TABS: &[(SettingsTab, &str, &Icon)] = &[
     (SettingsTab::GuidedReview, "Guided review", &icons::SPARKLES),
     (SettingsTab::Appearance, "Appearance", &icons::PALETTE),
     (SettingsTab::Shortcuts, "Shortcuts", &icons::KEYBOARD),
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    (SettingsTab::Updates, "Updates", &icons::REFRESH_CW),
 ];
 
 fn tab_slug(t: SettingsTab) -> &'static str {
@@ -69,6 +71,8 @@ fn tab_slug(t: SettingsTab) -> &'static str {
         SettingsTab::GuidedReview => "guide",
         SettingsTab::Appearance => "appearance",
         SettingsTab::Shortcuts => "shortcuts",
+        #[cfg(any(target_os = "macos", all(test, unix)))]
+        SettingsTab::Updates => "updates",
     }
 }
 
@@ -139,6 +143,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         SettingsTab::GuidedReview => guide::view(s, k, layer),
         SettingsTab::Appearance => appearance(s, k),
         SettingsTab::Shortcuts => shortcuts(s,k),
+        #[cfg(any(target_os = "macos", all(test, unix)))]
+        SettingsTab::Updates => updates(k),
     };
 
     col()
@@ -213,6 +219,8 @@ fn tab_list(current: SettingsTab, k: &Kit) -> El {
         .role("tablist")
         .focus_group();
     for &(tab, label, icon) in TABS {
+        #[cfg(any(target_os = "macos", all(test, unix)))]
+        if tab == SettingsTab::Updates && crate::updates::info().is_none() { continue; }
         let active = tab == current;
         let (fill, hover) = if active { (m.muted, m.muted) } else { (Color::TRANSPARENT, m.hover) };
         list = list.child(
@@ -688,6 +696,33 @@ pub fn scene_theme_editor(s: &mut State) {
 }
 pub fn scene_shortcuts(s: &mut State) {
     scene(s, SettingsTab::Shortcuts);
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn updates(k: &Kit) -> El {
+    let Some(info) = crate::updates::info() else { return col() };
+    let check = Button::new("Check now")
+        .variant(ButtonVariant::Neutral)
+        .disabled(!info.available)
+        .on_press(|_: &mut State| crate::updates::check())
+        .build(k)
+        .key("updates/check");
+    let auto = Switch::new(info.enabled)
+        .label("Automatic updates")
+        .hide_label()
+        .disabled(!info.installed)
+        .on_toggle(|_: &mut State| crate::updates::toggle())
+        .build(k)
+        .key("updates/auto");
+    col()
+        .w_full()
+        .gap(28.0)
+        .child(page_title("Updates", "Get private Mac builds using your GitHub CLI sign-in."))
+        .child(group("updates/build", "Mila for Mac", vec![
+            setting_row("updates/version", &info.version, None, Some(&info.message), check),
+            setting_row("updates/preference", "Automatic updates", None,
+                Some("Check on launch and every hour. Verified updates install when you quit Mila."), auto),
+        ]))
 }
 
 #[cfg(test)]

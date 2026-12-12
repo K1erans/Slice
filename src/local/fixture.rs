@@ -1,0 +1,44 @@
+use std::{
+    path::PathBuf,
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+};
+static ID: AtomicU64 = AtomicU64::new(0);
+
+pub struct Repo {
+    pub root: PathBuf,
+}
+impl Repo {
+    pub fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "mila-git-test-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let repo = Self { root };
+        repo.git(&["init", "-b", "main"]);
+        repo.git(&["config", "user.name", "Mila Test"]);
+        repo.git(&["config", "user.email", "mila@example.test"]);
+        repo
+    }
+    pub fn git(&self, args: &[&str]) -> String {
+        let mut cmd = Command::new("git");
+        super::command::isolate(&mut cmd);
+        let result = cmd.current_dir(&self.root).args(args).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout)
+            .unwrap()
+            .trim_end()
+            .to_owned()
+    }
+}
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}

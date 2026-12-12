@@ -93,6 +93,8 @@ pub struct FrameUi {
     pub card_w: f32,
     /// The forward button took focus when this review's frame first showed.
     pub ready_focused: bool,
+    /// Keep the choice of chapter exercises or full diff with this guide.
+    pub show_steps: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -164,6 +166,18 @@ pub fn current(s: &State) -> (Stop, usize) {
 pub fn is_compact(s: &State) -> bool {
     let w = s.review_ui.frame.card_w;
     w > 0.0 && w < TWO_COLUMN_FROM
+}
+
+fn offers_full_diff(s: &State) -> bool {
+    !is_compact(s) && match s.settings.review_layout {
+        ReviewLayout::Paired => crate::views::pull_requests::guided::focused(s),
+        ReviewLayout::SideBySide => true,
+        ReviewLayout::Shortcut => false,
+    }
+}
+
+pub(super) fn showing_full_diff(s: &State) -> bool {
+    offers_full_diff(s) && !s.review_ui.frame.show_steps
 }
 
 /// The guide tabs this stop has.
@@ -281,6 +295,9 @@ pub fn step_stop(s: &mut State, delta: i32) {
 
 /// H / L and the footer's Prev: the next (`1`) or previous (`-1`) screen.
 pub fn step_screen(s: &mut State, delta: i32) {
+    if showing_full_diff(s) {
+        return step_stop(s, delta);
+    }
     let Some(g) = ready_guide(s) else { return };
     let list = screens(g);
     let now = current(s);
@@ -644,6 +661,10 @@ fn two_columns(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
         }
     }
 
+    if showing_full_diff(s) {
+        return card_frame("review/card", true).child(left).child(full_diff(s, r, g, stop, k));
+    }
+
     let right = col()
         .key("review/work")
         .grow(1.0)
@@ -655,6 +676,43 @@ fn two_columns(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
         .child(footer(s, r, g, stop, act, false, k));
 
     card_frame("review/card", true).child(left).child(right)
+}
+
+/// The same commentable file cards as the chapter reader, without summaries or
+/// omitted chapters. Keep the current chapter's files together at the top.
+fn full_diff(s: &State, r: &Review, g: &Guide, stop: Stop, k: &Kit) -> El {
+    let m = mila();
+    let paths = match stop {
+        Stop::Briefing => Vec::new(),
+        Stop::Card(ci) => chapters::card_files(g, ci),
+    };
+    let mut files: Vec<_> = r.files.iter().collect();
+    files.sort_by_key(|file| paths.iter().position(|(path, _)| path == &file.path).unwrap_or(usize::MAX));
+    let mut patch = col().w_full().padding(14.0).gap(14.0);
+    for file in files {
+        patch = patch.child(chapters::lines::file_card(s, &file.path, None, k));
+    }
+    let heading = row().key("review/full-diff/head").w_full().h(HEAD_H).px(16.0).center_y().gap(8.0)
+        .border_sides([0., 0., 1., 0.], m.border)
+        .child(ui::icon(&icons::FILE_DIFF, m.fg_muted))
+        .child(text("Full diff").font(ty::LABEL_SEMIBOLD).color(m.fg))
+        .children(ui::count_chip(r.files.len()))
+        .child(spacer())
+        .child(text(if paths.is_empty() { "All changed files" } else { "Chapter files first" }).font(ty::LABEL).color(m.fg_muted));
+    let last = stops(g).last() == Some(&stop);
+    let nav = row().key("review/full-diff/nav").w_full().h(FOOT_H).px(14.0).center_y().gap(8.0)
+        .border_sides([1., 0., 0., 0.], m.border)
+        .child(Button::new("Previous").disabled(stop == Stop::Briefing)
+            .on_press(|s: &mut State| step_stop(s, -1)).build(k).key("review/footer/prev"))
+        .child(spacer())
+        .child(Button::new(if last { "Show steps" } else if stop == Stop::Briefing { "Start reading" } else { "Next chapter" })
+            .on_press(move |s: &mut State| {
+                if last { s.review_ui.frame.show_steps = true; } else { step_stop(s, 1); }
+            }).build(k).key("review/footer/next"));
+    col().key("review/full-diff").grow(1.0).w(0.0).min_w(0.0).min_h(0.0)
+        .child(heading)
+        .child(scroll_pane(format!("review/full-diff/scroll/{stop:?}"), patch, k))
+        .child(nav)
 }
 
 fn one_column(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {

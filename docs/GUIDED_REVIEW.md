@@ -78,7 +78,7 @@ The ready review is a **fixed frame**: the page never scrolls, only the panes in
 | Briefing | 1 | **Briefing** (title, intent, facts, overview, Look here first), Whiteboard, Last review *n*, PR evidence *n*, Global (comments on the whole change) | **The plan**: last review summary, chapters with door, blast radius, screens, act chips, pins and Reviewed ticks; Everything else, Tests, Defend it. Forward: **Start reading** |
 | Two-way chapter | 1 | **Chapter** (number, title, Reviewed, door and blast tags, narrative, Shape, files, Pinned to this chapter, Comment on this chapter), Whiteboard, Last review | "What it does" pseudocode, decisions in these files, files folded behind **Read the code anyway**, chapter checks, the "Did you get it?" check. Forward: **Reviewed & next** |
 | One-way chapter | 3 acts | same as two-way | ① **Understand**: merge danger, how the code is reached, evidence. ② **Read the code**: the change in short, the code in full with line / range comments. ③ **Explain it**: written prompts graded by Jev. Forward: Read the code → / Explain it → / Reviewed & next |
-| Everything else, Tests | 1 each | the card's summary, files and comments | the file cards (Tests honour TestsMode) |
+| Everything else, Tests | 1 each | the card's summary, files and comments | the file cards, with tests grouped at the end |
 
 After the last stop the forward action is **Defend it · n** (opens the quiz). Once every question is answered (or there is no quiz) it is the header's next step instead, **Approve**, **Post review** or **Send feedback**, so the guide never ends in a dead end. Defend it is also in the picker, the plan, the Briefing's Look here first and under the Whiteboard tab.
 
@@ -100,7 +100,7 @@ On a chapter's last screen **Next without ticking** (Skip in one column) sits be
 | H / L or ← / → | previous / next screen: acts first, then across stops |
 | W | toggle the Whiteboard tab beside the work |
 | Esc | back one step: close the picker, else close an open composer (its text is kept), else (one column) leave a guide tab for the work, else go to the Briefing. An Esc right after something closed does nothing more |
-| Ctrl R | unchanged (open the review / review local changes) |
+| Ctrl R | Open the selected PR’s guide, or resume a guide / review local changes outside the inbox |
 
 In the picker: ↑ / ↓ (or J / K) move, Enter opens, Esc or Tab closes.
 
@@ -132,12 +132,22 @@ Letters work with Caps Lock on. Keys route through `app::on_key` → `review::on
   - `state.rs`, `mock.rs`, `guide.rs`, `mock_guide.rs` and `icons.rs` belong to the lead. If you truly need a new domain field or helper, add it in a small, clearly separate edit and mention it in your report. Need an icon? Define a `pub static` in your own file in the same shape as `icons.rs`; the Lucide SVGs are at `https://cdn.jsdelivr.net/npm/lucide-static@0.460.0/icons/<name>.svg`.
   - Tests: put them in a `#[cfg(test)] mod tests` inside your own file. Use the headless runtime the same way `src/tests.rs` does (copy its helpers).
 
-### Entry points (the shell agent wires these)
+### Entry points
 
-- PR detail (`views/pull_requests.rs`): a **"Guided review"** button opens `review::start(s, ReviewTarget::PullRequest(n), tx)`. It replaces nothing; the existing review composer stays.
-- Changes: a **"Review changes"** button in the commit area or header calls `start(.., LocalChanges, ..)`.
-- Branch overview: **"Review branch"** calls `ReviewTarget::Branch`.
-- The sidebar already has a "Guided review" row and Ctrl+R.
+- The four **Collaboration** tabs open the same PR workspace. Choose
+  **Start guided review** beside the PR title or press **Ctrl+R** to enter
+  the focused reader. Back returns to the originating view when the PR still
+  belongs there.
+- **Resume review** counts chapters in the demo and files in a connected
+  checkout. Switching PRs preserves the demo chapter and step for this session.
+  **Review new changes** opens an updated guide. **Review complete** reopens
+  the guide without submitting a verdict.
+- In a connected checkout, Guided review steps through actual patches, tracks
+  reviewed files and shares inline comments and the review composer with the
+  other tabs. The chapter generation and whiteboard described above use demo data.
+- The demo reader expands to use the full width. Its tabs return to the same PR.
+  Review local work opens the source picker or resumes a local review.
+- Review changes and Review branch also open the reader from Changes and Branches.
 - Lifecycle in mock: `Fetching` (~1.2 s, PRs only) → `Generating` (`PROGRESS` lines appear every ~0.5 s; "Still thinking… 0:12 since the last step" heartbeat) → `Ready`.
   - On Ready, fill `guide`, `reviewed`, `carry_over`, `stack` (PR #1482 only) and `quiz_answers` from `mock_guide`.
   - Local changes / branch reviews build a smaller guide from `s.changes`. Write it in `review.rs`: two chapters, no stack.
@@ -147,10 +157,14 @@ Letters work with Caps Lock on. Keys route through `app::on_key` → `review::on
 ## Other pages (the settings and git-pages agents)
 
 - **Settings** (`Route::Settings(tab)`): its own page header ("Settings") with a left tab list and a content column of max ~640pt.
-  - Account: signed-in account, Sign out → Welcome.
-  - Git: name and email, needed to commit, shown empty with a warning; default branch; clone folder; auto-fetch; confirmations.
-  - Guided review: every CLI option as a control: model, effort, standing instructions (12,000 character cap, with count), tests (Last / Hide / Inline with descriptions), read my plan, Jev grading (needs TYPESAFE_API_KEY), fold generated files.
-  - Appearance: dark only, light "coming later"; diff font size; show whitespace.
+  - Account shows the signed-in account and host. Sign out returns to Welcome.
+  - Git includes identity, default branch, clone folder and discard confirmation.
+  - Guided review includes model, standing instructions, sample plan context,
+    simulated Jev grading and folding generated files.
+  - Automatic fetch, force-push confirmation, review effort and test placement
+    are visible with a “Coming later” badge and remain disabled.
+  - Appearance includes navigation layout, compact file rows, built-in and
+    custom themes, diff font size and whitespace.
   - Shortcuts: the table from `app::keys`.
 - **Welcome** (`Route::Welcome`, `signed_in == false`): Mila brand, "Sign in to GitHub" (mock device-code flow: shows a code like `MILA-4F2K`, then "Waiting for GitHub…", then signed in), then pick a repository or clone one (opens Add repository). Sign out in Settings leads here.
 - **Add repository dialog**: tabs Clone (URL field plus a list of "your repositories" with a filter), Open local (folder path), Create (name, location, README, .gitignore, licence). Mock progress "Cloning…" adds a repo to `s.repos` and switches to it. Open it from the repo picker (a "Add repository…" row or button; edit `sidebar.rs` minimally) and from Welcome.

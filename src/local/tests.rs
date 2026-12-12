@@ -1,0 +1,565 @@
+use super::*;
+use fixture::Repo;
+use std::fs;
+
+#[test]
+fn staged_version_is_committed_and_an_external_edit_invalidates_the_preview() {
+    let r = Repo::new();
+    let file = r.root.join(":(glob)*.txt");
+    fs::write(&file, "reviewed\n").unwrap();
+    fs::write(r.root.join("other.txt"), "keep").unwrap();
+    let before = read::target(&r.root).unwrap();
+    worktree::apply(&before, &Action::Stage(vec![":(glob)*.txt".into()])).unwrap();
+    assert_eq!(r.git(&["diff", "--cached", "--name-only"]), ":(glob)*.txt");
+    let stale = read::target(&r.root).unwrap();
+    fs::write(&file, "later\n").unwrap();
+    let commit = Action::Commit("First commit".into());
+    assert!(worktree::apply(&stale, &commit).is_err());
+    let current = read::target(&r.root).unwrap();
+    worktree::apply(&current, &commit).unwrap();
+    assert_eq!(r.git(&["show", "HEAD::(glob)*.txt"]), "reviewed");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "later\n");
+    assert_eq!(r.git(&["ls-files"]), ":(glob)*.txt");
+}
+
+use rune::{App, Env, Runtime};
+
+pub(crate) fn settle(rt: &mut Runtime<State>) {
+    let start = std::time::Instant::now();
+    for _ in 0..6 {
+        rt.frame(0.05);
+    }
+    while rt.state.local.busy() {
+        assert!(start.elapsed().as_secs() < 15, "Git timed out");
+        std::thread::sleep(std::time::Duration::from_millis(6));
+        rt.frame(0.05);
+    }
+    for _ in 0..3 {
+        rt.frame(0.05);
+    }
+}
+pub(crate) fn click(rt: &mut Runtime<State>, key: &str) {
+    assert!(rt.find(key).is_some(), "missing {key}");
+    rt.click(key);
+    settle(rt);
+    assert_eq!(rt.state.local.error, None, "{key}");
+}
+pub(crate) fn open_local(r: &Repo) -> Runtime<State> {
+    let mut rt = App::new(crate::spec()).headless_runtime((1360., 820.), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.state.changes_ui.summary = rune::TextEdit::new("Demo draft");
+    click(&mut rt, "sidebar/repo");
+    click(&mut rt, "add-repo/from-picker");
+    click(&mut rt, "segments/#0/segment1");
+    rt.state.add_repo_ui.local_path = rune::TextEdit::new(r.root.to_str().unwrap());
+    settle(&mut rt);
+    click(&mut rt, "add-repo/submit");
+    assert!(rt.state.is_local());
+    assert_eq!(
+        rt.state.local.target.as_ref().unwrap().root,
+        r.root.canonicalize().unwrap()
+    );
+    assert!(rt.state.changes_ui.summary.text.is_empty());
+    assert!(rt.state.pull_requests.is_empty());
+    rt
+}
+
+#[test]
+fn changes_clicks_share_the_index_preserve_partial_edits_and_restore_demo_drafts() {
+    let repo = Repo::new();
+    fs::write(repo.root.join("changes.txt"), "first\n").unwrap();
+    let mut rt = open_local(&repo);
+    assert_eq!(repo.git(&["ls-files"]), "");
+    click(&mut rt, "changes/file/0/include");
+    assert_eq!(repo.git(&["show", ":changes.txt"]), "first");
+    fs::write(repo.root.join("changes.txt"), "second\n").unwrap();
+    click(&mut rt, "toolbar/refresh");
+    click(&mut rt, "changes/side/segment1");
+    click(&mut rt, "changes/partial");
+    click(&mut rt, "local/confirm/cancel");
+    rt.state.changes_ui.summary = rune::TextEdit::new("Commit the staged version");
+    click(&mut rt, "sidebar/settings");
+    click(&mut rt, "settings/tab/git");
+    click(&mut rt, "settings/git/staging/segment1");
+    click(&mut rt, "settings/done");
+    assert!(rt.state.local.separate);
+    assert!(rt.find("changes/file/0/worktree").is_some());
+    assert!(rt.find("changes/file/0").is_some());
+    assert_eq!(repo.git(&["show", ":changes.txt"]), "first");
+    click(&mut rt, "changes/commit");
+    assert_eq!(repo.git(&["show", "HEAD:changes.txt"]), "first");
+    assert_eq!(
+        fs::read_to_string(repo.root.join("changes.txt")).unwrap(),
+        "second\n"
+    );
+    assert_eq!(
+        repo.git(&["log", "-1", "--format=%s"]),
+        "Commit the staged version"
+    );
+    assert_eq!(rt.state.included_count(), 0);
+    click(&mut rt, "changes/file/0/worktree/include");
+    assert_eq!(repo.git(&["show", ":changes.txt"]), "second");
+    click(&mut rt, "changes/file/0/include");
+    assert_eq!(repo.git(&["show", ":changes.txt"]), "first");
+    rt.state.changes_ui.summary = rune::TextEdit::new("Local draft");
+    let index = rt.state.active_repo;
+    select(&mut rt.state, 0, &mut Tx::default());
+    assert!(!rt.state.is_local());
+    assert_eq!(rt.state.changes_ui.summary.text, "Demo draft");
+    select(&mut rt.state, index, &mut Tx::default());
+    settle(&mut rt);
+    assert_eq!(rt.state.changes_ui.summary.text, "Local draft");
+}
+
+fn action(r: &Repo, action: Action) -> Result<()> {
+    worktree::apply(&read::target(&r.root)?, &action)
+}
+
+#[test]
+fn publish_push_fetch_pull_and_reject_divergence_against_local_bare_remote() {
+    let r = Repo::new();
+    let container = Repo::new();
+    let remote = container.root.join("remote.git");
+    container.git(&["init", "--bare", "-b", "main", "remote.git"]);
+    r.git(&["remote", "add", "upstream", remote.to_str().unwrap()]);
+    r.git(&["commit", "--allow-empty", "-m", "first"]);
+    action(&r, Action::Publish).unwrap();
+    assert_eq!(
+        r.git(&["rev-parse", "@{upstream}"]),
+        r.git(&["rev-parse", "HEAD"])
+    );
+    let clone = container.root.join("copy");
+    let peer = Open::Clone {
+        url: remote.display().to_string(),
+        dest: clone,
+    }
+    .prepare()
+    .unwrap();
+    let peer = Repo { root: peer };
+    peer.git(&["config", "user.name", "Peer"]);
+    peer.git(&["config", "user.email", "peer@example.test"]);
+    r.git(&["commit", "--allow-empty", "-m", "second"]);
+    action(&r, Action::Push).unwrap();
+    action(&peer, Action::Fetch).unwrap();
+    assert_eq!(read::snapshot(&peer.root).unwrap().branches[0].behind, 1);
+    action(&peer, Action::Pull).unwrap();
+    assert_eq!(
+        peer.git(&["rev-parse", "HEAD"]),
+        r.git(&["rev-parse", "HEAD"])
+    );
+    peer.git(&["commit", "--allow-empty", "-m", "mine"]);
+    let mine = peer.git(&["rev-parse", "HEAD"]);
+    r.git(&["commit", "--allow-empty", "-m", "theirs"]);
+    action(&r, Action::Push).unwrap();
+    assert!(action(&peer, Action::Pull).is_err());
+    assert!(action(&peer, Action::Push).is_err());
+    assert_eq!(peer.git(&["rev-parse", "HEAD"]), mine);
+    assert_eq!(peer.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn creation_ignore_discard_and_identity_are_local_and_literal() {
+    let parent = Repo::new();
+    let make = || Open::Create {
+        dest: parent.root.join("new repo"),
+        branch: "trunk".into(),
+        readme: Some("# Project\n".into()),
+        ignore: "Rust".into(),
+        license: "MIT".into(),
+    };
+    let r = Repo {
+        root: make().prepare().unwrap(),
+    };
+    assert!(make().prepare().is_err());
+    assert_eq!(r.git(&["symbolic-ref", "--short", "HEAD"]), "trunk");
+    action(
+        &r,
+        Action::Identity("Author".into(), "author@example.test".into()),
+    )
+    .unwrap();
+    assert_eq!(r.git(&["config", "--local", "user.name"]), "Author");
+    assert_eq!(parent.git(&["config", "--local", "user.name"]), "Mila Test");
+    if read::target(&r.root).unwrap().head.is_empty() {
+        action(&r, Action::Commit("Initial".into())).unwrap();
+    }
+    fs::write(r.root.join("[1].tmp"), "untracked").unwrap();
+    fs::write(r.root.join("1.tmp"), "keep me").unwrap();
+    action(&r, Action::Ignore("[1].tmp".into())).unwrap();
+    assert_eq!(
+        r.git(&["ls-files", "--others", "--exclude-standard"]),
+        "1.tmp"
+    );
+    action(&r, Action::Discard("1.tmp".into())).unwrap();
+    assert!(r.root.join("[1].tmp").exists());
+    assert!(!r.root.join("1.tmp").exists());
+    action(&r, Action::Discard(".gitignore".into())).unwrap();
+    assert_eq!(r.git(&["diff"]), "");
+}
+
+#[test]
+fn a_tracked_file_replaced_with_a_directory_cannot_stage_any_descendants() {
+    let r = Repo::new();
+    let path = r.root.join("old");
+    fs::write(&path, "tracked\n").unwrap();
+    r.git(&["add", "old"]);
+    r.git(&["commit", "-m", "tracked"]);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("private.txt"), "untracked").unwrap();
+    assert!(action(&r, Action::Stage(vec!["old".into()])).is_err());
+    assert!(action(&r, Action::Stage(vec!["old/private.txt".into()])).is_err());
+    assert_eq!(r.git(&["diff", "--cached"]), "");
+    assert!(action(&r, Action::Discard("old".into())).is_err());
+    assert_eq!(
+        fs::read_to_string(path.join("private.txt")).unwrap(),
+        "untracked"
+    );
+}
+
+#[test]
+fn refresh_never_adopts_a_parent_checkout_or_switches_the_target() {
+    let r = Repo::new();
+    let root = r.root.join("inner");
+    r.git(&["init", "-b", "topic", "inner"]);
+    let mut rt = App::new(crate::spec()).headless_runtime((1360., 820.), Env::new(true, 1.0));
+    open(
+        &mut rt.state,
+        Open::Existing(root.clone()),
+        &mut Tx::default(),
+    );
+    settle(&mut rt);
+    let old = rt.state.local.target.clone().unwrap();
+    fs::rename(root.join(".git"), root.join("missing.git")).unwrap();
+    refresh(&mut rt.state, &mut Tx::default());
+    settle(&mut rt);
+    assert!(rt.state.local.error.is_some());
+    assert_eq!(rt.state.local.target, Some(old));
+}
+
+#[test]
+fn stale_commit_keeps_the_message_and_external_staging_intact() {
+    let r = Repo::new();
+    fs::write(r.root.join("file"), "my edit").unwrap();
+    r.git(&["add", "file"]);
+    let mut rt = open_local(&r);
+    rt.state.changes_ui.summary = rune::TextEdit::new("My draft");
+    settle(&mut rt);
+    fs::write(r.root.join("file"), "different").unwrap();
+    r.git(&["add", "file"]);
+    rt.click("changes/commit");
+    settle(&mut rt);
+    assert!(rt.state.local.error.is_some());
+    assert_eq!(rt.state.changes_ui.summary.text, "My draft");
+    assert_eq!(r.git(&["show", ":file"]), "different");
+    assert!(read::target(&r.root).unwrap().head.is_empty());
+}
+
+#[test]
+fn partial_first_commit_can_be_unstaged_only_after_confirmation() {
+    let r = Repo::new();
+    fs::write(r.root.join("partial"), "first").unwrap();
+    r.git(&["add", "partial"]);
+    fs::write(r.root.join("partial"), "second").unwrap();
+    let mut rt = open_local(&r);
+    click(&mut rt, "changes/file/0/include");
+    assert_eq!(r.git(&["show", ":partial"]), "first");
+    click(&mut rt, "local/confirm/confirm");
+    assert_eq!(r.git(&["ls-files"]), "");
+    assert_eq!(
+        fs::read_to_string(r.root.join("partial")).unwrap(),
+        "second"
+    );
+}
+
+#[test]
+fn publish_requires_confirmation_and_updates_tracking_in_the_ui() {
+    let r = Repo::new();
+    let container = Repo::new();
+    container.git(&["init", "--bare", "-b", "main", "remote.git"]);
+    let remote = container.root.join("remote.git");
+    r.git(&["remote", "add", "upstream", remote.to_str().unwrap()]);
+    r.git(&["commit", "--allow-empty", "-m", "first"]);
+    let mut rt = open_local(&r);
+    click(&mut rt, "toolbar/sync");
+    click(&mut rt, "local/confirm/cancel");
+    assert_eq!(r.git(&["ls-remote", "upstream"]), "");
+    click(&mut rt, "toolbar/sync");
+    click(&mut rt, "local/confirm/confirm");
+    assert_eq!(r.git(&["rev-parse", "HEAD"]), r.git(&["rev-parse", "@{u}"]));
+    assert_eq!(rt.state.branch().ahead, 0);
+    assert!(rt.state.branch().published);
+    assert!(matches!(rt.state.sync_state(), SyncState::Idle { .. }));
+}
+
+#[test]
+fn keyboard_commit_and_repository_local_identity_use_the_real_checkout() {
+    let r = Repo::new();
+    r.git(&["config", "author.name", "Overridden"]);
+    fs::write(r.root.join("welcome"), "hello").unwrap();
+    r.git(&["add", "welcome"]);
+    let mut rt = open_local(&r);
+    dispatch(
+        &mut rt.state,
+        Action::Identity("Someone".into(), "someone@example.test".into()),
+        &mut Tx::default(),
+    );
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .local
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("overrides"))
+    );
+    assert_eq!(rt.state.account.login, "Overridden");
+    rt.state.changes_ui.summary = rune::TextEdit::new("Keyboard commit");
+    rt.state.changes_ui.description = rune::TextEdit::new("Staged only");
+    settle(&mut rt);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods {
+            cmd: true,
+            ctrl: true,
+            ..Default::default()
+        },
+    });
+    settle(&mut rt);
+    assert!(rt.state.local.error.is_none());
+    assert_eq!(
+        r.git(&["log", "-1", "--format=%an%n%s%n%b"]),
+        "Overridden\nKeyboard commit\nStaged only"
+    );
+    assert_eq!(rt.state.changes_ui.summary.text, "");
+}
+
+#[test]
+fn picker_clone_and_create_only_write_into_new_destinations() {
+    let r = Repo::new();
+    r.git(&["commit", "--allow-empty", "-m", "source"]);
+    let container = Repo::new();
+    let mut rt = App::new(crate::spec()).headless_runtime((1360., 820.), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.state.settings.clone_dir = container.root.display().to_string();
+    click(&mut rt, "sidebar/repo");
+    click(&mut rt, "add-repo/from-picker");
+    rt.state.add_repo_ui.url = rune::TextEdit::new(r.root.to_str().unwrap());
+    settle(&mut rt);
+    click(&mut rt, "add-repo/submit");
+    assert_eq!(
+        rt.state.local.target.as_ref().unwrap().head,
+        r.git(&["rev-parse", "HEAD"])
+    );
+    assert_ne!(rt.state.local.target.as_ref().unwrap().root, r.root);
+    click(&mut rt, "sidebar/repo");
+    click(&mut rt, "add-repo/from-picker");
+    click(&mut rt, "segments/#0/segment2");
+    rt.state.add_repo_ui.name = rune::TextEdit::new("new-project");
+    settle(&mut rt);
+    click(&mut rt, "add-repo/submit");
+    assert!(container.root.join("new-project/README.md").exists());
+    assert!(rt.state.local.target.as_ref().unwrap().head.is_empty());
+    assert_eq!(rt.state.included_count(), 1);
+    assert_eq!(rt.state.local.paths.len(), 2);
+}
+
+#[test]
+fn a_named_remote_with_multiple_push_urls_cannot_publish_branches_or_tags() {
+    let r = Repo::new();
+    let container = Repo::new();
+    for target in ["one.git", "two.git"] {
+        container.git(&["init", "--bare", target]);
+        let url = container.root.join(target);
+        if target == "one.git" {
+            r.git(&["remote", "add", "origin", url.to_str().unwrap()]);
+        }
+        r.git(&[
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            url.to_str().unwrap(),
+        ]);
+    }
+    r.git(&["commit", "--allow-empty", "-m", "first"]);
+    r.git(&["tag", "v1"]);
+    assert!(action(&r, Action::Publish).is_err());
+    assert!(action(&r, Action::PushTag("v1".into())).is_err());
+    for target in ["one.git", "two.git"] {
+        assert!(
+            container
+                .git(&["--git-dir", target, "for-each-ref"])
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn credential_bearing_urls_never_become_picker_destinations() {
+    for url in [
+        "https://host/org/repo.git?token=secret",
+        "https://host/org/repo.git#token",
+        "https://user:pass@host/org/repo",
+        "ssh://user:pass@host/org/repo",
+    ] {
+        assert!(views::add_repo::parse_url(url).is_none());
+    }
+}
+
+#[test]
+fn fetching_does_not_prune_unpublished_tags_even_if_configured() {
+    let r = Repo::new();
+    let remote = Repo::new();
+    remote.git(&["init", "--bare", "-b", "main", "origin.git"]);
+    r.git(&[
+        "remote",
+        "add",
+        "origin",
+        remote.root.join("origin.git").to_str().unwrap(),
+    ]);
+    r.git(&["commit", "--allow-empty", "-m", "first"]);
+    action(&r, Action::Publish).unwrap();
+    r.git(&["config", "fetch.prune", "true"]);
+    r.git(&["config", "remote.origin.pruneTags", "true"]);
+    r.git(&["tag", "private"]);
+    action(&r, Action::Fetch).unwrap();
+    assert_eq!(r.git(&["tag"]), "private");
+    action(&r, Action::Pull).unwrap();
+    assert_eq!(r.git(&["tag"]), "private");
+}
+
+#[test]
+fn local_navigation_restores_wiki_bot_and_the_review_shortcut() {
+    let repo = Repo::new();
+    let mut rt = open_local(&repo);
+    click(&mut rt, "sidebar/more");
+    click(&mut rt, "sidebar/api-bot");
+    assert!(rt.find("api-bot/empty").is_some());
+    click(&mut rt, "sidebar/autowiki");
+    assert!(rt.state.autowiki.is_empty());
+    click(&mut rt, "autowiki/empty-create");
+    assert!(rt.find("autowiki/editor/body").is_some());
+    click(&mut rt, "autowiki/editor/body");
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("Fixture notes".into()),
+        mods: Default::default(),
+    });
+    settle(&mut rt);
+    click(&mut rt, "autowiki/editor/save");
+    assert_eq!(rt.state.autowiki[0].body(), "Fixture notes\n");
+    rt.update(|s, _| s.settings.review_layout = ReviewLayout::Shortcut);
+    settle(&mut rt);
+    click(&mut rt, "sidebar/review");
+    assert_eq!(rt.state.route, Route::Review);
+    for layout in [Layout::Rail, Layout::Tabs] {
+        rt.update(|s, _| s.settings.layout = layout);
+        settle(&mut rt);
+        for key in [
+            "sidebar/autowiki",
+            "sidebar/api-bot",
+            "sidebar/auto-merge",
+            "sidebar/review",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+    }
+    let index = rt.state.active_repo;
+    select(&mut rt.state, 0, &mut Tx::default());
+    assert_ne!(rt.state.autowiki.len(), 1);
+    select(&mut rt.state, index, &mut Tx::default());
+    settle(&mut rt);
+    assert_eq!(rt.state.autowiki[0].body(), "Fixture notes\n");
+    assert_eq!(repo.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn local_pr_controls_and_queue_preview_do_not_send_or_merge() {
+    let r = Repo::new();
+    r.git(&["commit", "--allow-empty", "-m", "Base"]);
+    r.git(&["switch", "-c", "topic"]);
+    let head = r.git(&["rev-parse", "HEAD"]);
+    let mut rt = open_local(&r);
+    rt.set_viewport((960., 600.), 1.);
+    settle(&mut rt);
+    click(&mut rt, "sidebar/prs");
+    for key in [
+        "prs/connect",
+        "prs/push",
+        "prs/auto-merge",
+        "prs/local-review",
+        "prs/filters",
+    ] {
+        assert!(rt.find(key).is_some(), "missing {key}");
+    }
+    click(&mut rt, "prs/create");
+    assert!(rt.find("prs/folder").is_some());
+    assert!(!rt.state.github.busy());
+    click(&mut rt, "prs/confirm/cancel");
+    click(&mut rt, "sidebar/auto-merge");
+    assert!(rt.find("queue").is_some());
+    click(&mut rt, "queue/row/1471");
+    assert!(rt.find("queue/details/1471").is_some());
+    click(&mut rt, "prs/auto-merge");
+    click(&mut rt, "prs/auto/confirm");
+    assert!(rt.find("queue/row/1471").is_some());
+    assert!(rt.state.pull_requests.is_empty());
+    assert!(rt.state.github.live.is_none() && !rt.state.github.busy());
+    assert_eq!(r.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(r.git(&["status", "--porcelain"]), "");
+    click(&mut rt, "queue/open/1471");
+    assert!(!rt.state.is_local());
+    assert_eq!(rt.state.selected_pr, Some(1471));
+    assert!(rt.find("prs/guided-review").is_some());
+}
+
+#[test]
+fn restored_tools_do_not_commit_an_unrelated_changes_draft() {
+    let r = Repo::new();
+    r.git(&["commit", "--allow-empty", "-m", "Base"]);
+    r.git(&["remote", "add", "origin", "."]);
+    fs::write(r.root.join("draft.md"), "Draft").unwrap();
+    r.git(&["add", "draft.md"]);
+    let head = r.git(&["rev-parse", "HEAD"]);
+    let mut rt = open_local(&r);
+    rt.state.changes_ui.summary = rune::TextEdit::new("Draft commit");
+    click(&mut rt, "sidebar/prs");
+    click(&mut rt, "prs/push");
+    assert!(rt.state.local.confirmation.is_some());
+    click(&mut rt, "local/confirm/cancel");
+    click(&mut rt, "sidebar/changes");
+    click(&mut rt, "changes/review");
+    click(&mut rt, "sidebar/prs");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Resume local review"))
+    );
+    click(&mut rt, "prs/local-review");
+    assert!(rt.find("review/mark").is_some());
+    click(&mut rt, "sidebar/auto-merge");
+    for (key, shift) in [('p', false), ('p', true), ('t', true)] {
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command(key),
+            mods: rune::Mods {
+                cmd: true,
+                ctrl: true,
+                shift,
+                ..Default::default()
+            },
+        });
+        rt.frame(0.02);
+        assert!(!rt.state.local.busy() && rt.state.local.confirmation.is_none());
+    }
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods {
+            cmd: true,
+            ctrl: true,
+            ..Default::default()
+        },
+    });
+    settle(&mut rt);
+    assert_eq!(r.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(rt.state.changes_ui.summary.text, "Draft commit");
+    assert_eq!(r.git(&["diff", "--cached", "--name-only"]), "draft.md");
+}

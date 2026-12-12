@@ -107,3 +107,27 @@ pub fn unique_id(name: &str, taken: &[&str]) -> String {
     }
     (2..).map(|n| format!("{slug}-{n}")).find(|id| !clash(id)).expect("a free id")
 }
+
+use crate::state::{Layout, ReviewLayout};
+
+/// Navigation and file density are independent of the colour theme.
+pub fn load_layout() -> (Layout, bool, ReviewLayout) {
+    let prefs = config_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.join("layout")).ok())
+        .unwrap_or_default();
+    let mut fields = prefs.split_whitespace();
+    let id = fields.next().unwrap_or_default();
+    let layout = Layout::ALL.into_iter().find(|l| l.id() == id).unwrap_or_default();
+    let compact = fields.next() == Some("compact");
+    let id = fields.next().unwrap_or_default();
+    let review = ReviewLayout::ALL.into_iter().find(|l| l.id() == id).unwrap_or_default();
+    (layout, compact, review)
+}
+
+pub fn save_layout(layout: Layout, compact: bool, review: ReviewLayout) {
+    let Some(dir) = config_dir() else { return };
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let density = if compact { "compact" } else { "detailed" };
+        let _ = std::fs::write(dir.join("layout"), format!("{} {density} {}\n", layout.id(), review.id()));
+    }
+}

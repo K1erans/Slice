@@ -81,8 +81,7 @@ pub fn finish(s: &mut State, tx: &mut Tx) {
 
 fn choose_repo(s: &mut State, i: usize, tx: &mut Tx) {
     if i < s.repos.len() {
-        s.active_repo = i;
-        finish(s, tx);
+        crate::local::select(s, i, tx);
     }
 }
 

@@ -1,0 +1,256 @@
+//! Collect line comments locally, then publish them with one review decision.
+use super::{ReviewKind, progress, workspace::Dialog};
+use crate::state::*;
+use crate::theme::{mila, size, ty};
+use crate::{icons, ui};
+use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, Kit, RadioGroup, RadioItem, TextArea};
+
+pub(super) fn queue(s: &mut State, tx: &mut Tx) {
+    let Some(d) = s.prs_ui.line_draft.as_ref() else { return };
+    let Some(line) = super::read_line(s) else { return };
+    let n = d.number;
+    let Some(p) = progress::pr(s, n) else { return };
+    if !super::can_review(s, p) || s.github.busy() {
+        return;
+    }
+    let Some(f) = p.files.iter().find(|f| f.path == line.path) else {
+        return;
+    };
+    let note = progress::Note::new(line, f);
+    super::cancel_line_comment(s);
+    append(s, n, note, tx);
+}
+
+pub(super) fn append(s: &mut State, n: u32, note: progress::Note, tx: &mut Tx) {
+    let notes = &mut s.prs_ui.records.entry(n).or_default().notes;
+    notes.push(note);
+    if notes.len() == 1 && s.prs_ui.review.text.is_empty() {
+        s.prs_ui.review_kind = ReviewKind::Comment;
+    }
+    progress::save(s, n);
+    s.toast("Added to pending review", false, tx);
+}
+
+pub(super) fn open(s: &mut State, n: u32) {
+    if !s.github.busy() {
+        s.github.dialog = Some(Dialog::Review(n));
+    }
+}
+
+pub(super) fn footer(s: &State, p: &PullRequest, k: &Kit) -> El {
+    let n = p.number;
+    let m = mila();
+    let notes = s.prs_ui.notes(n);
+    let count = notes.len();
+    let stale = notes.iter().any(|note| note.outdated);
+    let label = if stale {
+        "Outdated comments".into()
+    } else {
+        match count {
+            0 => "Select lines to comment".to_owned(),
+            1 => "1 pending comment".to_owned(),
+            _ => format!("{count} pending comments"),
+        }
+    };
+    let button = Button::new(if count > 0 { "Finish review" } else { "Review changes" })
+        .icon(&icons::GIT_PULL_REQUEST)
+        .on_press(move |s: &mut State| open(s, n));
+    row()
+        .key("prs/review-footer")
+        .w_full()
+        .h(58.0)
+        .center_y()
+        .gap(9.0)
+        .px(18.0)
+        .fill(m.surface)
+        .border_sides([1.0, 0.0, 0.0, 0.0], m.border)
+        .child(ui::icon(&icons::MESSAGE_SQUARE, if count > 0 { m.warning } else { m.fg_muted }))
+        .child(
+            text(label)
+                .font(ty::LABEL_MEDIUM)
+                .color(if count > 0 { m.fg } else { m.fg_muted })
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(spacer())
+        .child(ui::cherry_when_actionable(button, !super::guided::primary(s, p), k).key("prs/finish"))
+}
+
+fn note_card(note: &progress::Note, action: El) -> El {
+    let m = mila();
+    let c = &note.line;
+    let side = if c.left { "removed" } else { "added" };
+    let range = if c.start == c.end {
+        c.end.to_string()
+    } else {
+        format!("{}–{}", c.start, c.end)
+    };
+    col()
+        .w_full()
+        .padding(10.0)
+        .radius(size::RADIUS_MD)
+        .fill(m.muted)
+        .gap(4.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text(format!("{} · {side} {range}", c.path))
+                        .font(ty::META_MONO)
+                        .color(m.fg_muted)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate()
+                        .help(c.path.clone()),
+                )
+                .child(spacer())
+                .child(action),
+        )
+        .children(note.outdated.then(|| {
+            text("Outdated · Copy this note, remove it and select the new lines.")
+                .font(ty::META)
+                .color(m.warning)
+                .wrap()
+        }))
+        .child(
+            if let Some((comment, code)) = c.body.strip_suffix("\n```").and_then(|s| s.rsplit_once("```suggestion\n")) {
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .children(
+                        (!comment.trim().is_empty())
+                            .then(|| text(comment.trim().to_owned()).font(ty::LABEL).color(m.fg).wrap().selectable(true)),
+                    )
+                    .child(
+                        text(if code.is_empty() {
+                            "Delete selected lines"
+                        } else {
+                            "Suggested replacement"
+                        })
+                        .font(ty::META)
+                        .color(m.fg_muted),
+                    )
+                    .children((!code.is_empty()).then(|| text(code.to_owned()).font(ty::MONO).color(m.success).wrap().selectable(true)))
+            } else {
+                text(c.body.clone()).font(ty::LABEL).color(m.fg).wrap().selectable(true)
+            },
+        )
+}
+
+/// Keep private notes distinct from the public conversation.
+pub(super) fn preview(s: &State, p: &PullRequest, k: &Kit) -> El {
+    let m = mila();
+    let mut list = col().key("prs/unsent").w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(ui::icon(&icons::MESSAGE_SQUARE, m.warning))
+            .child(text("Your unpublished comments").font(ty::LABEL_SEMIBOLD).color(m.fg)),
+    );
+    for (index, note) in s.prs_ui.notes(p.number).iter().enumerate() {
+        let file = p.files.iter().position(|f| f.path == note.line.path);
+        let open = Button::new("View file")
+            .variant(ButtonVariant::Ghost)
+            .disabled(file.is_none())
+            .on_press(move |s: &mut State| {
+                s.prs_ui.file_search.clear();
+                s.prs_ui.hide_viewed = false;
+                s.prs_ui.focus_file = file;
+                s.prs_ui.step = file.unwrap_or(0);
+                s.prs_ui.tab = super::PrTab::Files;
+            })
+            .build(k)
+            .key(format!("prs/view-note/{index}"));
+        list = list.child(note_card(note, open));
+    }
+    list
+}
+
+pub(super) fn dialog(s: &State, n: u32, k: &Kit, layer: &mut Vec<El>) {
+    let Some(p) = progress::pr(s, n) else { return };
+    let m = mila();
+    let ui = &s.prs_ui;
+    let notes = ui.notes(n);
+    let kind = ui.review_kind;
+    let repo = s.github.live.as_ref().map_or_else(|| "Demo".to_owned(), |l| l.repo.name.clone());
+    let mut dialog = ui::confirm_dialog("prs/pending", format!("Review #{n}"), "Submit review", ui::ConfirmTone::Primary)
+        .width(560.0)
+        .description(format!("{repo} · {}", p.title))
+        .enabled(super::can_submit(s, p));
+    if !notes.is_empty() {
+        let mut list = col().w_full().max_h(156.0).scroll(ScrollSpec::default()).gap(8.0);
+        for (index, note) in notes.iter().enumerate() {
+            list = list.child(note_card(
+                note,
+                Button::new("Remove")
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(s.github.busy())
+                    .on_press(move |s: &mut State| {
+                        if let Some(r) = s.prs_ui.records.get_mut(&n)
+                            && index < r.notes.len()
+                        {
+                            r.notes.remove(index);
+                            if r.notes.is_empty() && super::current_filter(s) == Some(PrFilter::Pending) {
+                                if let Some(live) = &mut s.github.live {
+                                    live.filter = PrFilter::All;
+                                } else {
+                                    s.open_pull_request(n);
+                                }
+                            }
+                            progress::save(s, n);
+                        }
+                    })
+                    .build(k)
+                    .key(format!("prs/remove/{index}")),
+            ));
+        }
+        dialog = dialog.child(list);
+    }
+    let mut verdicts = RadioGroup::new();
+    for verdict in ReviewKind::ALL {
+        verdicts =
+            verdicts.item(RadioItem::new(verdict.label(), verdict == kind).on_select(move |s: &mut State| s.prs_ui.review_kind = verdict));
+    }
+    dialog = dialog.child(verdicts.build(k)).child(
+        TextArea::new(&ui.review)
+            .label("Review summary")
+            .width(None)
+            .rows(2)
+            .placeholder(if kind.needs_summary() {
+                "Summary required"
+            } else {
+                "Optional summary"
+            })
+            .return_inserts_newline(true)
+            .on_edit(|s: &mut State| &mut s.prs_ui.review)
+            .build(k)
+            .key("prs/pending-summary"),
+    );
+    if let Some(message) = &s.github.error {
+        dialog = dialog.child(super::controls::error(message));
+    }
+    dialog
+        .footer_lead(
+            text(if notes.len() == 1 {
+                "1 inline comment".to_string()
+            } else {
+                format!("{} inline comments", notes.len())
+            })
+            .font(ty::META)
+            .color(m.fg_muted),
+        )
+        .on_confirm(move |s: &mut State, tx: &mut Tx| super::submit_review(s, n, tx))
+        .build(
+            |s: &mut State| {
+                s.github.dialog = None;
+                s.github.error = None;
+            },
+            k,
+            layer,
+        );
+}

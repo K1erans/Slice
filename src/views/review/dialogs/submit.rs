@@ -147,6 +147,7 @@ pub(super) fn finish_post(s: &mut State, tx: &mut Tx) {
     let updates = sent.iter().filter(|c| c.update).count();
     let unsent = crate::guide::Unsent { new: sent.len() - updates, edited: updates };
     let inline = sent.iter().filter(|c| c.kind == CommentKind::Line).count();
+    crate::views::pull_requests::auto_merge::decision(s, n, action);
     let account = s.account.clone();
     if let Some(p) = s.pull_requests.iter_mut().find(|p| p.number == n) {
         p.review_requested = false;

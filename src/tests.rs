@@ -19,14 +19,25 @@ fn run(rt: &mut Runtime<State>, secs: f64) {
 }
 
 fn type_text(rt: &mut Runtime<State>, s: &str) {
-    rt.key(KeyEvent { key: Key::Text(s.into()), mods: Mods::default() });
+    rt.key(KeyEvent {
+        key: Key::Text(s.into()),
+        mods: Mods::default(),
+    });
     run(rt, 0.1);
 }
 
 /// Ctrl+<c> (the platform's primary modifier off macOS).
 fn ctrl(rt: &mut Runtime<State>, c: char, shift: bool) {
-    let mods = Mods { cmd: true, ctrl: true, shift, ..Mods::default() };
-    rt.key(KeyEvent { key: Key::Command(c), mods });
+    let mods = Mods {
+        cmd: true,
+        ctrl: true,
+        shift,
+        ..Mods::default()
+    };
+    rt.key(KeyEvent {
+        key: Key::Command(c),
+        mods,
+    });
     run(rt, 0.1);
 }
 
@@ -131,13 +142,342 @@ fn shortcuts_navigate_and_toggle() {
 }
 
 #[test]
-fn clicking_a_branch_opens_its_overview() {
+fn browsing_and_filtering_branches_does_not_check_them_out() {
     let mut rt = app();
-    let key = (0..10)
-        .map(|i| format!("sidebar/branch/{i}"))
-        .find(|k| rt.find(k).is_some());
-    let Some(key) = key else { panic!("no sidebar branch row keys found") };
-    rt.click(&key);
-    run(&mut rt, 0.2);
-    assert!(matches!(rt.state.route, Route::Branch(_)));
+    rt.click("sidebar/branches");
+    run(&mut rt, 0.1);
+    assert_eq!(rt.state.route, Route::Branch(0));
+    rt.click("branch/search");
+    type_text(&mut rt, "PRIYA");
+    assert!(rt.find("branch/row/0").is_none());
+    rt.click("branch/row/2");
+    run(&mut rt, 0.1);
+    assert_eq!(rt.state.route, Route::Branch(2));
+    assert_eq!(rt.state.current_branch, 0);
+    rt.click("branch/action/primary");
+    run(&mut rt, 0.1);
+    assert_eq!(rt.state.current_branch, 2);
 }
+
+#[test]
+fn new_branch_shortcut_focuses_the_name_and_enter_switches() {
+    let mut rt = app();
+    ctrl(&mut rt, 'n', true);
+    type_text(&mut rt, "kk/next feature");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    run(&mut rt, 0.1);
+    assert_eq!(rt.state.branch().name, "kk/next-feature");
+    assert_eq!(rt.state.route, Route::Branch(rt.state.current_branch));
+    assert!(rt.find("branch/new-name").is_none());
+}
+
+#[test]
+fn layouts_keep_routes_and_commit_drafts_at_minimum_size() {
+    let mut rt = app();
+    rt.click("changes/summary");
+    type_text(&mut rt, "Keep my draft");
+    rt.set_viewport((960.0, 600.0), 1.0);
+    for layout in crate::state::Layout::ALL {
+        rt.click("sidebar/appearance");
+        run(&mut rt, 0.1);
+        rt.click(&format!("settings/appearance/layout/{}", layout.id()));
+        run(&mut rt, 0.1);
+        assert_eq!(rt.state.settings.layout, layout);
+        rt.click("settings/done");
+        run(&mut rt, 0.1);
+        assert_eq!(rt.state.route, Route::Changes);
+        assert!(rt.find("changes/commit").is_some());
+        rt.click("sidebar/prs");
+        run(&mut rt, 0.1);
+        assert_eq!(rt.state.route, Route::PullRequests(PrFilter::All));
+        rt.click("sidebar/changes");
+        run(&mut rt, 0.1);
+        assert_eq!(rt.state.changes_ui.summary.text, "Keep my draft");
+    }
+}
+
+#[test]
+fn api_bot_opens_in_every_layout_at_minimum_size() {
+    let mut rt = app();
+    rt.set_viewport((960.0, 600.0), 1.0);
+    for layout in crate::state::Layout::ALL {
+        rt.update(|s, _| s.settings.layout = layout);
+        run(&mut rt, 0.1);
+        if layout == crate::state::Layout::Sidebar {
+            assert!(rt.find("sidebar/api-bot").is_none());
+            rt.click("sidebar/more");
+            run(&mut rt, 0.1);
+        }
+        rt.click("sidebar/api-bot");
+        run(&mut rt, 0.1);
+        assert_eq!(rt.state.route, Route::ApiBot);
+        assert!(rt.find("api-bot/empty").is_some());
+        rt.click("sidebar/changes");
+        assert_eq!(rt.state.route, Route::Changes);
+    }
+}
+
+#[test]
+fn labelled_tabs_leave_room_for_controls_during_a_merge() {
+    let mut rt = app();
+    rt.update(|s, _| {
+        s.settings.layout = crate::state::Layout::Tabs;
+        s.merge = Some(crate::mock::merge_conflicts());
+    });
+    run(&mut rt, 0.1);
+    rt.click("sidebar/api-bot");
+    assert_eq!(rt.state.route, Route::ApiBot);
+    rt.click("sidebar/hide");
+    assert!(!rt.state.sidebar_visible);
+}
+
+#[test]
+fn changing_density_preserves_selected_and_included_files() {
+    let mut rt = app();
+    rt.click("changes/file/1");
+    rt.click("changes/file/2/include");
+    run(&mut rt, 0.1);
+    let n = rt.state.included_count();
+    assert!(!rt.state.changes[2].included);
+    rt.click("changes/density");
+    run(&mut rt, 0.1);
+    assert!(rt.state.settings.compact_files);
+    assert_eq!(rt.state.included_count(), n);
+    assert_eq!(rt.state.changes_ui.selected.as_ref(), Some(&rt.state.changes[1].path));
+}
+
+#[test]
+fn guided_review_offers_sources_and_resumes_the_chosen_review() {
+    use crate::guide::ReviewTarget;
+    let mut rt = app();
+    rt.click("sidebar/prs");
+    run(&mut rt, 0.1);
+    rt.click("prs/local-review");
+    run(&mut rt, 0.1);
+    assert!(rt.find("review/link").is_some());
+    assert!(rt.find("review/start-local").is_some());
+    rt.click("review/start-branch");
+    run(&mut rt, 0.1);
+    assert_eq!(rt.state.review.as_ref().unwrap().target, ReviewTarget::Branch);
+    rt.click("sidebar/changes");
+    rt.click("sidebar/prs");
+    run(&mut rt, 0.1);
+    rt.click("prs/local-review");
+    run(&mut rt, 0.1);
+    assert_eq!(rt.state.route, Route::Review);
+    assert_eq!(rt.state.review.as_ref().unwrap().target, ReviewTarget::Branch);
+}
+
+#[test]
+fn branch_briefing_has_one_sync_action_and_recent_commits_open_history() {
+    let mut rt = app();
+    rt.state.changes.clear();
+    ctrl(&mut rt, 'b', false);
+    assert_eq!(rt.state.route, Route::Branch(0));
+    assert!(rt.find("toolbar/sync").is_none());
+    assert!(rt.find("branch/action/primary").is_some());
+    rt.click("branch/commit/1");
+    run(&mut rt, 0.1);
+    assert_eq!(rt.state.route, Route::History);
+    assert_eq!(rt.state.history_ui.selected.as_ref(), Some(&rt.state.commits[1].sha));
+}
+
+#[test]
+fn pr_management_requires_confirmation_and_keeps_the_branch() {
+    use crate::state::PrState;
+    for (button, state) in [("prs/close", PrState::Closed), ("prs/merge", PrState::Merged)] {
+        let mut rt = app();
+        rt.state.open_pull_request(1482);
+        let branches = rt.state.branches.len();
+        run(&mut rt, 0.2);
+        rt.click(button);
+        run(&mut rt, 0.2);
+        rt.click("prs/confirm/cancel");
+        run(&mut rt, 0.2);
+        assert_eq!(rt.state.pull_requests[0].state, PrState::Open);
+        rt.click(button);
+        run(&mut rt, 0.2);
+        rt.click("prs/confirm/confirm");
+        run(&mut rt, 0.2);
+        assert_eq!(rt.state.pull_requests[0].state, state);
+        assert!(!rt.state.pull_requests[0].review_requested);
+        assert_eq!(rt.state.branches.len(), branches);
+        assert!(rt.find("prs/merge").is_none());
+    }
+}
+
+#[test]
+fn pr_branch_actions_work_from_inbox() {
+    let mut rt = app();
+    rt.state.open_pull_request(1482);
+    run(&mut rt, 0.2);
+    rt.click("prs/push");
+    run(&mut rt, 0.2);
+    assert!(rt.state.op.is_none());
+    rt.click("prs/confirm/confirm");
+    run(&mut rt, 2.0);
+    assert_eq!(rt.state.branch().ahead, 0);
+    let count = rt.state.pull_requests.len();
+    rt.click("prs/create");
+    run(&mut rt, 0.2);
+    rt.click("branch/pr/confirm");
+    run(&mut rt, 0.2);
+    assert_eq!(rt.state.pull_requests.len(), count + 1);
+    assert_eq!(rt.state.route, Route::PullRequests(PrFilter::Yours));
+}
+
+#[cfg(unix)]
+mod github_inbox;
+
+#[test]
+fn conversation_files_and_guide_share_one_pr() {
+    let mut rt = app();
+    rt.click("sidebar/prs");
+    run(&mut rt, 0.2);
+    assert!(rt.find("sidebar/review").is_none());
+    rt.click("prs/row/1479");
+    run(&mut rt, 0.2);
+    rt.update(|s, _| s.prs_ui.comment.replace_text("Still drafting"));
+    rt.click("prs/guided-review");
+    run(&mut rt, 0.2);
+    assert_eq!(
+        rt.state.review.as_ref().unwrap().target,
+        crate::guide::ReviewTarget::PullRequest(1479)
+    );
+    rt.click("prs/files");
+    run(&mut rt, 0.2);
+    assert_eq!(rt.state.selected_pr, Some(1479));
+    assert_eq!(rt.state.prs_ui.tab, crate::views::pull_requests::PrTab::Files);
+    ctrl(&mut rt, 'r', false);
+    assert_eq!(rt.state.route, Route::Review);
+    rt.click("prs/conversation");
+    run(&mut rt, 0.2);
+    assert_eq!(rt.state.selected_pr, Some(1479));
+    assert_eq!(rt.state.prs_ui.comment.text, "Still drafting");
+    assert_eq!(rt.state.route, Route::PullRequests(PrFilter::All));
+}
+
+#[test]
+fn pr_files_can_be_searched_focused_and_hidden() {
+    let mut rt = app();
+    rt.update(|s, _| crate::views::pull_requests::scene_files(s));
+    run(&mut rt, 0.2);
+    rt.click("prs/path/1");
+    run(&mut rt, 0.2);
+    assert!(rt.find("prs/1482/file/1/card").is_some());
+    assert!(rt.find("prs/1482/file/0/card").is_none());
+    rt.click("prs/show-all");
+    run(&mut rt, 0.2);
+    rt.click("prs/viewed/0");
+    run(&mut rt, 0.2);
+    rt.click("prs/hide-viewed");
+    run(&mut rt, 0.2);
+    assert!(rt.find("prs/path/0").is_none());
+    assert!(rt.find("prs/path/1").is_some());
+    rt.click("prs/file-search");
+    type_text(&mut rt, "no_such_file");
+    assert!(rt.find("prs/path/1").is_none());
+    rt.click("prs/show-all");
+    run(&mut rt, 0.2);
+    assert!(rt.find("prs/path/0").is_some());
+    rt.click("prs/back");
+    run(&mut rt, 0.1);
+    assert!(rt.find("prs/list").is_some());
+}
+
+#[test]
+fn queued_comments_can_be_previewed_cancelled_and_removed() {
+    let mut rt = app();
+    rt.set_viewport((960.0, 600.0), 1.0);
+    rt.update(|s, _| crate::views::pull_requests::scene_pending(s));
+    run(&mut rt, 0.2);
+    let before = rt.state.pull_requests[0].comments.len();
+    rt.click("prs/pending/cancel");
+    run(&mut rt, 0.2);
+    assert_eq!(rt.state.pull_requests[0].comments.len(), before);
+    rt.click("prs/finish");
+    run(&mut rt, 0.2);
+    rt.click("prs/remove/0");
+    run(&mut rt, 0.2);
+    assert!(rt.find("prs/remove/0").is_none());
+    rt.click("prs/pending/confirm");
+    run(&mut rt, 0.2);
+    assert_eq!(rt.state.pull_requests[0].comments.len(), before + 1);
+}
+
+#[test]
+fn collaboration_tabs_filter_and_reopen_pending_reviews_in_all_layouts() {
+    let mut rt = app();
+    rt.set_viewport((960.0, 600.0), 1.0);
+    rt.update(|s, _| crate::views::pull_requests::scene_progress(s));
+    for layout in crate::state::Layout::ALL {
+        rt.update(|s, _| s.settings.layout = layout);
+        run(&mut rt, 0.1);
+        let grouped = layout == crate::state::Layout::Sidebar;
+        if grouped {
+            rt.click("sidebar/prs");
+            run(&mut rt, 0.1);
+        }
+        for (key, tab, filter) in [
+            ("review-requests", "requests", PrFilter::WaitingOnYou),
+            ("my-prs", "mine", PrFilter::Yours),
+            ("prs", "all", PrFilter::All),
+            ("pending-reviews", "pending", PrFilter::Pending),
+        ] {
+            let target = if grouped { format!("prs/filter/{tab}") } else { format!("sidebar/{key}") };
+            rt.click(&target);
+            run(&mut rt, 0.1);
+            assert_eq!(rt.state.route, Route::PullRequests(filter));
+            assert_eq!(rt.find("prs/row/1482").is_some(), filter != PrFilter::Yours);
+            if filter == PrFilter::All {
+                rt.click("prs/search");
+                type_text(&mut rt, "#1479");
+                assert!(rt.find("prs/row/1479").is_some());
+                assert!(rt.find("prs/row/1482").is_none());
+            }
+        }
+        assert!(rt.find("prs/row/1479").is_none());
+        rt.click("prs/view-note/0");
+        run(&mut rt, 0.1);
+        assert!(rt.find("prs/1482/file/1/card").is_some());
+        assert!(rt.find("prs/1482/file/0/card").is_none());
+        rt.click("prs/back");
+        run(&mut rt, 0.1);
+        rt.click("prs/finish");
+        run(&mut rt, 0.1);
+        assert!(rt.find("prs/remove/0").is_some());
+        rt.click("prs/pending/cancel");
+        run(&mut rt, 0.1);
+    }
+}
+
+#[test]
+fn hidden_sidebar_keeps_collaboration_tabs_and_updates_the_pending_list() {
+    let mut rt = app();
+    rt.set_viewport((960.0, 600.0), 1.0);
+    rt.update(|s, _| {
+        crate::views::pull_requests::scene_progress(s);
+        s.sidebar_visible = false;
+    });
+    run(&mut rt, 0.1);
+    assert!(rt.find("prs/collaboration").is_some());
+    rt.click("sidebar/pending-reviews");
+    run(&mut rt, 0.1);
+    assert!(rt.find("prs/unsent").is_some());
+    for key in ["prs/finish", "prs/remove/0", "prs/pending/cancel", "sidebar/pending-reviews"] {
+        rt.click(key);
+        run(&mut rt, 0.1);
+    }
+    assert_eq!(rt.state.route, Route::PullRequests(PrFilter::Pending));
+    assert!(rt.find("prs/list-empty").is_some());
+    assert!(rt.find("prs/unsent").is_none());
+    assert!(rt.find("prs/finish").is_none());
+}
+
+mod review_tools;
+
+mod guided_button;
+mod auto_merge;

@@ -10,9 +10,9 @@ use crate::theme::{mila, ty};
 use crate::ui;
 
 /// Create-PR dialog: title + body inputs and a base-branch select.
-pub(super) fn create_pr(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) {
+pub(crate) fn create_pr(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) {
     let ui = &s.branch_ui;
-    if !ui.create_pr_open {
+    if s.is_local() || !ui.create_pr_open {
         return;
     }
     let b = &s.branches[i];
@@ -93,20 +93,24 @@ pub(super) fn delete(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) {
     }
     let b = &s.branches[i];
     let mut detail = "Deletes the local branch.".to_string();
-    match (b.published, b.pull_request) {
-        (true, Some(n)) => detail.push_str(&format!(" origin/{} and pull request #{n} are not affected.", b.name)),
-        (true, None) => detail.push_str(&format!(" origin/{} is not affected.", b.name)),
-        (false, _) => {}
-    }
-    if b.ahead > 0 || !b.published {
-        detail.push_str(" It has commits that are not on origin; they will be lost.");
+    if s.is_local() {
+        detail.push_str(" Git checks that it has been merged. Remote branches are unaffected.");
     } else {
-        let (ahead, _) = compare_main(s, i);
-        if ahead > 0 {
-            detail.push_str(&format!(
-                " {ahead} commit{} not merged into main yet.",
-                if ahead == 1 { " is" } else { "s are" }
-            ));
+        match (b.published, b.pull_request) {
+            (true, Some(n)) => detail.push_str(&format!(" origin/{} and pull request #{n} are not affected.", b.name)),
+            (true, None) => detail.push_str(&format!(" origin/{} is not affected.", b.name)),
+            (false, _) => {}
+        }
+        if b.ahead > 0 || !b.published {
+            detail.push_str(" It has commits that are not on origin; they will be lost.");
+        } else {
+            let (ahead, _) = compare_main(s, i);
+            if ahead > 0 {
+                detail.push_str(&format!(
+                    " {ahead} commit{} not merged into main yet.",
+                    if ahead == 1 { " is" } else { "s are" }
+                ));
+            }
         }
     }
     ui::confirm_dialog("branch/delete", format!("Delete {}?", b.name), "Delete branch", ui::ConfirmTone::Danger)

@@ -108,6 +108,10 @@ fn open(s: &mut State, form: LinkForm, n: u32, tx: &mut Tx) {
     *form.error(s) = None;
     form.edit(s).clear();
     s.review_ui.dialogs.open = Open::None;
+    if s.settings.review_layout == ReviewLayout::Shortcut && s.pull_requests.iter().any(|p| p.number == n) {
+        crate::views::pull_requests::select(s, n);
+        s.prs_ui.tab = crate::views::pull_requests::PrTab::Conversation;
+    }
     crate::views::review::start(s, ReviewTarget::PullRequest(n), tx);
 }
 

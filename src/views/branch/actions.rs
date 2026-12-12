@@ -1,8 +1,9 @@
-//! Handlers for the Branch overview. They only mutate mock `State`.
+//! Handlers for the Branch overview.
 
 use rune::Tx;
 
 use super::{Next, own_commits, topic};
+use crate::local::{self, Action, actions::REMOTE_PREFIX};
 use crate::state::*;
 
 /// Run one of the Briefing's actions for branch `i`.
@@ -21,18 +22,28 @@ pub(super) fn run(s: &mut State, i: usize, action: Next, tx: &mut Tx) {
 }
 
 /// Check out branch `i` (mock).
-pub(super) fn switch_to(s: &mut State, i: usize, tx: &mut Tx) {
+pub fn switch_to(s: &mut State, i: usize, tx: &mut Tx) {
     if i >= s.branches.len() || i == s.current_branch {
         return;
     }
+    if s.is_local() {
+        return local::dispatch(s, Action::Switch(s.branches[i].name.clone()), tx);
+    }
+    if s.op.is_some() {
+        s.toast("Wait for the current operation to finish", true, tx);
+        return;
+    }
     s.current_branch = i;
-    s.branch_ui.selected = None;
+    s.branch_ui.search.clear();
     let name = s.branches[i].name.clone();
     s.toast(format!("Switched to {name}"), false, tx);
 }
 
 /// Prefill and open the create-PR dialog for the current branch.
-pub(super) fn open_create_pr(s: &mut State, i: usize) {
+pub(crate) fn open_create_pr(s: &mut State, i: usize) {
+    if s.is_local() {
+        return crate::views::pull_requests::connect_for_create(s);
+    }
     let own = own_commits(s);
     let title = match own.first() {
         Some(c) if own.len() == 1 => c.summary.clone(),
@@ -50,6 +61,7 @@ pub(super) fn open_create_pr(s: &mut State, i: usize) {
 
 /// Create the mock PR from the dialog, link it to branch `i` and open it.
 pub(super) fn create_pr(s: &mut State, i: usize, tx: &mut Tx) {
+    if s.is_local() { return; }
     let title = s.branch_ui.pr_title.text.trim().to_owned();
     if title.is_empty() || i >= s.branches.len() {
         return;
@@ -107,6 +119,11 @@ pub(super) fn apply_rename(s: &mut State, i: usize, tx: &mut Tx) {
         s.toast(format!("A branch named {new} already exists"), true, tx);
         return;
     }
+    s.branch_ui.search.clear();
+    if s.is_local() {
+        s.branch_ui.renaming = false;
+        return local::dispatch(s, Action::Rename(old, new), tx);
+    }
     s.branches[i].name = new.clone();
     for pr in s.pull_requests.iter_mut().filter(|p| p.head == old) {
         pr.head = new.clone();
@@ -117,7 +134,11 @@ pub(super) fn apply_rename(s: &mut State, i: usize, tx: &mut Tx) {
 
 /// Can branch `i` be deleted? Not the checked-out branch, not main.
 pub(super) fn can_delete(s: &State, i: usize) -> bool {
-    i != s.current_branch && s.branches[i].name != "main"
+    i != s.current_branch && if s.is_local() {
+        !s.branches[i].name.starts_with(REMOTE_PREFIX)
+    } else {
+        s.branches[i].name != "main"
+    }
 }
 
 /// Delete branch `i` (after confirmation), keep indices valid and leave the view.
@@ -126,11 +147,14 @@ pub(super) fn delete(s: &mut State, i: usize, tx: &mut Tx) {
     if i >= s.branches.len() || !can_delete(s, i) {
         return;
     }
+    if s.is_local() {
+        return local::dispatch(s, Action::Delete(s.branches[i].name.clone()), tx);
+    }
     let removed = s.branches.remove(i);
     if s.current_branch > i {
         s.current_branch -= 1;
     }
-    s.branch_ui.selected = None;
+    s.branch_ui.search.clear();
     s.navigate(Route::Branch(s.current_branch));
     s.toast(format!("Deleted {}", removed.name), false, tx);
 }
@@ -143,6 +167,10 @@ pub(super) fn merge_into_current(s: &mut State, i: usize, tx: &mut Tx) {
     }
     let from = s.branches[i].name.clone();
     let into = s.branch().name.clone();
+    if s.is_local() {
+        let message = format!("Merge {from} into {into}? This may fast-forward the branch or create a merge commit.");
+        return local::confirm(s, Action::Merge(from), message);
+    }
     let commit = Commit {
         sha: super::fake_sha(&format!("merge {from} {into} {}", s.commits.len())),
         summary: format!("Merge branch '{from}' into {into}"),

@@ -146,6 +146,12 @@ thread_local! {
     static CACHE: RefCell<(u64, HashMap<u64, Rc<Parsed>>)> = RefCell::new((0, HashMap::new()));
 }
 
+/// A new checkout, snapshot or history selection invalidates the previous
+/// patch set. Retaining parsed syntax for every visited commit is unbounded.
+pub fn clear_cache() {
+    CACHE.with(|c| c.borrow_mut().1.clear());
+}
+
 /// The id [`parsed`] gives `diff`.
 pub fn file_id(diff: &FileDiff) -> u64 {
     let mut h = DefaultHasher::new();

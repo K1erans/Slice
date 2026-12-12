@@ -141,7 +141,7 @@ fn kind_of(g: &Guide, ci: usize) -> CardKind {
 }
 
 /// The card's files with their per-file summaries.
-fn card_files(g: &Guide, ci: usize) -> Vec<(String, Option<String>)> {
+pub(super) fn card_files(g: &Guide, ci: usize) -> Vec<(String, Option<String>)> {
     match kind_of(g, ci) {
         CardKind::Chapter => g.sections[ci].diffs.iter().map(|d| (d.file.clone(), Some(d.summary.clone()))).collect(),
         CardKind::Unplaced => g.unplaced.iter().map(|f| (f.clone(), None)).collect(),

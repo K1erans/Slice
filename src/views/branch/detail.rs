@@ -2,7 +2,7 @@
 
 use rune::{El, Key, ScrollSpec, col, row, spacer, text};
 use rune_kit::{
-    Badge, Button, ButtonVariant, Collapsible, DescriptionList, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
+    Button, ButtonVariant, Collapsible, DescriptionList, IconButton, IconButtonVariant, Kit, Menu, MenuItem,
     TextInput,
 };
 
@@ -10,6 +10,7 @@ use super::{
     Next, actions, commit_rows, compare_main, files_touched, is_main, is_waiting, meta_line, next_actions, own_commits, pr_of,
 };
 use crate::icons;
+use crate::local::actions::REMOTE_PREFIX;
 use crate::state::*;
 use crate::theme::{mila, size, ty};
 use crate::ui;
@@ -23,11 +24,15 @@ pub(super) fn view(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
         .pt(size::DETAIL_PT)
         .pb(48.0)
         .gap(28.0)
-        .child(title(s, i, k, layer))
-        .child(intent(s, i))
-        .child(next_action(s, i, k))
-        .child(sections(s, i, k))
-        .child(details(s, i, k));
+        .child(title(s, i, k, layer));
+    let body = if s.is_local() {
+        local_briefing(body, s, i, k)
+    } else {
+        body.child(intent(s, i))
+            .child(next_action(s, i, k))
+            .child(sections(s, i, k))
+            .child(details(s, i, k))
+    };
     col()
         .key("branch/detail")
         .grow(1.0)
@@ -37,6 +42,45 @@ pub(super) fn view(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
         .fill(mila().bg)
         .scroll(ScrollSpec::default())
         .child(body)
+}
+
+fn local_briefing(body: El, s: &State, i: usize, k: &Kit) -> El {
+    let b = &s.branches[i];
+    let mut body = body
+        .child(text(b.last_commit_summary.clone()).key("branch/intent").font(ty::ROW_TITLE).color(mila().fg).wrap())
+        .child(next_action(s, i, k));
+    if i == s.current_branch && !s.commits.is_empty() {
+        body = body.child(sections(s, i, k));
+    }
+    if b.published && !b.name.starts_with(REMOTE_PREFIX) {
+        let count = format!("{} ahead · {} behind", b.ahead, b.behind);
+        let comparison = row()
+            .key("branch/comparison")
+            .gap(8.0)
+            .center_y()
+            .child(ui::icon(&icons::GIT_BRANCH, mila().fg_muted))
+            .child(text(count).font(ty::LABEL).color(mila().fg));
+        body = body.child(section("Compared with upstream", None, comparison));
+    }
+    body.child(details(s, i, k))
+}
+
+fn local_status(s: &State, i: usize) -> String {
+    let b = &s.branches[i];
+    if b.name.starts_with(REMOTE_PREFIX) {
+        return format!("Remote-tracking branch · {} · {}", b.author, b.last_commit_age);
+    }
+    if i != s.current_branch {
+        return format!("Local branch · {} · {}", b.author, b.last_commit_age);
+    }
+    let Some(t) = &s.local.target else { return "Opening repository…".into() };
+    if t.detached { return "Detached HEAD · Create or switch to a branch to commit".into(); }
+    if t.head.is_empty() { return "Current branch · No commits yet".into(); }
+    match (&t.remote, &t.upstream) {
+        (Some(remote), Some(upstream)) if b.published => format!("Current branch · {remote}/{upstream}"),
+        (Some(remote), Some(upstream)) => format!("Current branch · {remote}/{upstream} unavailable"),
+        _ => "Current branch · No upstream".into(),
+    }
 }
 
 // 1 — title + status line ----------------------------------------------------
@@ -51,7 +95,7 @@ fn title(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
             .label("Branch name")
             .text_style(ty::TITLE_MONO)
             .height(28.0)
-            .width(Some(420.0))
+            .width(None)
             .autofocus()
             .select_all_on_focus(true)
             .on_edit(|s: &mut State| &mut s.branch_ui.rename)
@@ -65,9 +109,9 @@ fn title(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
                 }
             })
             .build(k)
-            .key("branch/rename")
+            .key("branch/rename").grow(1.0).min_w(0.0)
     } else {
-        text(b.name.clone()).key("branch/title").font(ty::TITLE_MONO).color(m.fg).truncate().selectable(true)
+        text(b.name.clone()).key("branch/title").font(ty::TITLE_MONO).color(m.fg).help(b.name.clone()).truncate().shrink().min_w(0.0).selectable(true)
     };
 
     let mut head = row()
@@ -77,27 +121,14 @@ fn title(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
         .center_y()
         .child(ui::icon(&icons::GIT_BRANCH, m.fg_muted))
         .child(name);
-    if i == s.current_branch && !ui.renaming {
-        head = head.child(Badge::new("Current").build(k).key("branch/current-badge"));
-    }
     if ui.renaming {
         head = head.child(text("Enter to rename · Esc to cancel").font(ty::META).color(m.fg_faint));
     }
     head = head.child(spacer());
-    if i == s.current_branch {
-        head = head.child(
-            Button::new("Review branch")
-                .icon(&icons::BOOK_OPEN)
-                .variant(ButtonVariant::Ghost)
-                .help("Guided review of everything on this branch")
-                .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                    crate::views::review::start(s, crate::guide::ReviewTarget::Branch, tx)
-                })
-                .build(k)
-                .key("branch/review"),
-        );
+    if !s.is_local() || !(b.name.starts_with(REMOTE_PREFIX)
+        || i == s.current_branch && s.local.target.as_ref().is_some_and(|t| t.detached)) {
+        head = head.child(more_menu(s, i, k, layer));
     }
-    head = head.child(more_menu(s, i, k, layer));
 
     col().key("branch/head").w_full().gap(6.0).child(head).child(status_line(s, i))
 }
@@ -105,8 +136,14 @@ fn title(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
 fn status_line(s: &State, i: usize) -> El {
     let m = mila();
     let b = &s.branches[i];
+    if s.is_local() {
+        return text(local_status(s, i)).key("branch/status").pl(24.0).font(ty::META).color(m.fg_muted).wrap();
+    }
     let meta = |t: String| text(t).font(ty::META).color(m.fg_muted);
     let mut parts = Vec::new();
+    if i == s.current_branch {
+        parts.push(meta("Current branch".into()));
+    }
     if b.published {
         if b.ahead > 0 {
             parts.push(
@@ -198,7 +235,15 @@ fn intent(s: &State, i: usize) -> El {
 
 // 3 — one next action + one secondary ----------------------------------------
 
-fn label(a: Next) -> String {
+fn label(s: &State, a: Next) -> String {
+    if let Some(t) = &s.local.target {
+        let remote = t.remote.as_deref().unwrap_or("remote");
+        match a {
+            Next::Push(n) => return format!("Push {remote} ↑{n}"),
+            Next::Pull(n) => return format!("Pull {remote} ↓{n}"),
+            _ => {}
+        }
+    }
     match a {
         Next::Commit => "Commit changes".into(),
         Next::Push(n) => format!("Push origin ↑{n}"),
@@ -230,26 +275,41 @@ fn next_action(s: &State, i: usize, k: &Kit) -> El {
     // Cherry only when something is waiting on the user; "View PR" / "View history" stay secondary.
     let cherry = is_waiting(primary);
     let primary_btn = if cherry {
-        Button::new(label(primary))
+        Button::new(label(s, primary))
             .icon(icon_for(primary))
             .variant(ButtonVariant::Contrast)
             .on_press(move |s: &mut State, tx: &mut rune::Tx| actions::run(s, i, primary, tx))
             .build(&crate::theme::cherry_kit(k))
     } else {
-        Button::new(label(primary))
+        Button::new(label(s, primary))
             .icon(icon_for(primary))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| actions::run(s, i, primary, tx))
             .build(k)
     };
-    let mut r = row().key("branch/actions").gap(8.0).center_y().child(primary_btn.key("branch/action/primary"));
-    if secondary != primary {
+    let mut r = row().key("branch/actions").w_full().flex_wrap().gap(8.0).center_y().child(primary_btn.key("branch/action/primary"));
+    if secondary != primary && secondary != Next::History {
         r = r.child(
-            Button::new(label(secondary))
+            Button::new(label(s, secondary))
                 .icon(icon_for(secondary))
+                .disabled(secondary == Next::CreatePr && s.local.busy())
                 .variant(if cherry { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| actions::run(s, i, secondary, tx))
                 .build(k)
                 .key("branch/action/secondary"),
+        );
+    }
+    if i == s.current_branch {
+        r = r.child(
+            Button::new("Review branch")
+                .icon(&icons::BOOK_OPEN)
+                .variant(ButtonVariant::Ghost)
+                .disabled(s.local.busy() || s.local.target.as_ref().is_some_and(|t| t.head.is_empty()))
+                .help("Review committed changes on the current branch")
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    crate::views::review::start(s, crate::guide::ReviewTarget::Branch, tx)
+                })
+                .build(k)
+                .key("branch/review"),
         );
     }
     r
@@ -306,36 +366,31 @@ fn more_menu(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
 fn sections(s: &State, i: usize, k: &Kit) -> El {
     let m = mila();
     let rows = commit_rows(s, i);
-    let (files, adds, dels) = files_touched(s, i);
 
-    let mut recent = card("branch/section/commits");
+
+    let mut recent = card("branch/section/commits").padding(4.0);
     for (n, c) in rows.iter().take(3).enumerate() {
-        let mut line = row().key(format!("branch/recent/{n}")).w_full().h(32.0).px(12.0).gap(8.0).center_y();
-        if n > 0 {
-            line = line.border_sides([1.0, 0.0, 0.0, 0.0], m.border);
-        }
-        line = line
-            .child(rune::icon(&icons::GIT_COMMIT_HORIZONTAL, 14.0).color(m.fg_faint))
-            .child(text(c.summary.clone()).font(ty::LABEL).color(m.fg).truncate().shrink().min_w(0.0))
-            .children(c.unpushed.then(ui::unpushed_marker))
-            .child(spacer())
-            .child(text(c.age.clone()).font(ty::META).color(m.fg_muted));
-        recent = recent.child(line);
+        recent = recent.child(super::list::commit_row(s, i, n, c, k));
     }
     let unpushed = rows.iter().filter(|c| c.unpushed).count();
     let commits_title = if unpushed > 0 { format!("Recent commits · {unpushed} not pushed") } else { "Recent commits".into() };
-    let view_all = (rows.len() > 3 && i == s.current_branch).then(|| {
-        Button::new(format!("View all {}", rows.len()))
+    let view_all = (i == s.current_branch && next_actions(s, i).0 != Next::History).then(|| {
+        Button::new("View history")
             .variant(ButtonVariant::Ghost)
             .control_size(rune_kit::ControlSize::Small)
-            .on_press(|s: &mut State| s.navigate(Route::History))
+            .on_press(|s: &mut State| {
+                s.history_ui.search.clear();
+                s.navigate(Route::History);
+            })
             .build(k)
             .key("branch/recent/all")
     });
 
     let mut out = col().key("branch/sections").w_full().gap(24.0).child(section(&commits_title, view_all, recent));
 
+    if s.is_local() { return out; }
     if !is_main(s, i) {
+        let (files, adds, dels) = files_touched(s, i);
         // A static summary line, not a card: nothing to press here.
         let files_body = row()
             .key("branch/section/files")
@@ -344,13 +399,15 @@ fn sections(s: &State, i: usize, k: &Kit) -> El {
             .center_y()
             .child(ui::icon(&icons::FILE_DIFF, m.fg_muted))
             .child(
-                text(format!("{files} file{} changed vs main", if files == 1 { "" } else { "s" }))
+                text(format!("{files} file{} changed", if files == 1 { "" } else { "s" }))
                     .font(ty::LABEL)
                     .color(m.fg),
             )
             .child(spacer())
             .child(crate::views::diff::stats(adds, dels));
-        out = out.child(section("Files touched", None, files_body));
+        let (ahead, behind) = compare_main(s, i);
+        let comparison = format!("Compared with main · {ahead} ahead · {behind} behind");
+        out = out.child(section(&comparison, None, files_body));
     }
 
     if let Some(pr) = pr_of(s, i) {
@@ -413,7 +470,7 @@ fn card(key: &str) -> El {
 
 // 5 — collapsed details -------------------------------------------------------
 
-fn details(s: &State, i: usize, k: &Kit) -> El {
+fn demo_details(s: &State, i: usize, list: DescriptionList) -> DescriptionList {
     let b = &s.branches[i];
     let upstream = if b.published { format!("origin/{}", b.name) } else { "None".into() };
     let tracking = if b.published {
@@ -431,18 +488,35 @@ fn details(s: &State, i: usize, k: &Kit) -> El {
         };
         format!("from main, {age}")
     };
-    let list = DescriptionList::new()
-        .key("branch/details/list")
-        .label_width(110.0)
-        .item_mono("Upstream", upstream)
+    list.item_mono("Upstream", upstream)
         .item("Tracking", tracking)
         .item("Created", created)
         .item("Author", b.author.clone())
-        .build(k);
+}
+
+fn details(s: &State, i: usize, k: &Kit) -> El {
+    let mut list = DescriptionList::new().key("branch/details/list").label_width(110.0);
+    if let Some(target) = &s.local.target {
+        let b = &s.branches[i];
+        list = list.item_mono("Repository", target.root.display().to_string());
+        if i == s.current_branch {
+            if let (Some(remote), Some(upstream)) = (&target.remote, &target.upstream) {
+                list = list.item_mono("Upstream", format!("{remote}/{upstream}"));
+            }
+            if !target.head.is_empty() {
+                list = list.item_mono("Commit", target.head.clone());
+            }
+        }
+        if !b.last_commit_age.is_empty() {
+            list = list.item("Last commit", b.last_commit_age.clone()).item("Author", b.author.clone());
+        }
+    } else {
+        list = demo_details(s, i, list);
+    }
     Collapsible::new("Details", s.branch_ui.details_open)
         .arrow_always()
         .on_toggle(|s: &mut State| s.branch_ui.details_open = !s.branch_ui.details_open)
-        .child(col().w_full().pt(8.0).child(list))
+        .child(col().w_full().pt(8.0).child(list.build(k)))
         .build(k)
         .key("branch/details")
 }

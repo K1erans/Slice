@@ -26,6 +26,7 @@ pub fn view(s: &State, c: &Commit, k: &Kit, layer: &mut Vec<El>) -> El {
     revert_dialog(s, k, layer);
     let unpushed = s.is_unpushed(c);
 
+    let can_undo = unpushed && (!s.is_local() || s.local.target.as_ref().is_some_and(|t| !t.detached && t.head == c.sha));
     let mut body = col()
         .key(format!("history/detail/{}", c.sha))
         .w_full()
@@ -34,7 +35,7 @@ pub fn view(s: &State, c: &Commit, k: &Kit, layer: &mut Vec<El>) -> El {
         .pb(40.0)
         .gap(16.0)
         .child(header(c, unpushed, k))
-        .child(actions(c, unpushed, k))
+        .child(actions(c, can_undo, k))
         .child(Divider::horizontal().build(k))
         .child(files_header(c));
     for f in &c.files {

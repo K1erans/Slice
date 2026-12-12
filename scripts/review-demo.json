@@ -2,7 +2,7 @@
  "events": [
   {
    "type": "tap",
-   "key": "sidebar/prs/waiting",
+   "key": "sidebar/prs",
    "t": 0.6
   },
   {

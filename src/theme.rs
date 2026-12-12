@@ -332,22 +332,22 @@ fn light_code(fg: Color) -> Code {
 /// The stock theme: the design's greys and Mila's cherry.
 fn mila_dark() -> Palette {
     let ui = Mila {
-        bg: c("#18191B"),
-        pane: c("#1A1B1D"),
-        surface: c("#1E1F22"),
-        raised: c("#232528"),
-        muted: c("#2A2C30"),
-        hover: c("#25272A"),
-        border: c("#303236"),
-        border_strong: c("#42454A"),
-        fg: c("#EFF0F1"),
-        fg_muted: c("#9C9EA3"),
-        fg_faint: c("#80838A"),
+        bg: c("#111318"),
+        pane: c("#171A20"),
+        surface: c("#1C1F27"),
+        raised: c("#242832"),
+        muted: c("#2D323F"),
+        hover: c("#262A34"),
+        border: c("#303540"),
+        border_strong: c("#484F60"),
+        fg: c("#F2F3F7"),
+        fg_muted: c("#A4ABBC"),
+        fg_faint: c("#848DA1"),
         primary: c("#DC1F3D"),
         primary_fg: c("#FFFFFF"),
-        success: c("#4CC38A"),
-        danger: c("#F2555F"),
-        warning: c("#E9B44C"),
+        success: c("#54D6A2"),
+        danger: c("#FF7183"),
+        warning: c("#F1BB67"),
     };
     Palette { ui, code: dark_code(ui.fg) }
 }

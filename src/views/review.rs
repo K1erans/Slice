@@ -23,13 +23,16 @@ use crate::theme::mila;
 
 pub mod briefing;
 pub mod chapters;
+mod checkout;
+#[cfg(test)]
+mod checkout_tests;
 pub mod deep_read;
 pub mod dialogs;
 pub mod frame;
 pub mod memory;
 pub mod whiteboard;
 
-mod shell_guide;
+pub(crate) mod shell_guide;
 pub(crate) mod shell_header;
 mod shell_pages;
 
@@ -38,6 +41,7 @@ pub(crate) use shell_header::ARROW_RIGHT;
 /// View-local state of the whole review page; one field per submodule.
 #[derive(Default)]
 pub struct ReviewUi {
+    checkout: Option<checkout::Walk>,
     pub shell: ShellUi,
     pub chapters: chapters::ChaptersUi,
     pub deep: deep_read::DeepReadUi,
@@ -45,6 +49,13 @@ pub struct ReviewUi {
     pub dialogs: dialogs::DialogsUi,
     pub memory: memory::MemoryUi,
     pub frame: frame::FrameUi,
+}
+
+/// Retain the reading position alongside each guide when switching PRs.
+struct CachedGuide {
+    review: Review,
+    frame: frame::FrameUi,
+    chapter: usize,
 }
 
 /// The shell's own view-local state.
@@ -64,7 +75,7 @@ pub struct ShellUi {
     /// Clock at the last poll (drives the heartbeat).
     now: f64,
     /// Guides written earlier, by target: reopening one is a "cached guide".
-    cache: Vec<Review>,
+    cache: Vec<CachedGuide>,
     /// The "Review posted to #n" banner was dismissed.
     banner_dismissed: bool,
     /// The next guide fails to generate (error scene and tests).
@@ -91,6 +102,9 @@ const ERROR_TEXT: &str = "claude exited with code 1\n\nAPI Error: 529 {\"type\":
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let m = mila();
+    if s.is_local() {
+        return checkout::view(s, k);
+    }
     let review = s.review.as_ref();
     let done = review.and_then(done_screen_kind);
     // Which comments are already on the pull request, for their cards this frame.
@@ -157,6 +171,11 @@ pub(crate) fn pr_number(r: &Review) -> Option<u32> {
 // ---------------------------------------------------------------------------
 // Things other areas call
 
+pub(crate) fn pr_guide(s: &State, number: u32) -> Option<&Review> {
+    s.review.iter().chain(s.review_ui.shell.cache.iter().map(|c| &c.review))
+        .find(|r| pr_number(r) == Some(number))
+}
+
 /// The chapter the header's progress pips point at.
 #[allow(dead_code)]
 pub fn active_chapter(s: &State) -> usize {
@@ -177,8 +196,32 @@ pub fn regenerate(s: &mut State, tx: &mut Tx) {
     begin_generating(s, tx.clock(), tx);
 }
 
+/// Show the source picker even if the last guide was for a branch or local work.
+pub fn choose_source(s: &mut State) {
+    s.review_ui.checkout = None;
+    save_stack_progress(s);
+    stash_current(s);
+    s.navigate(Route::Review);
+}
+
+pub(super) fn has_local_review(s: &State) -> bool {
+    s.review_ui.checkout.is_some() || s.review.as_ref().is_some_and(|r| pr_number(r).is_none())
+}
+
+/// Keep a PR guide cached while opening the local or branch source picker.
+pub fn local_sources(s: &mut State) {
+    if s.review.as_ref().and_then(pr_number).is_some() {
+        choose_source(s);
+    } else {
+        s.navigate(Route::Review);
+    }
+}
+
 /// Open a guided review of `target` and navigate to it (fetch → generate → ready).
 pub fn start(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
+    if s.is_local() {
+        return checkout::start(s, target, tx);
+    }
     s.navigate(Route::Review);
     if let Some(r) = &s.review {
         if r.target == target && r.submitted.is_none() && !matches!(r.status, ReviewStatus::Error(_)) {
@@ -202,8 +245,10 @@ pub fn start(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
     ui.banner_dismissed = false;
     ui.link_error = None;
 
-    if let Some(i) = ui.cache.iter().position(|r| r.target == target) {
-        let mut r = ui.cache.remove(i);
+    if let Some(i) = ui.cache.iter().position(|c| c.review.target == target) {
+        let CachedGuide { review: mut r, frame, chapter } = ui.cache.remove(i);
+        s.review_ui.frame = frame;
+        ui.active_chapter = chapter;
         r.cached = true;
         r.status = ReviewStatus::Ready;
         r.submitted = None;
@@ -233,6 +278,9 @@ pub fn start(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
 
 /// Called from `state::poll` every wake: advances fetching/generating.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if s.is_local() {
+        return checkout::poll(s, now, tx);
+    }
     watch_overlays(s, now);
     let moved = whiteboard::track_reveal(s);
     let advanced = poll_guide(s, now, tx);
@@ -321,6 +369,9 @@ fn frame_keys_free(s: &State) -> bool {
 /// kept), then, in one column, the guide tab back to the work, and only then
 /// goes to the Briefing. An Esc right after something closed does nothing more.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.is_local() {
+        return !tx.text_focused() && checkout::on_key(s, ev, tx);
+    }
     if tx.text_focused() || !frame_keys_free(s) {
         return false;
     }
@@ -495,6 +546,9 @@ pub(crate) mod drafts {
         let guide_shown = !compact || s.review_ui.frame.show_left;
         let work_shown = !compact || !s.review_ui.frame.show_left;
         let tab = frame::left_tab(s, r, g, stop);
+        if frame::showing_full_diff(s) && ui.draft.is_some() {
+            return Some(Which::Line);
+        }
         if let Stop::Card(ci) = stop {
             let code_on_show = work_shown && (frame::acts_of(g, ci) == 1 || act == frame::READ);
             if ui.draft.as_ref().is_some_and(|d| code_on_show && card_has_file(g, ci, &d.file)) {
@@ -695,7 +749,6 @@ pub(crate) fn remember_scroll(key: &str, pane: El) -> El {
 /// Patch for a target: the PR's files, the working tree, or the branch's own commits.
 fn files_for(s: &State, target: &ReviewTarget) -> Vec<FileDiff> {
     match target {
-        ReviewTarget::PullRequest(1482) => mock_guide::pr_1482_files(),
         ReviewTarget::PullRequest(1485) => shell_guide::pr_1485_files(),
         ReviewTarget::PullRequest(n) => {
             s.pull_requests.iter().find(|p| p.number == *n).map(|p| p.files.clone()).unwrap_or_default()
@@ -841,8 +894,11 @@ fn stash_current(s: &mut State) {
         Some(Submitted::Posted { .. }) | None => {}
     }
     let cache = &mut s.review_ui.shell.cache;
-    cache.retain(|c| c.target != r.target);
-    cache.push(r);
+    cache.retain(|c| c.review.target != r.target);
+    let mut frame = std::mem::take(&mut s.review_ui.frame);
+    frame.picker_open = false;
+    frame.ready_focused = false;
+    cache.push(CachedGuide { review: r, frame, chapter: s.review_ui.shell.active_chapter });
 }
 
 /// Local / branch "Approve" and "Send feedback": print the review.
@@ -862,7 +918,7 @@ fn finish_stack(s: &mut State) {
     // comments still to post (all of an unposted layer's; the new and the
     // edited of a posted one).
     let comments = r.unsent().total()
-        + s.review_ui.shell.cache.iter().filter(|c| c.stack.is_some()).map(|c| c.unsent().total()).sum::<usize>();
+        + s.review_ui.shell.cache.iter().map(|c| &c.review).filter(|r| r.stack.is_some()).map(|r| r.unsent().total()).sum::<usize>();
     if let Some(r) = s.review.as_mut() {
         r.submitted = Some(Submitted::Printed { approved: comments == 0, comments });
     }
@@ -870,14 +926,13 @@ fn finish_stack(s: &mut State) {
 
 /// Done screen "Back to pull requests" / "Back to changes".
 fn leave(s: &mut State) {
-    let n = s.review.as_ref().and_then(pr_number);
     save_stack_progress(s);
-    stash_current(s);
-    match n {
-        Some(n) if s.pull_requests.iter().any(|p| p.number == n) => s.open_pull_request(n),
+    match s.review.as_ref().and_then(pr_number) {
+        Some(n) if s.pull_requests.iter().any(|p| p.number == n) => crate::views::pull_requests::guided::back(s),
         Some(_) => s.navigate(Route::PullRequests(PrFilter::WaitingOnYou)),
         None => s.navigate(Route::Changes),
     }
+    stash_current(s);
 }
 
 /// Error page "Try again".

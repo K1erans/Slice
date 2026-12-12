@@ -39,14 +39,21 @@ pub fn view(s: &State, r: &Review, g: &Guide, k: &Kit, layer: &mut Vec<El>) -> E
         .gap(12.0)
         .center_y()
         .child(picker(s, r, g, compact, k, layer));
-    if !compact {
+    if !compact && !super::showing_full_diff(s) {
         controls = controls.child(ticks(s, r, g, k));
     }
     if let Some((from, act)) = whiteboard::came_from(s) {
         controls = controls.child(back_chip(g, from, act, k));
     }
     controls = controls.child(spacer());
-    if !compact {
+    if super::offers_full_diff(s) {
+        controls = controls.child(
+            rune_kit::SegmentedControl::new(&["Full diff", "Chapter steps"], Some(usize::from(s.review_ui.frame.show_steps)))
+                .label("Beside the guide").fit()
+                .on_pick(|s: &mut State, i: usize, _: &mut Tx| s.review_ui.frame.show_steps = i == 1)
+                .build(k).key("review/work-mode"),
+        );
+    } else if !compact {
         controls = controls.child(
             row()
                 .gap(6.0)

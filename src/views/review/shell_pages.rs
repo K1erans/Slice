@@ -259,53 +259,62 @@ fn shell_at(key: &str, status: El, live: bool, compact: bool, lw: f32, k: &Kit) 
 
 pub fn idle(s: &State, k: &Kit) -> El {
     let m = mila();
-
-    let step = |n: &str, title: &str, body: &str| {
-        col()
-            .grow(1.0)
-            .min_w(0.0)
-            .px(16.0)
-            .py(12.0)
-            .gap(4.0)
-            .fill(m.surface)
-            .child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(text(n.to_owned()).font(ty::META_MONO).color(m.fg_faint))
-                    .child(text(title.to_owned()).font(ty::LABEL_MEDIUM).color(m.fg)),
-            )
-            .child(text(body.to_owned()).font(ty::LABEL).color(m.fg_muted).wrap())
+    let source = |key: &str, label: &str, icon: &'static rune::Icon, detail: String, target: ReviewTarget, enabled| {
+        let card = row().key(key).role("button").label(label)
+            .grow(1.0).w(0.0).min_w(0.0).h(74.0).px(16.0).gap(12.0).center_y()
+            .fill(m.surface).border(1.0, m.border).radius(size::RADIUS_LG)
+            .child(ui::icon(icon, m.fg_muted))
+            .child(col().grow(1.0).shrink().min_w(0.0).gap(3.0)
+                .child(text(label.to_owned()).font(ty::ROW_TITLE).color(if enabled { m.fg } else { m.fg_muted }))
+                .child(text(detail).font(ty::LABEL).color(m.fg_muted).truncate()));
+        if enabled {
+            ui::pressable(card.child(ui::icon(&icons::CHEVRON_RIGHT, m.fg_muted)), k)
+                .on_press(move |s: &mut State, tx: &mut Tx| super::start(s, target.clone(), tx))
+        } else {
+            card.disabled(true)
+        }
     };
-    let steps = row()
-        .key("review/steps")
-        .w_full()
-        .gap(1.0)
-        .fill(m.border)
-        .border(1.0, m.border)
-        .radius(size::RADIUS_LG)
-        .clip_rounded(size::RADIUS_LG)
-        .child(step("01", "Paste the link", "Public or private: anything your GitHub account can see."))
-        .child(step("02", "Read by chapter", "The core change first, each with an overview and its diff."))
-        .child(step("03", "Post the review", "Line comments land on their lines; the rest goes in the body."));
-
+    let changes = match s.changes.len() {
+        0 => "Working tree clean".to_owned(),
+        1 => "1 changed file".to_owned(),
+        n => format!("{n} changed files"),
+    };
+    let local = source("review/start-local", "Local changes", &icons::FILE_DIFF,
+        changes, ReviewTarget::LocalChanges, !s.changes.is_empty());
+    let can_review_branch = if s.is_local() {
+        !s.commits.is_empty()
+    } else {
+        !super::files_for(s, &ReviewTarget::Branch).is_empty()
+    };
+    let branch = source("review/start-branch", "Current branch", &icons::GIT_BRANCH,
+        s.branch().name.clone(), ReviewTarget::Branch, can_review_branch);
     let content = col()
         .key("review/idle")
         .w_full()
-        .pt(64.0)
-        .child(ui::eyebrow("GitHub pull request"))
-        .child(text("Review a pull request, one chapter at a time").font(ty::DISPLAY).color(m.fg).wrap().mt(12.0))
-        .child(
-            text("Paste a pull request link. Claude sorts its changes into chapters: the core change first, then its effects, then the glue. Post your review back to the PR when you finish.")
-                .font(ty::BODY)
-                .color(m.fg_muted)
-                .wrap()
-                .max_w(520.0)
-                .mt(12.0),
+        .pt(16.0)
+        .child(text("What would you like to review?").font(ty::DISPLAY).color(m.fg).wrap())
+        .child(text(if s.is_local() {
+            "Inspect each patch and mark it reviewed as you go."
+        } else {
+            "Read changes by chapter, inspect the diff and leave feedback."
+        })
+            .font(ty::BODY).color(m.fg_muted).wrap().mt(8.0))
+        .child(row().w_full().gap(12.0).mt(24.0).child(local).child(branch));
+    let content = if s.is_local() {
+        content.child(
+            Button::new("Open pull requests")
+                .icon(&icons::GIT_PULL_REQUEST)
+                .on_press(|s: &mut State| s.navigate(Route::PullRequests(PrFilter::All)))
+                .build(k)
+                .key("review/open-pr")
+                .mt(24.0),
         )
-        .child(dialogs::pr_link_form(s, k, LinkForm::Page).mt(24.0))
-        .child(dialogs::recent_prs(s, k, LinkForm::Page).mt(12.0))
-        .child(steps.mt(32.0));
+    } else {
+        content
+            .child(ui::eyebrow("Pull request link or number").mt(32.0))
+            .child(dialogs::pr_link_form(s, k, LinkForm::Page).mt(10.0))
+            .child(dialogs::recent_prs(s, k, LinkForm::Page))
+    };
     page("review/page", 720.0, content)
 }
 

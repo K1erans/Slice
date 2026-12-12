@@ -42,6 +42,8 @@ fn page<'a>(s: &'a State, title: &str) -> &'a AutoWikiPage {
 /// The AutoWiki open on `title`.
 fn open_on(title: &str) -> Runtime<State> {
     let mut rt = app();
+    rt.click("sidebar/more");
+    run(&mut rt, 0.1);
     rt.click("sidebar/autowiki");
     run(&mut rt, 0.2);
     let id = page_id(&rt.state, title);
@@ -53,6 +55,8 @@ fn open_on(title: &str) -> Runtime<State> {
 #[test]
 fn sidebar_and_page_list_navigate() {
     let mut rt = app();
+    rt.click("sidebar/more");
+    run(&mut rt, 0.1);
     rt.click("sidebar/autowiki");
     run(&mut rt, 0.2);
     assert_eq!(rt.state.route, Route::AutoWiki);

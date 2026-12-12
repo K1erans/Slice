@@ -1,19 +1,29 @@
-//! Pull requests: inbox list ("Waiting on you" | "Yours") and the PR detail
-//! (header, Conversation / Files changed tabs, review bar). See docs/DESIGN.md.
-//!
-//! Everything mutates mock `State` only: commenting, reviewing and checking out
-//! a branch never touch git or the network.
+//! Pull request inbox. The demo is local. Connecting a checkout opens a
+//! separate GitHub workspace with its own selected PR and action handlers.
+pub(crate) mod auto_merge;
+mod controls;
+mod file_list;
+pub mod guided;
+mod pending;
+mod progress;
+mod tools;
+mod workspace;
+
+use crate::github::{self, Action};
+pub use controls::{ask_push, connect_button, connect_for_create};
+pub use workspace::{Workspace, filter};
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text};
-use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Kit, RadioGroup, RadioItem, SegmentedControl,
-    TextArea,
-};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Kit, RadioGroup, RadioItem, TextArea, TextInput};
 
 use crate::icons;
 use crate::state::*;
 use crate::theme::{mila, size, ty};
 use crate::ui;
+
+pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    workspace::poll(s, now, tx) | tools::poll(s, now, tx) | auto_merge::poll(s, tx)
+}
 
 /// Detail tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,6 +31,8 @@ pub enum PrTab {
     #[default]
     Conversation,
     Files,
+    Guided,
+    Tools,
 }
 
 /// The verdict picked in the review bar.
@@ -53,6 +65,20 @@ impl ReviewKind {
 #[derive(Default)]
 pub struct PullRequestsUi {
     pub tab: PrTab,
+    auto_merge: auto_merge::Automation,
+    return_filter: Option<PrFilter>,
+    pub(super) reader_navigation: bool,
+    guide_revision: Option<String>,
+    guide_origin: Option<PrTab>,
+    step: usize,
+    methods: std::collections::BTreeMap<u32, tools::Tools>,
+    suggestion: Option<TextEdit>,
+    records: std::collections::BTreeMap<u32, progress::Record>,
+    file_search: TextEdit,
+    focus_file: Option<usize>,
+    hide_viewed: bool,
+    revision: Option<String>,
+    detail_width: f32,
     /// New-comment composer.
     pub comment: TextEdit,
     pub review_kind: ReviewKind,
@@ -79,9 +105,36 @@ pub struct LineDraft {
 
 /// PRs listed under `filter`.
 fn listed(s: &State, filter: PrFilter) -> Vec<&PullRequest> {
-    match filter {
-        PrFilter::WaitingOnYou => s.waiting_on_you().collect(),
-        PrFilter::Yours => s.your_prs().collect(),
+    let prs = s.github.live.as_ref().map_or(&s.pull_requests, |l| &l.prs);
+    prs.iter()
+        .filter(|p| match filter {
+            PrFilter::All => matches!(p.state, PrState::Open | PrState::Draft),
+            PrFilter::WaitingOnYou => p.review_requested && !p.mine,
+            PrFilter::Yours => p.mine,
+            PrFilter::Pending => matches!(p.state, PrState::Open | PrState::Draft) && s.github.pending(&s.prs_ui, p.number),
+        })
+        .collect()
+}
+
+pub(super) fn count(s: &State, filter: PrFilter) -> usize {
+    if s.github.live.is_none() {
+        match filter {
+            PrFilter::WaitingOnYou => return s.waiting_on_you().count(),
+            PrFilter::Yours => return s.your_prs().count(),
+            _ => {}
+        }
+    }
+    listed(s, filter).len()
+}
+
+pub(super) fn current_filter(s: &State) -> Option<PrFilter> {
+    if let Some(live) = &s.github.live {
+        return Some(live.filter);
+    }
+    match s.route {
+        Route::PullRequests(f) => Some(f),
+        Route::Review => Some(s.prs_ui.return_filter.unwrap_or(PrFilter::All)),
+        _ => None,
     }
 }
 
@@ -89,6 +142,19 @@ fn listed(s: &State, filter: PrFilter) -> Vec<&PullRequest> {
 /// (or to no list at all, e.g. a deep link or a PR you just reviewed),
 /// otherwise the first listed PR.
 fn shown<'a>(s: &'a State, list: &[&'a PullRequest]) -> Option<&'a PullRequest> {
+    if current_filter(s) == Some(PrFilter::Pending) {
+        if let Some(live) = &s.github.live {
+            return list.iter().copied().find(|p| Some(p.number) == live.selected);
+        }
+        return list
+            .iter()
+            .copied()
+            .find(|p| Some(p.number) == s.selected_pr)
+            .or_else(|| list.first().copied());
+    }
+    if let Some(live) = &s.github.live {
+        return live.prs.iter().find(|p| Some(p.number) == live.selected);
+    }
     let selected = s.selected_pr.and_then(|n| s.pull_requests.iter().find(|p| p.number == n));
     match selected {
         Some(p) if list.iter().any(|l| l.number == p.number) => Some(p),
@@ -103,6 +169,11 @@ fn pr_mut(s: &mut State, number: u32) -> Option<&mut PullRequest> {
 
 /// Select a PR in the list and mark it read.
 pub fn select(s: &mut State, number: u32) {
+    if s.selected_pr != Some(number) {
+        s.prs_ui.focus_file = None;
+        s.prs_ui.file_search.clear();
+        s.prs_ui.hide_viewed = false;
+    }
     s.selected_pr = Some(number);
     if let Some(p) = pr_mut(s, number) {
         p.unread = false;
@@ -110,12 +181,16 @@ pub fn select(s: &mut State, number: u32) {
 }
 
 // ---------------------------------------------------------------------------
-// Actions (mock only)
+// Actions
 
 /// Add the composer's text as a comment by the signed-in account.
 fn add_comment(s: &mut State, number: u32, tx: &mut Tx) {
     let body = s.prs_ui.comment.text.trim().to_owned();
     if body.is_empty() {
+        return;
+    }
+    if s.github.live.is_some() {
+        workspace::send(s, number, Action::Comment(body), tx);
         return;
     }
     let comment = own_comment(s, body);
@@ -126,11 +201,43 @@ fn add_comment(s: &mut State, number: u32, tx: &mut Tx) {
     }
 }
 
-/// Submit the review: clears the request, records a summary comment, toasts.
+fn can_review(s: &State, p: &PullRequest) -> bool {
+    (p.review_requested || s.github.live.is_some() || !s.prs_ui.notes(p.number).is_empty())
+        && !p.mine
+        && matches!(p.state, PrState::Open | PrState::Draft)
+}
+
+fn can_submit(s: &State, p: &PullRequest) -> bool {
+    can_review(s, p)
+        && !s.github.busy()
+        && !s.prs_ui.notes(p.number).iter().any(|note| note.outdated)
+        && (!s.prs_ui.review_kind.needs_summary() || !s.prs_ui.review.text.trim().is_empty())
+}
+
 fn submit_review(s: &mut State, number: u32, tx: &mut Tx) {
+    if !progress::pr(s, number).is_some_and(|p| can_submit(s, p)) {
+        return;
+    }
+    let comments: Vec<_> = s.prs_ui.notes(number).iter().map(|note| note.line.clone()).collect();
     let kind = s.prs_ui.review_kind;
     let summary = s.prs_ui.review.text.trim().to_owned();
-    if kind.needs_summary() && summary.is_empty() {
+
+    if s.github.live.is_some() {
+        let event = match kind {
+            ReviewKind::Approve => "APPROVE",
+            ReviewKind::RequestChanges => "REQUEST_CHANGES",
+            ReviewKind::Comment => "COMMENT",
+        };
+        workspace::send(
+            s,
+            number,
+            Action::Review {
+                event,
+                body: summary,
+                comments,
+            },
+            tx,
+        );
         return;
     }
     let verdict = match kind {
@@ -138,14 +245,41 @@ fn submit_review(s: &mut State, number: u32, tx: &mut Tx) {
         ReviewKind::RequestChanges => "Requested changes",
         ReviewKind::Comment => "Reviewed",
     };
-    let body = if summary.is_empty() { format!("{verdict}.") } else { format!("{verdict}: {summary}") };
+    let body = if summary.is_empty() {
+        format!("{verdict}.")
+    } else {
+        format!("{verdict}: {summary}")
+    };
     let comment = own_comment(s, body);
+    let inline = comments
+        .into_iter()
+        .map(|line| {
+            let mut comment = own_comment(s, line.body);
+            comment.location = Some((line.path, line.end));
+            comment
+        })
+        .collect::<Vec<_>>();
     let Some(p) = pr_mut(s, number) else { return };
+    p.comments.extend(inline);
     p.review_requested = false;
     p.comments.push(comment);
+    auto_merge::decision(
+        s,
+        number,
+        match kind {
+            ReviewKind::Approve => crate::guide::ReviewAction::Approve,
+            ReviewKind::Comment => crate::guide::ReviewAction::Comment,
+            ReviewKind::RequestChanges => crate::guide::ReviewAction::RequestChanges,
+        },
+    );
+    s.github.dialog = None;
+    s.prs_ui.records.entry(number).or_default().notes.clear();
     s.prs_ui.review.clear();
     s.prs_ui.review_kind = ReviewKind::default();
     s.prs_ui.tab = PrTab::Conversation;
+    if s.route == Route::PullRequests(PrFilter::Pending) {
+        s.open_pull_request(number);
+    }
     s.toast(format!("Review submitted on #{number} · {}", kind.label()), false, tx);
 }
 
@@ -157,24 +291,59 @@ fn pick_lines(s: &mut State, number: u32, file: &str, c: crate::views::diff::sel
         Some(d) if c.shift && d.number == number && d.file == file && d.side == c.side => (d.start.min(c.start), d.end.max(c.end)),
         _ => (c.start, c.end),
     };
-    ui.line_draft = Some(LineDraft { number, file: file.to_owned(), side: c.side, start, end });
+    ui.suggestion = None;
+    ui.line_draft = Some(LineDraft {
+        number,
+        file: file.to_owned(),
+        side: c.side,
+        start,
+        end,
+    });
     ui.line_text.focused = true;
     tx.focus("prs/line-composer/input", false);
     tx.scroll_into_view("prs/line-composer");
 }
 
 fn cancel_line_comment(s: &mut State) {
+    s.prs_ui.suggestion = None;
     s.prs_ui.line_draft = None;
     s.prs_ui.line_text = TextEdit::default();
 }
 
-/// Post the line composer's text to the conversation, on the range's last line.
-fn add_line_comment(s: &mut State, tx: &mut Tx) {
-    let body = s.prs_ui.line_text.text.trim().to_owned();
-    let Some(d) = s.prs_ui.line_draft.clone() else { return };
+fn read_line(s: &State) -> Option<github::Inline> {
+    let d = s.prs_ui.line_draft.as_ref()?;
+    if tools::unchanged_suggestion(s, d) {
+        return None;
+    }
+    let mut body = s.prs_ui.line_text.text.trim().to_owned();
+    if let Some(edit) = &s.prs_ui.suggestion
+        && s.github.live.is_none()
+    {
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str(&format!("```suggestion\n{}\n```", edit.text));
+    }
     if body.is_empty() {
+        return None;
+    }
+    Some(github::Inline {
+        body,
+        path: d.file.clone(),
+        left: d.side == crate::guide::Side::Deletions,
+        start: d.start,
+        end: d.end,
+    })
+}
+
+fn add_line_comment(s: &mut State, tx: &mut Tx) {
+    let Some(line) = read_line(s) else { return };
+    let Some(d) = s.prs_ui.line_draft.clone() else { return };
+    if s.github.live.is_some() {
+        workspace::send(s, d.number, Action::Line(line), tx);
         return;
     }
+    let body = line.body;
     let mut comment = own_comment(s, body);
     comment.location = Some((d.file.clone(), d.end));
     if let Some(p) = pr_mut(s, d.number) {
@@ -196,7 +365,9 @@ fn own_comment(s: &State, body: String) -> PrComment {
 
 /// Switch to the PR's head branch, creating a local branch for it if needed.
 fn check_out(s: &mut State, number: u32, tx: &mut Tx) {
-    let Some(p) = s.pull_requests.iter().find(|p| p.number == number) else { return };
+    let Some(p) = s.pull_requests.iter().find(|p| p.number == number) else {
+        return;
+    };
     let (head, title, age, author) = (p.head.clone(), p.title.clone(), p.age.clone(), p.author.clone());
     let message = match s.branches.iter().position(|b| b.name == head) {
         Some(i) => {
@@ -224,20 +395,76 @@ fn check_out(s: &mut State, number: u32, tx: &mut Tx) {
 // ---------------------------------------------------------------------------
 // View
 
-pub fn view(s: &State, filter: PrFilter, k: &Kit, _layer: &mut Vec<El>) -> El {
+pub fn view(s: &State, filter: PrFilter, k: &Kit, layer: &mut Vec<El>) -> El {
+    controls::dialogs(s, k, layer);
     let list = listed(s, filter);
     let current = shown(s, &list);
-    row()
+    let live = s.github.live.as_ref();
+    let content = if s.is_local() && live.is_none() {
+        col().key("prs/detail").grow(1.0).min_w(0.0).h_full().child(ui::empty_state(
+            "prs/disconnected",
+            ui::EmptyKind::Detail,
+            &icons::GIT_PULL_REQUEST,
+            "Review pull requests",
+            "Connect GitHub to open the inbox for this checkout, or switch to the demo to explore sample reviews.",
+            Some(Button::new("Open demo inbox")
+                .disabled(s.local.busy())
+                .on_press(|s: &mut State, tx: &mut Tx| open_demo_inbox(s, None, tx))
+                .build(k).key("prs/demo")),
+        ))
+    } else if live.is_some_and(|l| l.sha.is_none()) && current.is_some() {
+        let message = s.github.progress.unwrap_or("Refresh to reload this pull request.");
+        col()
+            .grow(1.0)
+            .h_full()
+            .center()
+            .child(text(message).color(mila().fg_muted).font(ty::LABEL))
+    } else {
+        current.map_or_else(|| detail_empty(filter), |p| detail(s, p, k))
+    };
+    let inbox = row()
         .key("prs")
         .grow(1.0)
-        .h_full()
         .min_h(0.0)
         .min_w(0.0)
-        .child(list_pane(s, filter, &list, current.map(|p| p.number), k))
-        .child(match current {
-            Some(p) => detail(s, p, k),
-            None => detail_empty(filter),
-        })
+        .child(
+            if let Some(p) = current
+                && s.prs_ui.tab != PrTab::Conversation
+                && live.is_none_or(|l| l.sha.is_some())
+            {
+                if s.prs_ui.tab == PrTab::Tools {
+                    tools::navigation(s, p, k)
+                } else {
+                    file_list::view(s, p, k)
+                }
+            } else {
+                list_pane(s, filter, &list, current.map(|p| p.number), k)
+            },
+        )
+        .child(content);
+    if s.prs_ui.tab == PrTab::Guided && current.is_some() && live.is_some_and(|l| l.sha.is_some()) {
+        let mut page = col().w_full().h_full().min_h(0.0);
+        if let Some(error) = &s.github.error
+            && s.github.dialog.is_none()
+        {
+            page = page.child(col().w_full().px(18.0).py(8.0).child(controls::error(error)));
+        }
+        return page.child(inbox.w_full());
+    }
+    if live.is_none() && s.sidebar_visible {
+        return inbox.h_full();
+    }
+    let mut page = col().w_full().h_full().min_h(0.0);
+    if live.is_some() {
+        page = page.child(controls::toolbar(s, k));
+    }
+    page = page.child(crate::views::sidebar::collaboration_tabs(s));
+    if let Some(error) = &s.github.error
+        && s.github.dialog.is_none()
+    {
+        page = page.child(col().w_full().px(18.0).py(8.0).child(controls::error(error)));
+    }
+    page.child(inbox.w_full())
 }
 
 /// The PR shown under `filter`, if any.
@@ -246,60 +473,94 @@ fn shown_for(s: &State, filter: PrFilter) -> Option<&PullRequest> {
     shown(s, &list)
 }
 
-/// Whether this page shows its own primary (the cherry "Submit review"), so the toolbar's
-/// sync button stays neutral here.
+/// Keep sync neutral when a review action already has the accent.
 pub fn has_primary(s: &State, filter: PrFilter) -> bool {
-    shown_for(s, filter).is_some_and(|p| p.review_requested && !p.mine)
+    shown_for(s, filter).is_some_and(|p| guided::primary(s, p) || can_review(s, p))
 }
 
-/// Whether a diff is on screen (the "Files changed" tab of a PR with files).
+/// Whether the current PR section is displaying a diff.
 pub fn shows_diff(s: &State, filter: PrFilter) -> bool {
-    s.prs_ui.tab == PrTab::Files && shown_for(s, filter).is_some_and(|p| !p.files.is_empty())
+    shown_for(s, filter).is_some_and(|p| {
+        !p.files.is_empty()
+            && match s.prs_ui.tab {
+                PrTab::Conversation => false,
+                PrTab::Tools => tools::shows_diff(s, p.number),
+                _ => true,
+            }
+    })
 }
 
-/// A kit whose segmented "selected" pill is `raised`, so it reads against the page.
-fn segmented_kit(k: &Kit) -> Kit {
-    let mut tk = k.clone();
-    tk.c.bg_base = mila().raised;
-    tk
+pub(super) fn open_demo_inbox(s: &mut State, number: Option<u32>, tx: &mut Tx) {
+    let Some(repo) = s.local.demo().map(|demo| demo.active_repo) else { return };
+    crate::local::select(s, repo, tx);
+    if !s.is_local() {
+        filter(s, PrFilter::All, tx);
+        if let Some(number) = number {
+            select(s, number);
+        }
+    }
 }
 
 // ----- Middle list
 
+/// Keep inbox filters with the PR list in the grouped sidebar layout.
+fn inbox_filters(s: &State, filter: PrFilter, k: &Kit) -> El {
+    let m = mila();
+    let mut tabs = row().key("prs/filters").role("tablist").label("Pull requests")
+        .w_full().px(8.0).gap(2.0).center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], m.border);
+    for (f, key, label) in [
+        (PrFilter::All, "all", "All"),
+        (PrFilter::WaitingOnYou, "requests", "Requests"),
+        (PrFilter::Yours, "mine", "Mine"),
+        (PrFilter::Pending, "pending", "Pending"),
+    ] {
+        let active = filter == f;
+        let n = count(s, f);
+        let mut tab = row().key(format!("prs/filter/{key}")).role("tab")
+            .label(format!("{} · {n}", f.label())).help(f.label())
+            .focus_selected(active).grow(1.0).min_w(0.0).h(40.0).center().gap(5.0)
+            .child(text(label).font(ty::LABEL_MEDIUM).color(if active { m.fg } else { m.fg_muted }))
+            .child(text(n.to_string()).font(ty::COUNT).color(m.fg_muted));
+        if active {
+            tab = tab.border_sides([0.0, 0.0, 2.0, 0.0], m.primary);
+        }
+        tabs = tabs.child(ui::pressable(tab, k).on_press(move |s: &mut State, tx: &mut Tx| {
+            workspace::filter(s, f, tx);
+        }));
+    }
+    tabs
+}
+
 fn list_pane(s: &State, filter: PrFilter, list: &[&PullRequest], selected: Option<u32>, k: &Kit) -> El {
     let m = mila();
-    let waiting = s.waiting_on_you().count();
-    let yours = s.your_prs().count();
-    let picked = match filter {
-        PrFilter::WaitingOnYou => 0,
-        PrFilter::Yours => 1,
-    };
-    let mut tabs = SegmentedControl::new(&["Waiting on you", "Yours"], Some(picked))
-        .label("Pull request filter")
+    let search = TextInput::new(&s.github.search)
+        .label("Search pull requests")
+        .placeholder("Search by title, author or #number")
+        .leading_icon(&icons::SEARCH)
         .width(None)
-        .shortcut(0, crate::app::keys::WAITING_PRS)
-        .shortcut(1, crate::app::keys::YOUR_PRS)
-        .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
-            let f = if i == 0 { PrFilter::WaitingOnYou } else { PrFilter::Yours };
-            if s.route != Route::PullRequests(f) {
-                s.selected_pr = None;
-                s.navigate(Route::PullRequests(f));
-            }
-        });
-    if let Some(c) = ui::count_chip(waiting) {
-        tabs = tabs.trailing(0, c);
-    }
-    if let Some(c) = ui::count_chip(yours) {
-        tabs = tabs.trailing(1, c);
-    }
-    let tabs = tabs.build(&segmented_kit(k));
-
-    let body = if list.is_empty() {
+        .clear_button()
+        .on_edit(|s: &mut State| &mut s.github.search)
+        .build(k)
+        .key("prs/search")
+        .grow(1.0);
+    let query = s.github.search.text.trim().to_lowercase();
+    let body = if s.is_local() && s.github.live.is_none() {
+        ui::empty_state("prs/list-empty", ui::EmptyKind::List, &icons::INBOX, "GitHub disconnected", "", None)
+    } else if list.is_empty() {
         list_empty(filter)
     } else {
         let mut rows = ui::list_body("prs/rows", "Pull requests");
+        let mut found = false;
         for p in list {
-            rows = rows.child(pr_row(p, selected == Some(p.number), k));
+            if !query.is_empty() && !format!("#{} {} @{}", p.number, p.title, p.author).to_lowercase().contains(&query) {
+                continue;
+            }
+            found = true;
+            rows = rows.child(pr_row(s, p, selected == Some(p.number), k));
+        }
+        if !found {
+            rows = rows.child(text("No matching pull requests").font(ty::LABEL).color(m.fg_muted).padding(12.0));
         }
         rows
     };
@@ -311,8 +572,22 @@ fn list_pane(s: &State, filter: PrFilter, list: &[&PullRequest], selected: Optio
         .min_h(0.0)
         .fill(m.pane)
         .border_sides([0.0, 1.0, 0.0, 0.0], m.border)
-        .child(ui::list_header("prs/filter").px(8.0).child(tabs.grow(1.0)))
+        .children((s.settings.layout == Layout::Sidebar && s.sidebar_visible && s.github.live.is_none())
+            .then(|| inbox_filters(s, filter, k)))
+        .child(ui::list_header("prs/filter").px(8.0).child(search))
         .child(body)
+        .children((s.github.live.is_none() && !(s.settings.review_layout == ReviewLayout::Shortcut && s.sidebar_visible && s.settings.layout == Layout::Sidebar)).then(|| {
+            let resume = crate::views::review::has_local_review(s);
+            Button::new(if resume { "Resume local review" } else { "Review local work" })
+                .icon(&icons::BOOK_OPEN)
+                .variant(ButtonVariant::Ghost)
+                .on_press(crate::views::review::local_sources)
+                .build(k)
+                .key("prs/local-review")
+                .mx(12.0)
+                .mb(8.0)
+        }))
+        .child(controls::branch_actions(s, k))
 }
 
 fn state_icon(state: PrState) -> El {
@@ -336,7 +611,8 @@ fn checks_glyph(checks: ChecksState, size: f32) -> El {
     rune::icon(icon, size).color(color).label(help).help(help)
 }
 
-fn pr_row(p: &PullRequest, selected: bool, k: &Kit) -> El {
+fn pr_row(s: &State, p: &PullRequest, selected: bool, k: &Kit) -> El {
+    let live = s.github.live.is_some();
     let m = mila();
     let number = p.number;
     let meta = row()
@@ -352,8 +628,9 @@ fn pr_row(p: &PullRequest, selected: bool, k: &Kit) -> El {
                 .min_w(0.0),
         )
         .child(spacer())
-        .child(checks_glyph(p.checks, 12.0))
-        .child(super::diff::stats(p.additions, p.deletions));
+        .children(auto_merge::indicator(s, p))
+        .children((!live).then(|| checks_glyph(p.checks, 12.0)))
+        .children((!live || p.additions + p.deletions > 0).then(|| super::diff::stats(p.additions, p.deletions)));
     // Unread: a heavier title plus the cherry unread dot.
     let title = row()
         .items_start()
@@ -382,11 +659,25 @@ fn pr_row(p: &PullRequest, selected: bool, k: &Kit) -> El {
         .py(8.0)
         .child(row().h(20.0).center().child(state_icon(p.state)))
         .child(col().grow(1.0).min_w(0.0).gap(4.0).child(title).child(meta));
-    ui::pages_list_option(e, k, selected).press_on_return().on_press(move |s: &mut State| select(s, number))
+    ui::pages_list_option(e, k, selected)
+        .press_on_return()
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if live {
+                workspace::select(s, Some(number), tx)
+            } else {
+                select(s, number)
+            }
+        })
 }
 
 fn list_empty(filter: PrFilter) -> El {
     let (icon, title, hint) = match filter {
+        PrFilter::Pending => (
+            &icons::MESSAGE_SQUARE,
+            "No pending reviews",
+            "Choose Add to review on a diff to collect comments here.",
+        ),
+        PrFilter::All => (&icons::INBOX, "No open pull requests", "Create one from a pushed branch."),
         PrFilter::WaitingOnYou => (&icons::INBOX, "Nothing waiting on you", "Review requests from your team land here."),
         PrFilter::Yours => (
             &icons::GIT_PULL_REQUEST,
@@ -399,8 +690,10 @@ fn list_empty(filter: PrFilter) -> El {
 
 fn detail_empty(filter: PrFilter) -> El {
     let hint = match filter {
+        PrFilter::Pending => "Your unpublished inline comments will appear here.",
+        PrFilter::All => "Open pull requests will appear here.",
         PrFilter::WaitingOnYou => "You're all caught up.",
-        PrFilter::Yours => "Pull requests you open show up under Yours.",
+        PrFilter::Yours => "Pull requests you open will appear here.",
     };
     col().key("prs/detail").grow(1.0).min_w(0.0).h_full().child(ui::empty_state(
         "prs/detail-empty",
@@ -416,40 +709,62 @@ fn detail_empty(filter: PrFilter) -> El {
 
 fn detail(s: &State, p: &PullRequest, k: &Kit) -> El {
     let ui = &s.prs_ui;
-    let tab_index = match ui.tab {
-        PrTab::Conversation => 0,
-        PrTab::Files => 1,
-    };
-    let mut tabs = SegmentedControl::new(&["Conversation", "Files changed"], Some(tab_index))
-        .label("Pull request sections")
-        .fit()
-        .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
-            s.prs_ui.tab = if i == 0 { PrTab::Conversation } else { PrTab::Files };
-        });
-    if let Some(c) = ui::count_chip(p.comments.len()) {
-        tabs = tabs.trailing(0, c);
-    }
-    if let Some(c) = ui::count_chip(p.files.len()) {
-        tabs = tabs.trailing(1, c);
-    }
-    let tabs = tabs.build(&segmented_kit(k));
+    let narrow = ui.detail_width > 0.0 && ui.detail_width < 680.0;
+    let narrow_tools = ui.tab == PrTab::Tools && narrow;
+    let tabs = guided::tabs(
+        s, p,
+        ui.tab,
+        ui.detail_width > 0.0 && ui.detail_width < 590.0,
+        s.github.live.is_none(),
+        k,
+    );
 
     let body = match ui.tab {
         PrTab::Conversation => conversation(s, p, k),
         PrTab::Files => files(s, p, k),
+        PrTab::Guided => guided::files(s, p, k),
+        PrTab::Tools => tools::view(s, p, k),
     };
 
     let mut d = col()
         .key("prs/detail")
+        .on_layout(|s: &mut State, rect: [f32; 4]| s.prs_ui.detail_width = rect[2])
         .grow(1.0)
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .child(header(p, k))
-        .child(row().key("prs/tabs").px(size::DETAIL_PX).pb(12.0).child(tabs))
+        .child(header(s, p, k))
+        .child(
+            row()
+                .key("prs/tabs")
+                .px(if narrow { 14.0 } else { size::DETAIL_PX })
+                .pb(12.0)
+                .w_full()
+                .center_y()
+                .gap(if narrow { 4.0 } else { 6.0 })
+                .flex_wrap()
+                .child(tabs)
+                .child(spacer())
+                .children((ui.tab == PrTab::Guided).then(|| crate::views::toolbar::diff_toggle(s, k)))
+                .children(
+                    (ui.tab != PrTab::Guided && !narrow_tools && matches!(p.state, PrState::Open | PrState::Draft))
+                        .then(|| controls::pr_actions(s, p, k)),
+                ),
+        )
         .child(
             col()
-                .key(format!("prs/body/{}", p.number))
+                .key(format!(
+                    "prs/body/{}/{:?}/{}/{:?}/{}",
+                    p.number,
+                    ui.tab,
+                    ui.step,
+                    ui.focus_file,
+                    if ui.tab == PrTab::Tools {
+                        tools::body_key(s, p.number)
+                    } else {
+                        String::new()
+                    }
+                ))
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
@@ -457,8 +772,12 @@ fn detail(s: &State, p: &PullRequest, k: &Kit) -> El {
                 .scroll(ScrollSpec::default())
                 .child(body),
         );
-    if p.review_requested && !p.mine {
-        d = d.child(review_bar(s, p, k));
+    if can_review(s, p) && (ui.tab != PrTab::Tools || !ui.notes(p.number).is_empty()) {
+        d = d.child(if ui.tab == PrTab::Conversation && ui.notes(p.number).is_empty() {
+            review_bar(s, p, k)
+        } else {
+            pending::footer(s, p, k)
+        });
     }
     d
 }
@@ -473,11 +792,42 @@ fn state_pill(state: PrState, k: &Kit) -> El {
     Badge::new(label).variant(variant).icon(icon).build(k)
 }
 
-/// Title (full width, `#n` in the same run) over the status line, with the actions at the
-/// status line's right end.
-fn header(p: &PullRequest, k: &Kit) -> El {
+/// Keep the guide beside the title and branch actions beside the status.
+fn header(s: &State, p: &PullRequest, k: &Kit) -> El {
     let m = mila();
     let number = p.number;
+    if s.prs_ui.tab == PrTab::Guided {
+        return row()
+            .key("prs/header")
+            .w_full()
+            .px(size::DETAIL_PX)
+            .h(58.0)
+            .gap(10.0)
+            .center_y()
+            .child(ui::icon(&icons::BOOK_OPEN, m.fg_muted))
+            .child(text(format!("Guided review · #{number}")).font(ty::LABEL_SEMIBOLD).color(m.fg))
+            .child(
+                text(p.title.clone())
+                    .font(ty::LABEL)
+                    .color(m.fg_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+    }
+    let narrow = s.prs_ui.detail_width > 0.0 && s.prs_ui.detail_width < 680.0;
+    if s.prs_ui.tab == PrTab::Tools && narrow {
+        return row()
+            .key("prs/header")
+            .w_full()
+            .px(14.0)
+            .h(48.0)
+            .center_y()
+            .gap(8.0)
+            .child(text(p.title.clone()).font(ty::ROW_TITLE).color(m.fg).truncate().shrink().min_w(0.0))
+            .child(spacer())
+            .children((!guided::paired(s)).then(|| guided::button(s, p, k)));
+    }
     let mono = |s: &str| {
         row()
             .px(4.0)
@@ -503,59 +853,74 @@ fn header(p: &PullRequest, k: &Kit) -> El {
         .child(mono(&p.head))
         .child(text("into").font(ty::LABEL).color(m.fg_muted))
         .child(mono(&p.base))
-        .child(checks_glyph(p.checks, 14.0));
+        .children(s.github.live.is_none().then(|| checks_glyph(p.checks, 14.0)))
+        .children(s.github.live.is_some().then(|| super::diff::stats(p.additions, p.deletions)));
 
-    let actions = row()
-        .key("prs/actions")
-        .gap(4.0)
-        .items_center()
-        .child(
-            Button::new("Check out branch")
-                .icon(&icons::GIT_BRANCH)
-                .help(format!("Switch to {}", p.head))
-                .on_press(move |s: &mut State, tx: &mut Tx| check_out(s, number, tx))
-                .build(k)
-                .key("prs/checkout"),
-        )
-        .child(
-            Button::new("Guided review")
-                .icon(&icons::BOOK_OPEN)
-                .variant(ButtonVariant::Ghost)
-                .help("Read this pull request chapter by chapter")
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    crate::views::review::start(s, crate::guide::ReviewTarget::PullRequest(number), tx)
-                })
-                .build(k)
-                .key("prs/guided-review"),
-        )
-        .child(
-            rune_kit::IconButton::new(&icons::EXTERNAL_LINK)
-                .variant(rune_kit::IconButtonVariant::GhostMuted)
-                .label("Open on GitHub")
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    let url = format!("github.com/{}/pull/{number}", s.repo().full_name());
-                    s.toast(format!("Would open {url}"), false, tx);
-                })
-                .build(k)
-                .key("prs/open-github"),
-        );
+    let actions = if s.github.live.is_some() {
+        el()
+    } else {
+        row()
+            .key("prs/actions")
+            .gap(4.0)
+            .items_center()
+            .child(if narrow {
+                rune_kit::IconButton::new(&icons::GIT_BRANCH)
+                    .label(format!("Check out {}", p.head))
+                    .on_press(move |s: &mut State, tx: &mut Tx| check_out(s, number, tx))
+                    .build(k)
+                    .key("prs/checkout")
+            } else {
+                Button::new("Check out branch")
+                    .icon(&icons::GIT_BRANCH)
+                    .help(format!("Switch to {}", p.head))
+                    .on_press(move |s: &mut State, tx: &mut Tx| check_out(s, number, tx))
+                    .build(k)
+                    .key("prs/checkout")
+            })
+            .child(
+                rune_kit::IconButton::new(&icons::EXTERNAL_LINK)
+                    .variant(rune_kit::IconButtonVariant::GhostMuted)
+                    .label("Open on GitHub")
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        let url = format!("github.com/{}/pull/{number}", s.repo().full_name());
+                        s.toast(format!("Would open {url}"), false, tx);
+                    })
+                    .build(k)
+                    .key("prs/open-github"),
+            )
+    };
 
     let title_text = format!("{} #{number}", p.title);
     let mut num = rune::Span::new(p.title.len(), title_text.len());
     num.color = Some(m.fg_faint);
     num.weight = Some(400.0);
-    let title = text(title_text).font(ty::TITLE).color(m.fg).spans(vec![num]).wrap().w_full().selectable(true);
+    let title = text(title_text)
+        .font(if narrow { ty::ROW_TITLE } else { ty::TITLE })
+        .color(m.fg)
+        .spans(vec![num])
+        .wrap()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .selectable(true);
 
     col()
         .key("prs/header")
         .w_full()
-        .gap(12.0)
-        .px(size::DETAIL_PX)
-        .pt(size::DETAIL_PT)
-        .pb(16.0)
-        .child(title)
-        // Status and actions share a line when they fit; otherwise the actions wrap below.
-        .child(row().w_full().items_center().justify_between().flex_wrap().gap(8.0).child(status).child(actions))
+        .gap(if narrow { 8.0 } else { 12.0 })
+        .px(if narrow { 14.0 } else { size::DETAIL_PX })
+        .pt(if narrow { 12.0 } else { size::DETAIL_PT })
+        .pb(if narrow { 8.0 } else { 16.0 })
+        .child(row().w_full().gap(12.0).center_y().child(title).children((!guided::paired(s)).then(|| guided::button(s, p, k))))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(status)
+                .child(actions),
+        )
 }
 
 // ----- Conversation
@@ -567,13 +932,19 @@ fn conversation(s: &State, p: &PullRequest, k: &Kit) -> El {
         &format!("prs/{number}/opened"),
         &p.author_initials,
         &p.author,
-        &format!("opened this {}", p.age),
+        &format!("opened this {}{}", if s.github.live.is_some() { "on " } else { "" }, p.age),
         None,
         if p.body.is_empty() { "No description provided." } else { &p.body },
         k,
     );
 
-    let mut feed = col().key(format!("prs/{number}/feed")).w_full().max_w(size::READING_W).gap(16.0).child(opened);
+    let mut feed = col()
+        .key(format!("prs/{number}/feed"))
+        .w_full()
+        .max_w(size::READING_W)
+        .gap(16.0)
+        .children((current_filter(s) == Some(PrFilter::Pending)).then(|| pending::preview(s, p, k)))
+        .child(opened);
     for (i, c) in p.comments.iter().enumerate() {
         feed = feed.child(entry(
             &format!("prs/{number}/comment/{i}"),
@@ -596,7 +967,14 @@ fn conversation(s: &State, p: &PullRequest, k: &Kit) -> El {
                 .gap(12.0)
                 .items_start()
                 .w_full()
-                .child(ui::avatar(&s.account.initials, 28.0, true))
+                .child(ui::avatar(
+                    &s.github
+                        .live
+                        .as_ref()
+                        .map_or_else(|| s.account.initials.clone(), |l| github::initials(&l.repo.login)),
+                    28.0,
+                    true,
+                ))
                 .child(
                     col().grow(1.0).min_w(0.0).child(
                         TextArea::new(&s.prs_ui.comment)
@@ -672,10 +1050,12 @@ fn entry(key: &str, initials: &str, author: &str, age: &str, location: Option<St
         .clip_rounded(size::RADIUS_LG)
         .child(head)
         .child(
-            col()
-                .w_full()
-                .padding(12.0)
-                .child(rune_kit::markdown::Markdown::new(body.to_owned()).selectable(true).build(k).w_full()),
+            col().w_full().padding(12.0).child(
+                rune_kit::markdown::Markdown::new(body.to_owned())
+                    .selectable(true)
+                    .build(k)
+                    .w_full(),
+            ),
         );
     row()
         .key(key.to_owned())
@@ -689,9 +1069,36 @@ fn entry(key: &str, initials: &str, author: &str, age: &str, location: Option<St
 // ----- Files changed
 
 fn files(s: &State, p: &PullRequest, k: &Kit) -> El {
-    let mut c = col().key(format!("prs/{}/files", p.number)).w_full().gap(16.0).px(size::DETAIL_PX).py(20.0);
+    let mut c = col()
+        .key(format!("prs/{}/files", p.number))
+        .w_full()
+        .gap(16.0)
+        .px(size::DETAIL_PX)
+        .py(20.0);
+    let mut any = false;
     for (i, f) in p.files.iter().enumerate() {
-        c = c.child(file_diff(s, p.number, i, f, k));
+        if !file_list::matches(&s.prs_ui, p.number, f) || s.prs_ui.focus_file.is_some_and(|selected| selected != i) {
+            continue;
+        }
+        any = true;
+        if f.unified.is_empty() {
+            c = c.child(
+                text(format!("{} · GitHub did not provide a patch for this file.", f.path))
+                    .font(ty::LABEL)
+                    .color(mila().fg_muted)
+                    .wrap(),
+            );
+        } else {
+            c = c.child(file_diff(s, p.number, i, f, k));
+        }
+    }
+    if !any {
+        let message = if s.prs_ui.count(p.number) == p.files.len() && s.prs_ui.hide_viewed {
+            "All files reviewed"
+        } else {
+            "No matching files"
+        };
+        c = c.child(text(message).font(ty::H2).color(mila().fg_muted));
     }
     c
 }
@@ -707,7 +1114,11 @@ fn file_diff(s: &State, number: u32, i: usize, f: &FileDiff, k: &Kit) -> El {
     let comments = super::diff::Comments {
         scope: format!("prs/{number}/{path}"),
         open: Rc::new(move |s: &State| {
-            s.prs_ui.line_draft.as_ref().filter(|d| d.number == number && d.file == open_path).map(|d| (d.side, d.start, d.end))
+            s.prs_ui
+                .line_draft
+                .as_ref()
+                .filter(|d| d.number == number && d.file == open_path)
+                .map(|d| (d.side, d.start, d.end))
         }),
         commit: Rc::new(move |s: &mut State, c, tx: &mut Tx| pick_lines(s, number, &pick_path, c, tx)),
         composer: draft.map(|d| line_composer(s, d, k)),
@@ -719,16 +1130,32 @@ fn file_diff(s: &State, number: u32, i: usize, f: &FileDiff, k: &Kit) -> El {
         .radius(size::RADIUS_LG)
         .border(1.0, m.border)
         .clip_rounded(size::RADIUS_LG)
-        .child(super::diff::file_diff_with(s, &format!("prs/{number}/file/{i}"), f, s.diff_mode, Some(comments), k))
+        .child(super::diff::file_diff_with(
+            s,
+            &format!("prs/{number}/file/{i}"),
+            f,
+            s.diff_mode,
+            Some(comments),
+            k,
+        ))
 }
 
 /// The composer under picked lines: which lines, the field, Cancel / Comment.
 fn line_composer(s: &State, d: &LineDraft, k: &Kit) -> El {
     let m = mila();
-    let lines = if d.start == d.end { format!("Line {}", d.start) } else { format!("Lines {}–{}", d.start, d.end) };
+    let lines = if d.start == d.end {
+        format!("Line {}", d.start)
+    } else {
+        format!("Lines {}–{}", d.start, d.end)
+    };
     let name = d.file.rsplit('/').next().unwrap_or(&d.file).to_owned();
-    let side = if d.side == crate::guide::Side::Deletions { " (removed)" } else { "" };
-    let empty = s.prs_ui.line_text.text.trim().is_empty();
+    let side = if d.side == crate::guide::Side::Deletions {
+        " (removed)"
+    } else {
+        ""
+    };
+    let empty = read_line(s).is_none();
+    let batch = progress::pr(s, d.number).is_some_and(|p| can_review(s, p));
     col()
         .key("prs/line-composer")
         .on_mount(|_: &mut State, tx: &mut Tx| tx.scroll_into_view("prs/line-composer"))
@@ -744,8 +1171,16 @@ fn line_composer(s: &State, d: &LineDraft, k: &Kit) -> El {
                 .items_center()
                 .child(rune::icon(&icons::MESSAGE_SQUARE, 14.0).color(m.fg_muted))
                 .child(text(format!("{lines}{side}")).font(ty::LABEL_MEDIUM).color(m.fg).nowrap())
-                .child(text(name.clone()).font(ty::META_MONO).color(m.fg_muted).truncate().shrink().min_w(0.0)),
+                .child(
+                    text(name.clone())
+                        .font(ty::META_MONO)
+                        .color(m.fg_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                ),
         )
+        .children(s.github.live.is_none().then(|| tools::inline_tools(s, d, k)))
         .child(
             TextArea::new(&s.prs_ui.line_text)
                 .placeholder("Leave a comment")
@@ -754,7 +1189,7 @@ fn line_composer(s: &State, d: &LineDraft, k: &Kit) -> El {
                 .auto_grow(2, 8)
                 .return_inserts_newline(true)
                 .on_edit(|s: &mut State| &mut s.prs_ui.line_text)
-                .on_submit(add_line_comment)
+                .on_submit(move |s: &mut State, tx: &mut Tx| if batch { pending::queue(s, tx) } else { add_line_comment(s, tx) })
                 .build(k)
                 .key("prs/line-composer/input"),
         )
@@ -763,7 +1198,7 @@ fn line_composer(s: &State, d: &LineDraft, k: &Kit) -> El {
                 .w_full()
                 .items_center()
                 .gap(8.0)
-                .child(text("Ctrl ↵ to comment · posts to the conversation").font(ty::META).color(m.fg_faint))
+                .flex_wrap()
                 .child(spacer())
                 .child(
                     Button::new("Cancel")
@@ -773,13 +1208,20 @@ fn line_composer(s: &State, d: &LineDraft, k: &Kit) -> El {
                         .key("prs/line-composer/cancel"),
                 )
                 .child(
-                    Button::new("Comment")
-                        .icon(&icons::MESSAGE_SQUARE)
+                    Button::new(if s.github.live.is_some() { "Post now" } else { "Post in demo" })
                         .disabled(empty)
                         .on_press(add_line_comment)
                         .build(k)
                         .key("prs/line-composer/save"),
-                ),
+                )
+                .children(batch.then(|| {
+                    Button::new("Add to review")
+                        .icon(&icons::PLUS)
+                        .disabled(empty)
+                        .on_press(pending::queue)
+                        .build(k)
+                        .key("prs/line-composer/queue")
+                })),
         )
 }
 
@@ -795,26 +1237,35 @@ fn review_bar(s: &State, p: &PullRequest, k: &Kit) -> El {
     // The bar's header line names the group; the radios carry no second label.
     let mut choices = RadioGroup::new();
     for kind in ReviewKind::ALL {
-        choices = choices.item(
-            RadioItem::new(kind.label(), ui.review_kind == kind).on_select(move |s: &mut State| s.prs_ui.review_kind = kind),
-        );
+        choices =
+            choices.item(RadioItem::new(kind.label(), ui.review_kind == kind).on_select(move |s: &mut State| s.prs_ui.review_kind = kind));
     }
 
-    let blocked = ui.review_kind.needs_summary() && ui.review.text.trim().is_empty();
+    let blocked = !can_submit(s, p);
     let placeholder = match ui.review_kind {
         ReviewKind::Approve => "Summary (optional)",
         _ => "Summary (required)",
     };
     // Cherry only once it can be submitted (rule: a disabled primary is never cherry).
-    let submit = Button::new("Submit review").disabled(blocked).on_press(move |s: &mut State, tx: &mut Tx| submit_review(s, number, tx));
-    let submit = ui::cherry_when_actionable(submit, !blocked, k).key("prs/submit-review");
+    let submit = Button::new("Submit review")
+        .disabled(blocked)
+        .on_press(move |s: &mut State, tx: &mut Tx| submit_review(s, number, tx));
+    let submit = ui::cherry_when_actionable(submit, !blocked && !guided::primary(s, p), k).key("prs/submit-review");
 
     let head = row()
         .w_full()
         .gap(8.0)
         .items_center()
         .child(text("Your review").font(ty::LABEL_MEDIUM).color(m.fg))
-        .child(text(format!("{} requested your review", p.author)).font(ty::META).color(m.fg_muted));
+        .child(
+            text(if p.review_requested {
+                format!("{} requested your review", p.author)
+            } else {
+                format!("Review #{}", p.number)
+            })
+            .font(ty::META)
+            .color(m.fg_muted),
+        );
 
     col()
         .key("prs/review")
@@ -903,4 +1354,67 @@ pub fn scene_empty(s: &mut State) {
         p.review_requested = false;
     }
     s.route = Route::PullRequests(PrFilter::WaitingOnYou);
+}
+
+/// The review preview with a queued line range and two viewed files.
+pub fn scene_pending(s: &mut State) {
+    scene_line_comment(s);
+    let line = read_line(s).unwrap();
+    let p = progress::pr(s, 1482).unwrap();
+    let file = p.files.iter().find(|f| f.path == line.path).unwrap();
+    let note = progress::Note::new(line, file);
+    s.prs_ui.records.entry(1482).or_default().notes.push(note);
+    cancel_line_comment(s);
+    progress::toggle(s, 1482, 1);
+    progress::toggle(s, 1482, 2);
+    s.prs_ui.review_kind = ReviewKind::RequestChanges;
+    s.prs_ui.review = TextEdit::new("Please cover the duplicate refund case in a test.");
+    pending::open(s, 1482);
+}
+
+pub fn scene_progress(s: &mut State) {
+    scene_pending(s);
+    s.github.dialog = None;
+}
+
+pub fn scene_pending_list(s: &mut State) {
+    scene_progress(s);
+    s.route = Route::PullRequests(PrFilter::Pending);
+    s.prs_ui.tab = PrTab::Conversation;
+}
+
+pub fn scene_suggestion(s: &mut State) {
+    scene_line_comment(s);
+    let d = s.prs_ui.line_draft.as_mut().unwrap();
+    d.start = 30;
+    d.end = 30;
+    s.prs_ui.suggestion = Some(TextEdit::new("    const idempotencyKey = `refund:${paymentId}:${refundId}`;"));
+}
+
+pub fn scene_tools(s: &mut State) {
+    tools::scene(s, tools::Method::Ai);
+}
+
+pub fn scene_custom(s: &mut State) {
+    tools::scene(s, tools::Method::Custom);
+}
+
+pub fn scene_tour(s: &mut State) {
+    tools::scene(s, tools::Method::Tour);
+}
+
+pub fn scene_stack(s: &mut State) {
+    tools::scene(s, tools::Method::Stack);
+}
+
+pub fn scene_semantic(s: &mut State) {
+    tools::scene(s, tools::Method::Semantic);
+}
+
+pub fn scene_ask(s: &mut State) {
+    tools::scene(s, tools::Method::Ask);
+}
+
+pub fn scene_commits(s: &mut State) {
+    tools::scene(s, tools::Method::Commits);
 }

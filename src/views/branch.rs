@@ -1,11 +1,14 @@
 //! Branch overview ("Your branch" / "The Briefing"), `Route::Branch(i)`.
 //!
-//! Middle list: the branch's commits plus a "Compare with main" summary.
+//! Middle list: searchable branches, with inline creation.
 //! Detail, in the design's Briefing order: title + status line, intent headline,
 //! ONE next action + one secondary action, sections, collapsed "Details".
-//! Everything mutates mock `State` only.
+//! In a local workspace only Git snapshots change the branch list.
 
 mod actions;
+pub use actions::switch_to;
+pub(super) use actions::open_create_pr;
+pub(super) use dialogs::create_pr as pr_dialog;
 mod detail;
 mod dialogs;
 mod list;
@@ -13,17 +16,18 @@ mod list;
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use rune::{El, TextEdit, col, row, text};
+use rune::{El, TextEdit, Tx, col, row, text};
 use rune_kit::Kit;
 
+use crate::local::{self, Action, actions::REMOTE_PREFIX};
 use crate::state::*;
 use crate::theme::{mila, ty};
 
 /// View-local state for this area (embedded in `State`).
 #[derive(Default)]
 pub struct BranchUi {
-    /// Selected commit row as (branch index, row index).
-    selected: Option<(usize, usize)>,
+    search: TextEdit,
+    new_branch: Option<TextEdit>,
     /// The "more" menu is open.
     menu_open: bool,
     /// Inline rename in progress (title replaced by `rename`).
@@ -131,6 +135,9 @@ fn commit_rows(s: &State, i: usize) -> Vec<CommitRow> {
     if i == s.current_branch {
         return s.history().into_iter().map(|j| real(&s.commits[j], s.is_unpushed(&s.commits[j]))).collect();
     }
+    if s.is_local() {
+        return Vec::new();
+    }
     if is_main(s, i) {
         // Main's history is the shared history minus the feature branch's own commits.
         return s.commits[s.feature_commit_count()..].iter().map(|c| real(c, false)).collect();
@@ -206,17 +213,25 @@ fn topic(name: &str) -> String {
 /// Briefing, the toolbar and Changes always agree.
 fn next_actions(s: &State, i: usize) -> (Next, Next) {
     let b = &s.branches[i];
+    if s.is_local() && b.name.starts_with(REMOTE_PREFIX) {
+        return (Next::Merge, Next::Merge);
+    }
     let view_pr_or = |other: Next| b.pull_request.map_or(other, Next::ViewPr);
     if i != s.current_branch {
         return (Next::Switch, view_pr_or(Next::Merge));
     }
-    match s.next_action() {
+    let (primary, secondary) = match s.next_action() {
         NextAction::Commit => (Next::Commit, view_pr_or(Next::History)),
         NextAction::Push(n) => (Next::Push(n), view_pr_or(Next::History)),
         NextAction::Pull(n) => (Next::Pull(n), view_pr_or(Next::History)),
         NextAction::Publish => (Next::Publish, Next::History),
         NextAction::CreatePr => (Next::CreatePr, Next::History),
         NextAction::None => (view_pr_or(Next::History), Next::History),
+    };
+    if s.local.target.as_ref().is_some_and(|t| !t.detached && !t.head.is_empty()) {
+        (primary, Next::CreatePr)
+    } else {
+        (primary, secondary)
     }
 }
 
@@ -279,9 +294,136 @@ pub fn scene_delete(s: &mut State) {
     s.branch_ui.confirm_delete = true;
 }
 
-/// "Details" disclosure expanded and a commit selected.
+/// "Details" disclosure expanded.
 pub fn scene_details(s: &mut State) {
     s.route = Route::Branch(0);
     s.branch_ui.details_open = true;
-    s.branch_ui.selected = Some((0, 1));
+}
+
+
+pub fn show_branches(s: &mut State, tx: &mut Tx) {
+    s.branch_ui.search.clear();
+    s.branch_ui.renaming = false;
+    s.navigate(Route::Branch(s.current_branch));
+    let key = format!("branch/row/{}", s.current_branch);
+    tx.scroll_into_view(key.clone());
+    tx.focus(key, true);
+}
+
+pub fn start_new_branch(s: &mut State, tx: &mut Tx) {
+    show_branches(s, tx);
+    let mut edit = s.branch_ui.new_branch.take().unwrap_or_default();
+    edit.focused = true;
+    s.branch_ui.new_branch = Some(edit);
+    tx.focus("branch/new-name", true);
+}
+
+/// Enter in the new-branch input: create a branch from the current one and switch to it.
+fn create_branch(s: &mut State, tx: &mut Tx) {
+    let Some(edit) = s.branch_ui.new_branch.as_ref() else { return };
+    let name: String = edit.text.split_whitespace().collect::<Vec<_>>().join("-");
+    if name.is_empty() {
+        s.branch_ui.new_branch = None;
+        return;
+    }
+    if s.branches.iter().any(|b| b.name == name) {
+        s.toast(format!("A branch named {name} already exists"), true, tx);
+        return;
+    }
+    s.branch_ui.search.clear();
+    if s.is_local() {
+        s.branch_ui.new_branch = None;
+        return local::dispatch(s, Action::Create(name), tx);
+    }
+    let from = s.branch().clone();
+    s.branches.push(Branch {
+        name: name.clone(),
+        ahead: 0,
+        behind: 0,
+        published: false,
+        last_commit_summary: from.last_commit_summary,
+        last_commit_age: from.last_commit_age,
+        author: s.account.login.clone(),
+        pull_request: None,
+    });
+    let i = s.branches.len() - 1;
+    s.current_branch = i;
+    s.branch_ui.new_branch = None;
+    s.navigate(Route::Branch(i));
+    tx.scroll_into_view(format!("branch/row/{i}"));
+    s.toast(format!("Created {name} from {} and switched to it", from.name), false, tx);
+}
+
+/// Headless scene setup: new-branch input shown with a name typed.
+pub fn scene_new_branch(s: &mut State) {
+    s.route = Route::Branch(s.current_branch);
+    let mut edit = TextEdit::new("kk/retry-backoff");
+    edit.focused = true;
+    s.branch_ui.new_branch = Some(edit);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::local::{fixture::Repo, tests::{click, open_local}};
+    use crate::state::Route;
+
+    #[test]
+    fn local_branch_briefing_restores_review_comparison_details_and_create_pr() {
+        let repo = Repo::new();
+        repo.git(&["commit", "--allow-empty", "-m", "Base"]);
+        repo.git(&["switch", "-c", "topic"]);
+        repo.git(&["remote", "add", "fork", "."]);
+        repo.git(&["update-ref", "refs/remotes/fork/stable", "main"]);
+        repo.git(&["branch", "--set-upstream-to=fork/stable"]);
+        repo.git(&["commit", "--allow-empty", "-m", "Local work"]);
+        let refs = repo.git(&["show-ref"]);
+        let mut rt = open_local(&repo);
+        click(&mut rt, "sidebar/branches");
+        assert!(rt.find("branch/review").is_some());
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("1 ahead · 0 behind")));
+        click(&mut rt, "branch/details");
+        assert!(rt.find("branch/details/list").is_some());
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("fork/stable")));
+        click(&mut rt, "branch/action/secondary");
+        assert!(matches!(rt.state.route, Route::PullRequests(_)));
+        assert!(rt.find("prs/folder").is_some());
+        assert_eq!(rt.state.github.path.text, repo.root.to_string_lossy());
+        assert!(!rt.state.github.busy());
+        assert!(rt.state.pull_requests.is_empty());
+        assert_eq!(repo.git(&["show-ref"]), refs);
+    }
+
+    #[test]
+    fn inspecting_another_local_branch_does_not_offer_actions_for_current_head() {
+        let repo = Repo::new();
+        std::fs::write(repo.root.join("README"), "Local branch review\n").unwrap();
+        repo.git(&["add", "README"]);
+        repo.git(&["commit", "-m", "Base"]);
+        repo.git(&["branch", "other"]);
+        let mut rt = open_local(&repo);
+        click(&mut rt, "sidebar/branches");
+        click(&mut rt, "branch/review");
+        assert_eq!(rt.state.route, Route::Review);
+        assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|s| s.contains("Local branch review"))));
+        click(&mut rt, "prs/back");
+        assert_eq!(rt.state.route, Route::Branch(rt.state.current_branch));
+        let other = rt.state.branches.iter().position(|b| b.name == "other").unwrap();
+        click(&mut rt, &format!("branch/row/{other}"));
+        assert!(rt.find("branch/review").is_none());
+        click(&mut rt, "branch/details");
+        assert!(rt.find("branch/details/list").is_some());
+        assert_eq!(repo.git(&["branch", "--show-current"]), "main");
+    }
+
+    #[test]
+    fn unborn_branch_never_opens_a_fake_pull_request() {
+        let repo = Repo::new();
+        let mut rt = open_local(&repo);
+        click(&mut rt, "sidebar/branches");
+        assert!(rt.find("branch/action/secondary").is_none());
+        assert!(rt.find("branch/comparison").is_none());
+        click(&mut rt, "branch/review");
+        assert!(matches!(rt.state.route, Route::Branch(_)));
+        assert!(rt.state.pull_requests.is_empty());
+    }
 }

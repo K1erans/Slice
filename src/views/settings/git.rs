@@ -22,6 +22,9 @@ fn email_error(s: &State) -> Option<&'static str> {
 /// Apply the identity edits (Enter, or leaving a field). An invalid email stays in the
 /// field with its inline error and isn't applied.
 pub(super) fn apply_identity(s: &mut State, _tx: &mut Tx) {
+    if s.is_local() {
+        return;
+    }
     s.settings.git_name = s.settings_ui.git_name.text.trim().to_owned();
     if email_error(s).is_none() {
         s.settings.git_email = s.settings_ui.git_email.text.trim().to_owned();
@@ -63,7 +66,7 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let identity = group(
         "settings/git/identity",
-        "Identity",
+        if s.is_local() { "Identity for this repository" } else { "Identity" },
         vec![
             setting_row("settings/git/name-row", "Name", Some("user.name"), Some("Shown as the author of your commits."), name),
             setting_row(
@@ -114,7 +117,13 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 Some("The first branch of repositories you create."),
                 branch,
             ),
-            setting_row("settings/git/clone-dir-row", "Clone folder", None, Some("Where Add repository → Clone puts new clones."), clone_dir),
+            setting_row(
+                "settings/git/clone-dir-row",
+                "Clone folder",
+                None,
+                Some("Where Add repository → Clone puts new clones."),
+                clone_dir,
+            ),
             setting_row_later(
                 k,
                 "settings/git/auto-fetch-row",
@@ -134,9 +143,13 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 "Discarding changes",
                 None,
                 Some("Discarded changes cannot be brought back."),
-                switch(k, "settings/git/confirm-discard", "Confirm before discarding changes", st.confirm_discard, |s| {
-                    s.settings.confirm_discard = !s.settings.confirm_discard
-                }),
+                if s.is_local() {
+                    switch_later(k, "settings/git/confirm-discard", "Always confirm local discards", true)
+                } else {
+                    switch(k, "settings/git/confirm-discard", "Confirm before discarding changes", st.confirm_discard, |s| {
+                        s.settings.confirm_discard = !s.settings.confirm_discard
+                    })
+                },
             ),
             setting_row_later(
                 k,
@@ -163,6 +176,38 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(page_title("Git", "Your identity and how Mila works with repositories."))
         .children(warning)
         .child(identity)
+        .children(s.is_local().then(|| {
+            rune_kit::Button::new("Save repository identity")
+                .disabled(
+                    s.local.busy()
+                        || ui.git_name.text.trim().is_empty()
+                        || ui.git_email.text.trim().is_empty()
+                        || email_error(s).is_some(),
+                )
+                .on_press(|s: &mut State, tx: &mut Tx| {
+                    let name = s.settings_ui.git_name.text.trim().to_owned();
+                    let email = s.settings_ui.git_email.text.trim().to_owned();
+                    crate::local::dispatch(s, crate::local::Action::Identity(name, email), tx)
+                })
+                .build(k)
+                .key("settings/git/save-identity")
+        }))
+        .child(group(
+            "settings/git/changes",
+            "Changes",
+            vec![setting_row(
+                "settings/git/staging-row",
+                "Staging view",
+                None,
+                Some("Both views use the same Git index."),
+                rune_kit::SegmentedControl::new(&["Checkboxes", "Staged / Unstaged"], Some(usize::from(s.local.separate)))
+                    .fit()
+                    .label("Staging view")
+                    .on_pick(|s: &mut State, i: usize, _: &mut Tx| s.local.set_separate(i == 1))
+                    .build(k)
+                    .key("settings/git/staging"),
+            )],
+        ))
         .child(repos)
         .child(confirm)
 }

@@ -1,9 +1,5 @@
 //! Tags (Route::Tags): tags in the middle list (name, short sha, age, "not pushed"),
 //! the selected tag's commit, message, tagger and pushed state in the detail pane.
-//!
-//! All mock: Create tag (dialog) adds a `Tag` and pins it on its commit, Push tag runs
-//! a fake "Pushing…" that [`poll`] completes, Delete (after a confirmation) removes it.
-
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, Divider, Field, IconButton, IconButtonVariant, Kit, Select, Spinner,
@@ -11,6 +7,7 @@ use rune_kit::{
 };
 
 use crate::icons;
+use crate::local::{self, Action};
 use crate::state::*;
 use crate::theme::{mila, size, ty};
 use crate::ui;
@@ -131,7 +128,7 @@ fn tag_row(s: &State, i: usize, t: &Tag, selected: bool, k: &Kit) -> El {
         .child(text(t.name.clone()).font(ty::LABEL_MONO).color(m.fg).truncate().grow(1.0));
     if is_pushing(s, &t.name) {
         top = top.child(Spinner::new().size(12.0).color(m.fg_muted).build(k));
-    } else if !t.pushed {
+    } else if !s.is_local() && !t.pushed {
         top = top.child(
             row()
                 .key(format!("tags/tag/{i}/unpushed"))
@@ -217,7 +214,9 @@ fn detail(s: &State, t: &Tag, k: &Kit) -> El {
 fn header(s: &State, t: &Tag) -> El {
     let m = mila();
     // While pushing, only the Push button says "Pushing…"; the header keeps the fact.
-    let state = if t.pushed {
+    let state = if s.is_local() {
+        text("Local tag").font(ty::LABEL).color(m.fg_muted)
+    } else if t.pushed {
         row()
             .gap(4.0)
             .center_y()
@@ -238,7 +237,7 @@ fn header(s: &State, t: &Tag) -> El {
         .pt(4.0)
         .center_y()
         .child(ui::avatar(&initials, 20.0, true))
-        .child(text(format!("Tagged by {}", t.tagger)).font(ty::LABEL_MEDIUM).color(m.fg))
+        .child(text(if t.tagger.is_empty() { "Lightweight tag".into() } else { format!("Tagged by {}", t.tagger) }).font(ty::LABEL_MEDIUM).color(m.fg))
         .child(dot())
         .child(text(t.age.clone()).font(ty::LABEL).color(m.fg_muted))
         .child(dot())
@@ -259,7 +258,7 @@ fn header(s: &State, t: &Tag) -> El {
 
 /// Push tag (when not on origin), Copy name, Delete. All secondary.
 fn actions(s: &State, t: &Tag, k: &Kit) -> El {
-    let mut r = row().w_full().gap(8.0).center_y();
+    let mut r = row().w_full().gap(8.0).center_y().flex_wrap();
     if !t.pushed {
         let pushing = is_pushing(s, &t.name);
         let name = t.name.clone();
@@ -309,6 +308,11 @@ fn commit_card(s: &State, t: &Tag, k: &Kit) -> El {
         .border(1.0, m.border)
         .fill(m.surface);
     let Some(c) = tag_commit(s, t) else {
+        if s.is_local() {
+            return card.child(col().min_w(0.0).grow(1.0).gap(4.0)
+                .child(text(t.sha.clone()).font(ty::MONO).color(m.fg).truncate().selectable(true))
+                .child(text("Outside the loaded history.").font(ty::META).color(m.fg_muted)));
+        }
         return card
             .child(rune::icon(&icons::GIT_COMMIT_HORIZONTAL, 16.0).color(m.fg_muted))
             .child(
@@ -348,6 +352,7 @@ fn commit_card(s: &State, t: &Tag, k: &Kit) -> El {
             Button::new("Show in History")
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut State| {
+                    s.history_ui.search.clear();
                     s.history_ui.selected = Some(sha.clone());
                     s.navigate(Route::History);
                 })
@@ -449,7 +454,7 @@ fn create_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 })
                 .build(k, layer),
         )
-        .suffix("Defaults to HEAD, the newest commit on this branch.")
+        .suffix(if labels.is_empty() { "Create a commit before tagging." } else { "Defaults to HEAD, the newest commit on this branch." })
         .build(k);
 
     let message = Field::new()
@@ -508,7 +513,9 @@ fn delete_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .build(k)
                 .key("tags/delete/confirm"),
         );
-    let detail = if t.pushed {
+    let detail = if s.is_local() {
+        format!("Remove {name} from this repository? Remote tags will be preserved.")
+    } else if t.pushed {
         format!("{name} will be removed from this repository. The tag on origin stays until you delete it there.")
     } else {
         format!("{name} will be removed from this repository. It was never pushed.")
@@ -544,6 +551,12 @@ fn create(s: &mut State, tx: &mut Tx) {
     let Some(c) = target(s) else { return };
     let (sha, short_sha) = (c.sha.clone(), c.short_sha().to_owned());
     let name = s.tags_ui.name.text.trim().to_owned();
+    if s.is_local() {
+        let message = s.tags_ui.message.text.trim().to_owned();
+        s.tags_ui.create_open = false;
+        s.tags_ui.target_open = false;
+        return local::dispatch(s, Action::Tag(name, sha, message), tx);
+    }
     let tag = Tag {
         name: name.clone(),
         sha: sha.clone(),
@@ -567,6 +580,13 @@ pub fn push(s: &mut State, name: &str, tx: &mut Tx) {
     if is_pushing(s, name) || !s.tags.iter().any(|t| t.name == name && !t.pushed) {
         return;
     }
+    if let Some(t) = &s.local.target {
+        let Some(remote) = &t.remote else {
+            return s.toast("Configure a remote before pushing tags.", true, tx);
+        };
+        let message = format!("Push tag {name} to {remote}?");
+        return local::confirm(s, Action::PushTag(name.into()), message);
+    }
     let due = tx.clock() + PUSH_SECS;
     s.tags_ui.pushing.push((name.to_owned(), due));
     tx.wake_at(due);
@@ -574,6 +594,7 @@ pub fn push(s: &mut State, name: &str, tx: &mut Tx) {
 
 /// Complete due tag pushes. Wire into `state::poll`: `changed |= views::tags::poll(s, now, tx);`
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if s.is_local() { return false; }
     let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut s.tags_ui.pushing).into_iter().partition(|(_, due)| now >= *due);
     s.tags_ui.pushing = waiting;
     for (name, _) in &done {
@@ -588,6 +609,9 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// Confirmed Delete: remove the tag and its pill on the commit.
 fn delete(s: &mut State, tx: &mut Tx) {
     let Some(name) = s.tags_ui.confirm_delete.take() else { return };
+    if s.is_local() {
+        return local::dispatch(s, Action::DeleteTag(name), tx);
+    }
     s.tags.retain(|t| t.name != name);
     s.tags_ui.pushing.retain(|(n, _)| n != &name);
     for c in &mut s.commits {

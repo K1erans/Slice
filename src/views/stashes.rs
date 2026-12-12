@@ -1,14 +1,10 @@
 //! Stashes (Route::Stashes): `stash@{n}` rows in the middle list, the selected
 //! stash's message, branch, age and file diffs in the detail pane.
-//!
-//! All mock: Apply copies a stash's files into `s.changes`, Pop applies and drops it,
-//! Drop (after a confirmation) removes it. [`stash_changes`] (the Changes page's
-//! "Stash changes") moves `s.changes` into a new `stash@{0}`.
-
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Dialog, Divider, Kit};
 
 use crate::icons;
+use crate::local::{self, Action};
 use crate::state::*;
 use crate::theme::{mila, size, ty};
 use crate::ui;
@@ -168,9 +164,9 @@ fn detail(s: &State, st: &Stash, k: &Kit) -> El {
             row()
                 .w_full()
                 .center_y()
-                .child(ui::eyebrow(&files_label(st.files.len())))
+                .child(ui::eyebrow(&preview_label(st)))
                 .child(spacer())
-                .child(diff::stats(adds, dels)),
+                .children((!st.files.is_empty()).then(|| diff::stats(adds, dels))),
         );
     for (i, f) in st.files.iter().enumerate() {
         body = body.child(
@@ -194,6 +190,10 @@ fn detail(s: &State, st: &Stash, k: &Kit) -> El {
         .child(col().key("stashes/detail-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
+fn preview_label(st: &Stash) -> String {
+    if st.files.is_empty() { "Preview unavailable".into() } else { files_label(st.files.len()) }
+}
+
 fn header(st: &Stash) -> El {
     let m = mila();
     let meta = row()
@@ -206,7 +206,7 @@ fn header(st: &Stash) -> El {
         .child(dot())
         .child(text(st.age.clone()).font(ty::LABEL).color(m.fg_muted))
         .child(dot())
-        .child(text(files_label(st.files.len())).font(ty::LABEL).color(m.fg_muted));
+        .child(text(preview_label(st)).font(ty::LABEL).color(m.fg_muted));
     col()
         .w_full()
         .gap(6.0)
@@ -264,11 +264,11 @@ fn drop_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .key("stashes/drop/confirm"),
         );
     Dialog::new("stashes/drop-dialog", format!("Drop {}?", name(index)))
-        .description(format!(
-            "“{}” and its {} will be deleted. This cannot be undone.",
-            stash_title(st),
-            files_label(st.files.len())
-        ))
+        .description(if s.is_local() {
+            format!("“{}” and all its files will be deleted. This cannot be undone.", stash_title(st))
+        } else {
+            format!("“{}” and its {} will be deleted. This cannot be undone.", stash_title(st), files_label(st.files.len()))
+        })
         .width(440.0)
         .fit()
         .open(true)
@@ -326,7 +326,7 @@ fn overlapping(s: &State, st: &Stash) -> Vec<String> {
 /// Apply or Pop, asking first when it would overwrite local changes.
 fn request(s: &mut State, index: usize, pop_it: bool, tx: &mut Tx) {
     let Some(st) = s.stashes.iter().find(|st| st.index == index) else { return };
-    if !overlapping(s, st).is_empty() {
+    if !s.is_local() && !overlapping(s, st).is_empty() {
         s.stashes_ui.confirm_overwrite = Some((index, pop_it));
     } else if pop_it {
         pop(s, index, tx);
@@ -372,12 +372,19 @@ fn copy_into_changes(s: &mut State, pos: usize) -> usize {
 /// Apply: the stash's files land in Changes; the stash stays.
 pub fn apply(s: &mut State, index: usize, tx: &mut Tx) {
     let Some(pos) = s.stashes.iter().position(|st| st.index == index) else { return };
+    if s.is_local() {
+        return local::dispatch(s, Action::Apply(index), tx);
+    }
     let n = copy_into_changes(s, pos);
     s.toast(format!("Applied {} · {} in Changes", name(index), files_label(n)), false, tx);
 }
 
 /// Pop: apply, then drop the stash.
 pub fn pop(s: &mut State, index: usize, tx: &mut Tx) {
+    if s.is_local() {
+        let message = format!("Restore the files and index from {} and remove the stash on success?", name(index));
+        return local::confirm(s, Action::Pop(index), message);
+    }
     let Some(pos) = s.stashes.iter().position(|st| st.index == index) else { return };
     let n = copy_into_changes(s, pos);
     s.stashes.remove(pos);
@@ -388,6 +395,9 @@ pub fn pop(s: &mut State, index: usize, tx: &mut Tx) {
 /// Confirmed Drop: delete the stash.
 fn drop_stash(s: &mut State, index: usize, tx: &mut Tx) {
     s.stashes_ui.confirm_drop = None;
+    if s.is_local() {
+        return local::dispatch(s, Action::Drop(index), tx);
+    }
     let Some(pos) = s.stashes.iter().position(|st| st.index == index) else { return };
     s.stashes.remove(pos);
     reindex(s, Some(pos.min(s.stashes.len().saturating_sub(1))));
@@ -400,6 +410,9 @@ pub fn stash_changes(s: &mut State, tx: &mut Tx) {
     if s.changes.is_empty() {
         s.toast("No local changes to stash", false, tx);
         return;
+    }
+    if s.is_local() {
+        return local::dispatch(s, Action::Stash, tx);
     }
     let changes = std::mem::take(&mut s.changes);
     let n = changes.len();

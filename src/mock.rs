@@ -536,6 +536,9 @@ pub fn merge_conflicts() -> MergeInProgress {
 
 pub fn settings() -> Settings {
     Settings {
+        layout: Layout::Sidebar,
+        review_layout: ReviewLayout::default(),
+        compact_files: false,
         // Set, so committing works out of the box (Changes blocks commits without them).
         git_name: "Kim K".into(),
         git_email: "kk@users.noreply.github.com".into(),

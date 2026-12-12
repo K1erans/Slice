@@ -2,12 +2,12 @@
 //! Split | Unified diff toggle and the ONE sync button. See docs/DESIGN.md "Toolbar".
 //!
 //! The sync button and the global Ctrl+P / Ctrl+Shift+P / Ctrl+Shift+T shortcuts
-//! start mock network ops (`State::run_op`); `state::poll` calls [`complete_op`]
-//! when they are due, which mutates the mock state and toasts the result.
+//! share local Git actions. In a demo, `state::poll` calls [`complete_op`]
+//! when the simulation finishes.
 
 mod ops;
 
-use rune::{El, Tx, col, row, text};
+use rune::{El, Tx, row, text};
 use rune_kit::{
     Button, ButtonSkin, ButtonVariant, Combobox, ComboboxEvent, ComboboxOption, ComboboxState, IconButton,
     IconButtonVariant, Kit, SegmentedControl, SegmentedMetrics, Spinner, State as Look,
@@ -15,6 +15,7 @@ use rune_kit::{
 
 use crate::app::keys;
 use crate::icons;
+use crate::local::{self,Action};
 use crate::state::*;
 use crate::theme::{mila, size, ty};
 use crate::ui;
@@ -23,15 +24,12 @@ pub use ops::complete_op;
 
 /// Key of the branch switcher combobox.
 const BRANCH_PICKER: &str = "toolbar/branch-picker";
-/// Fixed width of the sync button, sized for its longest state, so nothing beside it
-/// shifts when the state changes.
-const SYNC_W: f32 = 232.0;
-
 /// View-local state for this area (embedded in `State`).
 #[derive(Default)]
 pub struct ToolbarUi {
     /// The branch switcher: open state and filter text.
     pub branch_picker: ComboboxState,
+    width: f32,
     /// Completed mock fetches (drives the deterministic "new commit on origin" reveal).
     pub fetches: u32,
     /// Fake commits created by mock pulls (for unique SHAs).
@@ -42,13 +40,14 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let m = mila();
     let mut bar = row()
         .key("toolbar")
+        .on_layout(|s: &mut State, rect: [f32; 4]| s.toolbar_ui.width = rect[2])
         .role("toolbar")
         .w_full()
         .h(size::TOOLBAR_H)
-        .px(12.0)
-        .gap(8.0)
+        .pl(20.0).pr(14.0)
+        .gap(12.0)
         .center_y()
-        .fill(m.bg)
+        .fill(m.pane)
         .border_sides([0.0, 0.0, 1.0, 0.0], m.border);
 
     if !s.sidebar_visible {
@@ -56,17 +55,64 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             IconButton::new(&icons::PANEL_LEFT)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(rune_kit::ControlSize::Large)
-                .label("Show sidebar")
+                .label("Show navigation")
                 .shortcut(keys::TOGGLE_SIDEBAR)
                 .on_press(|s: &mut State| s.sidebar_visible = true)
                 .build(k)
                 .key("toolbar/show-sidebar"),
         );
     }
-    bar = bar.child(branch_switcher(s, k, layer));
+    if s.route == Route::AutoMerge {
+        return bar
+            .child(text("Auto-merge").font(ty::H2).color(m.fg))
+            .child(row().w(1.0).h(18.0).fill(m.border_strong))
+            .child(text(s.local.demo().unwrap_or(s).repo().full_name()).font(ty::LABEL_MEDIUM).color(m.fg_muted).shrink().truncate().min_w(0.0))
+            .child(rune::spacer())
+            .child(text("Demo").font(ty::META).color(m.fg_muted))
+            .child(crate::views::pull_requests::auto_merge::button(s, k));
+    }
+    let title = match s.route {
+        Route::Changes => "Changes",
+        Route::History => "History",
+        Route::Branch(_) => "Branches",
+        Route::PullRequests(_) if s.settings.layout == Layout::Sidebar && s.sidebar_visible => "Pull requests",
+        Route::PullRequests(filter) => filter.label(),
+        Route::AutoWiki => "AutoWiki",
+        Route::ApiBot => "API Bot",
+        Route::Tags => "Tags",
+        Route::Stashes => "Stashes",
+        Route::Conflicts => "Conflicts",
+        _ => unreachable!("this page has its own header"),
+    };
+    bar = bar.child(text(title).font(ty::H2).color(m.fg))
+        .children((!s.is_local() && (!s.sidebar_visible || s.settings.layout!=Layout::Sidebar)
+            && !matches!(s.route,Route::PullRequests(_))).then(||text("Demo").font(ty::META).color(m.fg_muted)))
+        .child(row().w(1.0).h(18.0).fill(m.border_strong))
+        .child(branch_switcher(s, k, layer).min_w(0.0).shrink());
     bar = bar.child(row().key("toolbar/spacer").grow(1.0).a11y_hidden());
+    if s.is_local() {
+        bar = bar.child(IconButton::new(&icons::REFRESH_CW).label("Refresh local repository · Ctrl R")
+            .variant(IconButtonVariant::GhostMuted).disabled(s.local.busy()).on_press(local::refresh)
+            .build(k).key("toolbar/refresh"));
+    }
     if shows_diff(s) {
-        bar = bar.child(diff_toggle(s, k));
+        bar = bar.child(diff_toggle(s, k)).child(row().w(1.0).h(18.0).fill(m.border_strong));
+    }
+    // The checked-out branch briefing already offers this exact sync action.
+    if s.route == Route::Branch(s.current_branch)
+        && matches!(s.next_action(), NextAction::Push(_) | NextAction::Pull(_) | NextAction::Publish)
+    {
+        return bar;
+    }
+    if matches!(s.route, Route::PullRequests(_)) {
+        return bar
+            .child(crate::views::pull_requests::auto_merge::button(s, k))
+            .children((!s.is_local()).then(|| text("Demo").font(ty::META).color(m.fg_muted)))
+            .child(crate::views::pull_requests::connect_button(s,k));
+    }
+    if !s.local.busy() && let Some(t)=&s.local.target {
+        if t.remote.is_none() {return bar.child(text("No remote").font(ty::META).color(m.fg_muted));}
+        if t.detached || t.head.is_empty() {return bar;}
     }
     bar.child(sync_button(s, k))
 }
@@ -83,7 +129,7 @@ fn shows_diff(s: &State) -> bool {
 }
 
 /// A custom button painted with a rune-kit `ButtonSkin`, for content the stock
-/// `Button` can't lay out (two-line labels, the 32pt toolbar height).
+/// `Button` can't lay out (branch chevron and sync progress).
 fn skin_button(k: &Kit, variant: ButtonVariant, key: &str, label: &str, h: f32, content: El) -> El {
     let skin = ButtonSkin::for_variant(k, variant);
     let base = row().key(key).h(h).px(8.0).gap(8.0).center_y().radius(size::RADIUS_MD).role("button").label(label);
@@ -94,6 +140,11 @@ fn skin_button(k: &Kit, variant: ButtonVariant, key: &str, label: &str, h: f32, 
 // ---------------------------------------------------------------------------
 // Branch switcher
 
+fn compact_pr_diff(s: &State) -> bool {
+    matches!(s.route, Route::PullRequests(_)) && s.github.live.is_none()
+        && s.toolbar_ui.width < 990.0 && shows_diff(s)
+}
+
 fn branch_switcher(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let m = mila();
     let open = s.toolbar_ui.branch_picker.is_open();
@@ -103,17 +154,19 @@ fn branch_switcher(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .min_w(0.0)
         .shrink()
         .child(ui::icon(&icons::GIT_BRANCH, m.fg_muted))
-        .child(text(s.branch().name.clone()).font(ty::LABEL_MEDIUM).color(m.fg).truncate())
+        .children((!compact_pr_diff(s)).then(|| {
+            text(s.branch().name.clone()).font(ty::LABEL_MEDIUM).color(m.fg).truncate().shrink().min_w(0.0)
+        }))
         .child(rune::icon(&icons::CHEVRON_DOWN, 14.0).color(m.fg_faint));
     let mut trigger = skin_button(k, ButtonVariant::Ghost, "toolbar/branch", "Current branch", size::BUTTON_H, content)
-        .max_w(360.0)
-        .help(format!("Switch branch  {}", keys::BRANCHES));
+        .max_w(300.0)
+        .help(format!("Switch branch · {}", s.branch().name));
     if open {
         trigger = trigger.fill(m.muted);
     }
 
     let options: Vec<ComboboxOption> =
-        s.branches.iter().enumerate().map(|(i, b)| ComboboxOption::new(i.to_string(), b.name.clone())).collect();
+        s.branches.iter().enumerate().filter(|(_,b)|!s.is_local() || !b.name.starts_with(local::actions::REMOTE_PREFIX)).map(|(i, b)| ComboboxOption::new(i.to_string(), b.name.clone())).collect();
     let counts: Vec<(usize, usize)> = s.branches.iter().map(|b| (b.ahead, b.behind)).collect();
     let current = s.current_branch.to_string();
 
@@ -125,7 +178,7 @@ fn branch_switcher(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             .show_shortcut()
             .on_press(|s: &mut State, tx: &mut Tx| {
                 s.toolbar_ui.branch_picker.close();
-                crate::views::sidebar::start_new_branch(s, tx);
+                crate::views::branch::start_new_branch(s, tx);
             })
             .build(k)
             .key("toolbar/branches/new")
@@ -159,31 +212,18 @@ fn branch_switcher(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_choose(|s: &mut State, id: &str, tx: &mut Tx| {
             s.toolbar_ui.branch_picker.close();
             if let Ok(i) = id.parse::<usize>() {
-                switch_branch(s, i, tx);
+                crate::views::branch::switch_to(s, i, tx);
+                if matches!(s.route, Route::Branch(_)) {
+                    crate::views::branch::show_branches(s, tx);
+                }
             }
         })
         .build(k, layer)
 }
 
-/// Check out branch `i` (mock) and close the picker.
-fn switch_branch(s: &mut State, i: usize, tx: &mut Tx) {
-    s.toolbar_ui.branch_picker.close();
-    if i == s.current_branch || i >= s.branches.len() {
-        return;
-    }
-    if s.op.is_some() {
-        s.toast("Wait for the current operation to finish", true, tx);
-        return;
-    }
-    s.current_branch = i;
-    let name = s.branches[i].name.clone();
-    s.toast(format!("Switched to {name}"), false, tx);
-}
-
-// ---------------------------------------------------------------------------
 // Diff mode
 
-fn diff_toggle(s: &State, k: &Kit) -> El {
+pub(super) fn diff_toggle(s: &State, k: &Kit) -> El {
     let selected = match s.diff_mode {
         DiffMode::Split => 0,
         DiffMode::Unified => 1,
@@ -195,6 +235,7 @@ fn diff_toggle(s: &State, k: &Kit) -> El {
     tk.c.bg_base = mila().raised;
     SegmentedControl::new(&["Split", "Unified"], Some(selected))
         .label("Diff layout")
+        .icon_only(compact_pr_diff(s))
         .icons(&[Some(&icons::COLUMNS_2), Some(&icons::ROWS_2)])
         .shortcut(0, keys::DIFF_MODE)
         .shortcut(1, keys::DIFF_MODE)
@@ -227,13 +268,13 @@ fn sync_look(sync: &SyncState) -> SyncLook {
             shortcut: Some(keys::FETCH),
         },
         SyncState::Ahead(n) => SyncLook {
-            icon: Some(&icons::ARROW_UP),
+            icon: Some(&icons::CLOUD_UPLOAD),
             title: format!("Push origin ↑{n}"),
             meta: format!("{} to push", plural(*n, "commit")),
             shortcut: Some(keys::PUSH),
         },
         SyncState::Behind(n) => SyncLook {
-            icon: Some(&icons::ARROW_DOWN),
+            icon: Some(&icons::CLOUD_DOWNLOAD),
             title: format!("Pull origin ↓{n}"),
             meta: format!("{} on origin", plural(*n, "new commit")),
             shortcut: Some(keys::PULL),
@@ -272,7 +313,11 @@ fn sync_button(s: &State, k: &Kit) -> El {
     let sync = s.sync_state();
     let busy = matches!(sync, SyncState::InProgress(_));
     let primary = !busy && sync_is_primary(s);
-    let look = sync_look(&sync);
+    let mut look = sync_look(&sync);
+    if let Some(t)=&s.local.target && let Some(remote)=&t.remote {
+        look.title=look.title.replace("origin",remote);
+        look.meta=format!("{remote}/{}",t.upstream.as_ref().unwrap_or(&t.branch));
+    }
 
     let (kit, variant) = if busy {
         (k.clone(), ButtonVariant::Loading)
@@ -281,29 +326,16 @@ fn sync_button(s: &State, k: &Kit) -> El {
     } else {
         (k.clone(), ButtonVariant::Neutral)
     };
-    // Secondary ink on cherry stays near-opaque so it keeps ~4.5:1.
-    let (ink, sub, cap) =
-        if primary { (m.primary_fg, m.primary_fg.alpha(0.9), m.primary_fg.alpha(0.85)) } else { (m.fg, m.fg_muted, m.fg_faint) };
-
+    let ink = if primary { m.primary_fg } else { m.fg };
     let lead = match look.icon {
         Some(i) => ui::icon(i, ink),
         None => Spinner::new().size(16.0).color(m.fg_muted).build(k),
     };
-    let lines = col()
-        .key("toolbar/sync/lines")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .child(text(look.title.clone()).key("toolbar/sync/title").font(ty::LABEL_MEDIUM.lh(16.0)).color(ink).truncate())
-        .child(text(look.meta.clone()).key("toolbar/sync/meta").font(ty::META.lh(14.0)).color(sub).truncate());
-    let mut content = row().w_full().gap(8.0).center_y().child(lead).child(lines);
+    let content = row().gap(8.0).center_y().child(lead)
+        .child(text(look.title.clone()).key("toolbar/sync/title").font(ty::LABEL_MEDIUM).color(ink));
+    let mut b = skin_button(&kit, variant, "toolbar/sync", &look.title, size::BUTTON_H, content).px(12.0);
     if let Some(sc) = look.shortcut {
-        content = content.child(text(sc).key("toolbar/sync/shortcut").font(ty::COUNT).color(cap).a11y_hidden());
-    }
-
-    let mut b = skin_button(&kit, variant, "toolbar/sync", &look.title, size::BUTTON_H, content).px(12.0).w(SYNC_W);
-    if let Some(sc) = look.shortcut {
-        b = b.help(format!("{}  {sc}", look.title));
+        b = b.help(format!("{}  {sc}", look.meta));
     }
     if busy {
         return b;
@@ -318,13 +350,21 @@ fn sync_button(s: &State, k: &Kit) -> El {
 }
 
 // ---------------------------------------------------------------------------
-// Mock ops (global shortcuts call these; keep signatures)
+// Sync handlers shared with the global shortcuts
 
 /// Fake network latency for every mock op, in seconds.
 const OP_SECS: f64 = 1.2;
 
-/// Ctrl+P (mock): push the current branch, or publish it if it isn't on origin.
+/// Ctrl+P: push the current branch, or publish it if it isn't on origin.
 pub fn push(s: &mut State, tx: &mut Tx) {
+    if let Some(t)=&s.local.target {
+        if let Some(remote)=&t.remote {
+            let dest=t.upstream.as_ref().unwrap_or(&t.branch);
+            let action=if t.upstream.is_none(){Action::Publish}else{Action::Push};
+            local::confirm(s,action,format!("Push {} to {remote}/{dest}?", t.branch));
+        } else {s.toast("No remote is configured for this branch.",true,tx);}
+        return;
+    }
     if s.op.is_some() {
         return;
     }
@@ -341,8 +381,9 @@ pub fn push(s: &mut State, tx: &mut Tx) {
     }
 }
 
-/// Ctrl+Shift+P (mock).
+/// Ctrl+Shift+P.
 pub fn pull(s: &mut State, tx: &mut Tx) {
+    if s.is_local(){return local::dispatch(s, Action::Pull, tx);}
     if s.op.is_some() {
         return;
     }
@@ -353,13 +394,15 @@ pub fn pull(s: &mut State, tx: &mut Tx) {
     s.run_op(MockOp::Pull, OP_SECS, tx);
 }
 
-/// Ctrl+Shift+T (mock).
+/// Ctrl+Shift+T.
 pub fn fetch(s: &mut State, tx: &mut Tx) {
+    if s.is_local(){return local::dispatch(s, Action::Fetch, tx);}
     s.run_op(MockOp::Fetch, OP_SECS, tx);
 }
 
-/// Publish the current branch to origin (mock).
+/// Publish the current branch to its remote.
 pub fn publish(s: &mut State, tx: &mut Tx) {
+    if s.is_local(){return push(s, tx);}
     s.run_op(MockOp::Publish, OP_SECS, tx);
 }
 

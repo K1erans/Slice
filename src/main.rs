@@ -1,10 +1,12 @@
-//! Mila — a git desktop client (mila.red). Frontend only, on mock data.
+//! Mila — a git desktop client (mila.red). Local Git, demo workspace and opt-in GitHub inbox.
 //!
 //! Headless checks (debug builds): `target/debug/mila --list-scenes`,
 //! `target/debug/mila --snap out.png --scene history --settle`,
 //! `target/debug/mila --tree tree.json --scene changes`.
 
 mod app;
+mod github;
+mod local;
 mod icons;
 mod guide;
 mod mock;

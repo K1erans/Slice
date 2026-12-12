@@ -155,6 +155,15 @@ pub fn file_diff_with(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, com
 /// header beside it.
 pub fn file_header(key: &str, diff: &FileDiff, _k: &Kit) -> El {
     let m = mila();
+    let (adds, dels) = (diff.additions(), diff.deletions());
+    let mut bar = row().gap(2.0).a11y_hidden();
+    if adds + dels > 0 {
+        let green = (adds * 6 + (adds + dels) / 2) / (adds + dels);
+        let green = green.clamp(usize::from(adds > 0), 6 - usize::from(dels > 0));
+        for i in 0..6 {
+            bar = bar.child(row().w(5.0).h(10.0).radius(1.0).fill(if i < green { m.success } else { m.danger }));
+        }
+    }
     row()
         .key(key)
         .w_full()
@@ -167,7 +176,8 @@ pub fn file_header(key: &str, diff: &FileDiff, _k: &Kit) -> El {
         .child(ui::icon(&icons::FILE, m.fg_muted))
         .child(path_label(&diff.path).shrink().min_w(0.0).selectable(true))
         .child(row().grow(1.0))
-        .child(stats(diff.additions(), diff.deletions()))
+        .child(stats(adds, dels))
+        .child(bar)
 }
 
 /// Just the hunks of [`file_diff`], without the header.
@@ -190,7 +200,7 @@ pub fn hunks_with(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, comment
                 .h(40.0)
                 .px(16.0)
                 .items_center()
-                .child(text("No textual changes").font(ty::LABEL).color(m.fg_muted)),
+                .child(text(if s.is_local() && !diff.unified.is_empty() { diff.unified.clone() } else { "No textual changes".into() }).font(ty::LABEL).color(m.fg_muted)),
         );
     }
     let syn = syntax::of(&p);

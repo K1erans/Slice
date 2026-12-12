@@ -4,13 +4,14 @@
 //! Use ours / Use theirs button (plus Use both) and a result preview. Footer: Abort
 //! merge, Continue merge.
 //!
-//! All mock: Continue adds a merge commit to `s.commits`; Abort drops `s.merge`.
+//! Local choices are previews until the user stages the file.
 //! [`start`] is the trigger (the toolbar's Pull on a diverged branch calls it).
 
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit, SegmentedControl};
 
 use crate::icons;
+use crate::local::{self, Action};
 use crate::state::*;
 use crate::theme::{mila, size, tint, ty};
 use crate::ui;
@@ -23,6 +24,18 @@ pub struct ConflictsUi {
     pub selected: usize,
     /// The "Abort merge?" confirmation is open.
     pub confirm_abort: bool,
+}
+
+/// Carry pending previews across staging a different file in this operation.
+pub fn retain_choices(old: &MergeInProgress, new: &mut MergeInProgress) {
+    if old.from != new.from || old.into != new.into { return; }
+    for file in &mut new.files {
+        let Some(previous) = old.files.iter().find(|f| f.path == file.path) else { continue };
+        if previous.hunks.len() == file.hunks.len() && previous.hunks.iter().zip(&file.hunks)
+            .all(|(a, b)| a.line == b.line && a.ours == b.ours && a.theirs == b.theirs) {
+            file.hunks.clone_from(&previous.hunks);
+        }
+    }
 }
 
 fn resolved_count(m: &MergeInProgress) -> usize {
@@ -38,6 +51,7 @@ fn result_text(h: &ConflictHunk) -> Option<String> {
     Some(match h.resolution? {
         Resolution::Ours | Resolution::Manual => h.ours.clone(),
         Resolution::Theirs => h.theirs.clone(),
+        Resolution::Both if h.ours.is_empty() || h.ours.ends_with('\n') => format!("{}{}", h.ours, h.theirs),
         Resolution::Both => format!("{}\n{}", h.ours, h.theirs),
     })
 }
@@ -57,7 +71,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let Some(merge) = &s.merge else { return empty(k) };
+    let Some(merge) = &s.merge else { return empty(s, k) };
     abort_dialog(s, merge, k, layer);
     let m = mila();
     let sel = s.conflicts_ui.selected.min(merge.files.len().saturating_sub(1));
@@ -80,18 +94,18 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .child(banner(merge, k))
+        .child(banner(s, merge, k))
         .child(row().key("conflicts/panes").w_full().grow(1.0).min_h(0.0).child(list).child(detail))
-        .child(footer(merge, k))
+        .child(if s.is_local() { local_footer(merge, k) } else { footer(merge, k) })
 }
 
 // ---------------------------------------------------------------------------
 // Banner and footer
 
-fn banner(merge: &MergeInProgress, k: &Kit) -> El {
+fn banner(s: &State, merge: &MergeInProgress, k: &Kit) -> El {
     let m = mila();
     let (done, total) = (resolved_count(merge), merge.files.len());
-    let finished = done == total;
+    let finished = if s.is_local() { total == 0 } else { done == total };
     // The kit Callout's calm tone surfaces, not an ad-hoc mix: the same weight as the
     // warning on Settings → Git and the review banner.
     let tone = if finished { &k.c.success } else { &k.c.warning };
@@ -110,14 +124,18 @@ fn banner(merge: &MergeInProgress, k: &Kit) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .child(
-                    text(format!("Merging {} into {}", merge.from, merge.into))
+                    text(if s.is_local() { format!("{} on {}", merge.from, merge.into) } else { format!("Merging {} into {}", merge.from, merge.into) })
                         .key("conflicts/banner/title")
                         .font(ty::LABEL_SEMIBOLD)
                         .color(m.fg)
                         .truncate(),
                 )
                 .child(
-                    text(if finished {
+                    text(if s.is_local() && finished {
+                        "Review staged changes before continuing."
+                    } else if s.is_local() {
+                        "Choose a resolution and stage each file."
+                    } else if finished {
                         "All conflicts resolved. Continue the merge to commit it."
                     } else {
                         "Choose a side for each conflict, then continue the merge."
@@ -128,12 +146,32 @@ fn banner(merge: &MergeInProgress, k: &Kit) -> El {
                 ),
         )
         .child(
-            text(format!("{done} of {total} files resolved"))
+            text(if s.is_local() { plural(total, "file left", "files left") } else { format!("{done} of {total} files resolved") })
                 .key("conflicts/banner/count")
                 .font(ty::LABEL_MEDIUM)
                 .color(m.fg)
                 .nowrap(),
         )
+}
+
+fn operation(merge: &MergeInProgress) -> Option<&'static str> {
+    if merge.from.starts_with("Merge · ") { Some("merge") }
+    else if merge.from.starts_with("Revert · ") { Some("revert") }
+    else { None }
+}
+
+fn local_footer(merge: &MergeInProgress, k: &Kit) -> El {
+    let row = row().key("conflicts/footer").w_full().min_h(56.0).px(16.0).gap(8.0).center_y()
+        .fill(mila().pane).border_sides([1.0, 0.0, 0.0, 0.0], mila().border);
+    let Some(op) = operation(merge) else {
+        return row.child(text("Stage the resolved files, then review Changes or finish the operation in Git.")
+            .font(ty::META).color(mila().fg_muted).wrap());
+    };
+    row.child(Button::new(format!("Abort {op}…")).variant(ButtonVariant::Ghost)
+            .on_press(|s: &mut State| s.conflicts_ui.confirm_abort = true).build(k).key("conflicts/abort"))
+        .child(spacer())
+        .child(Button::new(format!("Continue {op}")).icon(&icons::GIT_MERGE).disabled(!merge.files.is_empty())
+            .on_press(continue_merge).build(k).key("conflicts/continue"))
 }
 
 fn footer(merge: &MergeInProgress, k: &Kit) -> El {
@@ -203,7 +241,7 @@ fn file_list(merge: &MergeInProgress, sel: usize, k: &Kit) -> El {
 fn file_row(i: usize, f: &ConflictFile, selected: bool, k: &Kit) -> El {
     let m = mila();
     let done = f.hunks.iter().filter(|h| h.resolution.is_some()).count();
-    let mark = if f.resolved() {
+    let mark = if !f.hunks.is_empty() && f.resolved() {
         ui::icon(&icons::CIRCLE_CHECK, m.success)
     } else {
         ui::icon(&icons::CIRCLE_ALERT, m.warning)
@@ -219,7 +257,7 @@ fn file_row(i: usize, f: &ConflictFile, selected: bool, k: &Kit) -> El {
         .on_press(move |s: &mut State| s.conflicts_ui.selected = i)
         .child(row().w_full().gap(8.0).center_y().child(mark).child(diff::path_label(&f.path).grow(1.0).shrink().min_w(0.0)))
         .child(
-            text(format!("{done} of {n} resolved"))
+            text(if n == 0 { "External resolution needed".into() } else { format!("{done} of {n} resolved") })
                 .font(ty::META)
                 .color(if f.resolved() { m.success } else { m.fg_muted })
                 .pl(24.0),
@@ -266,6 +304,14 @@ fn file_header(s: &State, merge: &MergeInProgress, fi: usize, f: &ConflictFile, 
         })
         .build(k)
         .key("conflicts/layout");
+    if s.is_local() && f.hunks.is_empty() {
+        return col().w_full().gap(12.0)
+            .child(text(f.path.clone()).font(ty::ROW_TITLE).color(m.fg).wrap())
+            .child(text("Resolve this file outside Mila and refresh. Mark it resolved to stage its current contents or deletion.")
+                .font(ty::BODY).color(m.fg_muted).wrap())
+            .child(Button::new("Mark resolved…").on_press(move |s: &mut State, tx: &mut Tx| stage_file(s, fi, tx))
+                .build(k).key("conflicts/mark-resolved"));
+    }
     let open = f.hunks.iter().filter(|h| h.resolution.is_none()).count();
     let action = if open == 0 {
         Button::new("Reset")
@@ -283,6 +329,10 @@ fn file_header(s: &State, merge: &MergeInProgress, fi: usize, f: &ConflictFile, 
             .key("conflicts/mark-resolved")
     };
     let n = f.hunks.len();
+    let stage = (s.is_local() && open == 0).then(|| {
+        Button::new("Stage resolution").on_press(move |s: &mut State, tx: &mut Tx| stage_file(s, fi, tx))
+            .build(k).key("conflicts/stage")
+    });
     col()
         .w_full()
         .gap(12.0)
@@ -300,7 +350,7 @@ fn file_header(s: &State, merge: &MergeInProgress, fi: usize, f: &ConflictFile, 
                         .w_full(),
                 ),
         )
-        .child(row().w_full().gap(8.0).center_y().child(layout).child(spacer()).child(action))
+        .child(row().w_full().gap(8.0).center_y().flex_wrap().child(layout).child(spacer()).child(action).children(stage))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -426,7 +476,11 @@ fn preview(key: &str, merge: &MergeInProgress, h: &ConflictHunk) -> El {
     let m = mila();
     let (body, unresolved) = match result_text(h) {
         Some(t) => (t, false),
-        None => (format!("<<<<<<< {}\n{}\n=======\n{}\n>>>>>>> {}", merge.into, h.ours, h.theirs, merge.from), true),
+        None => {
+            let ours = h.ours.strip_suffix('\n').unwrap_or(&h.ours);
+            let theirs = h.theirs.strip_suffix('\n').unwrap_or(&h.theirs);
+            (format!("<<<<<<< {}\n{ours}\n=======\n{theirs}\n>>>>>>> {}", merge.into, merge.from), true)
+        }
     };
     let lines = code_lines(&format!("{key}/result"), &body, |l| {
         let marker = unresolved && (l.starts_with("<<<<<<<") || l.starts_with("=======") || l.starts_with(">>>>>>>"));
@@ -441,7 +495,7 @@ fn preview(key: &str, merge: &MergeInProgress, h: &ConflictHunk) -> El {
 }
 
 /// No merge in progress: the same two-pane frame as Stashes and Tags.
-fn empty(k: &Kit) -> El {
+fn empty(s: &State, k: &Kit) -> El {
     let m = mila();
     let list = col()
         .key("conflicts/list-pane")
@@ -462,7 +516,7 @@ fn empty(k: &Kit) -> El {
         &icons::GIT_MERGE,
         "No merge in progress",
         "When a pull or merge stops on conflicts, the files to resolve show up here.",
-        Some(action),
+        (!s.is_local()).then_some(action),
     ));
     row().key("conflicts").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(list).child(detail)
 }
@@ -471,22 +525,31 @@ fn abort_dialog(s: &State, merge: &MergeInProgress, k: &Kit, layer: &mut Vec<El>
     if !s.conflicts_ui.confirm_abort {
         return;
     }
+    let op = operation(merge).unwrap_or("merge");
     let close = |s: &mut State| s.conflicts_ui.confirm_abort = false;
     let footer = row()
         .gap(8.0)
         .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close).build(k).key("conflicts/abort/cancel"))
         .child(
-            Button::new("Abort merge")
+            Button::new(format!("Abort {op}"))
                 .variant(ButtonVariant::Danger)
                 .on_press(abort)
                 .build(k)
                 .key("conflicts/abort/confirm"),
         );
-    Dialog::new("conflicts/abort-dialog", "Abort merge?")
-        .description(format!(
-            "{} goes back to where it was before merging {}. Conflicts you resolved will be lost.",
-            merge.into, merge.from
-        ))
+    Dialog::new("conflicts/abort-dialog", format!("Abort {op}?"))
+        .description(if s.is_local() {
+            let count = s.included_count();
+            let mut warning = format!("Abort the {op} on {}? Git can discard all resolutions and staged changes, including unrelated edits.", merge.into);
+            if count > 0 {
+                let names = s.changes.iter().filter(|f| f.included).take(3)
+                    .map(|f| f.path.chars().take(50).collect::<String>()).collect::<Vec<_>>().join(", ");
+                warning.push_str(&format!(" Review the {count} staged files in Changes, including {names}."));
+            }
+            warning
+        } else {
+            format!("{} goes back to where it was before merging {}. Conflicts you resolved will be lost.", merge.into, merge.from)
+        })
         .width(440.0)
         .fit()
         .open(true)
@@ -500,6 +563,7 @@ fn abort_dialog(s: &State, merge: &MergeInProgress, k: &Kit, layer: &mut Vec<El>
 
 /// Start a mock merge that stops on conflicts and show it.
 pub fn start(s: &mut State, tx: &mut rune::Tx) {
+    if s.is_local() { return; }
     let mut merge = crate::mock::merge_conflicts();
     merge.into = s.branch().name.clone();
     let n = merge.files.len();
@@ -507,6 +571,16 @@ pub fn start(s: &mut State, tx: &mut rune::Tx) {
     s.conflicts_ui = ConflictsUi::default();
     s.navigate(Route::Conflicts);
     s.toast(format!("Merge stopped: {n} files have conflicts"), true, tx);
+}
+
+fn stage_file(s: &mut State, fi: usize, tx: &mut Tx) {
+    let Some(file) = s.merge.as_ref().and_then(|m| m.files.get(fi)).cloned() else { return };
+    if file.hunks.is_empty() {
+        let message = format!("Mark {} resolved and stage its current contents or deletion?", file.path);
+        local::confirm(s, Action::Resolve(file), message);
+    } else {
+        local::dispatch(s, Action::Resolve(file), tx);
+    }
 }
 
 fn resolve(s: &mut State, fi: usize, hi: usize, r: Resolution) {
@@ -522,6 +596,10 @@ fn mark_resolved(s: &mut State, fi: usize, tx: &mut Tx) {
         h.resolution.get_or_insert(Resolution::Manual);
     }
     let path = f.path.clone();
+    if s.is_local() {
+        s.toast(format!("Review and stage the resolution for {path}"), false, tx);
+        return;
+    }
     // Move on to the next file that still has conflicts.
     if let Some(next) = s.merge.as_ref().and_then(|m| m.files.iter().position(|f| !f.resolved())) {
         s.conflicts_ui.selected = next;
@@ -538,6 +616,9 @@ fn reset_file(s: &mut State, fi: usize) {
 /// Confirmed Abort: drop the merge and go back to Changes.
 fn abort(s: &mut State, tx: &mut Tx) {
     s.conflicts_ui.confirm_abort = false;
+    if s.is_local() {
+        return local::dispatch(s, Action::Abort, tx);
+    }
     let Some(merge) = s.merge.take() else { return };
     s.navigate(Route::Changes);
     s.toast(format!("Aborted merging {} into {}", merge.from, merge.into), false, tx);
@@ -546,6 +627,12 @@ fn abort(s: &mut State, tx: &mut Tx) {
 /// Continue merge: once every block is resolved, commit the merge (unpushed) and
 /// show it in History.
 pub fn continue_merge(s: &mut State, tx: &mut Tx) {
+    if s.is_local() {
+        if s.merge.as_ref().is_some_and(|m| m.files.is_empty() && operation(m).is_some()) {
+            local::dispatch(s, Action::Continue, tx);
+        }
+        return;
+    }
     if !s.merge.as_ref().is_some_and(all_resolved) {
         return;
     }

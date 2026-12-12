@@ -53,7 +53,7 @@
   },
   {
    "type": "tap",
-   "key": "sidebar/prs/waiting",
+   "key": "sidebar/prs",
    "t": 13.7
   },
   {
@@ -335,6 +335,11 @@
    "type": "tap",
    "key": "review/submit/post",
    "t": 47.94
+  },
+  {
+   "type": "tap",
+   "key": "sidebar/more",
+   "t": 50.34
   },
   {
    "type": "tap",

@@ -1,8 +1,5 @@
 //! History (Route::History): the current branch's commits in the middle list,
 //! the selected commit's header, actions and file diffs in the detail pane.
-//!
-//! Everything mutates mock `State` only: "Revert" prepends a mock revert commit,
-//! "Undo commit" moves an unpushed commit's files back into `s.changes`.
 
 mod detail;
 
@@ -12,6 +9,7 @@ use rune::{El, Key, KeyEvent, TextEdit, Tx, col, row};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 
 use crate::icons;
+use crate::local::{self, Action};
 use crate::state::*;
 use crate::theme::{mila, size};
 use crate::ui;
@@ -57,6 +55,10 @@ fn visible(s: &State) -> Vec<usize> {
 fn selected_index(s: &State, vis: &[usize]) -> Option<usize> {
     let sel = s.history_ui.selected.as_deref();
     vis.iter().copied().find(|&i| Some(s.commits[i].sha.as_str()) == sel).or_else(|| vis.first().copied())
+}
+
+pub fn selected_sha(s: &State) -> Option<String> {
+    selected_index(s, &visible(s)).map(|i| s.commits[i].sha.clone())
 }
 
 /// Whether History currently shows a commit's diff (for the toolbar's Split | Unified).
@@ -110,6 +112,11 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(commit_list(s, k, &vis, sel));
 
     let detail = match sel {
+        Some(i) if s.is_local() && i != 0 => match s.local.patch_status(&s.commits[i].sha) {
+            None => detail::empty("Loading commit…", "Reading the patch from Git."),
+            Some(Err(_)) => detail::empty("Cannot load this patch", "Refresh the repository to retry."),
+            Some(Ok(())) => detail::view(s, &s.commits[i], k, layer),
+        },
         Some(i) => detail::view(s, &s.commits[i], k, layer),
         None if s.history().is_empty() => detail::empty("No commits yet", "Commits on this branch show up here."),
         None => detail::empty("No commit selected", "Pick a commit in the list to see its changes."),
@@ -190,6 +197,9 @@ fn ask_revert(s: &mut State, sha: &str) {
 /// Confirmed revert: prepend a mock "Revert …" commit with the inverse diff.
 fn revert(s: &mut State, tx: &mut Tx) {
     let Some(sha) = s.history_ui.confirm_revert.take() else { return };
+    if s.is_local() {
+        return local::dispatch(s, Action::Revert(sha), tx);
+    }
     let Some(orig) = s.commits.iter().find(|c| c.sha == sha).cloned() else { return };
     let new_sha = mock_sha(&orig.sha, s.commits.len());
     let commit = Commit {
@@ -211,6 +221,10 @@ fn revert(s: &mut State, tx: &mut Tx) {
 
 /// Undo an unpushed commit: its files go back into Changes (included), the commit disappears.
 fn undo(s: &mut State, sha: &str, tx: &mut Tx) {
+    if s.is_local() {
+        let message = format!("Undo {} on {}? The index and working files will be preserved. Publication is checked against locally fetched refs.", &sha[..7], s.branch().name);
+        return local::confirm(s, Action::Undo(sha.into()), message);
+    }
     let Some(pos) = s.commits.iter().position(|c| c.sha == sha && c.unpushed) else { return };
     let commit = s.commits.remove(pos);
     let n = commit.files.len();

@@ -1,12 +1,9 @@
-//! Settings → Guided review: every guided-review CLI option as a control
-//! (`s.settings.guide`). Copy follows the guided-review README. Options the mock guide
-//! doesn't act on yet (effort, tests placement, reading the plan) are shown disabled with
-//! "Coming later".
+//! Guided review preferences for the mock reviewer.
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Kit, RadioGroup, RadioItem, RadioSurface, Select, SelectAppearance, TextArea};
 
-use super::{group, later_badge, page_title, setting_block, setting_block_ext, setting_row, setting_row_later, switch, switch_later};
+use super::{group, later_badge, page_title, setting_block, setting_block_ext, setting_row, setting_row_later, switch};
 use crate::guide::TestsMode;
 use crate::state::*;
 use crate::theme::{mila, ty};
@@ -155,19 +152,18 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         "settings/guide/reading",
         "Reading",
         vec![
-            setting_row_later(
-                k,
+            setting_row(
                 "settings/guide/plan-row",
                 "Read my plan",
                 Some("--plan / --no-plan"),
-                Some("Reads your latest Claude Code session on this repo and branch from the last two weeks. Decisions you made are folded away and never quizzed; “Not what you planned” lists where the code drifted."),
-                switch_later(k, "settings/guide/plan", "Read my plan", g.use_plan),
+                Some("Include the sample plan and any deviations in newly generated reviews."),
+                switch(k, "settings/guide/plan", "Read my plan", g.use_plan, |s| s.settings.guide.use_plan = !s.settings.guide.use_plan),
             ),
             setting_row(
                 "settings/guide/jev-row",
                 "Grade written answers with Jev",
                 Some("--jev"),
-                Some("Checks your answers on one-way chapters against the code they're about, not against the guide's answer key. Sends that code and your answer to api.typesafe.ai. Needs TYPESAFE_API_KEY."),
+                Some("Simulate feedback on written answers in one-way chapters."),
                 switch(k, "settings/guide/jev", "Grade written answers with Jev", g.jev, |s| s.settings.guide.jev = !s.settings.guide.jev),
             ),
             setting_row(
@@ -187,7 +183,7 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .gap(28.0)
         .child(page_title(
             "Guided review",
-            "How the agent sorts a diff into chapters. These mirror guided-review's command-line options.",
+            "Choose how Mila presents the sample review.",
         ))
         .child(organizer)
         .child(tests)

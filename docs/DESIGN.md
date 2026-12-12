@@ -14,16 +14,71 @@ This spec is the "UI mixture" chosen for v1 of the frontend.
 | Paper file "Guided Review — Desktop concepts" (00 · Overview) | Structure: three panes "like Mail", GitHub Desktop parity and naming, sizes, type scale, dark grey palette, Geist fonts, radii, button anatomy, "one sync button", "Briefing" overview order, "next action" rule |
 | Mila brand (red.mila.Mila icon) | Accent is **cherry red** (`theme.primary` #DC1F3D) instead of orange. Same rule: **at most one cherry button per screen; none when nothing is waiting on the user** |
 | Linux / Hyprland | No macOS traffic lights. Shortcuts use **Ctrl** where the design shows ⌘ (`actions.rs`). Window is tiled by the compositor, so no custom titlebar |
-| Dropped for now | Claude-written review guides/chapters, agents, Electron-specific bits |
+| Guided review | Mock guides for local changes, branches and PRs. See [Guided review](GUIDED_REVIEW.md). |
 
-**Frontend only.** Mila does not read or write real git repositories yet.
-Everything runs on mock data in `src/mock.rs` / `src/state.rs`. But the UI must
-be **fully interactive**: every control does something visible against the
-mock state (select, navigate, type, toggle, include/exclude, "commit" moves
-files into History, "push" runs a fake progress then clears the ahead count,
-dialogs open/close, keyboard shortcuts work, hover/pressed/focus states exist).
-Fake latency for network-ish actions: `s.run_op(MockOp::Push, 1.2, tx)`; `state::poll`
-calls `views::toolbar::complete_op` when it is due. Toasts: `s.toast("…", false, tx)`.
+## Workspaces
+
+The default **Demo** workspace uses sample data. The example clones in the
+demo also run offline. To use a real checkout, choose the repository picker
+→ **Add repository** → **Open local**. Enter a trusted checkout path. You can
+also type a clone URL or create a new repository in an unused folder. Creation
+can add a README, a short ignore template and an SPDX identifier in LICENSE.
+Mila makes the initial commit when Git has a configured identity. Otherwise
+it leaves the files staged. Recent local paths appear in the picker on restart.
+Set `MILA_OPEN_REPO` to start in a particular checkout.
+
+**Local repository** uses the installed Git client, including configured hooks
+and credential helpers. The toolbar refresh button or Ctrl+R reloads changes
+made in another tool. Mila refreshes after operations and rejects a write
+if the reviewed repository state has changed. Switching back to the demo
+restores its drafts. Local commit drafts stay separate by checkout for the
+current session.
+
+- Changes starts in **Checkboxes** mode. Checking a file stages it. Clearing
+  it unstages it. A dash marks partial staging. Choose **Staged** or
+  **Unstaged** above the diff to inspect each version. The confirmation
+  explains which edits a whole-file operation will replace.
+- In **Settings → Git → Staging view**, choose **Staged / Unstaged** to
+  see both lists. Both modes use the same index. The preference survives
+  restart. **Save repository identity** updates only this repository.
+- The commit button and Ctrl+Enter commit the staged version. Discard requires
+  confirmation. Unstage the target first. Use Git for file/directory swaps
+  or non-UTF-8 path names. Binary and large patches have a preview notice.
+- History searches up to 500 commits on the checked-out branch. Undo moves
+  an unpublished single-parent tip back one commit, preserving the index
+  and working files. Publication checks use local tags and fetched refs.
+  Fetch first if other clients have published commits.
+- Sync uses the tracked remote, then origin or a single configured remote.
+  Push confirms the source and destination. Pull only fast-forwards.
+  For diverged branches, review the remote-tracking branch in **Branches**
+  and explicitly merge. No force push is available.
+- The conflicts view supports ordinary text markers. Choose sides, stage each
+  resolution and continue the merge or revert. For external resolutions,
+  refresh and mark the resolved file. Complex cases may require terminal Git.
+- More tools contains stashes and tags. Stash includes untracked files.
+  Apply and pop restore the index. The newest three stashes have file previews.
+  Tag publication status is unknown offline.
+
+**Pull requests → Connect GitHub** opens a separate inbox for a GitHub.com
+checkout. Connecting is optional. GitHub credentials stay with Git and the
+GitHub CLI. **Create PR** in the inbox or branch briefing opens the connection
+dialog first. After connecting, review the title, description and base branch
+before submitting. **Open demo inbox** switches to the sample workspace.
+
+**Review** in Changes walks through real staged and unstaged patches. **Review
+branch** uses the changes since the branch split from its base, with an
+upstream comparison or the latest commit when no default branch is available.
+The header identifies the source. Select **Change source** to pick another.
+The optional Guided review shortcut opens the picker directly. The demo keeps
+its generated example chapters. The connected inbox retains its real patch
+walkthrough. In local repositories Ctrl+Enter commits only in Changes.
+
+**More tools** includes AutoWiki and API Bot. Each local checkout has its own
+AutoWiki pages and drafts for this session. Closing Mila clears them. API Bot
+remains a placeholder. **Auto-merge** previews rules against sample pull
+requests while a local repository is open. Updating the preview never merges
+a PR. **Demo PR** switches to the demo workspace to open a sample review.
+The mock interactions below describe the demo workspace.
 
 ## Window layout (1440×900 reference, min 960×600)
 
@@ -37,8 +92,12 @@ calls `views::toolbar::complete_op` when it is due. Toasts: `s.toast("…", fals
 └──────────┴────────────────┴─────────────────────────────┘
 ```
 
-- Sidebar toggles with Ctrl+\ (`state.sidebar_visible`).
-- Toolbar spans list + detail only.
+- The diagram shows the default Sidebar layout. Settings → Appearance also offers
+  a 58pt Icon rail and 56pt Top tabs. Narrow windows use icons in the tab strip.
+- Ctrl+\ temporarily hides or shows navigation. The palette button opens Appearance.
+- Workspace layout, review layout and file density persist in the Mila config directory in `layout`.
+  The scenes `layout-sidebar`, `layout-rail`, `layout-tabs` and `changes-compact`
+  preview these options. The toolbar spans the list and detail only.
 
 ## Tokens
 
@@ -52,10 +111,8 @@ own in Settings → Appearance (`views/settings/theme.rs`), saved as text files 
 frame, so read colours through `mila()` / `kit()` / `code()` every time; never cache
 them (caches of derived colours key on `theme::generation()`).
 Never hard-code colours in views.
-Greys: bg #18191B, pane #1A1B1D, surface #1E1F22, raised #232528, muted #2A2C30
-(selected row), hover #25272A, border #303236, border_strong #42454A.
-Text: fg #EFF0F1, fg_muted #9C9EA3, fg_faint #6C6E73. Cherry primary #DC1F3D.
-Status: success #4CC38A, danger #F2555F, warning #E9B44C.
+Mila Dark uses graphite surfaces, a cherry primary and a tinted active destination.
+The exact interface and syntax palettes live in `src/theme.rs`.
 Radii 4 / 6 / 8. Fonts "Geist" / "Geist Mono" (bundled; `Family::Sans` / `Family::Mono`).
 
 Type scale (`theme::ty`): TITLE 20/28 600 · ROW_TITLE 15/22 600 · BODY 14/22
@@ -81,35 +138,28 @@ EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, c
 
 ## Areas and what they show
 
-### Sidebar (220px, surface)
-- Header 52px, padding-left 20px: Mila logo (20px, `icons::LOGO`, the
-  red.mila.Mila app icon) and text "Mila" 13/600 at left; 28×28
-  hide-sidebar IconButton (panel-left) at right.
-- Repository picker 44px: raised bg, 1px border, radius 8. 20px repo tile
-  avatar (initial), "acme/payments-api" 13/500 + "github.com" 11px below,
-  chevrons-up-down at right. Click / Ctrl+T opens a popover list of repos with
-  a filter input; choosing one switches `active_repo` (toast).
-- Sections (16px gap above each, header 28px):
-  - WORKSPACE: Changes (count = changes.len()) Ctrl+1, History (↑n unpushed) Ctrl+2,
-    Guided review, Stashes, Tags, AutoWiki (page count), API Bot.
-  - BRANCHES (+ button → inline new-branch input; Enter creates branch from
-    current, switches to it, toast; Esc cancels): current branch has a check
-    and weight 500. Click a branch → Route::Branch(i). Right side shows ↑/↓
-    counts when non-zero.
-  - PULL REQUESTS: Waiting on you (cherry unread badge count), Your PRs (count).
-- Account footer 56px, top border: 24px round "KK" avatar, "kk on github.com"
-  and "Fetched 2 min ago" (meta), sun icon button at right (toast "Light
-  appearance comes later").
+### Navigation
+
+- The grouped sidebar keeps Changes, History, Branches and any active Conflicts
+  visible. More tools expands to Stashes, Tags, AutoWiki and API Bot.
+  Collaboration keeps Pull requests and Auto-merge visible. All, Requests,
+  Mine and Pending filter the PR list above search. The sidebar count shows
+  review requests and turns red when a request is unread.
+- The icon rail and top tabs keep their individual destinations. The connected
+  inbox and the hidden-sidebar layout show collaboration filters across the top.
+- The repository picker (Ctrl+T) supports filtering and adding repositories.
+- Pull requests shows all open PRs. Review requests (Ctrl+3) shows direct
+  requests and My pull requests (Ctrl+4) shows your work. Pending reviews
+  lists PRs with unpublished inline comments. Ctrl+R opens the selected guide.
+- Review local work opens the demo source picker or resumes a local review.
 
 ### Toolbar (52px, border-bottom, spans list + detail)
-- Left: when sidebar hidden, a show-sidebar IconButton. Then the current
-  context: branch switcher button (git-branch icon + current branch name +
-  chevron) opening a popover of branches with filter; choosing switches
-  `current_branch` (toast).
+- The current page title sits beside the checkout switcher. Ctrl+B opens
+  the searchable Branches page for inspecting a branch before checkout.
 - Middle/right: Split | Unified segmented toggle when the current view shows a
   diff (Changes, History, PR files) — bound to `state.diff_mode` (Ctrl+⇧+D).
 - Right: the ONE sync button driven by `state.sync_state()`:
-  Idle "Fetch origin" (meta "Last fetched 2 min ago"), Ahead "Push origin ↑n",
+  Idle "Fetch origin" (last fetch time in the tooltip), Ahead "Push origin ↑n",
   Behind "Pull origin ↓n", Unpublished "Publish branch", InProgress spinner-ish
   label ("Pushing…"). Secondary style normally; it is the cherry primary ONLY
   when it is the next action (Ahead/Behind/Unpublished AND no uncommitted
@@ -120,21 +170,18 @@ EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, c
   border, radius 8, shadow; error = danger icon) from `state.toasts`.
 
 ### Changes (Route::Changes)
-- Middle list: header row "4 changed files" with a select-all checkbox; file
-  rows (checkbox, status icon colored: added success, modified warning,
-  deleted danger, renamed fg_muted; path with dir in fg_muted and filename in
-  fg). Click selects file → diff in detail. Checkbox toggles `included`.
-  Right-click or ellipsis → small menu: Discard changes (confirmation dialog,
-  removes from mock list), Copy path (toast), Ignore (toast).
-- Bottom of list: commit box — summary TextInput ("Summary (required)"),
-  description TextInput ("Description"), cherry primary button
-  "Commit to <branch>" with keycap "Ctrl ↵" (disabled if no summary or nothing
-  included). Commit (button or Ctrl+Enter) creates a mock `Commit` from
+- The file list has a select-all checkbox, density toggle, Review and Stash.
+  Detailed rows show the file name, directory and line counts. Compact rows
+  show the path on one line. Both have individual inclusion checkboxes and
+  a menu for discarding changes, copying the path or ignoring the file.
+- The commit box shows the branch and totals for included files. Enter a
+  summary and optional description. The button names the number of files.
+  Clicking it or pressing Ctrl+Enter creates a mock commit from the
   included files (unpushed=true), removes them from `changes`, bumps
   `branch.ahead`, clears inputs, toast "Committed 3 files".
   When there is no primary-worthy action, no cherry on screen.
 - Detail: file diff via `diff::DiffView` (owned here: unified AND split modes,
-  line numbers, +/- tints, hunk headers, sticky-ish file header with path,
+  line numbers, +/- tints, hunk headers, fixed file header with path,
   +adds/−dels counts, mono 12/22). Empty state when no changes: "No local
   changes" with a hint to switch branch or fetch.
 
@@ -150,39 +197,90 @@ EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, c
   "Copy SHA". Unpushed commit: "Undo commit" (moves files back into Changes).
 
 ### Branch overview (Route::Branch(i)) — "Your branch" / "The Briefing"
-Order (from the design): 1 title + status line, 2 intent headline, 3 ONE next
-action + one secondary action, 4 sections, 5 collapsed details.
-- Middle list: the branch's commits (mock: for the current branch use
-  unpushed + recent; for others derive from `last_commit_*`), and below,
-  "Compare with main" summary.
-- Detail: title = branch name (mono), status line (ahead/behind, published,
-  last commit age, author). Next-action rule from the design:
-  uncommitted changes → "Commit" (goes to Changes);
-  ahead & no PR → "Create Pull Request" (cherry, opens a create-PR dialog:
-  title + body inputs, base branch select; creating adds a mock PR with
-  mine=true, links branch.pull_request, toast);
-  has PR → "View Pull Request" (NOT cherry, secondary) → Route::PullRequests
-  with that PR selected. Non-current branch: "Switch to branch" primary.
-  Secondary actions menu: Rename (inline input), Delete (confirm; not for
-  current/main), Merge into current (toast).
-- Collapsed "Details" disclosure: upstream, created, tracking info.
+- Filter branches by name and select one to inspect its status, recent commits,
+  linked PR and comparison with main. Selecting a row leaves checkout unchanged.
+- The plus button or Ctrl+Shift+N opens the new branch field. Enter creates
+  from the current branch and checks out the new branch. Esc cancels.
+- The overview offers checkout for another branch or the next action for the
+  current one. When the overview offers push, pull or publish, the toolbar
+  omits the duplicate. Review branch starts a guide for the checked-out branch.
+- Recent commits link to History when available. The menu holds Rename,
+  Delete and Merge. Details shows upstream, creation and tracking information.
 
 ### Pull requests (Route::PullRequests(filter))
-- Middle list: segmented "Waiting on you | Yours" (syncs with route); PR rows:
-  state icon (open: git-pull-request in success; draft: fg_faint; merged:
-  git-merge in fg_muted; closed: danger), title 13/500, "#1482 · priya · 1 hour
-  ago", checks dot (passing success, failing danger, pending warning), +/−
-  counts, unread dot (cherry). Selecting marks read.
-- Detail: header (title, #number, state pill, "priya wants to merge
-  priya/ledger-refunds into main"), tabs: Conversation | Files changed (count).
-  Conversation: body text, comments list, new comment TextInput + "Comment"
-  button (adds mock comment). Files changed: DiffView per file.
-  Review: when review_requested — a "Review" bar with Approve / Request
-  changes / Comment choice + summary input and the ONE cherry button
-  "Submit review" (keycap Ctrl ↵ not required); submitting sets
-  review_requested=false, toast, adds a comment. "Check out branch" secondary
-  (switches current_branch if branch exists, toast). "Open on GitHub"
-  ghost (toast; don't actually open a browser).
+
+- Conversation, Diff and Review tools share one selected PR. **Diff** opens
+  the regular split or unified patch. The reader's Diff tab returns to the
+  same PR. Settings → Appearance → Review layout offers three demo options.
+  **Paired** puts Guided review next to Diff and opens the PR guide alongside
+  the full diff, with the current chapter's files first. Switch to **Chapter
+  steps** for individual exercises. Both views keep your place when you
+  return from the regular Diff tab. **Sidebar** adds a source picker under
+  Collaboration for PRs, local changes and the current branch.
+  **Side by side** extends the split view to local and branch guides too.
+  Narrow windows use the single-column guide with Diff in the header.
+- The guide button shows progress as **Resume review**, flags **Review new changes**
+  after an update and lets you reopen a completed guide with **Review complete**.
+- Demo guides use the chapter reader. The connected guide walks through GitHub
+  patches one file at a time. The file navigator groups files by folder,
+  searches paths and can hide reviewed files. Unchanged files keep their
+  reviewed marks when new commits arrive.
+- **Collaboration → Auto-merge** opens a repository-wide queue in the demo.
+  It includes every open PR and draft, independent of the inbox search or filter.
+  Filter by Ready, Blocked or Drafts. Each blocked PR lists its unmet
+  requirements. Expand a row for the full checks or use Open PR to review it.
+  With auto-merge off the queue previews the rules without merging anything.
+- **Set up auto-merge** in the queue and **Merge rules** in the inbox open
+  the same editor for all current and future PRs. Enabling the policy
+  simulates merging eligible PRs immediately. Drafts wait until ready for
+  review. Squash is the initial method. Both review scores are sample values on a five-point scale. Two-way
+  doors, both score minimums and human approval start enabled. Changed lines
+  and file review progress are optional. All selected conditions must pass.
+- **Custom criteria** accepts shared plain-text rules. Set each PR’s own
+  simulated result to Waiting, Pass or Fail. Editing the rule resets its
+  results for every PR. Changes stay in the current demo session.
+  The simulation updates only the sample PRs and
+  is unavailable in a connected GitHub checkout.
+- Add to review queues inline comments. Pending reviews shows the drafts and
+  links back to each file. Finish review previews comments and submits them
+  together with the verdict and summary. Changed patches flag outdated drafts
+  and block submission until those comments are removed or reselected.
+- Connected reviews save queued comments and file marks locally in the Mila
+  configuration directory, scoped to account, repository and PR. Unqueued
+  text, review summaries and demo reviews stay in memory.
+- To connect, install Git and GitHub CLI with support for `gh api --slurp`,
+  run `gh auth login` and enter the path to a trusted checkout. The origin
+  must use GitHub.com HTTPS or SSH. Git pushes use Git’s configured credentials.
+  The live header identifies the active GitHub login, repository and folder.
+- Search the current list by title, author or PR number. Refresh reloads
+  the checkout, PRs and selected conversation.
+- Approve, Request changes and Comment submit reviews on other authors’ PRs.
+  The conversation composer and diff line selections can post comments.
+  Close PR keeps the branch. Merge PR offers enabled merge methods and
+  requires the reviewed head commit. GitHub enforces repository protections.
+- Push changes sends the displayed local branch’s committed changes to the same
+  branch on origin without forcing. Create PR uses that pushed branch, a title,
+  a description and an editable base. Push, close and merge require confirmation.
+- Live operations run on worker threads. GitHub request bodies go over stdin.
+  Demo actions never call GitHub. The connected inbox has no mock sync actions.
+
+### Review tools prototype
+
+Open demo PR #1482 and choose **Review tools**. The prototype runs entirely
+in memory. Reviewers, answers, commit groupings and structural changes use
+sample data. The connected inbox has no prototype controls.
+
+- **AI review** groups matching findings from the two sample reviewers. Compare
+  sources, inspect code, dismiss a finding or add it to the pending review.
+- **Custom review** combines six specialist checkboxes and an optional rule.
+  Run and Stop simulate a review. The sample results do not evaluate the rule.
+- **Code tour** traces the refund flow in four stops with optional answers.
+  **Ask AI** shows example responses for the PR or a line selection.
+- **Semantic changes**, **Commits** and **PR stack** offer three views of the
+  same patch. Only the selected PR layer accepts draft comments.
+- In **Diff**, select lines to ask a question or suggest replacement
+  code. Empty replacement text represents deletion. **Finish review** previews
+  the combined draft. Demo submission updates the sample conversation only.
 
 ### AutoWiki (Route::AutoWiki)
 The repository's wiki, GitHub-wiki style. Pages are Markdown with `[[Page]]`
@@ -216,10 +314,9 @@ links; every save is a revision (`State::autowiki`, mock data in
   `autowiki-missing-link`.
 
 ### API Bot (Route::ApiBot)
-Placeholder for now: sidebar row (bot icon) under WORKSPACE and a centred empty
-state "API Bot is coming" under the toolbar. Code: `views/api_bot.rs`, keys
-`api-bot/…`, scene `api-bot`. When it gets content, add an `ApiBotUi` struct there
-and embed it in `State`.
+
+API Bot opens a placeholder under the toolbar in all three layouts. The
+`api-bot` scene shows its empty state from `views/api_bot.rs`.
 
 ## Conventions
 

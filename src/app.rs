@@ -1,18 +1,10 @@
-//! Root view: sidebar | (toolbar / section), plus overlays and toasts.
-//!
-//! Layout ("three panes, like Mail"), see docs/DESIGN.md:
-//!   sidebar 220 (surface, right border)
-//!   | toolbar 52 spanning list + detail
-//!   | section = middle list 320 (pane, right border) + detail (bg, grows)
-//!
-//! Each section's `view` returns the list + detail row. Overlays (popovers,
-//! menus, dialogs) are pushed onto `layer` and mounted above everything by
-//! `rune_kit::root`.
+//! Root view. The same routes can sit beside a sidebar or icon rail, or below tabs.
+//! Popovers, dialogs and toasts mount above the entire window.
 
 use rune::{Chord, Cx, El, KeyEvent, Tx, col, row};
 
-use crate::state::{DiffMode, PrFilter, Route, State};
-use crate::theme::{self, size};
+use crate::state::{DiffMode, Layout, PrFilter, Route, State};
+use crate::theme;
 use crate::views;
 
 /// Headless scenes: `target/debug/mila --snap out.png --scene <name>`.
@@ -29,7 +21,36 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("branch-rename", views::branch::scene_rename),
     ("branch-delete", views::branch::scene_delete),
     ("branch-details", views::branch::scene_details),
+    ("prs-suggestion", views::pull_requests::scene_suggestion),
+    ("prs-tools", views::pull_requests::scene_tools),
+    ("prs-custom", views::pull_requests::scene_custom),
+    ("prs-tour", views::pull_requests::scene_tour),
+    ("prs-stack", views::pull_requests::scene_stack),
+    ("prs-semantic", views::pull_requests::scene_semantic),
+    ("prs-ask", views::pull_requests::scene_ask),
+    ("prs-commits", views::pull_requests::scene_commits),
+    ("auto-merge", |s| s.route = Route::AutoMerge),
+    ("prs-all", |s| s.route = Route::PullRequests(PrFilter::All)),
+    ("prs-collaboration", |s| {
+        s.sidebar_visible = false;
+        s.route = Route::PullRequests(PrFilter::All);
+    }),
     ("prs-waiting", |s| s.route = Route::PullRequests(PrFilter::WaitingOnYou)),
+    ("prs-guide-resume", |s| {
+        views::review::scene_ready_pr(s);
+        views::review::frame::go(s, views::review::frame::Stop::Card(1), 0);
+        s.open_pull_request(1482);
+    }),
+    ("prs-guide-complete", |s| {
+        views::review::scene_ready_pr(s);
+        s.review.as_mut().unwrap().reviewed.fill(true);
+        s.open_pull_request(1482);
+    }),
+    ("prs-guide-updated", |s| {
+        views::review::scene_ready_pr(s);
+        s.review.as_mut().unwrap().files[0].blob = Some("earlier".into());
+        s.open_pull_request(1482);
+    }),
     ("prs-yours", |s| s.route = Route::PullRequests(PrFilter::Yours)),
     ("prs-files", views::pull_requests::scene_files),
     ("prs-review", views::pull_requests::scene_review),
@@ -38,7 +59,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("split-diff", |s| s.diff_mode = DiffMode::Split),
     ("no-sidebar", |s| s.sidebar_visible = false),
     ("sidebar-repo-picker", views::sidebar::scene_repo_picker),
-    ("sidebar-new-branch", views::sidebar::scene_new_branch),
+    ("sidebar-new-branch", views::branch::scene_new_branch),
     ("history-search", views::history::scene_search),
     ("history-no-results", views::history::scene_no_results),
     ("history-unpushed", views::history::scene_unpushed),
@@ -57,6 +78,9 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("changes-expanded", views::diff::scene_changes_expanded),
     ("changes-expanded-split", views::diff::scene_changes_expanded_split),
     ("prs-line-comment", views::pull_requests::scene_line_comment),
+    ("prs-pending", views::pull_requests::scene_pending),
+    ("prs-progress", views::pull_requests::scene_progress),
+    ("prs-pending-list", views::pull_requests::scene_pending_list),
     // --- review shell (views/review.rs) ---
     ("review", |s| s.route = Route::Review),
     ("review-idle", views::review::scene_idle),
@@ -167,11 +191,14 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("autowiki-empty", views::autowiki::scene_empty),
     ("autowiki-search-empty", views::autowiki::scene_search_empty),
     ("autowiki-missing-link", views::autowiki::scene_missing_link),
-    // --- API Bot (views/api_bot.rs) ---
     ("api-bot", views::api_bot::scene),
+    ("layout-sidebar", |s| s.settings.layout = Layout::Sidebar),
+    ("layout-rail", |s| s.settings.layout = Layout::Rail),
+    ("layout-tabs", |s| s.settings.layout = Layout::Tabs),
+    ("changes-compact", |s| s.settings.compact_files = true),
 ];
 
-pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Settings → Appearance: the theme every colour below reads this frame.
     theme::apply(&s.settings.theme().palette);
     // Settings → Appearance: diff font size and whitespace, for every diff this frame.
@@ -179,6 +206,13 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     let k = theme::kit();
     let m = theme::mila();
     let mut layer: Vec<El> = Vec::new();
+
+    // The connected inbox has its own account, checkout and sync actions.
+    if let Some(live) = &s.github.live {
+        let page = views::pull_requests::view(s, live.filter, &k, &mut layer);
+        layer.push(views::overlays::toasts(s, &k));
+        return rune_kit::root(col().key("shell").w_full().h_full().fill(m.bg).child(page), layer);
+    }
 
     // Welcome takes the whole window.
     if s.route == Route::Welcome {
@@ -193,6 +227,7 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
         Route::Changes => (views::changes::view(s, &k, &mut layer), false),
         Route::History => (views::history::view(s, &k, &mut layer), false),
         Route::Branch(i) => (views::branch::view(s, i, &k, &mut layer), false),
+        Route::AutoMerge => (views::pull_requests::auto_merge::queue::view(s, &k, &mut layer), false),
         Route::PullRequests(f) => (views::pull_requests::view(s, f, &k, &mut layer), false),
         Route::Stashes => (views::stashes::view(s, &k, &mut layer), false),
         Route::Tags => (views::tags::view(s, &k, &mut layer), false),
@@ -210,22 +245,15 @@ pub fn view(s: &State, _cx: &mut Cx<State>) -> El {
     }
     let main = main.child(row().key("section").grow(1.0).min_h(0.0).w_full().child(section));
 
-    let mut shell = row().key("shell").w_full().h_full().fill(m.bg);
-    if s.sidebar_visible {
-        shell = shell.child(
-            col()
-                .key("sidebar-frame")
-                .w(size::SIDEBAR_W)
-                .h_full()
-                .min_h(0.0)
-                .fill(m.surface)
-                .border_sides([0.0, 1.0, 0.0, 0.0], m.border)
-                .child(views::sidebar::view(s, &k, &mut layer)),
-        );
+    let tabs = s.settings.layout == Layout::Tabs;
+    let mut shell = if tabs { col() } else { row() }.key("shell").w_full().h_full().fill(m.bg);
+    if views::sidebar::visible(s) {
+        shell = shell.child(views::sidebar::view(s, cx.window_size(), &k, &mut layer));
     }
-    shell = shell.child(main);
+    shell = shell.child(if tabs { main.h(0.0) } else { main.w(0.0) });
 
     views::add_repo::overlays(s, &k, &mut layer);
+    crate::local::overlays(s,&k,&mut layer);
     layer.push(views::overlays::toasts(s, &k));
     rune_kit::root(shell, layer)
 }
@@ -238,16 +266,44 @@ fn chord(spec: &str) -> Chord {
 /// Areas expose the handlers; this only routes keys to them.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let is = |spec: &str| chord(spec).matches(ev);
+    if s.github.live.is_some() || s.github.dialog.is_some() || s.github.busy() {
+        if is("mod+q") {
+            tx.quit();
+        } else if s.github.live.is_some() && !s.github.busy() && s.github.dialog.is_none() {
+            if is("mod+3") || is("mod+4") {
+                views::pull_requests::filter(s, if is("mod+3") { PrFilter::WaitingOnYou } else { PrFilter::Yours }, tx);
+            } else if is("mod+r") {
+                views::pull_requests::guided::shortcut(s, tx);
+            } else if is("mod+p") {
+                views::pull_requests::ask_push(s);
+            } else if is("mod+shift+d") {
+                s.diff_mode = if s.diff_mode == DiffMode::Split { DiffMode::Unified } else { DiffMode::Split };
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        return true;
+    }
+    if s.local.confirmation.is_some() || s.add_repo_ui.open {
+        return false;
+    }
+    // The merge preview shows a demo repository. Never sync the real checkout from there.
+    if s.is_local() && s.route == Route::AutoMerge && (is("mod+p") || is("mod+shift+p") || is("mod+shift+t")) {
+        s.toast("Open Changes to sync the local repository.", false, tx);
+        return true;
+    }
     if is("mod+1") {
         s.navigate(Route::Changes);
     } else if is("mod+2") {
         s.navigate(Route::History);
     } else if is("mod+3") {
-        s.navigate(Route::PullRequests(PrFilter::WaitingOnYou));
+        views::pull_requests::filter(s, PrFilter::WaitingOnYou, tx);
     } else if is("mod+4") {
-        s.navigate(Route::PullRequests(PrFilter::Yours));
+        views::pull_requests::filter(s, PrFilter::Yours, tx);
     } else if is("mod+backslash") {
-        s.sidebar_visible = !s.sidebar_visible;
+        views::sidebar::set_visible(s, !views::sidebar::visible(s));
     } else if is("mod+shift+d") {
         s.diff_mode = match s.diff_mode {
             DiffMode::Unified => DiffMode::Split,
@@ -256,19 +312,23 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     } else if is("mod+t") {
         views::sidebar::open_repo_picker(s, tx);
     } else if is("mod+b") {
-        views::sidebar::show_branches(s, tx);
+        views::branch::show_branches(s, tx);
     } else if is("mod+shift+n") {
-        views::sidebar::start_new_branch(s, tx);
+        views::branch::start_new_branch(s, tx);
     } else if is("mod+shift+p") {
         views::toolbar::pull(s, tx);
     } else if is("mod+p") {
         views::toolbar::push(s, tx);
     } else if is("mod+shift+t") {
         views::toolbar::fetch(s, tx);
-    } else if is("mod+enter") {
+    } else if is("mod+enter") && (!s.is_local() || s.route == Route::Changes) {
         views::changes::commit(s, tx);
     } else if is("mod+r") {
-        if s.review.is_some() {
+        if s.is_local() {
+            crate::local::refresh(s,tx);
+        } else if matches!(s.route,Route::PullRequests(_)) {
+            views::pull_requests::guided::shortcut(s, tx);
+        } else if s.review.is_some() || s.changes.is_empty() {
             s.navigate(Route::Review);
         } else {
             views::review::start(s, crate::guide::ReviewTarget::LocalChanges, tx);

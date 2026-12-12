@@ -1,9 +1,7 @@
 //! The whole app state: one plain struct, mutated by handlers
 //! (`.on_press(|s: &mut State, tx: &mut Tx| ..)`) between frames.
 //!
-//! Everything here is MOCK data (see `mock.rs`). Mila does not touch real git
-//! repositories yet: "committing", "pushing" etc. only mutate this struct, so the
-//! UI is fully interactive.
+//! Demo actions update sample data. Local workspaces receive Git snapshots.
 //!
 //! Each area of the window owns a `*Ui` struct for its view-local state
 //! (selection, open menus, text inputs) defined in its own `views/*.rs` file and
@@ -28,6 +26,8 @@ pub enum Route {
     Branch(usize),
     /// Pull request inbox.                              Ctrl+3 / Ctrl+4
     PullRequests(PrFilter),
+    /// Repository-wide merge queue in the demo workspace.
+    AutoMerge,
     /// Guided review of `State::review` (a PR or local changes).   Ctrl+R
     Review,
     /// Stashed changes.
@@ -57,8 +57,22 @@ pub enum SettingsTab {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrFilter {
+    All,
     WaitingOnYou,
     Yours,
+    Pending,
+}
+
+impl PrFilter {
+    pub const TABS: [Self; 4] = [Self::All, Self::WaitingOnYou, Self::Yours, Self::Pending];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "Pull requests",
+            Self::WaitingOnYou => "Review requests",
+            Self::Yours => "My pull requests",
+            Self::Pending => "Pending reviews",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +129,8 @@ pub enum FileStatus {
 /// Render with `rune_kit::diff` (see `views/diff.rs`).
 #[derive(Clone, Debug)]
 pub struct FileDiff {
+    /// Blob for this side of a GitHub file change, when supplied.
+    pub blob: Option<String>,
     pub path: String,
     pub unified: String,
     /// The whole file after the change, when known: lets a diff expand the unchanged
@@ -125,7 +141,12 @@ pub struct FileDiff {
 
 impl FileDiff {
     pub fn new(path: &str, unified: &str) -> Self {
-        Self { path: path.into(), unified: unified.into(), head: None }
+        Self {
+            blob: None,
+            path: path.into(),
+            unified: unified.into(),
+            head: None,
+        }
     }
 
     /// The same diff with its whole file known: `around` is the unchanged code before
@@ -142,10 +163,10 @@ impl FileDiff {
         crate::views::diff::model::base_of(self)
     }
     pub fn additions(&self) -> usize {
-        self.unified.lines().filter(|l| l.starts_with('+') && !l.starts_with("+++")).count()
+        self.unified.lines().filter(|l| l.starts_with('+') && (self.unified.starts_with("@@") || !l.starts_with("+++"))).count()
     }
     pub fn deletions(&self) -> usize {
-        self.unified.lines().filter(|l| l.starts_with('-') && !l.starts_with("---")).count()
+        self.unified.lines().filter(|l| l.starts_with('-') && (self.unified.starts_with("@@") || !l.starts_with("---"))).count()
     }
 }
 
@@ -340,6 +361,9 @@ pub struct MergeInProgress {
 /// User preferences (Settings page).
 #[derive(Clone, Debug)]
 pub struct Settings {
+    pub layout: Layout,
+    pub review_layout: ReviewLayout,
+    pub compact_files: bool,
     pub git_name: String,
     pub git_email: String,
     pub default_branch: String,
@@ -360,7 +384,56 @@ pub struct Settings {
     pub custom_themes: Vec<crate::theme::Theme>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layout {
+    #[default]
+    Sidebar,
+    Rail,
+    Tabs,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReviewLayout {
+    #[default]
+    Paired,
+    Shortcut,
+    SideBySide,
+}
+
+impl ReviewLayout {
+    pub const ALL: [Self; 3] = [Self::Paired, Self::Shortcut, Self::SideBySide];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Paired => "paired",
+            Self::Shortcut => "shortcut",
+            Self::SideBySide => "side-by-side",
+        }
+    }
+}
+
+impl Layout {
+    pub const ALL: [Self; 3] = [Self::Sidebar, Self::Rail, Self::Tabs];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Sidebar => "sidebar",
+            Self::Rail => "rail",
+            Self::Tabs => "tabs",
+        }
+    }
+}
+
 impl Settings {
+    pub fn toggle_compact_files(&mut self) {
+        self.compact_files = !self.compact_files;
+        self.save_layout();
+    }
+
+    pub fn save_layout(&self) {
+        crate::theme::store::save_layout(self.layout, self.compact_files, self.review_layout);
+    }
+
     /// The chosen theme, or the stock one when it no longer exists.
     pub fn theme(&self) -> &crate::theme::Theme {
         self.custom_themes
@@ -442,6 +515,7 @@ pub struct Toast {
 // State
 
 pub struct State {
+    pub local: crate::local::Workspace,
     pub route: Route,
     pub sidebar_visible: bool,
     pub diff_mode: DiffMode,
@@ -486,6 +560,7 @@ pub struct State {
     pub changes_ui: views::changes::ChangesUi,
     pub history_ui: views::history::HistoryUi,
     pub branch_ui: views::branch::BranchUi,
+    pub github: views::pull_requests::Workspace,
     pub prs_ui: views::pull_requests::PullRequestsUi,
     pub review_ui: views::review::ReviewUi,
     pub stashes_ui: views::stashes::StashesUi,
@@ -500,12 +575,18 @@ pub struct State {
 }
 
 impl State {
+    pub fn is_local(&self) -> bool {
+        self.local.target.is_some()
+    }
+
     pub fn new() -> Self {
+        let mut repos = crate::mock::repos();
         Self {
+            local: crate::local::Workspace::init(&mut repos),
             route: Route::Changes,
             sidebar_visible: true,
             diff_mode: DiffMode::Unified,
-            repos: crate::mock::repos(),
+            repos,
             active_repo: 0,
             account: crate::mock::account(),
             branches: crate::mock::branches(),
@@ -527,6 +608,7 @@ impl State {
             settings: {
                 // Themes are real settings: the ones made in Settings → Appearance, from disk.
                 let mut st = crate::mock::settings();
+                (st.layout, st.compact_files, st.review_layout) = crate::theme::store::load_layout();
                 st.custom_themes = crate::theme::store::load_custom();
                 if let Some(id) = crate::theme::store::load_active() {
                     st.theme_id = id;
@@ -538,6 +620,7 @@ impl State {
             changes_ui: Default::default(),
             history_ui: Default::default(),
             branch_ui: Default::default(),
+            github: Default::default(),
             prs_ui: Default::default(),
             review_ui: Default::default(),
             stashes_ui: Default::default(),
@@ -575,19 +658,28 @@ impl State {
     /// Whether `c` (in the current branch's history) still needs pushing. One rule for
     /// every view: the commit is marked unpushed AND the branch is ahead of origin.
     pub fn is_unpushed(&self, c: &Commit) -> bool {
+        if self.is_local() { return c.unpushed; }
         c.unpushed && self.branch().ahead > 0 && self.branch().name != "main"
     }
 
     /// Mock: the newest commits of `commits` that are the feature branch's own work (up to
     /// the first merged pull request). Main's history is `commits` without them.
     pub fn feature_commit_count(&self) -> usize {
-        self.commits.iter().take_while(|c| !c.summary.starts_with("Merge pull request")).count()
+        if self.is_local() { return self.commits.iter().take_while(|c| c.unpushed).count(); }
+        self.commits
+            .iter()
+            .take_while(|c| !c.summary.starts_with("Merge pull request"))
+            .count()
     }
 
     /// Indices into `commits` that make up the checked-out branch's history, newest first.
     /// On `main` that excludes the feature branch's own commits (mock history is shared).
     pub fn history(&self) -> Vec<usize> {
-        let start = if self.branch().name == "main" { self.feature_commit_count() } else { 0 };
+        let start = if !self.is_local() && self.branch().name == "main" {
+            self.feature_commit_count()
+        } else {
+            0
+        };
         (start..self.commits.len()).collect()
     }
 
@@ -609,7 +701,7 @@ impl State {
             return NextAction::Commit;
         }
         let b = self.branch();
-        if b.name != "main" && b.pull_request.is_none() && self.feature_commit_count() > 0 {
+        if !self.is_local() && b.name != "main" && b.pull_request.is_none() && self.feature_commit_count() > 0 {
             return NextAction::CreatePr;
         }
         NextAction::None
@@ -625,6 +717,12 @@ impl State {
 
     /// What the single toolbar sync button should offer right now.
     pub fn sync_state(&self) -> SyncState {
+        if let Some(label) = self.local.progress {
+            return SyncState::InProgress(label);
+        }
+        if self.local.target.as_ref().is_some_and(|t| t.remote.is_none() || t.detached || t.head.is_empty()) {
+            return SyncState::Idle { last_fetched: self.last_fetched.clone() };
+        }
         if let Some((op, _)) = &self.op {
             return SyncState::InProgress(op.progress_label());
         }
@@ -636,7 +734,9 @@ impl State {
         } else if b.ahead > 0 {
             SyncState::Ahead(b.ahead)
         } else {
-            SyncState::Idle { last_fetched: self.last_fetched.clone() }
+            SyncState::Idle {
+                last_fetched: self.last_fetched.clone(),
+            }
         }
     }
 
@@ -660,7 +760,12 @@ impl State {
     /// Show a toast for ~3 s.
     pub fn toast(&mut self, message: impl Into<String>, is_error: bool, tx: &mut Tx) {
         let until = tx.clock() + 3.0;
-        self.toasts.push(Toast { id: self.next_toast, message: message.into(), is_error, until });
+        self.toasts.push(Toast {
+            id: self.next_toast,
+            message: message.into(),
+            is_error,
+            until,
+        });
         self.next_toast += 1;
         tx.wake_at(until);
     }
@@ -678,10 +783,11 @@ impl State {
 
 /// `AppSpec::poll`: expire toasts and complete due mock ops.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
+    let mut changed = crate::local::poll(s, now, tx);
     let before = s.toasts.len();
     s.toasts.retain(|t| t.until > now);
     changed |= s.toasts.len() != before;
+    changed |= views::pull_requests::poll(s, now, tx);
     changed |= views::review::poll(s, now, tx);
     changed |= views::tags::poll(s, now, tx);
     changed |= views::review::dialogs::poll(s, now, tx);

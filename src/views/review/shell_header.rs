@@ -112,33 +112,53 @@ pub fn header(s: &State, k: &Kit, minimal: bool) -> El {
         .fill(m.bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], m.border);
 
-    if !s.sidebar_visible {
+    if !crate::views::sidebar::visible(s) {
         bar = bar.child(
             IconButton::new(&icons::PANEL_LEFT)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Large)
-                .label("Show sidebar")
+                .label("Show navigation")
                 .shortcut(keys::TOGGLE_SIDEBAR)
-                .on_press(|s: &mut State| s.sidebar_visible = true)
+                .on_press(|s: &mut State| crate::views::sidebar::set_visible(s, true))
                 .build(k)
                 .key("review/show-sidebar"),
         );
+        bar = bar.child(brand_mark().ml(4.0).mr(4.0));
     }
-    bar = bar.child(brand_mark().ml(4.0).mr(4.0));
 
+    if s.is_local() {
+        return super::checkout::header(bar, s, k);
+    }
+    let pr = review.and_then(|r| pr_of(s, r));
+    let compact = super::frame::is_compact(s);
+    bar = bar.child(
+        IconButton::new(&CHEVRON_LEFT)
+            .variant(IconButtonVariant::GhostMuted)
+            .label("Back to pull requests")
+            .on_press(crate::views::pull_requests::guided::back)
+            .build(k)
+            .key("prs/back"),
+    );
     let (title, source) = match review {
         Some(r) => (title_of(s, r), Some(source_line(s, r))),
         None => ("Guided review".to_owned(), None),
     };
     let mut heading = col()
         .key("review/heading")
-        .min_w(160.0)
+        .min_w(if pr.is_some() { 0.0 } else { 160.0 })
         .shrink()
         .child(text(title).font(ty::LABEL_SEMIBOLD).color(m.fg).truncate());
     if let Some(src) = source {
         heading = heading.child(text(src).key("review/source").font(ty::META_MONO).color(m.fg_muted).truncate());
     }
-    bar = bar.child(heading).child(spacer());
+    if pr.is_none() || !compact {
+        bar = bar.child(heading);
+    }
+    bar = bar.child(spacer());
+    if let Some(p) = pr {
+        use crate::views::pull_requests::{PrTab, guided};
+        bar = bar.child(guided::tabs(s, p, PrTab::Guided, compact, false, k)).child(divider());
+    }
 
     if minimal {
         return bar;
@@ -559,7 +579,7 @@ pub(super) fn layer_progress(s: &State, r: &Review, l: &StackLayer) -> LayerProg
         let reviewed = if r.guide.is_some() { r.reviewed_count() } else { l.reviewed };
         return of(r, reviewed, chapters);
     }
-    match s.review_ui.shell.cache.iter().find(|c| c.target == ReviewTarget::PullRequest(l.number)) {
+    match super::pr_guide(s, l.number) {
         Some(cached) => of(cached, l.reviewed, l.chapters),
         None => LayerProgress { reviewed: l.reviewed, chapters: l.chapters, unposted: 0, posted: l.posted, posted_ago: None },
     }

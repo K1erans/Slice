@@ -21,7 +21,7 @@ use super::shell_header::source_line;
 use crate::guide::{Review, ReviewAction, ReviewTarget, Submitted};
 use crate::icons;
 use crate::state::*;
-use crate::theme::{cherry_kit, mila, size, ty};
+use crate::theme::{primary_kit, colors, size, ty};
 use crate::ui;
 
 /// Height of the chapter bar ([`super::frame::bar`]).
@@ -50,7 +50,7 @@ enum Lead {
 
 /// The shared lifecycle heading: lead + H1, then a body sentence.
 fn lifecycle(key: &str, lead: Lead, title: &str, detail: String, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let lead = match lead {
         Lead::Working => Spinner::new().size(16.0).color(m.fg_muted).build(k),
         Lead::Failed => row().size(16.0, 16.0).center().child(el().size(8.0, 8.0).radius(4.0).fill(m.danger)),
@@ -71,13 +71,13 @@ fn lifecycle(key: &str, lead: Lead, title: &str, detail: String, k: &Kit) -> El 
 /// A placeholder bar `w` × `h`: pulsing while working, still after an error
 /// (a pulse would say "still loading").
 fn ph(live: bool, w: f32, h: f32, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     if live { Skeleton::new().size(w, h).color(m.muted).build(k) } else { el().size(w, h).radius(size::RADIUS_SM).fill(m.muted) }
 }
 
 /// A placeholder bar `frac` of its parent's width, so it never outgrows its box.
 fn ph_frac(live: bool, frac: f32, h: f32, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let b = if live { Skeleton::new().height(h).color(m.muted).build(k) } else { el().h(h).radius(size::RADIUS_SM).fill(m.muted) };
     b.w_frac(frac)
 }
@@ -91,7 +91,7 @@ fn frame_shell(s: &State, key: &str, status: El, live: bool, k: &Kit) -> El {
 
 /// [`frame_shell`] at a given width: `compact` one column, else a `lw` guide column.
 fn shell_at(key: &str, status: El, live: bool, compact: bool, lw: f32, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let (pad, pad_y) = if compact { (12.0, 8.0) } else { (20.0, 12.0) };
 
     // The chapter bar: a picker and the segment ticks.
@@ -258,7 +258,7 @@ fn shell_at(key: &str, status: El, live: bool, compact: bool, lw: f32, k: &Kit) 
 // Idle
 
 pub fn idle(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let source = |key: &str, label: &str, icon: &'static rune::Icon, detail: String, target: ReviewTarget, enabled| {
         let card = row().key(key).role("button").label(label)
             .grow(1.0).w(0.0).min_w(0.0).h(74.0).px(16.0).gap(12.0).center_y()
@@ -339,7 +339,7 @@ fn clock(sec: f64) -> String {
 }
 
 pub fn generating(s: &State, r: &Review, progress: &[String], total: f64, quiet: f64, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let agent = format!("Claude ({})", s.settings.guide.model);
     let pr = match r.target {
         ReviewTarget::PullRequest(n) => format!("{}#{n}, ", s.repo().full_name()),
@@ -415,7 +415,7 @@ fn explain(message: &str) -> (String, Option<String>) {
 }
 
 pub fn error(s: &State, message: &str, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let (human, raw) = explain(message);
     let mut content = lifecycle("review/error", Lead::Failed, "The guide could not be written", human, k).child(
         row().mt(16.0).gap(8.0).child(
@@ -424,7 +424,7 @@ pub fn error(s: &State, message: &str, k: &Kit) -> El {
                 .variant(ButtonVariant::Contrast)
                 .control_size(rune_kit::ControlSize::Large)
                 .on_press(|s: &mut State, tx: &mut Tx| super::retry(s, tx))
-                .build(&cherry_kit(k))
+                .build(&primary_kit(k))
                 .key("review/try-again"),
         ),
     );
@@ -466,7 +466,7 @@ pub fn error(s: &State, message: &str, k: &Kit) -> El {
 // Done
 
 pub fn done(s: &State, r: &Review, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
     let is_pr = super::pr_number(r).is_some();
     let printed = matches!(r.submitted, Some(Submitted::Printed { .. }));
@@ -487,7 +487,7 @@ pub fn done(s: &State, r: &Review, k: &Kit) -> El {
         None => (String::new(), String::new()),
     };
 
-    // Nothing waits on the reviewer here: no cherry.
+    // Nothing waits on the reviewer here: no primary button.
     let back = if is_pr { "Back to pull requests" } else { "Back to changes" };
     let mut actions = row().gap(8.0).center().mt(24.0).child(
         Button::new(back)

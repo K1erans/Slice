@@ -143,7 +143,7 @@ impl Workspace {
                     this.register(repos, &root);
                 }
             }
-            this.startup = std::env::var_os("MILA_OPEN_REPO").map(PathBuf::from);
+            this.startup = std::env::var_os("SLICE_OPEN_REPO").map(PathBuf::from);
         }
         this
     }

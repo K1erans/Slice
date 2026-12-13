@@ -5,7 +5,7 @@ use super::workspace::Dialog;
 use crate::github::Method;
 use crate::guide::{DoorKind, Guide, ReviewAction};
 use crate::state::{ChecksState, PrState, PullRequest, State};
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::{icons, ui};
 use rune::{El, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl};
@@ -297,7 +297,7 @@ pub(super) fn indicator(s: &State, p: &PullRequest) -> Option<El> {
     };
     Some(
         rune::icon(&icons::LIST_CHECKS, 14.0)
-            .color(mila().warning)
+            .color(colors().warning)
             .label(hint.clone())
             .help(hint)
             .key(format!("prs/auto/indicator/{}", p.number)),
@@ -344,19 +344,19 @@ fn stepper(rule: Rule, rules: &Rules, on: bool, k: &Kit) -> El {
         .center_y()
         .gap(3.0)
         .radius(size::RADIUS_MD)
-        .fill(mila().bg)
+        .fill(colors().bg)
         .child(control(false))
         .child(
             row()
                 .w(45.0)
                 .center()
-                .child(text(label).font(ty::LABEL_MONO).color(if on { mila().fg } else { mila().fg_faint })),
+                .child(text(label).font(ty::LABEL_MONO).color(if on { colors().fg } else { colors().fg_faint })),
         )
         .child(control(true))
 }
 
 fn result(c: &Check, on: bool) -> El {
-    let m = mila();
+    let m = colors();
     let (icon, color) = if !on {
         (&icons::MINUS, m.fg_faint)
     } else if c.pass {
@@ -373,7 +373,7 @@ fn result(c: &Check, on: bool) -> El {
 
 /// The preview always covers the whole repository, even from a filtered inbox.
 fn previews(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let auto = &s.prs_ui.auto_merge;
     let r = &auto.draft;
     let mut list = col()
@@ -459,7 +459,7 @@ pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .preview
         .and_then(|n| candidates(s).find(|p| p.number == n))
         .map(|p| evaluate(s, p, r));
-    let m = mila();
+    let m = colors();
     let mut summary = row().w_full().center_y().gap(10.0);
     if let (Some(n), Some(report)) = (auto.preview, &report) {
         let required = match report.required_blockers.as_slice() {

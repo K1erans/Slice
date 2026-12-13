@@ -1,7 +1,7 @@
 //! Collect line comments locally, then publish them with one review decision.
 use super::{ReviewKind, progress, workspace::Dialog};
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::{icons, ui};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Kit, RadioGroup, RadioItem, TextArea};
@@ -40,7 +40,7 @@ pub(super) fn open(s: &mut State, n: u32) {
 
 pub(super) fn footer(s: &State, p: &PullRequest, k: &Kit) -> El {
     let n = p.number;
-    let m = mila();
+    let m = colors();
     let notes = s.prs_ui.notes(n);
     let count = notes.len();
     let stale = notes.iter().any(|note| note.outdated);
@@ -75,11 +75,11 @@ pub(super) fn footer(s: &State, p: &PullRequest, k: &Kit) -> El {
                 .min_w(0.0),
         )
         .child(spacer())
-        .child(ui::cherry_when_actionable(button, !super::guided::primary(s, p), k).key("prs/finish"))
+        .child(ui::primary_when_actionable(button, !super::guided::primary(s, p), k).key("prs/finish"))
 }
 
 fn note_card(note: &progress::Note, action: El) -> El {
-    let m = mila();
+    let m = colors();
     let c = &note.line;
     let side = if c.left { "removed" } else { "added" };
     let range = if c.start == c.end {
@@ -143,7 +143,7 @@ fn note_card(note: &progress::Note, action: El) -> El {
 
 /// Keep private notes distinct from the public conversation.
 pub(super) fn preview(s: &State, p: &PullRequest, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut list = col().key("prs/unsent").w_full().gap(8.0).child(
         row()
             .w_full()
@@ -173,7 +173,7 @@ pub(super) fn preview(s: &State, p: &PullRequest, k: &Kit) -> El {
 
 pub(super) fn dialog(s: &State, n: u32, k: &Kit, layer: &mut Vec<El>) {
     let Some(p) = progress::pr(s, n) else { return };
-    let m = mila();
+    let m = colors();
     let ui = &s.prs_ui;
     let notes = ui.notes(n);
     let kind = ui.review_kind;

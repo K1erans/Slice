@@ -10,24 +10,26 @@ use std::{
     sync::OnceLock,
 };
 
-pub(super) const HELPER: &str = "--mila-update-helper";
+pub(super) const HELPER: &str = "--slice-update-helper";
 const FAILED: &str = "The updater stopped. Check the installation and try again.";
 const STORAGE: &str = "Slice needs write access to your Applications folder.";
 static RUNNING: OnceLock<File> = OnceLock::new();
 
 fn installed_app(home: &Path, executable: &Path) -> Option<PathBuf> {
-    let applications = home.join("Applications");
-    let installed = super::INSTALLATIONS
-        .into_iter()
-        .map(|(app, _)| applications.join(app))
-        .find(|app| app.join("Contents/MacOS/mila") == executable)?;
+    let installed = home.join("Applications").join(super::APP_NAME);
+    if installed.join("Contents/MacOS/slice") != executable {
+        return None;
+    }
     (executable.canonicalize().ok()? == executable).then_some(installed)
 }
 
 pub(super) fn paths() -> Option<(PathBuf, PathBuf)> {
     let home = std::env::home_dir()?.canonicalize().ok()?;
     let installed = installed_app(&home, &std::env::current_exe().ok()?)?;
-    let dir = home.join("Library/Application Support/red.mila.Mila/Updates");
+    let dir = home
+        .join("Library/Application Support")
+        .join(super::BUNDLE_ID)
+        .join("Updates");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -140,7 +142,7 @@ pub(super) fn armed(mut pipe: impl Read) -> bool {
 
 pub(super) fn workspace(parent: &Path) -> Result<tempfile::TempDir, String> {
     tempfile::Builder::new()
-        .prefix(".mila-update-")
+        .prefix(".slice-update-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)
         .map_err(|_| STORAGE.into())
@@ -210,13 +212,13 @@ mod tests {
         let home = root.path().canonicalize().unwrap();
         for (path, accepted) in [
             ("Applications/Slice.app", true),
-            ("Applications/Mila.app", true),
+            ("Applications/Other.app", false),
             ("Applications/Slice 2.app", false),
             ("Downloads/Slice.app", false),
-            ("Applications/nested/Mila.app", false),
+            ("Applications/nested/Slice.app", false),
         ] {
             let app = home.join(path);
-            let exe = app.join("Contents/MacOS/mila");
+            let exe = app.join("Contents/MacOS/slice");
             fs::create_dir_all(exe.parent().unwrap()).unwrap();
             fs::write(&exe, []).unwrap();
             assert_eq!(installed_app(&home, &exe), accepted.then_some(app));

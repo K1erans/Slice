@@ -7,7 +7,7 @@
 use rune::{Color, El, Icon, Span, col, row, text};
 
 use crate::guide::Side;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 
 // ---------------------------------------------------------------------------
 // File kinds (file-kind.ts)
@@ -552,7 +552,7 @@ pub fn find_sensitive_files<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec
 /// with a span per run. `code` renders mono on a muted chip (one point smaller than
 /// `size`), **bold** in `fg` at 600; plain runs take `color` (and `weight`).
 pub fn push_inline(out: &mut String, spans: &mut Vec<Span>, src: &str, size: f32, color: Color, weight: Option<f32>) {
-    let m = mila();
+    let m = colors();
     let plain = |out: &mut String, spans: &mut Vec<Span>, t: &str| {
         if t.is_empty() {
             return;
@@ -609,7 +609,7 @@ pub fn inline(src: &str, style: rune::tok::TextStyle, color: Color) -> El {
 
 /// Paragraphs, `- ` / `* ` bullets, `#` headings and ``` fences, with inline markdown.
 pub fn prose(src: &str, style: rune::tok::TextStyle, color: Color) -> El {
-    let m = mila();
+    let m = colors();
     let mut out = col().w_full().min_w(0.0).gap(10.0);
     let lines: Vec<&str> = src.lines().collect();
     let mut i = 0;
@@ -676,7 +676,7 @@ pub fn prose(src: &str, style: rune::tok::TextStyle, color: Color) -> El {
 /// Long lines scroll sideways (sketches are drawn with box characters, so they
 /// must not wrap).
 pub fn code_block(src: &str, diff: bool) -> El {
-    let m = mila();
+    let m = colors();
     let mut lines = col().w_full().min_w(0.0).py(8.0);
     for l in src.lines() {
         let (fill, color) = if diff && l.starts_with('+') && !l.starts_with("+++") {
@@ -723,32 +723,32 @@ macro_rules! line_icon {
     };
 }
 
-line_icon!(KIND_CODE, "mila-review-kind-code", r#"<path d="M8 6l-6 6 6 6M16 6l6 6-6 6" />"#);
+line_icon!(KIND_CODE, "slice-review-kind-code", r#"<path d="M8 6l-6 6 6 6M16 6l6 6-6 6" />"#);
 line_icon!(
     KIND_TEST,
-    "mila-review-kind-test",
+    "slice-review-kind-test",
     r#"<path d="M9 3h6M10 3v6l-5.5 9.5A1.7 1.7 0 0 0 6 21h12a1.7 1.7 0 0 0 1.5-2.5L14 9V3M7.5 15h9" />"#
 );
-line_icon!(KIND_DOCS, "mila-review-kind-docs", r#"<path d="M7 3h7l5 5v13H7zM14 3v5h5M10 13h6M10 17h6" />"#);
+line_icon!(KIND_DOCS, "slice-review-kind-docs", r#"<path d="M7 3h7l5 5v13H7zM14 3v5h5M10 13h6M10 17h6" />"#);
 line_icon!(
     KIND_GENERATED,
-    "mila-review-kind-generated",
+    "slice-review-kind-generated",
     r#"<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9" />"#
 );
-line_icon!(ARROW_RIGHT, "mila-review-arrow-right", r#"<path d="M5 12h14" /> <path d="m12 5 7 7-7 7" />"#);
+line_icon!(ARROW_RIGHT, "slice-review-arrow-right", r#"<path d="M5 12h14" /> <path d="m12 5 7 7-7 7" />"#);
 line_icon!(
     ARROW_LEFT_RIGHT,
-    "mila-review-arrow-left-right",
+    "slice-review-arrow-left-right",
     r#"<path d="M8 3 4 7l4 4" /> <path d="M4 7h16" /> <path d="m16 21 4-4-4-4" /> <path d="M20 17H4" />"#
 );
 line_icon!(
     TRIANGLE_ALERT,
-    "mila-review-triangle-alert",
+    "slice-review-triangle-alert",
     r#"<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" /> <path d="M12 9v4" /> <path d="M12 17h.01" />"#
 );
 line_icon!(
     MESSAGE_SQUARE_PLUS,
-    "mila-review-message-square-plus",
+    "slice-review-message-square-plus",
     r#"<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /> <path d="M12 7v6" /> <path d="M9 10h6" />"#
 );
 

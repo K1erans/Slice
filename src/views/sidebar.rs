@@ -5,7 +5,7 @@ use rune_kit::{Combobox, ComboboxEvent, ComboboxOption, ComboboxState, ControlSi
 use crate::app::keys;
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, tint, ty};
+use crate::theme::{colors, size, tint, ty};
 use crate::ui;
 use crate::views::pull_requests;
 
@@ -36,7 +36,7 @@ pub struct SidebarUi {
 
 /// One set of destinations keeps keyboard behaviour and badges consistent across layouts.
 fn destination(s: &State, route: Route, icons_only: bool, tabs: bool) -> El {
-    let m = mila();
+    let m = colors();
     let grouped = !tabs && !icons_only && matches!(route, Route::PullRequests(_));
     let (key, icon, label, count) = match route {
         Route::Changes => ("changes", &icons::FILE_DIFF, "Changes", s.changes.len()),
@@ -152,7 +152,7 @@ fn collaboration(s: &State) -> impl Iterator<Item = Route> {
 
 /// The live workspace and hidden sidebar still expose every collaboration tab.
 pub(super) fn collaboration_tabs(s: &State) -> El {
-    let m = mila();
+    let m = colors();
     row()
         .key("prs/collaboration")
         .w_full()
@@ -177,7 +177,7 @@ fn action(k: &Kit, key: &str, icon: &'static Icon, label: &str, on_press: fn(&mu
 }
 
 pub fn view(s: &State, (width, height): (f32, f32), k: &Kit, layer: &mut Vec<El>) -> El {
-    let m = mila();
+    let m = colors();
     let rail = s.settings.layout == Layout::Rail;
     let tabs = s.settings.layout == Layout::Tabs;
     let icons_only = rail || (tabs && width < if s.merge.is_some() { 1900.0 } else { 1770.0 });
@@ -337,7 +337,7 @@ pub fn view(s: &State, (width, height): (f32, f32), k: &Kit, layer: &mut Vec<El>
 }
 
 fn repo_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let m = mila();
+    let m = colors();
     let repo = s.repo();
     let rail = s.settings.layout == Layout::Rail;
     let tabs = s.settings.layout == Layout::Tabs;

@@ -17,11 +17,11 @@ fn script(path: &Path, body: &str) {
 
 #[test]
 fn connected_pr_actions() {
-    if env::var_os("MILA_INBOX_FIXTURE").is_some() {
+    if env::var_os("SLICE_INBOX_FIXTURE").is_some() {
         exercise();
         return;
     }
-    let dir = env::temp_dir().join(format!("mila-pr-test-{}", std::process::id()));
+    let dir = env::temp_dir().join(format!("slice-pr-test-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let git = |args: &[&str]| {
         assert!(
@@ -100,9 +100,9 @@ esac
     let result = Command::new(env::current_exe().unwrap())
         .current_dir(&dir)
         .args(["--exact", "tests::github_inbox::connected_pr_actions", "--nocapture"])
-        .env("MILA_INBOX_FIXTURE", "1")
+        .env("SLICE_INBOX_FIXTURE", "1")
         .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
-        .env("MILA_CONFIG_DIR", &dir)
+        .env("SLICE_CONFIG_DIR", &dir)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ALLOW_PROTOCOL", "file")
         .status();

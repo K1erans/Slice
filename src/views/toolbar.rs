@@ -17,7 +17,7 @@ use crate::app::keys;
 use crate::icons;
 use crate::local::{self,Action};
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 
 pub use ops::complete_op;
@@ -37,7 +37,7 @@ pub struct ToolbarUi {
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let m = mila();
+    let m = colors();
     let mut bar = row()
         .key("toolbar")
         .on_layout(|s: &mut State, rect: [f32; 4]| s.toolbar_ui.width = rect[2])
@@ -146,7 +146,7 @@ fn compact_pr_diff(s: &State) -> bool {
 }
 
 fn branch_switcher(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let m = mila();
+    let m = colors();
     let open = s.toolbar_ui.branch_picker.is_open();
     let content = row()
         .gap(8.0)
@@ -199,7 +199,7 @@ fn branch_switcher(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             if ahead == 0 && behind == 0 {
                 return None;
             }
-            let m = mila();
+            let m = colors();
             let mut r = row().gap(6.0).center_y();
             if ahead > 0 {
                 r = r.child(text(format!("↑{ahead}")).font(ty::COUNT).color(m.fg_muted));
@@ -232,7 +232,7 @@ pub(super) fn diff_toggle(s: &State, k: &Kit) -> El {
     // `raised` so it doesn't dissolve into the page.
     let mut tk = k.clone();
     tk.metrics.segmented = Some(SegmentedMetrics { height: size::BUTTON_H, ..SegmentedMetrics::kit(k) });
-    tk.c.bg_base = mila().raised;
+    tk.c.bg_base = colors().raised;
     SegmentedControl::new(&["Split", "Unified"], Some(selected))
         .label("Diff layout")
         .icon_only(compact_pr_diff(s))
@@ -294,7 +294,7 @@ fn sync_look(sync: &SyncState) -> SyncLook {
     }
 }
 
-/// Whether the sync button is the screen's one cherry button: syncing is the next
+/// Whether the sync button is the screen's one primary button: syncing is the next
 /// action (`State::next_action`) and the page doesn't show that action itself (the
 /// Branch Briefing does) or own a different primary (Submit review, guided review…).
 fn sync_is_primary(s: &State) -> bool {
@@ -309,7 +309,7 @@ fn sync_is_primary(s: &State) -> bool {
 }
 
 fn sync_button(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let sync = s.sync_state();
     let busy = matches!(sync, SyncState::InProgress(_));
     let primary = !busy && sync_is_primary(s);
@@ -322,7 +322,7 @@ fn sync_button(s: &State, k: &Kit) -> El {
     let (kit, variant) = if busy {
         (k.clone(), ButtonVariant::Loading)
     } else if primary {
-        (crate::theme::cherry_kit(k), ButtonVariant::Contrast)
+        (crate::theme::primary_kit(k), ButtonVariant::Contrast)
     } else {
         (k.clone(), ButtonVariant::Neutral)
     };
@@ -420,7 +420,7 @@ pub fn scene_pushing(s: &mut State) {
     s.op = Some((MockOp::Push, f64::MAX));
 }
 
-/// Nothing staged and the branch ahead: the sync button is the cherry next action.
+/// Nothing staged and the branch ahead: the sync button is the primary action.
 pub fn scene_push_primary(s: &mut State) {
     for c in &mut s.changes {
         c.included = false;

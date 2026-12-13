@@ -42,7 +42,7 @@ use crate::guide::{
 };
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 
 pub use lines::{diff_mode, file_key, gutter_key};
@@ -52,7 +52,7 @@ use whiteboard::atoms::{pill, pressable, stripe_box};
 
 /// Lucide `pin`.
 pub static PIN: Icon = Icon {
-    name: "mila-review-pin",
+    name: "slice-review-pin",
     view: 24.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5" /><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" /></g>"#,
 };
@@ -521,7 +521,7 @@ fn pins_block(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> Option<El
     if pins.is_empty() {
         return None;
     }
-    let m = mila();
+    let m = colors();
     let mut c = col().key(format!("review/chapter/{ci}/pins")).w_full().gap(2.0).child(
         row().gap(6.0).center_y().pb(4.0).child(rune::icon(&PIN, 12.0).color(m.fg_faint)).child(ui::eyebrow("Pinned to this chapter")),
     );
@@ -620,7 +620,7 @@ fn door_tags(g: &Guide, ci: usize, open: bool, k: &Kit) -> Option<El> {
 }
 
 fn door_details(g: &Guide, ci: usize) -> Option<El> {
-    let m = mila();
+    let m = colors();
     let d = g.sections.get(ci)?.door.as_ref()?;
     let mut c = col().key(format!("review/card/{ci}/door-details")).w_full().gap(4.0).px(12.0).py(8.0);
     if !d.reason.is_empty() {
@@ -643,14 +643,14 @@ fn reviewed_box(r: &Review, ci: usize, k: &Kit) -> El {
 
 /// "02 / 03".
 fn position(ci: usize, n: usize) -> El {
-    let m = mila();
+    let m = colors();
     let mono = ty::LABEL_MONO;
     row().child(text(format!("{:02}", ci + 1)).font(mono).color(m.fg)).child(text(format!(" / {n:02}")).font(mono).color(m.fg_muted))
 }
 
 /// One of the card's files as a row: name, folder, +/-. Pressing it shows the file.
 fn file_row(r: &Review, path: &str, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let name = path.rsplit('/').next().unwrap_or(path).to_owned();
     let dir = path.rsplit_once('/').map(|(d, _)| d.rsplit('/').next().unwrap_or(d).to_owned()).unwrap_or_default();
     let fi = r.files.iter().position(|f| f.path == path);
@@ -690,7 +690,7 @@ fn file_row(r: &Review, path: &str, k: &Kit) -> El {
 /// The chapter's guide column: number, title, Reviewed and door tags,
 /// narrative, Shape, files, pins and the chapter's comments.
 pub fn chapter_left(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let ui = &s.review_ui.chapters;
     let sec = &g.sections[ci];
     let n = g.sections.len();
@@ -756,7 +756,7 @@ pub fn chapter_left(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El 
 
 /// Everything else / Tests: what they are, their files and their comments.
 pub fn card_left(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let title = r.card_title(ci).unwrap_or_default();
     let overview = match kind_of(g, ci) {
         CardKind::Tests if !g.tests_overview.trim().is_empty() => g.tests_overview.clone(),
@@ -786,7 +786,7 @@ pub fn card_left(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El {
 
 /// The Briefing's "Global comment" tab: comments on the whole change.
 pub fn global_column(s: &State, r: &Review, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     col()
         .key("review/global-tab")
         .w_full()
@@ -809,7 +809,7 @@ pub fn global_column(s: &State, r: &Review, k: &Kit) -> El {
 
 /// The card's file cards, or a note when none of them is in the diff.
 fn file_cards(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let files = card_files(g, ci);
     let mut c = col().w_full().gap(16.0);
     if files.iter().all(|(f, _)| r.file(f).is_none()) {
@@ -856,7 +856,7 @@ pub fn two_way_work(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El 
 /// One-way act 2: "The change, in short", then "The code, in full" with line
 /// and range comments, then the way on to Explain it.
 pub fn read_the_code(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let sec = &g.sections[ci];
     let mut c = col().key(format!("review/dr/{ci}/code")).w_full().gap(16.0).padding(20.0);
     // Steps count from 1 on each act's own screen (fable-interaction 23).
@@ -955,7 +955,7 @@ pub fn files_work(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El {
 // ----- Chapter checks (ChapterChecks)
 
 fn chapter_checks(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> Option<El> {
-    let m = mila();
+    let m = colors();
     let files = card_files(g, ci);
     let diffs: Vec<&FileDiff> = files.iter().filter_map(|(f, _)| r.file(f)).collect();
     let escapes = kinds::find_type_escapes(diffs.iter().map(|d| (d.path.as_str(), d.unified.as_str())));
@@ -1091,7 +1091,7 @@ fn chapter_checks(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> Optio
 /// "Comment on this chapter": F's full-width dashed placeholder row. Pressing
 /// it opens the composer in its place, focused.
 fn add_row(key: String, label: &str, on: impl Fn(&mut State, &mut Tx) + 'static, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     pressable(
         row()
             .key(key)

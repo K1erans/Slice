@@ -4,11 +4,11 @@
 use rune::{Color, El, Icon, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
-use super::{card, connection_label, hint, waiting};
+use super::{back_button, card, hint, waiting};
 use crate::accounts::{self, Provider, Repositories, Status};
 use crate::icons;
 use crate::state::State;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 use crate::views::add_repo::{self, AddTab};
 
@@ -49,18 +49,25 @@ pub(super) fn view(s: &State, k: &Kit) -> El {
     {
         chooser = chooser.child(
             hint(error.clone())
-                .color(mila().danger)
+                .color(colors().danger)
                 .key("welcome/local-error"),
         );
     }
-    for provider in Provider::ALL {
-        let message = match s.accounts.status(provider) {
-            Status::Checking => format!("Checking {}…", provider.name()),
-            Status::Connected(label) => connection_label(provider, label),
-            Status::Unavailable(reason) => format!("{} · {reason}", provider.name()),
-            Status::Disconnected => continue,
-        };
-        chooser = chooser.child(hint(message));
+    let mut summary = match s.accounts.status(Provider::GitHub) {
+        Status::Checking => "Checking GitHub…".to_owned(),
+        Status::Connected(label) => format!("Connected to GitHub as @{label}."),
+        Status::Unavailable(reason) => format!("GitHub · {reason}"),
+        Status::Disconnected => "Working locally.".to_owned(),
+    };
+    if let Some(p) = s.accounts.preferred
+        && s.accounts.connected(p).is_some()
+    {
+        summary.push_str(&format!(" {} is your preferred provider.", p.tool_name()));
+    }
+    for p in [Provider::Codex, Provider::Claude] {
+        if let Status::Unavailable(reason) = s.accounts.status(p) {
+            chooser = chooser.child(hint(format!("{} · {reason}", p.tool_name())));
+        }
     }
     chooser = chooser.child(tools);
     if !s.local.paths.is_empty() {
@@ -90,25 +97,34 @@ pub(super) fn view(s: &State, k: &Kit) -> El {
         chooser = chooser.child(github(s, k));
     }
 
-    col().w_full().gap(12.0).child(chooser).child(
-        row()
-            .w_full()
-            .justify_between()
-            .child(
-                Button::new("Back")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(accounts::back)
-                    .build(k)
-                    .key("welcome/back"),
-            )
-            .child(
-                Button::new("Try the demo workspace")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|s: &mut State, tx: &mut Tx| crate::local::select(s, 0, tx))
-                    .build(k)
-                    .key("welcome/demo"),
-            ),
-    )
+    col()
+        .w_full()
+        .gap(16.0)
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(
+                    text("Choose a repository")
+                        .font(ty::DISPLAY)
+                        .color(colors().fg),
+                )
+                .child(hint(summary)),
+        )
+        .child(chooser)
+        .child(
+            row()
+                .w_full()
+                .justify_between()
+                .child(back_button(k))
+                .child(
+                    Button::new("Try the demo workspace")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut State, tx: &mut Tx| crate::local::select(s, 0, tx))
+                        .build(k)
+                        .key("welcome/demo"),
+                ),
+        )
 }
 
 fn section(label: &str, list: El, count: usize, height: f32) -> El {
@@ -125,7 +141,7 @@ fn section(label: &str, list: El, count: usize, height: f32) -> El {
         .w_full()
         .gap(6.0)
         .pt(12.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], mila().border)
+        .border_sides([1.0, 0.0, 0.0, 0.0], colors().border)
         .child(
             row()
                 .gap(8.0)
@@ -148,7 +164,7 @@ pub(crate) fn github(s: &State, k: &Kit) -> El {
                     pick_row(
                         k,
                         &format!("welcome/github/{i}"),
-                        &icons::CLOUD_DOWNLOAD,
+                        &icons::GITHUB,
                         full,
                         None,
                     )
@@ -161,7 +177,7 @@ pub(crate) fn github(s: &State, k: &Kit) -> El {
         status @ (Repositories::Idle | Repositories::Failed(_)) => {
             let mut panel = col().w_full().gap(8.0);
             if let Repositories::Failed(message) = status {
-                panel = panel.child(hint(message.clone()).color(mila().danger));
+                panel = panel.child(hint(message.clone()).color(colors().danger));
             }
             panel.child(
                 Button::new("Load GitHub repositories")
@@ -176,7 +192,7 @@ pub(crate) fn github(s: &State, k: &Kit) -> El {
 }
 
 fn pick_row(k: &Kit, key: &str, icon: &'static Icon, title: &str, meta: Option<&str>) -> El {
-    let m = mila();
+    let m = colors();
     row()
         .key(key.to_owned())
         .label(title.to_owned())

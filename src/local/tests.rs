@@ -197,7 +197,7 @@ fn creation_ignore_discard_and_identity_are_local_and_literal() {
     )
     .unwrap();
     assert_eq!(r.git(&["config", "--local", "user.name"]), "Author");
-    assert_eq!(parent.git(&["config", "--local", "user.name"]), "Mila Test");
+    assert_eq!(parent.git(&["config", "--local", "user.name"]), "Slice Test");
     if read::target(&r.root).unwrap().head.is_empty() {
         action(&r, Action::Commit("Initial".into())).unwrap();
     }

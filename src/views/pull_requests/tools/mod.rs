@@ -8,7 +8,7 @@ use super::{LineDraft, PrTab};
 use crate::{
     icons,
     state::*,
-    theme::{mila, size, ty},
+    theme::{colors, size, ty},
     ui,
 };
 use rune::{El, TextEdit, Tx, col, row, spacer, text};
@@ -151,7 +151,7 @@ pub(super) fn body_key(s: &State, n: u32) -> String {
 }
 
 pub(super) fn navigation(s: &State, p: &PullRequest, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let n = p.number;
     let Some(t) = s.prs_ui.methods.get(&n) else {
         return super::file_list::view(s, p, k);
@@ -236,10 +236,10 @@ pub(super) fn navigation(s: &State, p: &PullRequest, k: &Kit) -> El {
 }
 
 fn hint(label: impl Into<String>) -> El {
-    text(label.into()).font(ty::LABEL).color(mila().fg_muted).wrap()
+    text(label.into()).font(ty::LABEL).color(colors().fg_muted).wrap()
 }
 fn note(label: impl Into<String>) -> El {
-    text(label.into()).font(ty::LABEL).color(mila().fg).wrap().selectable(true)
+    text(label.into()).font(ty::LABEL).color(colors().fg).wrap().selectable(true)
 }
 fn card() -> El {
     col()
@@ -248,14 +248,14 @@ fn card() -> El {
         .gap(9.0)
         .padding(14.0)
         .radius(size::RADIUS_LG)
-        .border(1.0, mila().border)
-        .fill(mila().surface)
+        .border(1.0, colors().border)
+        .fill(colors().surface)
 }
 fn actions() -> El {
     row().w_full().center_y().gap(8.0).flex_wrap()
 }
 fn title(label: impl Into<String>) -> El {
-    text(label.into()).font(ty::H2).color(mila().fg).wrap()
+    text(label.into()).font(ty::H2).color(colors().fg).wrap()
 }
 
 pub(super) fn view(s: &State, p: &PullRequest, k: &Kit) -> El {
@@ -324,7 +324,7 @@ pub(super) fn inline_tools(s: &State, d: &LineDraft, k: &Kit) -> El {
     if let Some(edit) = edit {
         group = group
             .child(ui::eyebrow("Original"))
-            .child(text(original).font(ty::MONO).color(mila().danger).wrap())
+            .child(text(original).font(ty::MONO).color(colors().danger).wrap())
             .child(ui::eyebrow("Proposed replacement"))
             .child(
                 rune_kit::TextArea::new(edit)

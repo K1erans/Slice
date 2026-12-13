@@ -7,7 +7,15 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const REPO: &str = "K1erans/mila";
+// Pin the repository ID even if the repository is renamed. Official builds
+// take the exact owner/name from Actions, never from the user's checkout.
+#[cfg(not(test))]
+const REPO: &str = match option_env!("GITHUB_REPOSITORY") {
+    Some(repo) => repo,
+    None => "K1erans/slice",
+};
+#[cfg(test)]
+const REPO: &str = "K1erans/slice";
 const REPO_ID: u64 = 1494298391;
 const WORKFLOW: &str = "macos.yml";
 const ARTIFACT: &str = "Slice-macOS-arm64";

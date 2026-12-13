@@ -14,7 +14,7 @@ use rune_kit::{Button, ButtonVariant, Callout, ColorPicker, Hsv, Kit, SegmentedC
 use super::group;
 use crate::icons;
 use crate::state::*;
-use crate::theme::{self, RoleGroup, Theme, mila, size, store, ty};
+use crate::theme::{self, RoleGroup, Theme, colors, size, store, ty};
 use crate::ui;
 
 /// Theme cards per row.
@@ -77,7 +77,7 @@ fn delete(s: &mut State, tx: &mut Tx) {
     let Some(i) = s.settings.custom_themes.iter().position(|t| t.id == s.settings.theme_id) else { return };
     let t = s.settings.custom_themes.remove(i);
     store::delete_custom(&t.id);
-    let fallback = if t.palette.is_light() { "mila-light" } else { theme::DEFAULT_ID };
+    let fallback = if t.palette.is_light() { "slice-light" } else { theme::DEFAULT_ID };
     choose(s, fallback);
     s.toast(format!("Deleted “{}”", t.name), false, tx);
 }
@@ -160,7 +160,7 @@ pub(super) fn import(s: &mut State, text: &str, tx: &mut Tx) {
 
 /// The Theme group: a card per theme, then a footer with what you can do with them.
 pub(super) fn picker(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let chosen = &s.settings.theme_id;
     let all: Vec<&Theme> = theme::presets().iter().chain(s.settings.custom_themes.iter()).collect();
     let mut grid = col().key("settings/appearance/themes").w_full().padding(16.0).gap(12.0);
@@ -219,7 +219,7 @@ pub(super) fn picker(s: &State, k: &Kit) -> El {
 
 /// A theme's card: a miniature of the app in its colours, and its name.
 fn card(t: &Theme, selected: bool, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let p = t.palette.ui;
     let line = |w: f32, c: Color| row().w(w).h(5.0).radius(2.5).fill(c);
     let preview = row()
@@ -292,7 +292,7 @@ fn card(t: &Theme, selected: bool, k: &Kit) -> El {
 /// readability warning; tabs for the colour groups; that group's colours beside the
 /// picker for the selected one; and a live preview. Nothing for a built-in theme.
 pub(super) fn editor(s: &State, k: &Kit) -> Option<El> {
-    let m = mila();
+    let m = colors();
     let t = s.settings.theme();
     if !t.custom {
         return None;
@@ -385,7 +385,7 @@ pub(super) fn editor(s: &State, k: &Kit) -> Option<El> {
 
 /// One colour in the list: swatch, name and hex code. Pressing it selects it.
 fn color_item(t: &Theme, r: &'static theme::Role, selected: bool, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let value = (r.get)(&t.palette);
     let key = r.key;
     row()
@@ -443,7 +443,7 @@ fn picker_for(s: &State, r: &'static theme::Role, hsv: Hsv, k: &Kit) -> El {
 /// every colour shows somewhere while you edit (Settings itself only shows some).
 fn live_preview(p: &theme::Palette) -> El {
     let (u, c) = (p.ui, p.code);
-    let m = mila();
+    let m = colors();
     let bar = |w: f32, col: Color| row().w(w).h(6.0).radius(3.0).fill(col);
     let side_row = |label: &'static str, on: bool| {
         row()
@@ -634,10 +634,10 @@ mod tests {
     #[test]
     fn choosing_a_theme_recolours_the_app() {
         let mut rt = app();
-        rt.click("settings/appearance/theme/mila-light");
+        rt.click("settings/appearance/theme/slice-light");
         run(&mut rt);
-        assert_eq!(rt.state.settings.theme_id, "mila-light");
-        assert_eq!(mila().bg, theme::preset("mila-light").unwrap().palette.ui.bg);
+        assert_eq!(rt.state.settings.theme_id, "slice-light");
+        assert_eq!(colors().bg, theme::preset("slice-light").unwrap().palette.ui.bg);
         assert!(rt.find("settings/appearance/theme-name").is_none(), "built-in themes have no editor");
     }
 
@@ -663,7 +663,7 @@ mod tests {
         assert!(rt.find("settings/appearance/picker/primary").is_some());
         rt.update(|s, _| set_color(s, "primary", Hsv::from_hex("#00AA55").unwrap(), true));
         run(&mut rt);
-        assert_eq!(theme::to_hex(mila().primary), "#00AA55");
+        assert_eq!(theme::to_hex(colors().primary), "#00AA55");
         assert_eq!(theme::preset("midnight").unwrap().palette.ui.primary, theme::parse_hex("#5B8CFF").unwrap(), "the preset is untouched");
     }
 
@@ -683,7 +683,7 @@ mod tests {
         rt.click("settings/appearance/delete");
         run(&mut rt);
         assert_eq!(rt.state.settings.custom_themes.len(), 1);
-        assert_eq!(rt.state.settings.theme_id, "mila-light", "a light theme falls back to Slice Light");
+        assert_eq!(rt.state.settings.theme_id, "slice-light", "a light theme falls back to Slice Light");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use super::{cancel_edit, markup, open_link, save, title_error};
 use crate::app::keys;
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 
 /// Write (the Markdown) or Preview (as the page will read).
@@ -110,7 +110,7 @@ fn ed(s: &mut State) -> Option<&mut Editor> {
 
 /// The editor in the detail pane.
 pub fn view(s: &State, e: &Editor, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let narrow = super::is_narrow(s);
     let heading = match e.page.and_then(|id| s.autowiki.iter().find(|p| p.id == id)) {
         Some(p) => format!("Editing {}", p.title()),
@@ -188,13 +188,13 @@ pub fn view(s: &State, e: &Editor, k: &Kit) -> El {
 /// A kit whose segmented "selected" pill is `raised`, so it reads against the page.
 fn segmented_kit(k: &Kit) -> Kit {
     let mut tk = k.clone();
-    tk.c.bg_base = mila().raised;
+    tk.c.bg_base = colors().raised;
     tk
 }
 
 /// The Markdown, in mono, coloured by the shared highlighter as you type.
 fn write(e: &Editor, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut mk = k.clone();
     mk.metrics.text_area = Some(TextAreaMetrics { style: ty::MONO.lh(20.0), padding: 14.0 });
     let area = TextArea::new(&e.body)
@@ -244,7 +244,7 @@ fn markdown_spans(src: &str) -> Vec<Span> {
 
 /// The page as it will read, in a card.
 fn preview(s: &State, e: &Editor, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let card = col()
         .key("autowiki/editor/preview")
         .w_full()
@@ -265,7 +265,7 @@ fn preview(s: &State, e: &Editor, k: &Kit) -> El {
 
 /// Edit summary, Cancel and the screen's one primary, Save page.
 fn bottom_bar(s: &State, e: &Editor, narrow: bool, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let can_save = e.changed() && title_error(s, e).is_none();
     let mut save_b = Button::new(if e.page.is_some() { "Save page" } else { "Create page" })
         .shortcut(keys::AUTOWIKI_SAVE)
@@ -295,5 +295,5 @@ fn bottom_bar(s: &State, e: &Editor, narrow: bool, k: &Kit) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], m.border)
         .child(summary.grow(1.0).shrink().min_w(0.0))
         .child(Button::new("Cancel").variant(ButtonVariant::Ghost).shortcut(keys::AUTOWIKI_CANCEL).on_press(cancel_edit).build(k).key("autowiki/editor/cancel"))
-        .child(ui::cherry_when_actionable(save_b, can_save, k).key("autowiki/editor/save"))
+        .child(ui::primary_when_actionable(save_b, can_save, k).key("autowiki/editor/save"))
 }

@@ -13,7 +13,7 @@ use super::kinds;
 use crate::guide::{PostMark, Severity};
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::views::review::dialogs::posted::{self, CardMark};
 use crate::views::review::drafts::{self, Which};
 use crate::views::review::whiteboard::atoms::stripe_box;
@@ -31,7 +31,7 @@ pub fn severity_badge(sev: Severity, k: &Kit) -> El {
 /// The stripe of a saved comment: only Blocking gets a coloured edge. Should
 /// fix is the default severity, so it reads as a plain comment, not a warning.
 fn stripe(sev: Severity) -> Option<rune::Color> {
-    (sev == Severity::Blocking).then(|| mila().danger)
+    (sev == Severity::Blocking).then(|| colors().danger)
 }
 
 /// The Blocking | Should fix | Nit segmented control of a composer.
@@ -51,7 +51,7 @@ pub fn severity_picker(key: &str, current: Severity, set: fn(&mut State, Severit
 /// changed (the next post sends the edit as an update, not a second comment).
 /// Keyed `{key}/posted` or `{key}/edited`.
 fn post_marker(key: &str, mark: &CardMark) -> El {
-    let m = mila();
+    let m = colors();
     let tag = row().gap(4.0).items_center();
     match mark.mark {
         PostMark::Edited => tag
@@ -79,7 +79,7 @@ pub fn comment_card(
     on_delete: impl Fn(&mut State) + 'static,
     k: &Kit,
 ) -> El {
-    let m = mila();
+    let m = colors();
     let mut tags = row().gap(8.0).items_center();
     let mut any = false;
     if sev != Severity::ShouldFix {
@@ -174,7 +174,7 @@ fn save_composer(s: &mut State, which: Option<Which>, edit: fn(&mut State) -> &m
 }
 
 pub fn composer(edit: &TextEdit, severity: Severity, c: ComposerSpec, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let (save, cancel, field) = (c.save, c.cancel, c.edit);
     let which = Which::of_key(&c.key);
     let input = TextArea::new(edit)
@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn only_blocking_gets_a_coloured_edge() {
-        assert_eq!(stripe(Severity::Blocking), Some(mila().danger));
+        assert_eq!(stripe(Severity::Blocking), Some(colors().danger));
         assert_eq!(stripe(Severity::ShouldFix), None, "the default severity reads as a plain comment");
         assert_eq!(stripe(Severity::Nit), None);
     }

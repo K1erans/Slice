@@ -1,19 +1,18 @@
 //! Slice's design tokens, layered on rune-kit.
 //!
 //! Structure, greys, type scale and radii come from the "Guided Review — Desktop
-//! concepts" Paper file (page 00 · Overview). The accent is Slice's cherry red (from
-//! the red.mila.Mila icon) in place of that design's orange.
+//! concepts" Paper file (page 00 · Overview). The stock palettes draw on the Jade Coast icon.
 //!
 //! The colours are themeable: [`presets`] are built in, users make their own in
 //! Settings → Appearance ([`store`] keeps them on disk), and [`apply`] picks the one
-//! [`mila`], [`kit`] and [`code`] return. Views must read colours through those every
+//! [`colors`], [`kit`] and [`code`] return. Views must read colours through those every
 //! frame (never cache them), so a theme change shows everywhere at once.
 //!
 //! Use rune-kit components with [`kit`] (they read `Kit` semantic tokens, which are
-//! seeded from the same colours), and [`Mila`] for the exact design greys and type
+//! seeded from the same colours), and [`Colors`] for the exact design greys and type
 //! scale when building Slice-specific layout. Never hard-code colours in views.
 //!
-//! Rule from the design: at most ONE cherry (primary) button per screen, and none
+//! Rule from the design: at most one primary button per screen, and none
 //! when nothing is waiting on the user.
 
 use rune::Color;
@@ -79,9 +78,9 @@ pub const FONTS: &[&[u8]] = &[
 /// `AppSpec::families`: (sans, mono).
 pub const FAMILIES: (&str, &str) = ("Geist", "Geist Mono");
 
-/// The interface colours of the active theme (see [`mila`]).
+/// The interface colours of the active theme (see [`colors`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Mila {
+pub struct Colors {
     /// Window / detail pane background.
     pub bg: Color,
     /// Middle list pane.
@@ -99,7 +98,7 @@ pub struct Mila {
     pub fg: Color,
     pub fg_muted: Color,
     pub fg_faint: Color,
-    /// Cherry red in the stock theme: the one primary action.
+    /// The main action and active selection accent.
     pub primary: Color,
     /// Text on a primary fill.
     pub primary_fg: Color,
@@ -110,7 +109,7 @@ pub struct Mila {
 
 /// The active theme's interface colours. Views call this every frame, so a theme change
 /// (Settings → Appearance) shows everywhere at once.
-pub fn mila() -> Mila {
+pub fn colors() -> Colors {
     ACTIVE.with(|a| a.borrow().palette.ui)
 }
 
@@ -121,8 +120,8 @@ pub fn kit() -> Kit {
 
 /// The rune-kit `Kit` for `m`: seeded from its bg/fg and primary,
 /// with the greys, borders and text tones pinned to its exact values.
-fn build_kit(m: &Mila) -> Kit {
-    // Focus rings in ink, not the kit's default blue (Slice has no blue).
+fn build_kit(m: &Colors) -> Kit {
+    // Use ink for focus rings throughout the interface.
     let mut k = Kit::from_palette_focus(PaletteSeed { bg: m.bg, fg: m.fg, accent: m.primary }, PaletteFocus::Ink);
     // Control heights: 20 / 24 / 28 / 32 / 36. Regular (28) is the default page action,
     // Large (32 = size::BUTTON_H) matches the toolbar and review header controls.
@@ -134,11 +133,11 @@ fn build_kit(m: &Mila) -> Kit {
     bm.extra_large.height = 36.0;
     k.metrics.button = Some(bm);
     let p = &mut k.c;
-    // Cherry is reserved for the ONE primary action (see `cherry_kit`). Switches, radios
+    // Only the next action uses a filled primary button. Switches, radios
     // and other "on" controls use ink: a light track/ring with a dark knob/dot.
     p.bg_accent = m.fg;
     p.knob_on = m.bg;
-    // Dim the page under dialogs so a cherry button behind one doesn't compete.
+    // Dim the page under dialogs so a primary button behind one doesn't compete.
     p.scrim = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.55 };
     p.page = m.bg;
     p.bg_base = m.bg;
@@ -167,10 +166,10 @@ fn build_kit(m: &Mila) -> Kit {
 
 /// `kit()` with the `Contrast` and `Submit` button variants recoloured to the theme's
 /// primary. rune-kit has no accent-filled button, so build the screen's ONE primary
-/// button with `.variant(ButtonVariant::Contrast).build(&cherry_kit(k))` (or
+/// button with `.variant(ButtonVariant::Contrast).build(&primary_kit(k))` (or
 /// `Submit`). Only that button: everything else uses the plain kit.
-pub fn cherry_kit(k: &Kit) -> Kit {
-    let m = mila();
+pub fn primary_kit(k: &Kit) -> Kit {
+    let m = colors();
     let mut ck = k.clone();
     ck.c.bg_contrast = m.primary;
     ck.c.text_contrast = m.primary_fg;
@@ -179,7 +178,7 @@ pub fn cherry_kit(k: &Kit) -> Kit {
     ck.c.bg_icon_button_contrast = m.primary;
     ck.c.submit_fg = m.primary_fg;
     ck.c.submit_icon = m.primary_fg;
-    // Flat cherry: no top sheen, so the fill matches the brand mark.
+    // The Submit variant doesn't need an extra highlight.
     ck.c.submit_highlight = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
     ck
 }
@@ -188,8 +187,7 @@ pub fn cherry_kit(k: &Kit) -> Kit {
 ///
 /// Calm, desaturated hues at about the same lightness, so no kind of token shouts
 /// and every one stays readable on the add / remove tints and on word-change
-/// highlights (`views::diff` tests the contrast). Never cherry: red-ish reads as
-/// "removed" in a diff, and cherry is the one primary action.
+/// highlights (`views::diff` tests the contrast). Reserve red for removed lines.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Code {
     /// Keywords, tags, preprocessor lines.
@@ -219,7 +217,7 @@ pub fn code() -> Code {
 /// [`code`] as rune-kit's `SyntaxTheme`, for the built-in highlighter.
 pub fn syntax_theme() -> rune_kit::syntax::SyntaxTheme {
     use rune_kit::syntax::Syntax as K;
-    let m = mila();
+    let m = colors();
     let c = code();
     rune_kit::syntax::SyntaxTheme::from_kit(&kit())
         .with(K::Keyword, c.keyword)
@@ -247,7 +245,7 @@ pub fn syntax_theme() -> rune_kit::syntax::SyntaxTheme {
 /// Every colour a theme sets: the interface and code.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Palette {
-    pub ui: Mila,
+    pub ui: Colors,
     pub code: Code,
 }
 
@@ -270,15 +268,15 @@ pub struct Theme {
 }
 
 /// The stock theme's id, used when a saved choice no longer exists.
-pub const DEFAULT_ID: &str = "mila-dark";
+pub const DEFAULT_ID: &str = "slice-dark";
 
 /// Built-in themes, in the order Settings shows them. The first is the stock theme.
 pub fn presets() -> &'static [Theme] {
     static PRESETS: std::sync::LazyLock<Vec<Theme>> = std::sync::LazyLock::new(|| {
         let t = |id: &str, name: &str, palette: Palette| Theme { id: id.into(), name: name.into(), palette, custom: false };
         vec![
-            t(DEFAULT_ID, "Slice Dark", mila_dark()),
-            t("mila-light", "Slice Light", mila_light()),
+            t(DEFAULT_ID, "Slice Dark", slice_dark()),
+            t("slice-light", "Slice Light", slice_light()),
             t("midnight", "Midnight", midnight()),
             t("forest", "Forest", forest()),
             t("sand", "Sand", sand()),
@@ -329,53 +327,53 @@ fn light_code(fg: Color) -> Code {
     }
 }
 
-/// The stock theme: the design's greys and Slice's cherry.
-fn mila_dark() -> Palette {
-    let ui = Mila {
-        bg: c("#111318"),
-        pane: c("#171A20"),
-        surface: c("#1C1F27"),
-        raised: c("#242832"),
-        muted: c("#2D323F"),
-        hover: c("#262A34"),
-        border: c("#303540"),
-        border_strong: c("#484F60"),
-        fg: c("#F2F3F7"),
-        fg_muted: c("#A4ABBC"),
-        fg_faint: c("#848DA1"),
-        primary: c("#DC1F3D"),
-        primary_fg: c("#FFFFFF"),
-        success: c("#54D6A2"),
-        danger: c("#FF7183"),
-        warning: c("#F1BB67"),
+/// Jade Coast uses deep blue surfaces, a teal accent and warm sunset alerts.
+fn slice_dark() -> Palette {
+    let ui = Colors {
+        bg: c("#0D1421"),
+        pane: c("#121C2B"),
+        surface: c("#172334"),
+        raised: c("#202F43"),
+        muted: c("#283D51"),
+        hover: c("#203346"),
+        border: c("#2A3B50"),
+        border_strong: c("#486079"),
+        fg: c("#EDF5FA"),
+        fg_muted: c("#ACBDCE"),
+        fg_faint: c("#8B9FB6"),
+        primary: c("#21C4BE"),
+        primary_fg: c("#042327"),
+        success: c("#69D39B"),
+        danger: c("#FF858A"),
+        warning: c("#FFBE73"),
     };
     Palette { ui, code: dark_code(ui.fg) }
 }
 
-fn mila_light() -> Palette {
-    let ui = Mila {
-        bg: c("#FFFFFF"),
-        pane: c("#FAFAFB"),
-        surface: c("#F5F5F6"),
+fn slice_light() -> Palette {
+    let ui = Colors {
+        bg: c("#FBFDFE"),
+        pane: c("#F4F8FB"),
+        surface: c("#ECF3F7"),
         raised: c("#FFFFFF"),
-        muted: c("#E8E9EB"),
-        hover: c("#EFF0F1"),
-        border: c("#E1E2E5"),
-        border_strong: c("#C8CACE"),
-        fg: c("#18191B"),
-        fg_muted: c("#5E6168"),
-        fg_faint: c("#7C7F86"),
-        primary: c("#D11A38"),
+        muted: c("#DDE9F0"),
+        hover: c("#E4EEF3"),
+        border: c("#D2DFE7"),
+        border_strong: c("#ACBFCF"),
+        fg: c("#122339"),
+        fg_muted: c("#455D74"),
+        fg_faint: c("#607287"),
+        primary: c("#006870"),
         primary_fg: c("#FFFFFF"),
-        success: c("#1E9460"),
-        danger: c("#D33541"),
-        warning: c("#A86E0F"),
+        success: c("#136E47"),
+        danger: c("#B83448"),
+        warning: c("#925408"),
     };
     Palette { ui, code: light_code(ui.fg) }
 }
 
 fn midnight() -> Palette {
-    let ui = Mila {
+    let ui = Colors {
         bg: c("#0F1420"),
         pane: c("#111725"),
         surface: c("#141B2B"),
@@ -397,7 +395,7 @@ fn midnight() -> Palette {
 }
 
 fn forest() -> Palette {
-    let ui = Mila {
+    let ui = Colors {
         bg: c("#141A16"),
         pane: c("#161D18"),
         surface: c("#19211B"),
@@ -419,7 +417,7 @@ fn forest() -> Palette {
 }
 
 fn sand() -> Palette {
-    let ui = Mila {
+    let ui = Colors {
         bg: c("#FBF7F2"),
         pane: c("#F7F2EB"),
         surface: c("#F2ECE4"),
@@ -441,7 +439,7 @@ fn sand() -> Palette {
 }
 
 fn high_contrast() -> Palette {
-    let ui = Mila {
+    let ui = Colors {
         bg: c("#000000"),
         pane: c("#050505"),
         surface: c("#0B0B0B"),
@@ -596,7 +594,7 @@ pub fn from_text(text: &str) -> Result<Theme, String> {
         return Err("No theme colours found".into());
     }
     let light_bg = colours.iter().find(|(r, _)| r.key == "bg").is_some_and(|(_, c)| luminance(*c) > 0.5);
-    let mut palette = if light_bg { mila_light() } else { mila_dark() };
+    let mut palette = if light_bg { slice_light() } else { slice_dark() };
     for (r, c) in colours {
         (r.set)(&mut palette, c);
     }
@@ -615,12 +613,12 @@ struct Active {
 
 thread_local! {
     static ACTIVE: std::cell::RefCell<Active> = std::cell::RefCell::new({
-        let palette = mila_dark();
+        let palette = slice_dark();
         Active { palette, kit: build_kit(&palette.ui), generation: 0 }
     });
 }
 
-/// Makes `palette` the one [`mila`], [`kit`] and [`code`] return. `app::view` calls it
+/// Makes `palette` the one [`colors`], [`kit`] and [`code`] return. `app::view` calls it
 /// at the top of every frame with the chosen theme; it's free when nothing changed.
 pub fn apply(palette: &Palette) {
     ACTIVE.with(|a| {
@@ -742,10 +740,26 @@ mod tests {
         let t = from_text("name = Paper\nbg = #FFFFFF\nprimary = #00AA55\nnonsense = 1\n").unwrap();
         assert_eq!(t.name, "Paper");
         assert_eq!(to_hex(t.palette.ui.primary), "#00AA55");
-        assert_eq!(t.palette.ui.fg, mila_light().ui.fg, "light background: light defaults");
+        assert_eq!(t.palette.ui.fg, slice_light().ui.fg, "light background: light defaults");
         assert!(from_text("hello").is_err());
         assert!(from_text("bg = red").is_err());
         assert!(from_text("# only a comment").is_err());
+    }
+
+    #[test]
+    fn jade_coast_actions_and_status_labels_are_readable() {
+        for palette in [slice_dark(), slice_light()] {
+            let p = palette.ui;
+            assert!(contrast(p.primary_fg, p.primary) >= 4.5);
+            let selected = tint(p.surface, p.primary, 0.16);
+            assert!(contrast(tint(p.primary, p.fg, 0.30), selected) >= 3.0);
+            for bg in [p.bg, p.pane, p.surface] {
+                for fg in [p.primary, p.warning, p.danger, p.success, p.fg_muted] {
+                    let ratio = contrast(fg, bg);
+                    assert!(ratio >= 4.5, "{} on {} = {ratio:.2}", to_hex(fg), to_hex(bg));
+                }
+            }
+        }
     }
 
     #[test]
@@ -773,9 +787,9 @@ mod tests {
     #[test]
     fn applying_a_theme_changes_every_reader() {
         let before = generation();
-        let light = preset("mila-light").unwrap().palette;
+        let light = preset("slice-light").unwrap().palette;
         apply(&light);
-        assert_eq!(mila(), light.ui);
+        assert_eq!(colors(), light.ui);
         assert_eq!(code(), light.code);
         assert_eq!(kit().c.page, light.ui.bg);
         assert!(generation() > before);
@@ -787,13 +801,13 @@ mod tests {
 
     #[test]
     fn saved_theme_ids_resolve_to_slice_presets() {
-        assert_eq!(preset("mila-dark").unwrap().name, "Slice Dark");
-        assert_eq!(preset("mila-light").unwrap().name, "Slice Light");
+        assert_eq!(preset("slice-dark").unwrap().name, "Slice Dark");
+        assert_eq!(preset("slice-light").unwrap().name, "Slice Light");
     }
 
     #[test]
     fn custom_ids_never_shadow_presets() {
-        assert_eq!(store::unique_id("Mila Dark", &[]), "mila-dark-2");
+        assert_eq!(store::unique_id("Slice Dark", &[]), "slice-dark-2");
         assert_eq!(store::unique_id("My Theme!", &["my-theme"]), "my-theme-2");
         assert_eq!(store::unique_id("   ", &[]), "theme");
     }

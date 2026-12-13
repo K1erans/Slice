@@ -14,7 +14,7 @@ use crate::app::keys;
 use crate::icons;
 use crate::local::{self, Action};
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 use crate::views::diff;
 
@@ -47,7 +47,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 // Middle list
 
 fn list(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let m = mila();
+    let m = colors();
     let mut content = col().key("changes/list-content").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(list_header(s, k));
     if s.changes.is_empty() {
         content = content.child(ui::empty_state(
@@ -103,7 +103,7 @@ fn list(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 fn list_header(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let n = s.changes.len();
     let included = s.included_count();
     let all = n > 0 && included == n && !s.local.entries.iter().any(|e| e.unstaged.is_some());
@@ -166,7 +166,7 @@ fn list_header(s: &State, k: &Kit) -> El {
 }
 
 fn status_icon(status: FileStatus) -> El {
-    let m = mila();
+    let m = colors();
     match status {
         FileStatus::Added => ui::icon(&icons::FILE_PLUS, m.success),
         FileStatus::Modified => ui::icon(&icons::FILE_DIFF, m.warning),
@@ -205,7 +205,7 @@ fn file_row(s: &State, i: usize, f: &ChangedFile, k: &Kit, layer: &mut Vec<El>) 
     let actions = menu_items(actions, &f.path).build(k, layer);
 
     let compact = s.settings.compact_files;
-    let m = mila();
+    let m = colors();
     let path = if compact {
         diff::path_label(&f.path)
     } else {
@@ -333,7 +333,7 @@ fn identity_missing(s: &State) -> bool {
 }
 
 fn commit_box(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let branch = &s.branch().name;
     let included = s.included_count();
     let (adds, dels) =
@@ -375,10 +375,10 @@ fn commit_box(s: &State, k: &Kit) -> El {
         .show_shortcut()
         .disabled(!enabled)
         .on_press(commit);
-    // Cherry only when committing is the next action AND it can happen now; until then
+    // Use the accent only when committing is the next action AND it can happen now; until then
     // (no summary, nothing included) it is a plain neutral button.
-    let cherry = enabled && s.next_action() == NextAction::Commit;
-    let button = ui::cherry_when_actionable(button, cherry, k);
+    let use_accent = enabled && s.next_action() == NextAction::Commit;
+    let button = ui::primary_when_actionable(button, use_accent, k);
     col()
         .key("changes/commit-box")
         .w_full()
@@ -455,7 +455,7 @@ fn mock_sha(summary: &str, clock: f64, salt: usize) -> String {
 // Detail
 
 fn detail(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let frame = col().key("changes/detail").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(m.bg);
     let Some(f) = selected(s) else {
         let (title, hint) = empty_copy(s);
@@ -556,7 +556,7 @@ pub fn scene_discard_dialog(s: &mut State) {
     s.changes_ui.confirm_discard = Some(s.changes[1].path.clone());
 }
 
-/// A summary typed, so the cherry commit button is enabled.
+/// A summary typed, so the primary commit button is enabled.
 pub fn scene_commit_ready(s: &mut State) {
     s.route = Route::Changes;
     s.changes_ui.summary = TextEdit::new("Make ledger timeouts configurable");

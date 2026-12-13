@@ -9,7 +9,7 @@ use rune_kit::{
 use crate::icons;
 use crate::local::{self, Action};
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 
 /// Fake network latency of "Push tag", in seconds.
@@ -57,7 +57,7 @@ fn short(sha: &str) -> &str {
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     create_dialog(s, k, layer);
     delete_dialog(s, k, layer);
-    let m = mila();
+    let m = colors();
     let sel = selected(s);
     let list = col()
         .key("tags/list-pane")
@@ -79,7 +79,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 // Middle list
 
 fn list_header(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let label = match s.tags.len() {
         0 => "No tags".to_owned(),
         1 => "1 tag".to_owned(),
@@ -119,7 +119,7 @@ fn tag_list(s: &State, sel: Option<usize>, k: &Kit) -> El {
 
 /// Two-line row: tag icon + name (+ "Not pushed") / short sha · age.
 fn tag_row(s: &State, i: usize, t: &Tag, selected: bool, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut top = row()
         .w_full()
         .gap(6.0)
@@ -164,7 +164,7 @@ fn tag_row(s: &State, i: usize, t: &Tag, selected: bool, k: &Kit) -> El {
 // Detail
 
 fn empty(k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let action = Button::new("Create tag")
         .variant(ButtonVariant::Neutral)
         .icon(&icons::PLUS)
@@ -182,7 +182,7 @@ fn empty(k: &Kit) -> El {
 }
 
 fn detail(s: &State, t: &Tag, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let body = col()
         .key(format!("tags/detail/{}", t.name))
         .w_full()
@@ -212,7 +212,7 @@ fn detail(s: &State, t: &Tag, k: &Kit) -> El {
 }
 
 fn header(s: &State, t: &Tag) -> El {
-    let m = mila();
+    let m = colors();
     // While pushing, only the Push button says "Pushing…"; the header keeps the fact.
     let state = if s.is_local() {
         text("Local tag").font(ty::LABEL).color(m.fg_muted)
@@ -297,7 +297,7 @@ fn actions(s: &State, t: &Tag, k: &Kit) -> El {
 /// The tagged commit as a card (summary, author, sha, Show in History), or just the
 /// SHA when the commit isn't in the loaded history.
 fn commit_card(s: &State, t: &Tag, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let card = row()
         .key("tags/commit")
         .w_full()
@@ -375,7 +375,7 @@ fn tagger_initials(s: &State, tagger: &str) -> String {
 
 /// 3pt separator dot for meta lines.
 fn dot() -> El {
-    el().size(3.0, 3.0).radius(1.5).fill(mila().fg_faint)
+    el().size(3.0, 3.0).radius(1.5).fill(colors().fg_faint)
 }
 
 // ---------------------------------------------------------------------------
@@ -479,10 +479,10 @@ fn create_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .gap(8.0)
         .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close).build(k).key("tags/create/cancel"))
         .child({
-            // Cherry only once the tag can be created; until then a plain, disabled button.
+            // Use the accent only once the tag can be created; until then a plain, disabled button.
             let b = Button::new("Create tag").on_press(create);
             if can_create(s) {
-                b.variant(ButtonVariant::Contrast).build(&crate::theme::cherry_kit(k))
+                b.variant(ButtonVariant::Contrast).build(&crate::theme::primary_kit(k))
             } else {
                 b.variant(ButtonVariant::Neutral).disabled(true).build(k)
             }

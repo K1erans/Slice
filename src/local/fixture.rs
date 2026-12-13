@@ -11,15 +11,15 @@ pub struct Repo {
 impl Repo {
     pub fn new() -> Self {
         let root = std::env::temp_dir().join(format!(
-            "mila-git-test-{}-{}",
+            "slice-git-test-{}-{}",
             std::process::id(),
             ID.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&root).unwrap();
         let repo = Self { root };
         repo.git(&["init", "-b", "main"]);
-        repo.git(&["config", "user.name", "Mila Test"]);
-        repo.git(&["config", "user.email", "mila@example.test"]);
+        repo.git(&["config", "user.name", "Slice Test"]);
+        repo.git(&["config", "user.email", "slice@example.test"]);
         repo
     }
     pub fn git(&self, args: &[&str]) -> String {

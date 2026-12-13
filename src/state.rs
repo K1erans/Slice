@@ -685,7 +685,7 @@ impl State {
 
     /// The ONE thing waiting on the user for the checked-out branch, in priority order.
     /// Every surface reads this: the toolbar sync button, the Branch Briefing, the Changes
-    /// commit box and empty states. Only the surface showing it may be cherry.
+    /// commit box and empty states. Only the surface showing it may be accented.
     pub fn next_action(&self) -> NextAction {
         if self.included_count() > 0 {
             return NextAction::Commit;

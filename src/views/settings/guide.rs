@@ -6,7 +6,7 @@ use rune_kit::{Kit, RadioGroup, RadioItem, RadioSurface, Select, SelectAppearanc
 use super::{group, later_badge, page_title, setting_block, setting_block_ext, setting_row, setting_row_later, switch};
 use crate::guide::TestsMode;
 use crate::state::*;
-use crate::theme::{mila, ty};
+use crate::theme::{colors, ty};
 
 /// `GUIDE_EXTRA_INSTRUCTIONS_MAX_CHARS` in guided-review.
 pub const INSTRUCTIONS_MAX: usize = 12_000;
@@ -48,7 +48,7 @@ fn toggle_select(s: &mut State, key: &'static str) {
 }
 
 pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let m = mila();
+    let m = colors();
     let g = &s.settings.guide;
     let ui = &s.settings_ui;
 

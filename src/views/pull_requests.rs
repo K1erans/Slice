@@ -18,7 +18,7 @@ use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Kit, RadioGroup, Radi
 
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -418,7 +418,7 @@ pub fn view(s: &State, filter: PrFilter, k: &Kit, layer: &mut Vec<El>) -> El {
             .grow(1.0)
             .h_full()
             .center()
-            .child(text(message).color(mila().fg_muted).font(ty::LABEL))
+            .child(text(message).color(colors().fg_muted).font(ty::LABEL))
     } else {
         current.map_or_else(|| detail_empty(filter), |p| detail(s, p, k))
     };
@@ -505,7 +505,7 @@ pub(super) fn open_demo_inbox(s: &mut State, number: Option<u32>, tx: &mut Tx) {
 
 /// Keep inbox filters with the PR list in the grouped sidebar layout.
 fn inbox_filters(s: &State, filter: PrFilter, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut tabs = row().key("prs/filters").role("tablist").label("Pull requests")
         .w_full().px(8.0).gap(2.0).center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], m.border);
@@ -533,7 +533,7 @@ fn inbox_filters(s: &State, filter: PrFilter, k: &Kit) -> El {
 }
 
 fn list_pane(s: &State, filter: PrFilter, list: &[&PullRequest], selected: Option<u32>, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let search = TextInput::new(&s.github.search)
         .label("Search pull requests")
         .placeholder("Search by title, author or #number")
@@ -591,7 +591,7 @@ fn list_pane(s: &State, filter: PrFilter, list: &[&PullRequest], selected: Optio
 }
 
 fn state_icon(state: PrState) -> El {
-    let m = mila();
+    let m = colors();
     match state {
         PrState::Open => ui::icon(&icons::GIT_PULL_REQUEST, m.success),
         PrState::Draft => ui::icon(&icons::GIT_PULL_REQUEST, m.fg_faint),
@@ -602,7 +602,7 @@ fn state_icon(state: PrState) -> El {
 
 /// Checks as a glyph (never a dot, so it can't be mistaken for the unread marker).
 fn checks_glyph(checks: ChecksState, size: f32) -> El {
-    let m = mila();
+    let m = colors();
     let (icon, color, help) = match checks {
         ChecksState::Passing => (&icons::CIRCLE_CHECK, m.success, "Checks passing"),
         ChecksState::Failing => (&icons::CIRCLE_X, m.danger, "Checks failing"),
@@ -613,7 +613,7 @@ fn checks_glyph(checks: ChecksState, size: f32) -> El {
 
 fn pr_row(s: &State, p: &PullRequest, selected: bool, k: &Kit) -> El {
     let live = s.github.live.is_some();
-    let m = mila();
+    let m = colors();
     let number = p.number;
     let meta = row()
         .items_center()
@@ -631,7 +631,7 @@ fn pr_row(s: &State, p: &PullRequest, selected: bool, k: &Kit) -> El {
         .children(auto_merge::indicator(s, p))
         .children((!live).then(|| checks_glyph(p.checks, 12.0)))
         .children((!live || p.additions + p.deletions > 0).then(|| super::diff::stats(p.additions, p.deletions)));
-    // Unread: a heavier title plus the cherry unread dot.
+    // Unread: a heavier title plus the unread dot.
     let title = row()
         .items_start()
         .gap(8.0)
@@ -768,7 +768,7 @@ fn detail(s: &State, p: &PullRequest, k: &Kit) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
-                .border_sides([1.0, 0.0, 0.0, 0.0], mila().border)
+                .border_sides([1.0, 0.0, 0.0, 0.0], colors().border)
                 .scroll(ScrollSpec::default())
                 .child(body),
         );
@@ -794,7 +794,7 @@ fn state_pill(state: PrState, k: &Kit) -> El {
 
 /// Keep the guide beside the title and branch actions beside the status.
 fn header(s: &State, p: &PullRequest, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let number = p.number;
     if s.prs_ui.tab == PrTab::Guided {
         return row()
@@ -926,7 +926,7 @@ fn header(s: &State, p: &PullRequest, k: &Kit) -> El {
 // ----- Conversation
 
 fn conversation(s: &State, p: &PullRequest, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let number = p.number;
     let opened = entry(
         &format!("prs/{number}/opened"),
@@ -1020,7 +1020,7 @@ fn conversation(s: &State, p: &PullRequest, k: &Kit) -> El {
 
 /// One timeline entry: avatar, author, age, optional inline location, body (markdown).
 fn entry(key: &str, initials: &str, author: &str, age: &str, location: Option<String>, body: &str, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut head = row()
         .items_center()
         .gap(8.0)
@@ -1085,7 +1085,7 @@ fn files(s: &State, p: &PullRequest, k: &Kit) -> El {
             c = c.child(
                 text(format!("{} · GitHub did not provide a patch for this file.", f.path))
                     .font(ty::LABEL)
-                    .color(mila().fg_muted)
+                    .color(colors().fg_muted)
                     .wrap(),
             );
         } else {
@@ -1098,7 +1098,7 @@ fn files(s: &State, p: &PullRequest, k: &Kit) -> El {
         } else {
             "No matching files"
         };
-        c = c.child(text(message).font(ty::H2).color(mila().fg_muted));
+        c = c.child(text(message).font(ty::H2).color(colors().fg_muted));
     }
     c
 }
@@ -1107,7 +1107,7 @@ fn files(s: &State, p: &PullRequest, k: &Kit) -> El {
 /// select lines to comment on; the composer opens under the range.
 fn file_diff(s: &State, number: u32, i: usize, f: &FileDiff, k: &Kit) -> El {
     use std::rc::Rc;
-    let m = mila();
+    let m = colors();
     let path = f.path.clone();
     let draft = s.prs_ui.line_draft.as_ref().filter(|d| d.number == number && d.file == f.path);
     let (open_path, pick_path) = (path.clone(), path.clone());
@@ -1142,7 +1142,7 @@ fn file_diff(s: &State, number: u32, i: usize, f: &FileDiff, k: &Kit) -> El {
 
 /// The composer under picked lines: which lines, the field, Cancel / Comment.
 fn line_composer(s: &State, d: &LineDraft, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let lines = if d.start == d.end {
         format!("Line {}", d.start)
     } else {
@@ -1230,7 +1230,7 @@ fn line_composer(s: &State, d: &LineDraft, k: &Kit) -> El {
 /// One header line across the bar; the verdict radios and the summary top-aligned under
 /// it; "Submit review" bottom-aligned with the summary.
 fn review_bar(s: &State, p: &PullRequest, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let ui = &s.prs_ui;
     let number = p.number;
 
@@ -1246,11 +1246,11 @@ fn review_bar(s: &State, p: &PullRequest, k: &Kit) -> El {
         ReviewKind::Approve => "Summary (optional)",
         _ => "Summary (required)",
     };
-    // Cherry only once it can be submitted (rule: a disabled primary is never cherry).
+    // Use the accent only once it can be submitted (rule: a disabled primary is never accented).
     let submit = Button::new("Submit review")
         .disabled(blocked)
         .on_press(move |s: &mut State, tx: &mut Tx| submit_review(s, number, tx));
-    let submit = ui::cherry_when_actionable(submit, !blocked && !guided::primary(s, p), k).key("prs/submit-review");
+    let submit = ui::primary_when_actionable(submit, !blocked && !guided::primary(s, p), k).key("prs/submit-review");
 
     let head = row()
         .w_full()

@@ -11,7 +11,7 @@ use super::Open;
 use crate::guide::ReviewTarget;
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 
 const EMPTY: &str = "Paste a pull request link.";
@@ -125,7 +125,7 @@ fn submit(s: &mut State, form: LinkForm, tx: &mut Tx) {
 /// The link field, its "Review PR" button (same height) and a reserved error line, so
 /// nothing moves when an error appears. The page uses 36pt controls, the dialog 32pt.
 pub fn pr_link_form(s: &State, k: &Kit, form: LinkForm) -> El {
-    let m = mila();
+    let m = colors();
     let (link, error) = form.read(s);
     let p = form.prefix();
     let (h, control) = match form {
@@ -150,7 +150,7 @@ pub fn pr_link_form(s: &State, k: &Kit, form: LinkForm) -> El {
     }
     let input = input.build(k).key(if form == LinkForm::Page { p.to_owned() } else { format!("{p}/input") });
 
-    let go = ui::cherry_when_actionable(
+    let go = ui::primary_when_actionable(
         Button::new("Review PR")
             .control_size(control)
             .trailing(rune::icon(&crate::views::review::ARROW_RIGHT, 16.0).color(if has_text { m.primary_fg } else { m.fg_muted }))
@@ -176,7 +176,7 @@ pub fn pr_link_form(s: &State, k: &Kit, form: LinkForm) -> El {
 
 /// One recent pull request: state icon, title, "#n · author · age", unread dot.
 fn recent_pr_row(p: &PullRequest, form: LinkForm, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let n = p.number;
     let state_color = match p.state {
         PrState::Open => m.success,
@@ -215,7 +215,7 @@ fn recent_pr_row(p: &PullRequest, form: LinkForm, k: &Kit) -> El {
 /// "Recent pull requests": up to five open or draft PRs (not the one under review),
 /// or a quiet empty line.
 pub fn recent_prs(s: &State, k: &Kit, form: LinkForm) -> El {
-    let m = mila();
+    let m = colors();
     let current = s.review.as_ref().and_then(crate::views::review::pr_number);
     let key = match form {
         LinkForm::Page => "review/recent",

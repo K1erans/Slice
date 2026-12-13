@@ -5,8 +5,8 @@ Slice's review flow follows **K1erans/guided-review**. A read-only checkout is a
 Start with its `README.md`. The UI lives in `src/web/*.tsx`, `src/viewer/*.tsx` and `src/web/styles.css`.
 
 Read the files for your area before writing anything. Port the structure, the states and the **exact copy** (labels, empty states, helper text) to Rune.
-Use Slice's dark palette and its cherry accent, not guided-review's colours. Slice's rules still apply (see `docs/DESIGN.md`):
-- At most one cherry button per screen.
+Use the active Slice theme and follow [the design rules](DESIGN.md).
+- At most one primary button per screen.
 - Use Ctrl where the web app shows ⌘.
 
 ## The concept
@@ -30,7 +30,7 @@ A PR can sit in a **stack**, and the stack bar steps through its layers.
 Submitting works differently for PRs and local changes:
 - **PR:** Approve or Post review opens the submit dialog. It offers Comment, Approve or Request changes, a summary and a suggested decision, then posts or prints.
 - **Local changes:** Approve or Send feedback prints the review. The printed done screen offers "Copy review" (Markdown).
-- **Which button is cherry** (the one next action): while chapters are left to read, the card's forward button ("Start reading", "Reviewed & next", …); then, with nothing written, Approve; once there is something to post or send, Post review / Send feedback; after a post inside a stack, the banner's "Next in stack", until something new is written there, when the header's "Post 2 new" takes it back. A disabled button is never cherry.
+- **Which button gets the accent** (the one next action): while chapters are left to read, the card's forward button ("Start reading", "Reviewed & next", …); then, with nothing written, Approve; once there is something to post or send, Post review / Send feedback; after a post inside a stack, the banner's "Next in stack", until something new is written there, when the header's "Post 2 new" takes it back. Disabled buttons stay neutral.
 
 ### Posting more than once (follow-ups)
 
@@ -40,8 +40,8 @@ A pull request can be posted to as often as there is something new to say, and n
 - **A comment is Unsent, Posted or Edited** (`Review::post_mark`). Posted means it reads here as it does on the pull request. Changing its text or severity makes it Edited; putting it back makes it Posted again. Deleting a posted comment removes it here only (the Delete button says so) and is not something new.
 - **The next post sends only `Review::outgoing()`**: comments never sent, and posted ones edited since. An edit goes out as an update to the comment already there (`PostedComment::update`; mocked), not as a second comment. Global comments travel in the summary: post with the summary emptied and they stay unsent.
 - **The header's post button** after a post:
-  - nothing new: a plain, disabled **Posted ✓** ("Approved ✓" after an approval), tooltip "Nothing new since you posted · 4 min ago", with a **View on GitHub** button beside it. It is never cherry;
-  - something new: **Post 2 new**, **Post 1 edited** or **Post 2 new, 1 edited**, enabled, and the cherry once the reading is done;
+  - nothing new: a plain, disabled **Posted ✓** ("Approved ✓" after an approval), tooltip "Nothing new since you posted · 4 min ago", with a **View on GitHub** button beside it. It stays neutral.
+  - something new: **Post 2 new**, **Post 1 edited** or **Post 2 new, 1 edited**, enabled, with the accent once the reading is done.
   - **Approve** stays beside it while the posted decision is not an approval. Pressing it is the follow-up that changes the decision (Comment → Approve) even with no new comments. An approval on top of an approval with nothing new is not offered.
 - **The submit dialog in follow-up mode** is titled "Post a follow-up review" and opens with "Follow-up review on #1482 · 2 new comments, 1 edited (already-posted comments are not re-sent)" and when the standing review went out ("You commented 4 min ago."). That box takes the suggestion bar's place, so the dialog still fits 960×600; the suggested decision keeps its "Suggested ·" tag in the list. The decision can change: each option says what it does ("Post the new comments. Your decision stays Approve." — a plain Comment never withdraws an approval or a block), and the post button's tooltip says it too ("Changes your decision from Comment to Approve."). The summary starts with only the new global comments, and the line under it counts only what goes out ("1 new inline comment will be posted on its line. … 1 edited comment will update the one already posted."). The button reads "Post follow-up", "Approve PR" or "Request changes".
 - **Comment cards** of posted comments carry **✓ Posted**; an edited one carries **Edited since posting**. New ones carry nothing.
@@ -88,7 +88,7 @@ On a chapter's last screen **Next without ticking** (Skip in one column) sits be
 
 **Pins** (`chapters::pins`): decisions nobody stated, plan deviations and pending carry-over comments that touch a chapter's files are listed under "Pinned to this chapter"; pressing one opens the decision on the Whiteboard tab or the comment on its line. A flagged decision also tags its file header ("Guess · Table removal · lines 1–6").
 
-**Cherry**: while there are chapters to read, the card's forward button is the one cherry and the header's Approve / Post review wait; after that the header holds it (Approve, then Post review / Send feedback).
+**Primary action** — While chapters remain, highlight the forward button on the card. After the last chapter, highlight Approve or Post review in the header.
 
 **Below 940pt of card width** the card stacks into one column: one tab strip holds the guide's tabs and the work's (the acts stay as tabs), the ticks become a hairline under the chapter bar, the stack bar shows only the PR you are on ("2 of 3", its door tag and count; its arrows step the stack), and the code is always unified (the header's Split is disabled).
 
@@ -125,7 +125,7 @@ Letters work with Caps Lock on. Keys route through `app::on_key` → `review::on
 
 - `review::view` draws the header, the stack bar / banner and, for a ready review, `frame::view` (chapter bar and card). It then calls `dialogs::overlays` and `whiteboard::overlays`.
 - `frame::view` picks the left tab content (`briefing::left`, `chapters::chapter_left` / `card_left`, `whiteboard::column`, `memory::column`, `dialogs::pr_evidence_column`, `chapters::global_column`) and the work (`briefing::plan`, `deep_read::understand`, `chapters::read_the_code`, `deep_read::explain`, `chapters::two_way_work`, `chapters::files_work`).
-- Handlers mutate `s.review.as_mut()` and their own `s.review_ui.<field>`. Each area exposes `pub fn open_*`, `toggle_*` and similar functions, e.g. `dialogs::open_submit(s, ReviewAction, tx)`, `dialogs::open_regenerate(s)`, `dialogs::open_pr_dialog(s)`, `whiteboard::open_quiz(s)`, `frame::go(s, Stop, act)`, `frame::show_tab(s, LeftTab)`.
+- Handlers mutate `s.review.as_mut()` and their own `s.review_ui.<field>`. Each area exposes `pub fn open_*`, `toggle_*` and related functions such as `dialogs::open_submit(s, ReviewAction, tx)`, `dialogs::open_regenerate(s)`, `dialogs::open_pr_dialog(s)`, `whiteboard::open_quiz(s)`, `frame::go(s, Stop, act)`, `frame::show_tab(s, LeftTab)`.
 - Scenes land on their screen with `frame::go` / `frame::show_tab`. The frame's own: `review-briefing`, `review-briefing-whiteboard`, `review-briefing-last-review`, `review-picker`, `review-oneway-understand`, `review-oneway-code`, `review-oneway-explain`, `review-twoway`, `review-whiteboard-beside-code`. Review memory: `review-carry-over`, `review-carry-over-resolved`, `review-carry-over-unsent`. A scene with a composer open scrolls it fully into view with `chapters::scene_scroll(s, key, chapters::INTO_VIEW)`.
 - **Shared files:**
   - `app.rs` SCENES: add scenes **only under your area's marker comment**, with names prefixed by your area (e.g. `review-generating`, `review-submit-dialog`, `settings-guide`).
@@ -178,4 +178,4 @@ Letters work with Caps Lock on. Keys route through `app::on_key` → `review::on
 - **Add repository** can clone a URL, open a local checkout or create a new repository. Only demo examples simulate cloning.
 - **Stashes** (`Route::Stashes`): list (`stash@{n}`, message, branch, age) + detail (files with diffs). Actions: Apply, Pop, Drop (confirm), and "Stash changes" from the Changes page (moves `s.changes` into a new stash).
 - **Tags** (`Route::Tags`): list + detail (commit, message, tagger, pushed or not). Actions: Create tag (dialog: name, target commit, message), Push tag, Delete (confirm), Copy name.
-- **Conflicts** (`Route::Conflicts`, `s.merge`): a banner "Merging origin/main into kk/…" with a count; per file, each conflict block shows Ours and Theirs with **Use ours / Use theirs / Use both**; Mark resolved; **Continue merge** (cherry, only when all are resolved, which commits a merge and clears `s.merge`) and **Abort merge**. Trigger: a "Simulate conflicting pull" or the toolbar Pull when the branch is behind. Keep the trigger in your own file and expose `conflicts::start(s, tx)`; the lead wires it.
+- **Conflicts** (`Route::Conflicts`, `s.merge`): a banner "Merging origin/main into kk/…" with a count; per file, each conflict block shows Ours and Theirs with **Use ours / Use theirs / Use both**; Mark resolved; **Continue merge** (use the accent once all conflicts are resolved, then commit the merge and clear `s.merge`) and **Abort merge**. Trigger: a "Simulate conflicting pull" or the toolbar Pull when the branch is behind. Keep the trigger in your own file and expose `conflicts::start(s, tx)`; the lead wires it.

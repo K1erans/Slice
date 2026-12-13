@@ -28,6 +28,10 @@ pub enum Listing {
 }
 
 impl Tools {
+    pub(super) fn installed(&self, provider: Provider) -> bool {
+        self.provider(provider).is_ok()
+    }
+
     #[cfg(test)]
     pub fn fixture(dir: &std::path::Path) -> Self {
         Self {

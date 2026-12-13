@@ -4,11 +4,11 @@ use rune_kit::{IconButton, IconButtonVariant, Kit, TextInput};
 
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 
 pub(super) fn view(s: &State, index: usize, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let query = s.branch_ui.search.text.trim().to_lowercase();
     let header = ui::list_header("branch/list/header")
         .px(10.0)

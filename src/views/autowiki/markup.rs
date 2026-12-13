@@ -15,7 +15,7 @@ use rune_kit::{IconButton, IconButtonVariant, Kit};
 
 use crate::icons;
 use crate::state::State;
-use crate::theme::{self, mila, size, ty};
+use crate::theme::{self, colors, size, ty};
 use crate::views::diff::syntax;
 
 // ---------------------------------------------------------------------------
@@ -351,7 +351,7 @@ pub fn render(key: &str, src: &str, exists: Exists, on_link: fn(&mut State, &str
                 heading_n += 1;
                 e
             }
-            Block::Para(t) => rich(&inline(t), ty::BODY, mila().fg, exists, on_link).key(bk),
+            Block::Para(t) => rich(&inline(t), ty::BODY, colors().fg, exists, on_link).key(bk),
             Block::List(items) => list_el(&bk, items, exists, on_link),
             Block::Code { lang, lines } => code_el(&bk, lang, lines, k),
             Block::Quote(t) => quote_el(&bk, t, exists, on_link),
@@ -365,7 +365,7 @@ pub fn render(key: &str, src: &str, exists: Exists, on_link: fn(&mut State, &str
 
 /// Inline Markdown as one wrapping, selectable text with its marks and links.
 pub fn rich(inl: &Inline, font: rune::tok::TextStyle, color: rune::Color, exists: Exists, on_link: fn(&mut State, &str, &mut Tx)) -> El {
-    let m = mila();
+    let m = colors();
     let mut spans: Vec<Span> = inl
         .styles
         .iter()
@@ -408,7 +408,7 @@ pub fn rich(inl: &Inline, font: rune::tok::TextStyle, color: rune::Color, exists
 }
 
 fn heading_el(key: &str, level: u8, t: &str, exists: Exists, on_link: fn(&mut State, &str, &mut Tx)) -> El {
-    let m = mila();
+    let m = colors();
     let font = match level {
         1 => ty::TITLE,
         2 => ty::H2,
@@ -426,7 +426,7 @@ fn heading_el(key: &str, level: u8, t: &str, exists: Exists, on_link: fn(&mut St
 }
 
 fn list_el(key: &str, items: &[Item], exists: Exists, on_link: fn(&mut State, &str, &mut Tx)) -> El {
-    let m = mila();
+    let m = colors();
     let mut c = col().key(key.to_owned()).w_full().gap(6.0).role("list");
     for (i, it) in items.iter().enumerate() {
         let numbered = it.marker != "•";
@@ -450,7 +450,7 @@ fn list_el(key: &str, items: &[Item], exists: Exists, on_link: fn(&mut State, &s
 }
 
 fn quote_el(key: &str, t: &str, exists: Exists, on_link: fn(&mut State, &str, &mut Tx)) -> El {
-    let m = mila();
+    let m = colors();
     col()
         .key(key.to_owned())
         .w_full()
@@ -473,7 +473,7 @@ pub fn lang(tag: &str) -> Option<String> {
 }
 
 fn code_el(key: &str, tag: &str, lines: &[String], k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let numbered: Vec<(u32, &str)> = lines.iter().enumerate().map(|(i, l)| (i as u32 + 1, l.as_str())).collect();
     let colors = lang(tag).map(|l| syntax::highlight(&l, &numbered)).unwrap_or_default();
     let mut body = col().key("lines").min_w(0.0).py(8.0);
@@ -523,7 +523,7 @@ fn code_el(key: &str, tag: &str, lines: &[String], k: &Kit) -> El {
 }
 
 fn table_el(key: &str, head: &[String], rows: &[Vec<String>], exists: Exists, on_link: fn(&mut State, &str, &mut Tx)) -> El {
-    let m = mila();
+    let m = colors();
     let n = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
     // Columns share the width by how much they hold, within bounds.
     let weight = |ci: usize| -> f32 {

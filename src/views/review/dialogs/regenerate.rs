@@ -8,7 +8,7 @@ use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextArea};
 use super::Open;
 use crate::icons;
 use crate::state::*;
-use crate::theme::{cherry_kit, mila, ty};
+use crate::theme::{primary_kit, colors, ty};
 
 /// Standing instructions cap (same as Settings → Guided review).
 pub const MAX_INSTRUCTIONS: usize = 12_000;
@@ -37,7 +37,7 @@ pub(super) fn confirm(s: &mut State, tx: &mut Tx) {
 }
 
 pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    let m = mila();
+    let m = colors();
     let ui = &s.review_ui.dialogs;
     let len = ui.instructions.text.chars().count();
 
@@ -84,7 +84,7 @@ pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .variant(ButtonVariant::Contrast)
                 .icon(&icons::REFRESH_CW)
                 .on_press(confirm)
-                .build(&cherry_kit(k))
+                .build(&primary_kit(k))
                 .key("review/regenerate/confirm"),
         );
 

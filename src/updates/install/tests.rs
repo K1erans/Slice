@@ -45,8 +45,8 @@ fn only_known_bundle_members_are_written_and_modes_are_restored() {
         "do not rotate a backup with unrelated files"
     );
     fs::remove_file(&extras).unwrap();
-    let exe = app.join("Contents/MacOS/mila");
-    assert_eq!(fs::read(&exe).unwrap(), b"Slice.app/Contents/MacOS/mila");
+    let exe = app.join("Contents/MacOS/slice");
+    assert_eq!(fs::read(&exe).unwrap(), b"Slice.app/Contents/MacOS/slice");
     assert_eq!(
         fs::metadata(&exe).unwrap().permissions().mode() & 0o777,
         0o755
@@ -96,16 +96,16 @@ fn do_not_extract_archive_supplied_paths_or_overwrite_existing_content() {
 }
 
 #[test]
-fn reject_legacy_archive_and_bundle_even_with_valid_contents() {
+fn reject_renamed_archive_and_bundle_even_with_valid_contents() {
     let base = tempdir().unwrap();
     let out = tempdir().unwrap();
     archive(base.path());
-    fs::rename(base.path().join("Slice.zip"), base.path().join("Mila.zip")).unwrap();
-    zip(base.path(), "legacy.zip", "Mila.zip");
+    fs::rename(base.path().join("Slice.zip"), base.path().join("Other.zip")).unwrap();
+    zip(base.path(), "legacy.zip", "Other.zip");
     assert!(extract(&base.path().join("legacy.zip"), out.path()).is_err());
 
-    fs::rename(base.path().join("Slice.app"), base.path().join("Mila.app")).unwrap();
-    zip(base.path(), "Slice.zip", "Mila.app");
+    fs::rename(base.path().join("Slice.app"), base.path().join("Other.app")).unwrap();
+    zip(base.path(), "Slice.zip", "Other.app");
     zip(base.path(), "mixed.zip", "Slice.zip");
     assert!(extract(&base.path().join("mixed.zip"), out.path()).is_err());
 }
@@ -124,17 +124,12 @@ fn duplicates_and_traversal_are_invalid() {
 }
 
 #[test]
-fn each_installation_has_its_own_backup() {
+fn only_slice_has_a_backup_slot() {
     let applications = Path::new("/home/test/Applications");
-    for (app, backup) in [
-        ("Slice.app", ".Slice-previous.app"),
-        ("Mila.app", ".Mila-previous.app"),
-    ] {
-        assert_eq!(
-            backup_path(&applications.join(app)),
-            Some(applications.join(backup))
-        );
-    }
+    assert_eq!(
+        backup_path(&applications.join("Slice.app")),
+        Some(applications.join(".Slice-previous.app"))
+    );
     assert_eq!(backup_path(&applications.join("Copy.app")), None);
 }
 

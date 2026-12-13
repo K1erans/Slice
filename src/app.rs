@@ -161,7 +161,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("settings-guide", views::settings::scene_guide),
     ("settings-appearance", views::settings::scene_appearance),
     ("settings-theme-editor", views::settings::scene_theme_editor),
-    ("theme-light", |s| s.settings.theme_id = "mila-light".into()),
+    ("theme-light", |s| s.settings.theme_id = "slice-light".into()),
     ("theme-sand-history", |s| {
         s.settings.theme_id = "sand".into();
         s.route = Route::History;
@@ -171,6 +171,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
         views::review::scene_idle(s);
     }),
     ("settings-shortcuts", views::settings::scene_shortcuts),
+    ("welcome-providers", views::welcome::scene_providers),
     ("welcome-device-code", views::welcome::scene_device_code),
     ("welcome-waiting", views::welcome::scene_waiting),
     ("welcome-choose-repo", views::welcome::scene_choose_repo),
@@ -201,7 +202,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Settings → Appearance: diff font size and whitespace, for every diff this frame.
     views::diff::set_display(s.settings.diff_font_size, s.settings.show_whitespace);
     let k = theme::kit();
-    let m = theme::mila();
+    let m = theme::colors();
     let mut layer: Vec<El> = Vec::new();
 
     // The connected inbox has its own account, checkout and sync actions.

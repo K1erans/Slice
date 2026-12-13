@@ -16,12 +16,12 @@ use crate::app::keys;
 use crate::guide::{Review, ReviewAction, ReviewStatus, ReviewTarget, StackLayer, Submitted};
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 
-pub static LAYERS: Icon = Icon { name: "mila-shell-layers", view: 24.0, body: r#"<g fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" /><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" /><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" /></g>"# };
-pub static CHEVRON_LEFT: Icon = Icon { name: "mila-shell-chevron-left", view: 24.0, body: r#"<g fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6" /></g>"# };
-pub static ARROW_RIGHT: Icon = Icon { name: "mila-shell-arrow-right", view: 24.0, body: r#"<g fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></g>"# };
+pub static LAYERS: Icon = Icon { name: "slice-shell-layers", view: 24.0, body: r#"<g fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" /><path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" /><path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" /></g>"# };
+pub static CHEVRON_LEFT: Icon = Icon { name: "slice-shell-chevron-left", view: 24.0, body: r#"<g fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6" /></g>"# };
+pub static ARROW_RIGHT: Icon = Icon { name: "slice-shell-arrow-right", view: 24.0, body: r#"<g fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></g>"# };
 
 /// The pull request behind a review, when it is one.
 fn pr_of<'a>(s: &'a State, r: &Review) -> Option<&'a PullRequest> {
@@ -75,10 +75,10 @@ pub fn source_line(s: &State, r: &Review) -> String {
 }
 
 /// A count inside a button or pill ("Post review [4]"): an 18pt chip, so it doesn't read
-/// as part of the label. `on_cherry`: sits on the cherry fill.
-fn count_chip(n: usize, on_cherry: bool) -> El {
-    let m = mila();
-    let (fill, ink) = if on_cherry { (m.primary_fg.alpha(0.18), m.primary_fg) } else { (m.muted, m.fg_muted) };
+/// as part of the label. `on_primary`: sits on the primary fill.
+fn count_chip(n: usize, on_primary: bool) -> El {
+    let m = colors();
+    let (fill, ink) = if on_primary { (m.primary_fg.alpha(0.18), m.primary_fg) } else { (m.muted, m.fg_muted) };
     row()
         .h(18.0)
         .min_w(18.0)
@@ -90,7 +90,7 @@ fn count_chip(n: usize, on_cherry: bool) -> El {
 }
 
 fn divider() -> El {
-    el().w(1.0).h(16.0).fill(mila().border).a11y_hidden()
+    el().w(1.0).h(16.0).fill(colors().border).a11y_hidden()
 }
 
 /// The 52pt header. `minimal` (done screens) keeps only the title.
@@ -99,7 +99,7 @@ fn divider() -> El {
 /// toggle shows only with a diff (Ready), the title keeps 160pt, and the submit group
 /// never shrinks.
 pub fn header(s: &State, k: &Kit, minimal: bool) -> El {
-    let m = mila();
+    let m = colors();
     let review = s.review.as_ref();
     let mut bar = row()
         .key("review/header")
@@ -211,7 +211,7 @@ fn brand_mark() -> El {
 
 /// ReviewProgress: one pip a chapter, lit (success) when reviewed; click or Enter jumps.
 fn progress(s: &State, r: &Review) -> Option<El> {
-    let m = mila();
+    let m = colors();
     let k = crate::theme::kit();
     let g = r.guide.as_ref()?;
     let total = g.sections.len();
@@ -353,8 +353,8 @@ fn is_local(r: &Review) -> bool {
     matches!(r.target, ReviewTarget::LocalChanges | ReviewTarget::Branch)
 }
 
-/// The header button holding the cherry, by key, or `None` (see [`submit_buttons`]).
-pub(super) fn header_cherry(s: &State, r: &Review) -> Option<&'static str> {
+/// The header button holding the primary action, by key, or `None` (see [`submit_buttons`]).
+pub(super) fn header_primary(s: &State, r: &Review) -> Option<&'static str> {
     // While the card's forward action is the primary, the header waits.
     if super::frame::reading_on(s) {
         return None;
@@ -389,7 +389,7 @@ pub(super) fn submit_target(s: &State, r: &Review) -> Option<&'static str> {
     }
 }
 
-/// Approve and Post review / Send feedback. The cherry goes to the ONE next action:
+/// Approve and Post review / Send feedback. Only the next action gets the accent.
 /// - chapters still to read: neither; the card's forward action ("Start reading",
 ///   "Reviewed & next", …) has it ([`super::frame::reading_on`]), as guided-review
 ///   pulls the eye into the chapter loop, not to the exit;
@@ -397,16 +397,16 @@ pub(super) fn submit_target(s: &State, r: &Review) -> Option<&'static str> {
 /// - something to post or send: Post review / Send feedback;
 /// - posted, and something new since: "Post 2 new" (a follow-up; see [`posted_buttons`]);
 /// - posted, nothing new: neither; inside a stack the banner's "Next in stack" has it.
-/// A disabled button is never cherry.
+/// A disabled button is never accented.
 fn submit_buttons(s: &State, r: &Review, ready: bool, k: &Kit) -> El {
     let total = r.total_comments();
-    let cherry = header_cherry(s, r);
+    let primary_key = header_primary(s, r);
     let mut group = row().key("review/submit").gap(8.0).center_y();
     let large = |b: Button| b.control_size(ControlSize::Large);
 
     if !is_local(r) {
         if let Some(last) = r.last_post() {
-            return posted_buttons(s, r, last.action, ready, cherry, group, k);
+            return posted_buttons(s, r, last.action, ready, primary_key, group, k);
         }
         let mine = pr_of(s, r).is_some_and(|p| p.mine);
         let can_approve = ready && !mine;
@@ -420,11 +420,11 @@ fn submit_buttons(s: &State, r: &Review, ready: bool, k: &Kit) -> El {
             .help(if total == 0 { "Post your review to the pull request (add comments as you read)" } else { "Post your review to the pull request" })
             .on_press(|s: &mut State, tx: &mut Tx| dialogs::open_submit(s, ReviewAction::Comment, tx));
         if total > 0 {
-            post = post.trailing(count_chip(total, cherry == Some("review/post")));
+            post = post.trailing(count_chip(total, primary_key == Some("review/post")));
         }
         group = group
-            .child(ui::cherry_when_actionable(approve, can_approve && cherry == Some("review/approve"), k).key("review/approve"))
-            .child(ui::cherry_when_actionable(post, has_post && cherry == Some("review/post"), k).key("review/post"));
+            .child(ui::primary_when_actionable(approve, can_approve && primary_key == Some("review/approve"), k).key("review/approve"))
+            .child(ui::primary_when_actionable(post, has_post && primary_key == Some("review/post"), k).key("review/post"));
     } else {
         let can_send = ready && (total > 0 || has_understanding_feedback(r));
         let help = if can_send { "Print your comments and finish" } else { "Add a comment first" };
@@ -437,11 +437,11 @@ fn submit_buttons(s: &State, r: &Review, ready: bool, k: &Kit) -> El {
             .help(help)
             .on_press(|s: &mut State| super::print_review(s, false));
         if total > 0 {
-            send = send.trailing(count_chip(total, cherry == Some("review/send-feedback")));
+            send = send.trailing(count_chip(total, primary_key == Some("review/send-feedback")));
         }
         group = group
-            .child(ui::cherry_when_actionable(approve, ready && cherry == Some("review/approve"), k).key("review/approve"))
-            .child(ui::cherry_when_actionable(send, can_send && cherry == Some("review/send-feedback"), k).key("review/send-feedback"));
+            .child(ui::primary_when_actionable(approve, ready && primary_key == Some("review/approve"), k).key("review/approve"))
+            .child(ui::primary_when_actionable(send, can_send && primary_key == Some("review/send-feedback"), k).key("review/send-feedback"));
     }
     group
 }
@@ -460,11 +460,11 @@ fn posted_buttons(
     r: &Review,
     standing: ReviewAction,
     ready: bool,
-    cherry: Option<&'static str>,
+    primary_key: Option<&'static str>,
     mut group: El,
     k: &Kit,
 ) -> El {
-    let m = mila();
+    let m = colors();
     let large = |b: Button| b.control_size(ControlSize::Large);
     let unsent = r.unsent();
     let when = dialogs::posted::posted_ago(s, r).unwrap_or_default();
@@ -481,7 +481,7 @@ fn posted_buttons(
             })
             .on_press(|s: &mut State, tx: &mut Tx| dialogs::open_submit(s, ReviewAction::Approve, tx));
         // Neutral: after a post the one next step is the follow-up or "Next in stack".
-        group = group.child(ui::cherry_when_actionable(approve, false, k).key("review/approve"));
+        group = group.child(ui::primary_when_actionable(approve, false, k).key("review/approve"));
     }
 
     let state = post_button(standing, unsent, &when);
@@ -490,9 +490,9 @@ fn posted_buttons(
             .disabled(!ready)
             .help(state.help)
             .on_press(|s: &mut State, tx: &mut Tx| dialogs::open_submit(s, ReviewAction::Comment, tx));
-        group = group.child(ui::cherry_when_actionable(post, ready && cherry == Some("review/post"), k).key("review/post"));
+        group = group.child(ui::primary_when_actionable(post, ready && primary_key == Some("review/post"), k).key("review/post"));
     } else {
-        // "Posted ✓": plain and disabled, never cherry.
+        // "Posted ✓": plain and disabled, never accented.
         group = group.child(
             large(Button::new(state.label))
                 .trailing(rune::icon(&icons::CHECK, 14.0).color(m.fg_faint))
@@ -605,7 +605,7 @@ fn select_layer(s: &mut State, n: u32, tx: &mut Tx) {
 const COMPACT_STACK_H: f32 = 36.0;
 
 pub fn stack_bar(s: &State, r: &Review, k: &Kit) -> Option<El> {
-    let m = mila();
+    let m = colors();
     let stack = r.stack.as_ref().filter(|st| st.len() > 1)?;
     let active_n = pr_number(r);
     let active = stack.iter().position(|l| Some(l.number) == active_n).unwrap_or(0);
@@ -716,7 +716,7 @@ pub(super) fn layer_post_text(p: &LayerProgress) -> Option<String> {
 /// comments still to post show as a count, tinted when they come after a
 /// post (a follow-up is waiting there).
 fn pill(l: &StackLayer, idx: usize, active: bool, progress: &LayerProgress, busy: bool, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let n = l.number;
     let LayerProgress { reviewed, chapters, unposted: comments, posted, .. } = progress.clone();
     let done = posted || (chapters > 0 && reviewed >= chapters);
@@ -799,10 +799,10 @@ fn pill(l: &StackLayer, idx: usize, active: bool, progress: &LayerProgress, busy
 }
 
 /// "Review posted to #1482. View on GitHub · Next in stack: #1485 · Dismiss". After a post,
-/// "Next in stack" is the one next action, so it carries the cherry, until something new is
+/// "Next in stack" is the one next action, so it carries the primary action, until something new is
 /// written here: then the header's "Post 1 new" is the next step and this one is neutral.
 pub fn posted_banner(s: &State, r: &Review, k: &Kit) -> Option<El> {
-    let m = mila();
+    let m = colors();
     if !matches!(r.submitted, Some(Submitted::Posted { .. })) || s.review_ui.shell.banner_dismissed {
         return None;
     }
@@ -839,7 +839,7 @@ pub fn posted_banner(s: &State, r: &Review, k: &Kit) -> Option<El> {
         let next = Button::new(format!("Next in stack: #{nn}"))
             .trailing(rune::icon(&ARROW_RIGHT, 14.0).color(if leads { m.primary_fg } else { m.fg }))
             .on_press(move |s: &mut State, tx: &mut Tx| select_layer(s, nn, tx));
-        b = b.child(ui::cherry_when_actionable(next, leads, k).key("review/banner/next"));
+        b = b.child(ui::primary_when_actionable(next, leads, k).key("review/banner/next"));
     }
     b = b.child(spacer()).child(
         Button::new("Dismiss")
@@ -851,10 +851,10 @@ pub fn posted_banner(s: &State, r: &Review, k: &Kit) -> Option<El> {
     Some(b)
 }
 
-/// The banner's "Next in stack" is the one next step (cherry) while nothing
+/// The banner's "Next in stack" is the one next step (accented) while nothing
 /// is left to post here. With something new written, the header's follow-up is.
 pub(super) fn banner_next_leads(s: &State, r: &Review) -> bool {
-    header_cherry(s, r).is_none()
+    header_primary(s, r).is_none()
 }
 
 #[cfg(test)]
@@ -862,35 +862,35 @@ mod tests {
     use super::*;
     use crate::views::review::{chapters, frame};
 
-    fn cherry(s: &State) -> Option<&'static str> {
-        header_cherry(s, s.review.as_ref().unwrap())
+    fn primary_key(s: &State) -> Option<&'static str> {
+        header_primary(s, s.review.as_ref().unwrap())
     }
 
     #[test]
-    fn the_card_holds_the_cherry_while_chapters_are_left_to_read() {
+    fn the_card_has_the_primary_action_while_chapters_remain() {
         let mut s = State::new();
         dialogs::ready_1482(&mut s);
         assert!(frame::reading_on(&s), "Start reading is the primary on the Briefing");
-        assert_eq!(cherry(&s), None, "Approve waits while nothing is read");
+        assert_eq!(primary_key(&s), None, "Approve waits while nothing is read");
         frame::go(&mut s, frame::Stop::Card(1), frame::UNDERSTAND);
-        assert_eq!(cherry(&s), None, "and on an unread one-way door");
+        assert_eq!(primary_key(&s), None, "and on an unread one-way door");
 
         let n = s.review.as_ref().unwrap().guide.as_ref().unwrap().sections.len();
         for i in 0..n {
             chapters::set_reviewed(&mut s, i, true);
         }
         assert!(!frame::reading_on(&s));
-        assert_eq!(cherry(&s), Some("review/approve"), "every chapter read: Approve is the next step");
+        assert_eq!(primary_key(&s), Some("review/approve"), "every chapter read: Approve is the next step");
 
         s.review.as_mut().unwrap().global_comments.push(crate::guide::GlobalComment {
             id: 1,
             text: "Split the drop.".into(),
             severity: crate::guide::Severity::Blocking,
         });
-        assert_eq!(cherry(&s), Some("review/post"), "with something written, Post review");
+        assert_eq!(primary_key(&s), Some("review/post"), "with something written, Post review");
 
         dialogs::record_post(&mut s, 0.0, ReviewAction::Comment, true);
-        assert_eq!(cherry(&s), None, "posted: the banner's Next in stack has it");
+        assert_eq!(primary_key(&s), None, "posted: the banner's Next in stack has it");
         assert!(banner_next_leads(&s, s.review.as_ref().unwrap()));
     }
 
@@ -916,7 +916,7 @@ mod tests {
             button(&rt.state),
             PostButton { label: "Posted".into(), enabled: false, help: "Nothing new since you posted · 4 min ago".into() }
         );
-        assert_eq!(cherry(&rt.state), None, "a disabled button is never the primary");
+        assert_eq!(primary_key(&rt.state), None, "a disabled button is never the primary");
         assert!(banner_next_leads(&rt.state, rt.state.review.as_ref().unwrap()), "Next in stack is");
         assert!(rt.find("review/posted/view").is_some(), "View on GitHub sits beside it");
         rt.click("review/post");
@@ -934,8 +934,8 @@ mod tests {
         settle(&mut rt);
         let b = button(&rt.state);
         assert_eq!((b.label.as_str(), b.enabled), ("Post 1 new", true));
-        assert_eq!(cherry(&rt.state), Some("review/post"));
-        assert!(!banner_next_leads(&rt.state, rt.state.review.as_ref().unwrap()), "only one cherry: the banner steps back");
+        assert_eq!(primary_key(&rt.state), Some("review/post"));
+        assert!(!banner_next_leads(&rt.state, rt.state.review.as_ref().unwrap()), "only one primary action: the banner steps back");
         assert_eq!(submit_label(&rt.state, rt.state.review.as_ref().unwrap()), Some("Post follow-up"));
         rt.click("review/post");
         settle(&mut rt);

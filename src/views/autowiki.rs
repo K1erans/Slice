@@ -26,7 +26,7 @@ use crate::app::keys;
 use crate::icons;
 use crate::mock_autowiki::{NEW_SECTION, SECTIONS};
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 
 /// The contents rail shows when the detail pane is at least this wide.
@@ -392,7 +392,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     dialogs(s, k, layer);
-    let m = mila();
+    let m = colors();
     let detail = if let Some(e) = &s.autowiki_ui.editor {
         editor::view(s, e, k)
     } else {
@@ -421,7 +421,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 // ----- Middle list
 
 fn list_pane(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut input = TextInput::new(&s.autowiki_ui.search)
         .placeholder("Find a page")
         .label("Find a page")
@@ -523,7 +523,7 @@ fn page_list(s: &State, k: &Kit) -> El {
 
 /// A page row: icon, title, age; while filtering, the line that matched below.
 fn page_row(p: &AutoWikiPage, selected: bool, snippet: Option<(String, String)>, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let id = p.id;
     let top = row()
         .w_full()
@@ -550,7 +550,7 @@ fn page_row(p: &AutoWikiPage, selected: bool, snippet: Option<(String, String)>,
 // ----- Reading a page
 
 fn read(s: &State, p: &AutoWikiPage, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let exists = |name: &str| find(s, name).is_some();
     let rev = p.current();
     let n = p.revisions.len();
@@ -635,7 +635,7 @@ fn read(s: &State, p: &AutoWikiPage, k: &Kit) -> El {
 
 /// "On this page": the page's headings; pressing one scrolls to it.
 fn contents(heads: &[(u8, String)], k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let top = heads.iter().map(|(l, _)| *l).min().unwrap_or(1);
     let mut c = col()
         .key("autowiki/contents")
@@ -671,7 +671,7 @@ fn contents(heads: &[(u8, String)], k: &Kit) -> El {
 
 /// 3pt separator dot for meta lines.
 fn dot() -> El {
-    el().size(3.0, 3.0).radius(1.5).fill(mila().fg_faint)
+    el().size(3.0, 3.0).radius(1.5).fill(colors().fg_faint)
 }
 
 fn empty_wiki(k: &Kit) -> El {

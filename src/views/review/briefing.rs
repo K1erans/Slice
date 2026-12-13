@@ -12,7 +12,7 @@ use super::whiteboard::{self, atoms::*};
 use crate::guide::{CarryDecision, CarryStatus, CodeRef, DoorKind, Guide, Provenance, Review};
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, tint, ty};
+use crate::theme::{colors, size, tint, ty};
 use crate::ui;
 
 /// A row title in the plan.
@@ -29,7 +29,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 // Left: the briefing
 
 pub fn left(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let n = g.sections.len();
     let mut source = format!("Written by {}", r.engine);
     if r.cached {
@@ -93,7 +93,7 @@ pub fn left(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
 
 /// "→ 02": the chapter a ref lives in, as a link that shows its lines.
 fn chapter_links(key: &str, g: &Guide, refs: &[CodeRef], k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut out = row().gap(2.0).center_y();
     let mut seen: Vec<usize> = Vec::new();
     for (j, cr) in refs.iter().enumerate() {
@@ -127,7 +127,7 @@ fn chapter_links(key: &str, g: &Guide, refs: &[CodeRef], k: &Kit) -> El {
 /// and the decisions nobody made, each with the chapter it points at.
 fn look_here_first(s: &State, r: &Review, g: &Guide, k: &Kit) -> Option<El> {
     let w = g.whiteboard.as_ref()?;
-    let m = mila();
+    let m = colors();
     let flagged_ds: Vec<usize> = (0..w.decisions.len()).filter(|i| flagged(w.decisions[*i].provenance)).collect();
     let item = |key: String, body: El| {
         row().key(key).w_full().gap(8.0).items_start().child(dot(true)).child(col().grow(1.0).min_w(0.0).child(body))
@@ -278,7 +278,7 @@ fn look_here_first(s: &State, r: &Review, g: &Guide, k: &Kit) -> Option<El> {
 // Right: the plan
 
 pub fn plan(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut c = col().key("review/plan").w_full();
     if let Some(l) = last_review_row(r, k) {
         c = c.child(l);
@@ -366,7 +366,7 @@ pub fn plan(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
 }
 
 fn group_head(title: &str, hint: &str) -> El {
-    let m = mila();
+    let m = colors();
     row()
         .w_full()
         .h(28.0)
@@ -380,7 +380,7 @@ fn group_head(title: &str, hint: &str) -> El {
 }
 
 fn stats(a: usize, d: usize) -> El {
-    let m = mila();
+    let m = colors();
     let mut r = row().gap(6.0);
     if a > 0 {
         r = r.child(text(format!("+{a}")).font(ty::META_MONO).color(m.success));
@@ -396,7 +396,7 @@ fn last_review_row(r: &Review, k: &Kit) -> Option<El> {
     if r.carry_over.is_empty() {
         return None;
     }
-    let m = mila();
+    let m = colors();
     let total = r.carry_over.len();
     let settled = r.carry_over.iter().filter(|e| e.decision != CarryDecision::Pending).count();
     let pending: Vec<_> = r.carry_over.iter().filter(|e| e.decision == CarryDecision::Pending).collect();
@@ -467,7 +467,7 @@ fn last_review_row(r: &Review, k: &Kit) -> Option<El> {
 /// One chapter in the plan: number, title, door and blast radius, how many
 /// screens, files and lines, the pins, and for a one-way door its three acts.
 fn chapter_row(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let sec = &g.sections[ci];
     let reviewed = r.reviewed.get(ci).copied().unwrap_or(false);
     let one_way = frame::door_of(g, ci) == Some(DoorKind::OneWay);
@@ -564,7 +564,7 @@ fn opened(s: &State, ci: usize) -> bool {
 
 /// "1 Understand › 2 Read the code in full › 3 Explain it 2 answers": jump to an act.
 fn act_chips(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let acts = frame::acts_of(g, ci);
     let answers = g.sections[ci].deep_read.as_ref().map_or(0, |d| d.prompts.len());
     let answered = r.attempts.get(&ci).map_or(0, |v| v.iter().filter(|a| !a.is_empty()).count());
@@ -616,7 +616,7 @@ fn pins_line(r: &Review, g: &Guide, ci: usize, k: &Kit) -> Option<El> {
     if pins.is_empty() {
         return None;
     }
-    let m = mila();
+    let m = colors();
     let mut out = row().gap(8.0).center_y().flex_wrap().child(rune::icon(&chapters::PIN, 12.0).color(m.fg_faint));
     let deviations = pins.iter().filter(|p| matches!(p, chapters::Pin::Deviation(_))).count();
     if deviations > 0 {
@@ -649,7 +649,7 @@ fn pins_line(r: &Review, g: &Guide, ci: usize, k: &Kit) -> Option<El> {
 
 /// Everything else / Tests in the plan.
 fn stop_row(key: String, icon: &'static rune::Icon, title: &str, what: El, stats_: El, stop: Stop, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     pressable(
         row()
             .key(key)

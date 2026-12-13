@@ -118,9 +118,7 @@ fn connection(s: &State, k: &Kit, provider: Provider) -> El {
     };
     if matches!(status, Status::Disconnected | Status::Unavailable(_)) {
         controls = controls.child(
-            Button::new(provider.button())
-                .variant(ButtonVariant::Neutral)
-                .on_press(move |s: &mut State, tx: &mut Tx| accounts::connect(s, provider, tx))
+            welcome::sign_in_button(provider)
                 .build(k)
                 .key(format!("{key}/connect")),
         );
@@ -134,5 +132,12 @@ fn connection(s: &State, k: &Kit, provider: Provider) -> El {
                 .key(format!("{key}/disconnect")),
         );
     }
-    setting_row(&key, title, None, Some(helper), controls)
+    super::setting_row_ext(
+        &key,
+        title,
+        None,
+        Some(helper),
+        controls,
+        Some(welcome::provider_logo(provider, 18.0)),
+    )
 }

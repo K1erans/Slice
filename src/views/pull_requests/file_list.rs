@@ -1,7 +1,7 @@
 //! Reuse the inbox column for file navigation while reading the patch.
 use super::{PrTab, PullRequestsUi, progress};
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::{icons, ui};
 use rune::{El, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, Kit, TextInput};
@@ -19,7 +19,7 @@ pub(super) fn guided_step(ui: &PullRequestsUi, p: &PullRequest) -> Option<usize>
 }
 
 pub(super) fn view(s: &State, p: &PullRequest, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let ui = &s.prs_ui;
     let n = p.number;
     let total = p.files.len();

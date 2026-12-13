@@ -189,7 +189,7 @@ mod tests {
     use super::*;
     #[test]
     fn restart_retains_only_unchanged_files_and_keeps_old_notes_for_review() {
-        let path = std::env::temp_dir().join(format!("mila-notes-{}.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("slice-notes-{}.json", std::process::id()));
         let a = FileDiff::new("a.rs", "+a");
         let b = FileDiff::new("b.rs", "+b");
         let note = Note::new(

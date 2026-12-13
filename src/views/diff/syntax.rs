@@ -185,7 +185,7 @@ mod tests {
     fn shown_text_keeps_colours_on_their_characters() {
         let (shown, map) = display("\ta b", true);
         assert_eq!(shown, "→   a·b");
-        let sp = spans(&[(1..2, crate::theme::code().keyword)], &[3..4], Some(crate::theme::mila().muted), &map);
+        let sp = spans(&[(1..2, crate::theme::code().keyword)], &[3..4], Some(crate::theme::colors().muted), &map);
         assert_eq!(&shown[sp[0].start as usize..sp[0].end as usize], "a");
         assert_eq!(&shown[sp[1].start as usize..sp[1].end as usize], "b");
         assert!(sp[1].bg.is_some() && sp[1].color.is_none(), "word change: background only");
@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn tokens_stay_readable_on_every_diff_tint() {
-        let m = crate::theme::mila();
+        let m = crate::theme::colors();
         let c = crate::theme::code();
         let tokens = [
             ("keyword", c.keyword),
@@ -220,9 +220,9 @@ mod tests {
                 }
             }
         }
-        // Never cherry.
+        // Keep syntax highlighting distinct from the primary action and deletions.
         for (name, col) in tokens.iter().chain(quiet.iter()) {
-            assert!(crate::theme::contrast(*col, m.primary) > 1.5 || (col.r - m.primary.r).abs() > 0.2, "{name} isn't cherry");
+            assert!(crate::theme::contrast(*col, m.primary) > 1.5 || (col.r - m.primary.r).abs() > 0.2, "{name} is distinct from the accent");
             assert!(!(col.r > 0.5 && col.g < 0.15 && col.b < 0.2), "{name} isn't red");
         }
     }

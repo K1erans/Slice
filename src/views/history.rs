@@ -11,7 +11,7 @@ use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 use crate::icons;
 use crate::local::{self, Action};
 use crate::state::*;
-use crate::theme::{mila, size};
+use crate::theme::{colors, size};
 use crate::ui;
 
 /// Key of the commit listbox.
@@ -97,7 +97,7 @@ fn on_search_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let m = mila();
+    let m = colors();
     let vis = visible(s);
     let sel = selected_index(s, &vis);
 
@@ -293,7 +293,7 @@ fn mock_sha(seed: &str, salt: usize) -> String {
 
 /// 3pt separator dot for meta lines.
 fn dot() -> El {
-    rune::el().size(4.0, 4.0).radius(2.0).fill(mila().fg_faint)
+    rune::el().size(4.0, 4.0).radius(2.0).fill(colors().fg_faint)
 }
 
 // ---------------------------------------------------------------------------

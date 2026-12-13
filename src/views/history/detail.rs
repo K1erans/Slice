@@ -7,7 +7,7 @@ use rune_kit::{Button, ButtonVariant, Collapsible, ControlSize, CopyButton, Divi
 use super::{ask_revert, dot, revert, undo};
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::views::diff;
 use crate::ui;
 
@@ -18,7 +18,7 @@ pub fn empty(title: &str, hint: &str) -> El {
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .fill(mila().bg)
+        .fill(colors().bg)
         .child(ui::empty_state("history/detail-empty/body", ui::EmptyKind::Detail, &icons::HISTORY, title, hint, None))
 }
 
@@ -48,13 +48,13 @@ pub fn view(s: &State, c: &Commit, k: &Kit, layer: &mut Vec<El>) -> El {
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .fill(mila().bg)
+        .fill(colors().bg)
         .child(col().key("history/detail-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
 }
 
 /// Summary, description, author line and full SHA with a copy button.
 fn header(c: &Commit, unpushed: bool, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut h = col().w_full().gap(8.0).child(text(c.summary.clone()).font(ty::TITLE).color(m.fg).wrap().selectable(true));
     if !c.description.is_empty() {
         h = h.child(text(c.description.clone()).font(ty::BODY).color(m.fg_muted).wrap().selectable(true));
@@ -99,7 +99,7 @@ fn header(c: &Commit, unpushed: bool, k: &Kit) -> El {
     h.child(meta).child(sha)
 }
 
-/// Undo (unpushed only) and Revert. Nothing here is the "next action", so no cherry; when
+/// Undo (unpushed only) and Revert. Nothing here is the "next action", so no primary button; when
 /// both show, Undo leads and Revert is Ghost. (Copy SHA lives next to the SHA.)
 fn actions(c: &Commit, unpushed: bool, k: &Kit) -> El {
     let mut r = row().w_full().gap(8.0).center_y();
@@ -143,7 +143,7 @@ fn files_header(c: &Commit) -> El {
 
 /// One collapsible file section (bordered card) rendering the shared diff's hunks.
 fn file_section(s: &State, c: &Commit, f: &FileDiff, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let id = format!("{}:{}", c.sha, f.path);
     let key = format!("history/file/{id}");
     let open = !s.history_ui.collapsed.contains(&id);

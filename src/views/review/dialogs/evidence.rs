@@ -6,7 +6,7 @@ use rune::{El, col, row, text};
 
 use crate::guide::ReviewTarget;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 use rune_kit::Kit;
 
@@ -136,10 +136,10 @@ pub fn of(s: &State) -> Option<PrEvidence> {
 }
 
 /// Lucide `image`.
-static IMAGE: rune::Icon = rune::Icon { name: "mila-image", view: 24.0, body: r#"<g fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2" /> <circle cx="9" cy="9" r="2" /> <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" /></g>"# };
+static IMAGE: rune::Icon = rune::Icon { name: "slice-image", view: 24.0, body: r#"<g fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2" /> <circle cx="9" cy="9" r="2" /> <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" /></g>"# };
 
 fn screenshot(i: usize, url: &str, alt: &str) -> El {
-    let m = mila();
+    let m = colors();
     let file = url.rsplit('/').next().unwrap_or(url).to_owned();
     let mut card = col()
         .key(format!("review/evidence/image/{i}"))
@@ -177,7 +177,7 @@ fn screenshot(i: usize, url: &str, alt: &str) -> El {
 pub(super) fn column(s: &State, k: &Kit) -> Option<El> {
     let _ = k;
     let ev = of(s)?;
-    let m = mila();
+    let m = colors();
     let meta = match ev.images.len() {
         0 => "Before / After".to_owned(),
         1 => "1 screenshot".to_owned(),

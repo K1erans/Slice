@@ -12,7 +12,7 @@ use super::{reveal, whiteboard_of};
 use crate::guide::{QuizKind, Whiteboard};
 use crate::icons;
 use crate::state::*;
-use crate::theme::{cherry_kit, mila, size, ty};
+use crate::theme::{primary_kit, colors, size, ty};
 use crate::ui;
 
 /// Quiz progress.
@@ -75,7 +75,7 @@ fn close(s: &mut State) {
 
 /// Ref chips inside the dialog: close it, then reveal.
 fn dialog_refs(key: &str, refs: &[crate::guide::CodeRef]) -> El {
-    let m = mila();
+    let m = colors();
     if refs.is_empty() {
         return text("no code linked").font(ty::META).color(m.fg_faint);
     }
@@ -100,8 +100,8 @@ pub(super) fn quiz_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     if w.quiz.is_empty() {
         return;
     }
-    let m = mila();
-    let ck = cherry_kit(k);
+    let m = colors();
+    let ck = primary_kit(k);
     let sc = quiz_score(w, &review.quiz_answers);
     let at = ui.quiz_at.min(w.quiz.len());
 
@@ -231,7 +231,7 @@ pub(super) fn quiz_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         );
     }
     footer = footer.child(
-        ui::cherry_when_actionable(
+        ui::primary_when_actionable(
             Button::new(if at + 1 < w.quiz.len() { "Next question" } else { "See how you did" })
                 .disabled(!answered)
                 .on_press(|s: &mut State| s.review_ui.whiteboard.quiz_at += 1),
@@ -258,7 +258,7 @@ pub(super) fn misread_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let Some(i) = s.review_ui.whiteboard.misread_confirm else { return };
     let Some(g) = s.review.as_ref().and_then(|r| r.guide.as_ref()) else { return };
     let Some(sec) = g.sections.get(i) else { return };
-    let m = mila();
+    let m = colors();
     let actions = row()
         .w_full()
         .gap(8.0)
@@ -274,7 +274,7 @@ pub(super) fn misread_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             Button::new("Re-read and try again")
                 .variant(ButtonVariant::Contrast)
                 .on_press(move |s: &mut State, tx: &mut Tx| reread(s, i, tx))
-                .build(&cherry_kit(k))
+                .build(&primary_kit(k))
                 .key("review/wb/misread/reread"),
         );
     Dialog::new("review/wb/misread", "Your explanation doesn’t match the code yet")

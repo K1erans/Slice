@@ -6,7 +6,7 @@ use rune_kit::{Button, ButtonVariant, Dialog, Divider, Kit};
 use crate::icons;
 use crate::local::{self, Action};
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 use crate::views::diff;
 
@@ -50,7 +50,7 @@ fn files_label(n: usize) -> String {
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     drop_dialog(s, k, layer);
     overwrite_dialog(s, k, layer);
-    let m = mila();
+    let m = colors();
     let sel = selected(s);
     let list = col()
         .key("stashes/list-pane")
@@ -84,8 +84,8 @@ fn list_header(s: &State) -> El {
         .h(size::PANE_HEADER_H)
         .px(16.0)
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], mila().border)
-        .child(text(label).font(ty::LABEL_MEDIUM).color(mila().fg))
+        .border_sides([0.0, 0.0, 1.0, 0.0], colors().border)
+        .child(text(label).font(ty::LABEL_MEDIUM).color(colors().fg))
 }
 
 fn stash_list(s: &State, sel: Option<usize>, k: &Kit) -> El {
@@ -102,7 +102,7 @@ fn stash_list(s: &State, sel: Option<usize>, k: &Kit) -> El {
 
 /// Two-line row: message / `stash@{n}` · branch · age.
 fn stash_row(st: &Stash, selected: bool, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let index = st.index;
     let bottom = row()
         .w_full()
@@ -130,7 +130,7 @@ fn stash_row(st: &Stash, selected: bool, k: &Kit) -> El {
 // Detail
 
 fn empty(k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let action = Button::new("Go to Changes")
         .variant(ButtonVariant::Neutral)
         .on_press(|s: &mut State| s.navigate(Route::Changes))
@@ -147,7 +147,7 @@ fn empty(k: &Kit) -> El {
 }
 
 fn detail(s: &State, st: &Stash, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let adds: usize = st.files.iter().map(FileDiff::additions).sum();
     let dels: usize = st.files.iter().map(FileDiff::deletions).sum();
     let mut body = col()
@@ -195,7 +195,7 @@ fn preview_label(st: &Stash) -> String {
 }
 
 fn header(st: &Stash) -> El {
-    let m = mila();
+    let m = colors();
     let meta = row()
         .w_full()
         .gap(8.0)
@@ -337,7 +337,7 @@ fn request(s: &mut State, index: usize, pop_it: bool, tx: &mut Tx) {
 
 /// 3pt separator dot for meta lines.
 fn dot() -> El {
-    el().size(3.0, 3.0).radius(1.5).fill(mila().fg_faint)
+    el().size(3.0, 3.0).radius(1.5).fill(colors().fg_faint)
 }
 
 // ---------------------------------------------------------------------------

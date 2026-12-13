@@ -109,7 +109,7 @@ pub(super) fn view(s: &State, p: &PullRequest, t: &Tools, k: &Kit) -> El {
     let method = t.method;
     let custom = method == Method::Custom;
     let r = if custom { &t.custom } else { &t.ai };
-    let m = mila();
+    let m = colors();
     let count = if custom {
         t.specialists.iter().filter(|v| **v).count() + usize::from(!t.rules.text.trim().is_empty())
     } else {
@@ -135,7 +135,7 @@ pub(super) fn view(s: &State, p: &PullRequest, t: &Tools, k: &Kit) -> El {
         actions()
             .child(title(method.label()))
             .child(spacer())
-            .child(ui::cherry_when_actionable(run, !running && count > 0 && s.prs_ui.notes(n).is_empty(), k).key("prs/tools/run")),
+            .child(ui::primary_when_actionable(run, !running && count > 0 && s.prs_ui.notes(n).is_empty(), k).key("prs/tools/run")),
     );
     if custom {
         let mut checks = actions().gap(16.0);

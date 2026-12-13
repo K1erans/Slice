@@ -12,7 +12,7 @@ use rune_kit::{
 use crate::icons;
 use crate::local::{self, Open, expand};
 use crate::state::*;
-use crate::theme::{self, mila, size, ty};
+use crate::theme::{self, colors, size, ty};
 use crate::ui;
 
 /// Which tab of the dialog is showing.
@@ -152,7 +152,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 
 /// Footer row for the sidebar's repository picker: "Add repository…".
 pub fn picker_footer(k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     // Left-aligned like the repository rows above it.
     row().w_full().padding(4.0).border_sides([1.0, 0.0, 0.0, 0.0], m.border).child(
         Button::new("Add repository…")
@@ -343,7 +343,7 @@ pub fn overlays(s: &State, k: &Kit, layer: &mut Vec<El>) {
     if !ui.open {
         return;
     }
-    let m = mila();
+    let m = colors();
     let busy = ui.busy.is_some() || s.local.opening;
 
     // Hidden while busy: the tabs can't do anything then.
@@ -419,10 +419,10 @@ pub fn overlays(s: &State, k: &Kit, layer: &mut Vec<El>) {
             Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close).build(k).key("add-repo/cancel")
         })
         .child({
-            // Cherry only when it can be pressed; a plain disabled button otherwise.
+            // Use the accent only when it can be pressed; a plain disabled button otherwise.
             let b = Button::new(label).on_press(submit);
             if enabled {
-                b.variant(ButtonVariant::Contrast).build(&theme::cherry_kit(k))
+                b.variant(ButtonVariant::Contrast).build(&theme::primary_kit(k))
             } else {
                 b.variant(ButtonVariant::Neutral).disabled(true).build(k)
             }
@@ -460,7 +460,7 @@ pub fn overlays(s: &State, k: &Kit, layer: &mut Vec<El>) {
 }
 
 fn clone_tab(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let ui = &s.add_repo_ui;
     let err = url_error(ui);
     let url = Field::new()
@@ -585,7 +585,7 @@ fn clone_tab(s: &State, k: &Kit) -> El {
 }
 
 fn local_tab(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let ui = &s.add_repo_ui;
     let path = ui.local_path.text.trim().trim_end_matches('/').to_owned();
     let error: Option<String> = None;
@@ -749,7 +749,7 @@ fn create_tab(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 
 /// Body while a fake operation runs.
 fn progress(b: &Busy, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let pct = (b.frac * 100.0).round() as u32;
     let (title, stage) = match b.tab {
         AddTab::Clone => (

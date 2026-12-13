@@ -1,4 +1,4 @@
-//! Slice — a git desktop client (mila.red). Local Git, demo workspace and opt-in GitHub inbox.
+//! Slice — a git desktop client. Local Git, demo workspace and opt-in GitHub inbox.
 //!
 //! Headless checks (debug builds): `target/debug/slice --list-scenes`,
 //! `target/debug/slice --snap out.png --scene history --settle`,
@@ -54,10 +54,8 @@ fn startup_spec() -> AppSpec<State> {
     }
 }
 
-/// Reverse-DNS app ID from the mila.red domain. Wayland `app_id` / X11
-/// `WM_CLASS`; must match `assets/red.mila.Mila.desktop` so the launcher and
-/// compositor tie the window to its entry and icon.
-const APP_ID: &str = "red.mila.Mila";
+/// The Wayland app ID and X11 WM_CLASS match the launcher in `assets/slice.desktop`.
+const APP_ID: &str = "slice";
 
 fn main() {
     #[cfg(any(target_os = "macos", all(test, unix)))]

@@ -19,11 +19,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
-// Updates stay in place, including for users who first installed Mila.
-const INSTALLATIONS: [(&str, &str); 2] = [
-    ("Slice.app", ".Slice-previous.app"),
-    ("Mila.app", ".Mila-previous.app"),
-];
+const APP_NAME: &str = "Slice.app";
+const BACKUP_NAME: &str = ".Slice-previous.app";
+const BUNDLE_ID: &str = "io.github.K1erans.Slice";
 
 thread_local! {
     // Local checkout changes replace State, but leave the event loop intact.
@@ -181,8 +179,8 @@ impl Controller {
 
 pub fn start() -> bool {
     let (Some(number), Some(sha)) = (
-        option_env!("MILA_BUILD_NUMBER"),
-        option_env!("MILA_BUILD_SHA"),
+        option_env!("SLICE_BUILD_NUMBER"),
+        option_env!("SLICE_BUILD_SHA"),
     ) else {
         return false;
     };

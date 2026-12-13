@@ -21,7 +21,7 @@ use rune_kit::Kit;
 
 use crate::local::{self, Action, actions::REMOTE_PREFIX};
 use crate::state::*;
-use crate::theme::{mila, ty};
+use crate::theme::{colors, ty};
 
 /// View-local state for this area (embedded in `State`).
 #[derive(Default)]
@@ -56,9 +56,9 @@ enum Next {
     Pull(usize),
     /// The branch isn't on origin yet: publish it.
     Publish,
-    /// Ahead of main with no PR: open one (cherry).
+    /// Ahead of main with no PR: open one (accented).
     CreatePr,
-    /// A PR exists: view it (secondary style, never cherry).
+    /// A PR exists: view it (secondary style, never accented).
     ViewPr(u32),
     /// Not the checked-out branch: switch to it.
     Switch,
@@ -86,7 +86,7 @@ pub fn view(s: &State, index: usize, k: &Kit, layer: &mut Vec<El>) -> El {
             .grow(1.0)
             .h_full()
             .center()
-            .child(text("This branch no longer exists").font(ty::BODY).color(mila().fg_muted));
+            .child(text("This branch no longer exists").font(ty::BODY).color(colors().fg_muted));
     };
     dialogs::create_pr(s, index, k, layer);
     dialogs::delete(s, index, k, layer);
@@ -235,14 +235,14 @@ fn next_actions(s: &State, i: usize) -> (Next, Next) {
     }
 }
 
-/// Whether the Briefing's primary is something waiting on the user (cherry).
+/// Whether the Briefing's primary is something waiting on the user (accented).
 fn is_waiting(a: Next) -> bool {
     !matches!(a, Next::ViewPr(_) | Next::History | Next::Merge)
 }
 
 /// A short row of `parts` joined by middots in META style.
 fn meta_line(parts: Vec<El>) -> El {
-    let m = mila();
+    let m = colors();
     let mut r = row().gap(6.0).center_y().min_w(0.0);
     for (n, p) in parts.into_iter().enumerate() {
         if n > 0 {

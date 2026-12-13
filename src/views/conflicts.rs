@@ -13,7 +13,7 @@ use rune_kit::{Button, ButtonVariant, Dialog, Kit, SegmentedControl};
 use crate::icons;
 use crate::local::{self, Action};
 use crate::state::*;
-use crate::theme::{mila, size, tint, ty};
+use crate::theme::{colors, size, tint, ty};
 use crate::ui;
 use crate::views::diff;
 
@@ -73,7 +73,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let Some(merge) = &s.merge else { return empty(s, k) };
     abort_dialog(s, merge, k, layer);
-    let m = mila();
+    let m = colors();
     let sel = s.conflicts_ui.selected.min(merge.files.len().saturating_sub(1));
     let list = col()
         .key("conflicts/list-pane")
@@ -103,7 +103,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 // Banner and footer
 
 fn banner(s: &State, merge: &MergeInProgress, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let (done, total) = (resolved_count(merge), merge.files.len());
     let finished = if s.is_local() { total == 0 } else { done == total };
     // The kit Callout's calm tone surfaces, not an ad-hoc mix: the same weight as the
@@ -162,10 +162,10 @@ fn operation(merge: &MergeInProgress) -> Option<&'static str> {
 
 fn local_footer(merge: &MergeInProgress, k: &Kit) -> El {
     let row = row().key("conflicts/footer").w_full().min_h(56.0).px(16.0).gap(8.0).center_y()
-        .fill(mila().pane).border_sides([1.0, 0.0, 0.0, 0.0], mila().border);
+        .fill(colors().pane).border_sides([1.0, 0.0, 0.0, 0.0], colors().border);
     let Some(op) = operation(merge) else {
         return row.child(text("Stage the resolved files, then review Changes or finish the operation in Git.")
-            .font(ty::META).color(mila().fg_muted).wrap());
+            .font(ty::META).color(colors().fg_muted).wrap());
     };
     row.child(Button::new(format!("Abort {op}…")).variant(ButtonVariant::Ghost)
             .on_press(|s: &mut State| s.conflicts_ui.confirm_abort = true).build(k).key("conflicts/abort"))
@@ -175,7 +175,7 @@ fn local_footer(merge: &MergeInProgress, k: &Kit) -> El {
 }
 
 fn footer(merge: &MergeInProgress, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let ready = all_resolved(merge);
     let open: usize = merge.files.iter().flat_map(|f| &f.hunks).filter(|h| h.resolution.is_none()).count();
     let open_files = merge.files.iter().filter(|f| !f.resolved()).count();
@@ -185,9 +185,9 @@ fn footer(merge: &MergeInProgress, k: &Kit) -> El {
         format!("{} left in {}", plural(open, "conflict", "conflicts"), plural(open_files, "file", "files"))
     };
     let cont = Button::new("Continue merge").icon(&icons::GIT_MERGE).disabled(!ready).on_press(continue_merge);
-    // The one cherry button only once there is something to continue.
+    // The one primary button only once there is something to continue.
     let cont = if ready {
-        cont.variant(ButtonVariant::Contrast).build(&crate::theme::cherry_kit(k))
+        cont.variant(ButtonVariant::Contrast).build(&crate::theme::primary_kit(k))
     } else {
         cont.build(k)
     };
@@ -222,8 +222,8 @@ fn list_header(label: &str) -> El {
         .h(size::PANE_HEADER_H)
         .px(16.0)
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], mila().border)
-        .child(text(label.to_owned()).font(ty::LABEL_MEDIUM).color(mila().fg))
+        .border_sides([0.0, 0.0, 1.0, 0.0], colors().border)
+        .child(text(label.to_owned()).font(ty::LABEL_MEDIUM).color(colors().fg))
 }
 
 fn file_list(merge: &MergeInProgress, sel: usize, k: &Kit) -> El {
@@ -239,7 +239,7 @@ fn file_list(merge: &MergeInProgress, sel: usize, k: &Kit) -> El {
 }
 
 fn file_row(i: usize, f: &ConflictFile, selected: bool, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let done = f.hunks.iter().filter(|h| h.resolution.is_some()).count();
     let mark = if !f.hunks.is_empty() && f.resolved() {
         ui::icon(&icons::CIRCLE_CHECK, m.success)
@@ -269,7 +269,7 @@ fn file_row(i: usize, f: &ConflictFile, selected: bool, k: &Kit) -> El {
 // Detail
 
 fn detail(s: &State, merge: &MergeInProgress, fi: usize, f: &ConflictFile, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut body = col()
         .key(format!("conflicts/detail/{fi}"))
         .w_full()
@@ -294,7 +294,7 @@ fn detail(s: &State, merge: &MergeInProgress, fi: usize, f: &ConflictFile, k: &K
 /// Path and meta on the first row; the layout toggle and the file action on the second,
 /// so the path keeps its width at the minimum window.
 fn file_header(s: &State, merge: &MergeInProgress, fi: usize, f: &ConflictFile, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let layout = SegmentedControl::new(&["Split", "Stacked"], Some(if s.diff_mode == DiffMode::Split { 0 } else { 1 }))
         .label("Conflict layout")
         .icons(&[Some(&icons::COLUMNS_2), Some(&icons::ROWS_2)])
@@ -355,7 +355,7 @@ fn file_header(s: &State, merge: &MergeInProgress, fi: usize, f: &ConflictFile, 
 
 #[allow(clippy::too_many_arguments)]
 fn hunk_card(s: &State, merge: &MergeInProgress, fi: usize, hi: usize, n: usize, h: &ConflictHunk, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let key = format!("conflicts/hunk/{fi}/{hi}");
     let chosen = h.resolution;
     let state_color = if chosen.is_some() { m.success } else { m.fg_muted };
@@ -447,7 +447,7 @@ fn code_lines(key: &str, body: &str, color: impl Fn(&str) -> rune::Color) -> El 
 /// One side of a conflict: label and its Use button over its lines in mono. `on`: this
 /// side is in the result.
 fn side(key: &str, label: &str, body: &str, on: bool, decided: bool, use_btn: El) -> El {
-    let m = mila();
+    let m = colors();
     let border = if on { tint(m.border, m.success, 0.45) } else { m.border };
     let fg = if decided && !on { m.fg_muted } else { m.fg };
     let head = row()
@@ -473,7 +473,7 @@ fn side(key: &str, label: &str, body: &str, on: bool, decided: bool, use_btn: El
 
 /// What the merged file will contain here: the chosen text, or the conflict markers.
 fn preview(key: &str, merge: &MergeInProgress, h: &ConflictHunk) -> El {
-    let m = mila();
+    let m = colors();
     let (body, unresolved) = match result_text(h) {
         Some(t) => (t, false),
         None => {
@@ -496,7 +496,7 @@ fn preview(key: &str, merge: &MergeInProgress, h: &ConflictHunk) -> El {
 
 /// No merge in progress: the same two-pane frame as Stashes and Tags.
 fn empty(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let list = col()
         .key("conflicts/list-pane")
         .w(size::LIST_W)
@@ -714,7 +714,7 @@ pub fn scene_partial(s: &mut State) {
     s.conflicts_ui.selected = 1;
 }
 
-/// Every block resolved: Continue merge is enabled (cherry).
+/// Every block resolved: Continue merge is enabled (accented).
 pub fn scene_resolved(s: &mut State) {
     scene_merge(s);
     if let Some(m) = s.merge.as_mut() {

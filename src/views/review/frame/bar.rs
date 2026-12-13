@@ -17,7 +17,7 @@ use super::{Stop, acts_of, current, door_of, go, go_stop, is_compact, step_stop}
 use crate::guide::{CarryDecision, DoorKind, Guide, Review};
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::views::review::chapters::{self, kinds};
 use crate::views::review::whiteboard::{self, atoms};
 
@@ -25,7 +25,7 @@ const BAR_H: f32 = 48.0;
 const PICKER_W: f32 = 440.0;
 
 pub fn view(s: &State, r: &Review, g: &Guide, k: &Kit, layer: &mut Vec<El>) -> El {
-    let m = mila();
+    let m = colors();
     let compact = is_compact(s);
     let (stop, _) = current(s);
     let list = super::stops(g);
@@ -125,7 +125,7 @@ fn position(g: &Guide, stop: Stop) -> (String, String) {
 }
 
 fn picker(s: &State, r: &Review, g: &Guide, compact: bool, k: &Kit, layer: &mut Vec<El>) -> El {
-    let m = mila();
+    let m = colors();
     let (stop, _) = current(s);
     let open = s.review_ui.frame.picker_open;
     let (num, title) = position(g, stop);
@@ -238,7 +238,7 @@ fn picker_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn picker_list(r: &Review, g: &Guide, stop: Stop, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let n = g.sections.len();
     // A plain focus group: the arrows move the highlight and Enter picks.
     // (`ui::pages_listbox` also presses the row the arrows land on, which
@@ -361,7 +361,7 @@ fn picker_list(r: &Review, g: &Guide, stop: Stop, k: &Kit) -> El {
 
 #[allow(clippy::too_many_arguments)]
 fn picker_row(key: String, lead: El, title: String, trail: El, active: bool, done: bool, on: impl Fn(&mut State) + 'static, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let r = row()
         .key(key)
         .label(title.clone())
@@ -400,7 +400,7 @@ const TICK_PAD: f32 = 3.0;
 /// (success), an act that has been on show (pale success), or still ahead.
 /// An act is "done" by being read, not by being stepped past (`act_visited`).
 fn tick_color(s: &State, r: &Review, g: &Guide, cur: (Stop, usize), stop: Stop, act: usize) -> rune::Color {
-    let m = mila();
+    let m = colors();
     if (stop, act) == cur {
         return m.fg;
     }
@@ -438,7 +438,7 @@ fn tick(key: String, w: f32, color: rune::Color, help: String, on: impl Fn(&mut 
 }
 
 fn ticks(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let cur = current(s);
     let mut out = row().key("review/bar/ticks").gap(2.0).center_y().focus_group();
     out = out.child(tick(
@@ -542,7 +542,7 @@ mod tests {
     #[test]
     fn a_tick_is_earned_by_reading_not_by_jumping_past() {
         let mut rt = app();
-        let m = mila();
+        let m = colors();
         // Straight to Explain it: the two acts before it were never on show.
         rt.update(|s, _| go(s, Stop::Card(1), EXPLAIN));
         assert_eq!(color(&rt.state, Stop::Card(1), EXPLAIN), m.fg, "the screen on show");

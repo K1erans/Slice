@@ -6,7 +6,7 @@ use rune_kit::{Field, Kit, Select, SelectAppearance, TextArea, TextInput};
 
 use super::{actions, compare_main};
 use crate::state::*;
-use crate::theme::{mila, ty};
+use crate::theme::{colors, ty};
 use crate::ui;
 
 /// Create-PR dialog: title + body inputs and a base-branch select.
@@ -64,7 +64,7 @@ pub(crate) fn create_pr(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) {
         )
         .build(k);
 
-    let m = mila();
+    let m = colors();
     let can_create = !ui.pr_title.text.trim().is_empty();
     ui::confirm_dialog("branch/pr", "Create pull request", "Create pull request", ui::ConfirmTone::Primary)
         .description(format!("Open a pull request from {} on {}.", b.name, s.repo().full_name()))

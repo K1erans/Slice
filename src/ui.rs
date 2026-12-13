@@ -5,7 +5,7 @@
 
 use rune::{El, Icon, row, text};
 
-use crate::theme::{Mila, mila, size, ty};
+use crate::theme::{Colors, colors, size, ty};
 
 /// A 16pt line icon tinted `color`.
 pub fn icon(i: &'static Icon, color: rune::Color) -> El {
@@ -14,22 +14,22 @@ pub fn icon(i: &'static Icon, color: rune::Color) -> El {
 
 /// The Slice logo, `size` points square. Decorative: the name sits beside it.
 pub fn logo(size: f32) -> El {
-    rune::icon(&crate::icons::LOGO, size).a11y_hidden()
+    rune::el().size(size, size).pixels(crate::icons::LOGO.pixels()).a11y_hidden()
 }
 
 /// Section eyebrow: 11/16, weight 500, UPPERCASE, fg_muted.
 pub fn eyebrow(label: &str) -> El {
-    text(label.to_uppercase()).font(ty::EYEBROW).color(mila().fg_muted)
+    text(label.to_uppercase()).font(ty::EYEBROW).color(colors().fg_muted)
 }
 
 /// Muted count text (tabular numerals).
 pub fn count(n: usize) -> El {
-    text(n.to_string()).font(ty::COUNT).color(mila().fg_muted)
+    text(n.to_string()).font(ty::COUNT).color(colors().fg_muted)
 }
 
 /// Initials avatar: round for people, radius-4 tile for repos.
 pub fn avatar(initials: &str, diameter: f32, round: bool) -> El {
-    let m: Mila = mila();
+    let m: Colors = colors();
     row()
         .size(diameter, diameter)
         .radius(if round { diameter / 2.0 } else { size::RADIUS_SM })
@@ -42,9 +42,9 @@ pub fn avatar(initials: &str, diameter: f32, round: bool) -> El {
         )
 }
 
-/// Cherry unread pill (18pt tall, radius 9).
+/// Accent unread pill (18pt tall, radius 9).
 pub fn unread_badge(n: usize) -> El {
-    let m = mila();
+    let m = colors();
     row()
         .h(18.0)
         .min_w(18.0)
@@ -60,7 +60,7 @@ pub fn unread_badge(n: usize) -> El {
 /// selected is `muted` with a `border_strong` hairline, hover is a plain `hover` fill.
 /// Put rows in a list with [`pages_listbox`] so arrow keys move the selection.
 pub fn pages_list_option(e: El, k: &rune_kit::Kit, selected: bool) -> El {
-    let m = mila();
+    let m = colors();
     let e = e
         .role("option")
         .focusable(true)
@@ -79,12 +79,12 @@ pub fn pages_listbox(key: &str, label: &str) -> El {
     rune::col().key(key.to_owned()).role("listbox").label(label.to_owned()).focus_group().focus_follows()
 }
 
-/// The screen's ONE primary button. `actionable`: the cherry `Contrast` fill (via
-/// `theme::cherry_kit`). Otherwise (disabled, or nothing to act on yet) the plain kit's
-/// Neutral look, so a disabled primary never shows as muddy cherry.
-pub fn cherry_when_actionable(b: rune_kit::Button, actionable: bool, k: &rune_kit::Kit) -> El {
+/// The screen's ONE primary button. `actionable`: the primary `Contrast` fill (via
+/// `theme::primary_kit`). Otherwise (disabled, or nothing to act on yet) the plain kit's
+/// Neutral look, so a disabled primary stays neutral.
+pub fn primary_when_actionable(b: rune_kit::Button, actionable: bool, k: &rune_kit::Kit) -> El {
     if actionable {
-        b.variant(rune_kit::ButtonVariant::Contrast).build(&crate::theme::cherry_kit(k))
+        b.variant(rune_kit::ButtonVariant::Contrast).build(&crate::theme::primary_kit(k))
     } else {
         b.variant(rune_kit::ButtonVariant::Neutral).build(k)
     }
@@ -98,7 +98,7 @@ pub fn cherry_when_actionable(b: rune_kit::Button, actionable: bool, k: &rune_ki
 /// the kit's ink focus ring (2pt, inset so scroll viewports can't clip it), and the
 /// design's hover / press fills. Use for any `on_press` element that isn't a kit control.
 pub fn pressable(e: El, k: &rune_kit::Kit) -> El {
-    let m = mila();
+    let m = colors();
     k.focus_ring(e.focusable(true).press_on_return().hover_fill(m.hover).press_fill(m.muted), 2.0, -2.0)
 }
 
@@ -112,7 +112,7 @@ pub fn list_header(key: &str) -> El {
         .px(16.0)
         .gap(8.0)
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], mila().border)
+        .border_sides([0.0, 0.0, 1.0, 0.0], colors().border)
 }
 
 /// One inset row of a middle list (a column: add its lines as children, then `on_press`).
@@ -132,7 +132,7 @@ pub fn list_body(key: &str, label: &str) -> El {
 /// A count as a small pill (COUNT on `muted`), or nothing when it is zero.
 pub fn count_chip(n: usize) -> Option<El> {
     (n > 0).then(|| {
-        let m = mila();
+        let m = colors();
         row()
             .h(18.0)
             .min_w(18.0)
@@ -146,12 +146,12 @@ pub fn count_chip(n: usize) -> Option<El> {
 
 /// The one "not pushed" marker: a 12pt ↑ in `warning`. Used in every commit row.
 pub fn unpushed_marker() -> El {
-    rune::icon(&crate::icons::ARROW_UP, 12.0).color(mila().warning).label("Not pushed").help("Not pushed yet")
+    rune::icon(&crate::icons::ARROW_UP, 12.0).color(colors().warning).label("Not pushed").help("Not pushed yet")
 }
 
 /// "↑ Not pushed" in `warning` (LABEL), for detail headers.
 pub fn unpushed_label() -> El {
-    let m = mila();
+    let m = colors();
     row()
         .gap(4.0)
         .center_y()
@@ -161,7 +161,7 @@ pub fn unpushed_label() -> El {
 
 /// Small outlined pill for a tag name in a commit row.
 pub fn tag_pill_core(name: &str) -> El {
-    let m = mila();
+    let m = colors();
     row()
         .h(16.0)
         .px(4.0)
@@ -184,7 +184,7 @@ pub struct CommitRowInfo<'a> {
 /// The one commit row (History and Branch lists): summary (+ tags, ↑ when unpushed) over
 /// "author · age" and the short SHA. Add `on_press` to it.
 pub fn commit_row(key: impl Into<String>, c: CommitRowInfo<'_>, selected: bool, k: &rune_kit::Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut top = row()
         .w_full()
         .gap(6.0)
@@ -217,7 +217,7 @@ pub enum EmptyKind {
 /// One empty-state anatomy, always centred in the space it is given (it grows to fill it):
 /// faint icon, title, hint, and an optional action below.
 pub fn empty_state(key: &str, kind: EmptyKind, icon: &'static Icon, title: &str, hint: &str, action: Option<El>) -> El {
-    let m = mila();
+    let m = colors();
     let (icon_size, title_font, hint_font, hint_w) = match kind {
         EmptyKind::List => (20.0, ty::LABEL_MEDIUM, ty::META, 240.0),
         EmptyKind::Detail => (28.0, ty::H2, ty::BODY, size::READING_W.min(420.0)),
@@ -251,7 +251,7 @@ pub enum ConfirmTone {
     Danger,
     /// Reversible: plain `Neutral`.
     Neutral,
-    /// The screen's single forward action: cherry once it is enabled, neutral before.
+    /// The screen's single forward action: accented once it is enabled, neutral before.
     Primary,
 }
 
@@ -334,7 +334,7 @@ impl ConfirmDialog {
         let confirm = match self.tone {
             ConfirmTone::Danger => confirm.variant(ButtonVariant::Danger).build(k),
             ConfirmTone::Neutral => confirm.variant(ButtonVariant::Neutral).build(k),
-            ConfirmTone::Primary => cherry_when_actionable(confirm, self.enabled, k),
+            ConfirmTone::Primary => primary_when_actionable(confirm, self.enabled, k),
         }
         .key(format!("{}/confirm", self.key));
         let mut footer = row().w_full().gap(8.0).center_y();

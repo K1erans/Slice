@@ -14,8 +14,8 @@ use std::{
 const MIB: u64 = 1024 * 1024;
 const FILES: [(&str, u64); 4] = [
     ("Slice.app/Contents/Info.plist", MIB),
-    ("Slice.app/Contents/MacOS/mila", 512 * MIB),
-    ("Slice.app/Contents/Resources/Mila.icns", 16 * MIB),
+    ("Slice.app/Contents/MacOS/slice", 512 * MIB),
+    ("Slice.app/Contents/Resources/Slice.icns", 16 * MIB),
     ("Slice.app/Contents/_CodeSignature/CodeResources", MIB),
 ];
 const DIRS: [&str; 5] = [
@@ -59,7 +59,7 @@ fn extract(outer: &Path, stage_dir: &Path) -> Result<(), String> {
     for (path, cap) in FILES {
         let mut file = File::create_new(stage_dir.join(path)).map_err(|_| STAGING)?;
         unzip(inner.path(), Some(path), &mut file, cap)?;
-        if path.ends_with("/mila") {
+        if path.ends_with("/slice") {
             file.set_permissions(fs::Permissions::from_mode(0o755))
                 .map_err(|_| STAGING)?;
         }
@@ -150,7 +150,7 @@ fn fingerprint(app: &Path) -> Result<blake3::Hash, String> {
             || metadata.len() == 0
             || metadata.len() > limit
             || metadata.permissions().mode() & 0o6000 != 0
-            || (name.ends_with("/mila") && metadata.permissions().mode() & 0o111 == 0)
+            || (name.ends_with("/slice") && metadata.permissions().mode() & 0o111 == 0)
         {
             return Err(INVALID.into());
         }
@@ -163,7 +163,7 @@ fn fingerprint(app: &Path) -> Result<blake3::Hash, String> {
 
 fn validate(app: &Path, expected: Option<&Build>) -> Result<(), String> {
     let mut header = [0u8; 16];
-    File::open(app.join("Contents/MacOS/mila"))
+    File::open(app.join("Contents/MacOS/slice"))
         .and_then(|mut f| f.read_exact(&mut header))
         .map_err(|_| INVALID)?;
     // A thin little-endian 64-bit Apple Silicon executable, not a library.
@@ -186,12 +186,12 @@ fn validate(app: &Path, expected: Option<&Build>) -> Result<(), String> {
         }
         Ok(value)
     };
-    if field("CFBundleIdentifier")? != "red.mila.Mila" || field("CFBundleExecutable")? != "mila" {
+    if field("CFBundleIdentifier")? != super::BUNDLE_ID || field("CFBundleExecutable")? != "slice" {
         return Err(INVALID.into());
     }
     if let Some(build) = expected
         && (field("CFBundleVersion")? != build.number.to_string()
-            || field("MilaCommit")? != build.sha)
+            || field("SliceCommit")? != build.sha)
     {
         return Err(INVALID.into());
     }
@@ -209,11 +209,8 @@ fn validate(app: &Path, expected: Option<&Build>) -> Result<(), String> {
 }
 
 fn backup_path(installed: &Path) -> Option<PathBuf> {
-    let name = installed.file_name()?.to_str()?;
-    super::INSTALLATIONS
-        .into_iter()
-        .find(|(app, _)| *app == name)
-        .map(|(_, backup)| installed.with_file_name(backup))
+    (installed.file_name()? == super::APP_NAME)
+        .then(|| installed.with_file_name(super::BACKUP_NAME))
 }
 
 pub(super) fn apply(

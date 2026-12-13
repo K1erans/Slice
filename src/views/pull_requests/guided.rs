@@ -3,13 +3,13 @@
 use super::{PrTab, file_diff};
 use crate::guide::ReviewTarget;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::{icons, ui};
 use rune::{El, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 
 const PLAY: rune::Icon = rune::Icon {
-    name: "mila-start-review",
+    name: "slice-start-review",
     view: 24.0,
     body: r#"<path fill="currentColor" d="M6 4.5a1.5 1.5 0 0 1 2.27-1.29l12 7.5a1.5 1.5 0 0 1 0 2.58l-12 7.5A1.5 1.5 0 0 1 6 19.5Z"/>"#,
 };
@@ -103,7 +103,7 @@ pub(super) fn button(s: &State, p: &PullRequest, k: &Kit) -> El {
             "Open guided review (Ctrl+R)"
         })
         .on_press(move |s: &mut State, tx: &mut Tx| open(s, n, tx));
-    ui::cherry_when_actionable(button, enabled && primary(s, p), k).key("prs/guided-review")
+    ui::primary_when_actionable(button, enabled && primary(s, p), k).key("prs/guided-review")
 }
 
 pub fn open(s: &mut State, n: u32, tx: &mut Tx) {
@@ -178,7 +178,7 @@ pub fn back(s: &mut State) {
 }
 
 pub(crate) fn tabs(s: &State, p: &PullRequest, active: PrTab, compact: bool, prototype: bool, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let n = p.number;
     let mut tabs = row()
         .key("prs/sections")
@@ -246,7 +246,7 @@ pub(crate) fn tabs(s: &State, p: &PullRequest, active: PrTab, compact: bool, pro
 }
 
 pub(super) fn files(s: &State, p: &PullRequest, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let ui = &s.prs_ui;
     let n = p.number;
     let Some(i) = super::file_list::guided_step(ui, p) else {

@@ -15,7 +15,7 @@ pub(super) fn excerpt(file: &FileDiff, d: &LineDraft) -> String {
 }
 
 pub(super) fn snippet(file: &FileDiff, at: u32) -> El {
-    let m = mila();
+    let m = colors();
     let mut code = col().w_full().py(8.0).fill(m.bg).radius(size::RADIUS_MD);
     for l in parsed(file).hunks.iter().flat_map(|h| &h.lines) {
         let Some(n) = l.new else { continue };
@@ -45,7 +45,7 @@ pub(super) fn snippet(file: &FileDiff, at: u32) -> El {
 
 pub(super) fn tour(p: &PullRequest, t: &Tools, k: &Kit) -> El {
     let n = p.number;
-    let m = mila();
+    let m = colors();
     let steps = sample::steps(p);
     let total = steps.len();
     let Some(step) = steps.get(t.tour) else {
@@ -209,7 +209,7 @@ pub(super) fn ask(p: &PullRequest, t: &Tools, k: &Kit) -> El {
                                 .key("prs/tools/clear"),
                         ),
                 )
-                .child(text(excerpt(file, d)).font(ty::MONO).color(mila().fg).wrap().selectable(true)),
+                .child(text(excerpt(file, d)).font(ty::MONO).color(colors().fg).wrap().selectable(true)),
         );
     } else {
         body = body.child(hint(
@@ -256,7 +256,7 @@ pub(super) fn ask(p: &PullRequest, t: &Tools, k: &Kit) -> El {
         body = body.child(
             card()
                 .key(format!("prs/tools/answer/{i}"))
-                .child(text(q.clone()).font(ty::LABEL_SEMIBOLD).color(mila().fg).wrap())
+                .child(text(q.clone()).font(ty::LABEL_SEMIBOLD).color(colors().fg).wrap())
                 .child(note(a.clone())),
         );
     }
@@ -304,9 +304,9 @@ pub(super) fn semantic(s: &State, p: &PullRequest, t: &Tools, k: &Kit) -> El {
         list = list.child(
             card()
                 .child(ui::eyebrow(kind))
-                .child(text(name.to_owned()).font(ty::ROW_TITLE).color(mila().fg).wrap())
-                .child(text(format!("−  {before}")).font(ty::LABEL_MONO).color(mila().danger).wrap())
-                .child(text(format!("+  {after}")).font(ty::LABEL_MONO).color(mila().success).wrap())
+                .child(text(name.to_owned()).font(ty::ROW_TITLE).color(colors().fg).wrap())
+                .child(text(format!("−  {before}")).font(ty::LABEL_MONO).color(colors().danger).wrap())
+                .child(text(format!("+  {after}")).font(ty::LABEL_MONO).color(colors().success).wrap())
                 .child(
                     actions().child(hint(f.path.clone())).child(spacer()).child(
                         Button::new(if expanded { "Hide patch" } else { "Show patch" })
@@ -371,11 +371,11 @@ pub(super) fn history(s: &State, p: &PullRequest, t: &Tools, k: &Kit) -> El {
             .center_y()
             .label(title.to_owned())
             .key(format!("prs/tools/revision/{i}"))
-            .child(text(label).font(ty::LABEL_MONO).color(mila().fg_muted))
+            .child(text(label).font(ty::LABEL_MONO).color(colors().fg_muted))
             .child(
                 text(title.to_owned())
                     .font(ty::LABEL_MEDIUM)
-                    .color(mila().fg)
+                    .color(colors().fg)
                     .wrap()
                     .shrink()
                     .min_w(0.0),
@@ -426,7 +426,7 @@ pub(super) fn history(s: &State, p: &PullRequest, t: &Tools, k: &Kit) -> El {
                 .child(
                     text(format!("#{}  ·  {}", l.number, l.title))
                         .font(ty::ROW_TITLE)
-                        .color(mila().fg)
+                        .color(colors().fg)
                         .wrap()
                         .mt(10.0),
                 )

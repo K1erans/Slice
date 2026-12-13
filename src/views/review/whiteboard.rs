@@ -25,7 +25,7 @@ use super::frame::{self, Stop};
 use crate::guide::{CodeRef, DoorKind, PlanSource, Provenance, Review, ReviewStatus, ReviewTarget, Whiteboard};
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use atoms::*;
 
 /// The column's text inset: the same as the tab labels and the Briefing and
@@ -204,7 +204,7 @@ pub fn plan_tag(p: &PlanSource, full: bool, k: &Kit) -> El {
 
 /// "4 decisions · 1 default, 1 guess".
 fn count_chips(w: &Whiteboard) -> El {
-    let m = mila();
+    let m = colors();
     let default = w.decisions.iter().filter(|d| d.provenance == Provenance::Default).count();
     let guess = w.decisions.iter().filter(|d| d.provenance == Provenance::Guess).count();
     let font = ty::COUNT.family(rune::tok::Family::Mono);
@@ -231,7 +231,7 @@ fn count_chips(w: &Whiteboard) -> El {
 pub fn column(s: &State, k: &Kit) -> Option<El> {
     let w = whiteboard_of(s)?;
     let ui = &s.review_ui.whiteboard;
-    let m = mila();
+    let m = colors();
 
     let chevron = if ui.collapsed { &icons::CHEVRON_RIGHT } else { &icons::CHEVRON_DOWN };
     let toggle = row()
@@ -281,7 +281,7 @@ pub fn column(s: &State, k: &Kit) -> Option<El> {
 
 /// "Look here first": deviations, the weakest point, decisions nobody made, failures.
 fn attention(s: &State, w: &Whiteboard, k: &Kit) -> Option<El> {
-    let m = mila();
+    let m = colors();
     let flagged_ds: Vec<usize> = (0..w.decisions.len()).filter(|i| flagged(w.decisions[*i].provenance)).collect();
     if w.deviations.is_empty() && w.weakest_point.is_empty() && flagged_ds.is_empty() && w.failures.is_empty() {
         return None;
@@ -368,7 +368,7 @@ fn attention(s: &State, w: &Whiteboard, k: &Kit) -> Option<El> {
 
 /// The decision rows (one line each, unfold for the detail), stated ones folded into one row.
 fn decisions(s: &State, w: &Whiteboard, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let ui = &s.review_ui.whiteboard;
     let stated: Vec<usize> = (0..w.decisions.len()).filter(|i| w.decisions[*i].provenance == Provenance::Stated).collect();
     let mut shown: Vec<usize> = (0..w.decisions.len()).filter(|i| w.decisions[*i].provenance != Provenance::Stated).collect();
@@ -431,7 +431,7 @@ fn decisions(s: &State, w: &Whiteboard, k: &Kit) -> El {
 /// (wrapped). Open, the detail is a labelled grid: Instead of / If wrong /
 /// Evidence / In the code.
 fn decision_row(s: &State, w: &Whiteboard, i: usize, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let d = &w.decisions[i];
     let open = s.review_ui.whiteboard.open_decision == Some(i);
     let chev = rune::icon(if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 14.0).color(m.fg_muted);
@@ -492,7 +492,7 @@ fn decision_row(s: &State, w: &Whiteboard, i: usize, k: &Kit) -> El {
 
 /// Hardest question (reveal card), then "Not verified by this diff".
 fn bottom(s: &State, w: &Whiteboard, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let ui = &s.review_ui.whiteboard;
     let mut grid = col()
         .key("review/wb/bottom")
@@ -629,7 +629,7 @@ pub fn column_footer(s: &State, k: &Kit) -> Option<El> {
         return None;
     }
     let review = s.review.as_ref()?;
-    let m = mila();
+    let m = colors();
     let sc = quiz_score(w, &review.quiz_answers);
     let (title, sub) = defend_copy(sc.answered, sc.correct, sc.total);
     let label = review.guide.as_ref().and_then(|g| frame::defend_label(g, review)).unwrap_or_else(|| "Defend it".to_owned());

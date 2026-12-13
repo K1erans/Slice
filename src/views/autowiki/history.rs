@@ -11,7 +11,7 @@ use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Kit};
 use super::{back_to_page, restore};
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 use crate::views::diff;
 
@@ -144,7 +144,7 @@ pub fn picked(s: &State, page: &AutoWikiPage) -> usize {
 }
 
 pub fn view(s: &State, page: &AutoWikiPage, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let at = picked(s, page);
     let n = page.revisions.len();
     let header = col()
@@ -208,7 +208,7 @@ pub fn view(s: &State, page: &AutoWikiPage, k: &Kit) -> El {
 /// One revision: avatar, summary (or "No summary"), "author · age · Revision n", +/−,
 /// "Current" on the newest.
 fn revision_row(page: &AutoWikiPage, i: usize, selected: bool, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let r = &page.revisions[i];
     let current = i + 1 == page.revisions.len();
     let f = revision_diff(page, i);
@@ -244,7 +244,7 @@ fn revision_row(page: &AutoWikiPage, i: usize, selected: bool, k: &Kit) -> El {
 
 /// The picked revision's changes: a heading with Restore, a rename note, the diff.
 fn changes(s: &State, page: &AutoWikiPage, i: usize, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let r = &page.revisions[i];
     let current = i + 1 == page.revisions.len();
     let what = if i == 0 { "Created the page".to_owned() } else { format!("Changes in revision {}", i + 1) };

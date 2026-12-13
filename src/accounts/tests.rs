@@ -14,12 +14,7 @@ fn runtime() -> Runtime<State> {
 fn fresh_launch_requires_an_explicit_choice() {
     let mut rt = runtime();
     assert_eq!(rt.state.route, Route::Welcome);
-    for key in [
-        "welcome/sign-in",
-        "welcome/chatgpt",
-        "welcome/claude",
-        "welcome/local-only",
-    ] {
+    for key in ["welcome/sign-in", "welcome/local-only"] {
         assert!(rt.find(key).is_some(), "missing {key}");
     }
     for c in ['1', '2', '3', '4', 'p', 'r', 't', ','] {
@@ -35,6 +30,10 @@ fn fresh_launch_requires_an_explicit_choice() {
         assert_eq!(rt.state.route, Route::Welcome);
     }
     rt.click("welcome/local-only");
+    rt.frame(0.1);
+    assert!(rt.find("welcome/chatgpt").is_some());
+    assert!(rt.find("welcome/claude").is_some());
+    rt.click("welcome/continue");
     rt.frame(0.1);
     assert!(rt.find("welcome/add-local").is_some());
     rt.click("welcome/clone");
@@ -73,6 +72,8 @@ fn local_choice_survives_restart_and_sign_out_restores_start() {
     let dir = TempDir::new().unwrap();
     let mut rt = isolated(&dir);
     rt.click("welcome/local-only");
+    settle(&mut rt);
+    rt.click("welcome/continue");
     settle(&mut rt);
     let mut next = isolated(&dir);
     assert!(next.find("welcome/demo").is_some());
@@ -137,6 +138,8 @@ fn confirmed_github_lists_real_clone_targets_and_rechecks_account() {
     tool(&dir, "gh", LOGGED_IN);
     click(&mut rt, "welcome/confirm");
     click(&mut rt, "welcome/confirm");
+    assert_eq!(rt.state.accounts.repos, Repositories::Idle);
+    click(&mut rt, "welcome/continue");
     click(&mut rt, "welcome/github/0");
     assert_eq!(
         rt.state.add_repo_ui.url.text,
@@ -161,6 +164,7 @@ fn live_selection_replaces_a_sample_even_when_the_urls_match() {
         tool(&dir, "gh", &LOGGED_IN.replace("octo/repo", full));
         let mut rt = isolated(&dir);
         click(&mut rt, "welcome/local-only");
+        click(&mut rt, "welcome/continue");
         click(&mut rt, "welcome/demo");
         click(&mut rt, "sidebar/settings");
         rt.state
@@ -220,21 +224,23 @@ fn cancelling_a_recheck_keeps_only_a_matching_identity_connected() {
     let second = "second@example.test";
     session(first);
     let mut rt = isolated(&dir);
+    click(&mut rt, "welcome/local-only");
     click(&mut rt, "welcome/claude");
     click(&mut rt, "welcome/confirm");
-    click(&mut rt, "welcome/back");
-    click(&mut rt, "welcome/claude");
+    rt.update(|s, tx| connect(s, Provider::Claude, tx));
+    settle(&mut rt);
     click(&mut rt, "welcome/cancel");
     assert_eq!(rt.state.accounts.connected(Provider::Claude), Some(first));
 
     session(second);
-    click(&mut rt, "welcome/claude");
+    rt.update(|s, tx| connect(s, Provider::Claude, tx));
+    settle(&mut rt);
     assert_eq!(
         rt.state.accounts.flow,
         Flow::Confirm(Provider::Claude, second.into())
     );
     click(&mut rt, "welcome/cancel");
-    click(&mut rt, "welcome/local-only");
+    click(&mut rt, "welcome/continue");
     assert_eq!(rt.state.accounts.connected(Provider::Claude), None);
     assert_eq!(rt.state.accounts.remembered[&Provider::Claude], first);
     click(&mut rt, "welcome/back");
@@ -262,7 +268,7 @@ echo '! First copy your one-time code: ABCD-1234' >&2
 exec /bin/sleep 60
 "#,
     );
-    rt.click("welcome/sign-in");
+    rt.update(|s, tx| connect(s, Provider::GitHub, tx));
     let start = Instant::now();
     while rt.find("welcome/copy-code").is_none() {
         rt.frame(0.1);
@@ -280,6 +286,7 @@ exec /bin/sleep 60
     rt.frame(0.05);
     click(&mut rt, "welcome/local-only");
     assert_eq!(rt.state.accounts.connected(Provider::GitHub), None);
+    click(&mut rt, "welcome/continue");
     assert!(rt.find("welcome/demo").is_some());
     assert!(
         !std::fs::read_to_string(dir.path().join("connections.json"))
@@ -324,6 +331,7 @@ if ! [ -f "$HOME/approved" ]; then exit 4; fi
     );
     click(&mut rt, "welcome/retry");
     assert_eq!(rt.state.accounts.connected(Provider::GitHub), Some("octo"));
+    click(&mut rt, "welcome/continue");
     assert!(rt.find("welcome/github/0").is_some());
 }
 
@@ -353,15 +361,17 @@ fi
 "#,
     );
     let mut rt = isolated(&dir);
+    click(&mut rt, "welcome/local-only");
     click(&mut rt, "welcome/chatgpt");
     click(&mut rt, "welcome/confirm");
     assert_eq!(rt.state.accounts.preferred, Some(Provider::Codex));
+    click(&mut rt, "welcome/continue");
     click(&mut rt, "welcome/add-local");
     rt.update(|s, _| s.add_repo_ui.local_path = TextEdit::new(checkout.root.to_str().unwrap()));
     settle(&mut rt);
     click(&mut rt, "add-repo/submit");
     assert!(rt.state.is_local());
-    assert_eq!(rt.state.account.login, "Mila Test");
+    assert_eq!(rt.state.account.login, "Slice Test");
     assert_eq!(
         rt.state.accounts.connected(Provider::Codex),
         Some("ChatGPT")
@@ -406,6 +416,8 @@ fn bad_or_unwritable_storage_preserves_offline_access() {
     std::fs::create_dir(&path).unwrap();
     rt.click("welcome/local-only");
     settle(&mut rt);
+    rt.click("welcome/continue");
+    settle(&mut rt);
     assert!(rt.find("welcome/warning").is_some());
     assert!(rt.find("welcome/add-local").is_some());
 }
@@ -417,6 +429,7 @@ fn settings_connection_supplies_clone_targets_without_losing_workspace() {
     tool(&dir, "gh", LOGGED_IN);
     let mut rt = isolated(&dir);
     click(&mut rt, "welcome/local-only");
+    click(&mut rt, "welcome/continue");
     click(&mut rt, "welcome/demo");
     click(&mut rt, "sidebar/settings");
     click(&mut rt, "settings/account/github/connect");
@@ -446,6 +459,7 @@ fn a_different_viewer_while_listing_disables_the_previous_connection() {
     let mut rt = isolated(&dir);
     click(&mut rt, "welcome/sign-in");
     click(&mut rt, "welcome/confirm");
+    click(&mut rt, "welcome/continue");
     assert!(matches!(
         rt.state.accounts.status(Provider::GitHub),
         Status::Unavailable(_)
@@ -454,7 +468,101 @@ fn a_different_viewer_while_listing_disables_the_previous_connection() {
     assert!(rt.find("welcome/add-local").is_some());
     tool(&dir, "gh", LOGGED_IN);
     click(&mut rt, "welcome/back");
+    click(&mut rt, "welcome/back");
     click(&mut rt, "welcome/sign-in");
     click(&mut rt, "welcome/confirm");
+    click(&mut rt, "welcome/continue");
     assert!(rt.find("welcome/github/0").is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn onboard_with_both_providers_and_choose_a_default() {
+    let dir = TempDir::new().unwrap();
+    tool(&dir, "gh", LOGGED_IN);
+    tool(&dir, "codex", "echo 'Logged in using ChatGPT' >&2");
+    tool(
+        &dir,
+        "claude",
+        r#"echo '{"loggedIn":true,"email":"me@example.test","authMethod":"claude.ai"}'"#,
+    );
+    let mut rt = isolated(&dir);
+    click(&mut rt, "welcome/sign-in");
+    click(&mut rt, "welcome/confirm");
+    assert_eq!(rt.state.accounts.step, Step::Providers);
+    assert!(rt.state.accounts.installed(Provider::Claude));
+    click(&mut rt, "welcome/chatgpt");
+    click(&mut rt, "welcome/confirm");
+    let mut rt = isolated(&dir);
+    assert_eq!(rt.state.accounts.step, Step::Providers);
+    assert_eq!(rt.state.accounts.connected(Provider::GitHub), Some("octo"));
+    assert_eq!(rt.state.accounts.preferred, Some(Provider::Codex));
+    click(&mut rt, "welcome/claude");
+    click(&mut rt, "welcome/confirm");
+    click(&mut rt, "welcome/preferred-trigger");
+    click(&mut rt, "welcome/preferred-option-claude");
+    assert_eq!(rt.state.accounts.preferred, Some(Provider::Claude));
+    click(&mut rt, "welcome/continue");
+    assert!(rt.find("welcome/github/0").is_some());
+    let mut rt = isolated(&dir);
+    assert_eq!(rt.state.accounts.step, Step::Repository);
+    assert_eq!(rt.state.accounts.preferred, Some(Provider::Claude));
+    click(&mut rt, "welcome/back");
+    click(&mut rt, "welcome/claude/disconnect");
+    assert_eq!(rt.state.accounts.preferred, Some(Provider::Codex));
+    click(&mut rt, "welcome/back");
+    click(&mut rt, "welcome/disconnect-github");
+    click(&mut rt, "welcome/local-only");
+    assert!(rt.find("welcome/chatgpt/disconnect").is_some());
+    click(&mut rt, "welcome/continue");
+    assert!(rt.find("welcome/github/0").is_none());
+}
+
+#[test]
+fn existing_onboarded_user_goes_straight_to_repositories() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("connections.json"),
+        r#"{"onboarded":true,"identities":{},"preferred":null}"#,
+    )
+    .unwrap();
+    let rt = isolated(&dir);
+    assert!(rt.find("welcome/choose-repo").is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_setup_checks_installation_without_starting_tools_and_allows_retry() {
+    let dir = TempDir::new().unwrap();
+    tool(&dir, "codex", "touch \"$HOME/invoked\"; exit 1");
+    let mut rt = isolated(&dir);
+    click(&mut rt, "welcome/step/1");
+    assert!(rt.state.accounts.installed(Provider::Codex));
+    assert!(!dir.path().join("invoked").exists());
+    click(&mut rt, "welcome/chatgpt");
+    assert!(dir.path().join("invoked").exists());
+    assert!(rt.find("welcome/retry").is_some());
+    click(&mut rt, "welcome/cancel");
+    assert!(rt.find("welcome/providers").is_some());
+    click(&mut rt, "welcome/step/2");
+    assert!(rt.find("welcome/add-local").is_some());
+    click(&mut rt, "welcome/step/0");
+    assert!(rt.find("welcome/sign-in").is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn temporarily_unavailable_preference_can_be_changed_explicitly() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("connections.json"),r#"{"onboarded":true,"providers_pending":true,"identities":{"codex":"ChatGPT","claude":"me@example.test"},"preferred":"claude"}"#).unwrap();
+    tool(&dir, "codex", "echo 'Logged in using ChatGPT' >&2");
+    let mut rt = isolated(&dir);
+    assert_eq!(rt.state.accounts.preferred, Some(Provider::Claude));
+    click(&mut rt, "welcome/prefer-available");
+    assert_eq!(rt.state.accounts.preferred, Some(Provider::Codex));
+    click(&mut rt, "welcome/continue");
+    assert_eq!(
+        isolated(&dir).state.accounts.preferred,
+        Some(Provider::Codex)
+    );
 }

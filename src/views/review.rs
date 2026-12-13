@@ -19,7 +19,7 @@ use rune_kit::Kit;
 use crate::guide::{Review, ReviewStatus, ReviewTarget, StackLayer, Submitted};
 use crate::mock_guide;
 use crate::state::*;
-use crate::theme::mila;
+use crate::theme::colors;
 
 pub mod briefing;
 pub mod chapters;
@@ -101,7 +101,7 @@ const ERROR_TEXT: &str = "claude exited with code 1\n\nAPI Error: 529 {\"type\":
 // Page
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let m = mila();
+    let m = colors();
     if s.is_local() {
         return checkout::view(s, k);
     }

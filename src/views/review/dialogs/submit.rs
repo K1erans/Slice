@@ -14,7 +14,7 @@ use super::{Open, POST_SECS, posted};
 use crate::guide::{CommentKind, PostedComment, Review, ReviewAction, ReviewTarget, Severity, Submitted};
 use crate::state::*;
 use crate::icons;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 
 /// guided-review's order. The radio items are keyed `review/submit/actions/items/item{i}` in this order.
@@ -292,7 +292,7 @@ fn decision(
 }
 
 pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
-    let m = mila();
+    let m = colors();
     let (Some(r), Some(n)) = (s.review.as_ref(), pr_number(s)) else { return };
     let ui = &s.review_ui.dialogs;
     let pr = s.pull_requests.iter().find(|p| p.number == n);
@@ -440,7 +440,7 @@ pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         (None, Some(standing)) => primary = primary.help(posted::decision_text(standing, action)),
         (None, None) => {}
     }
-    let primary = ui::cherry_when_actionable(primary, !busy && !empty, k).key("review/submit/post");
+    let primary = ui::primary_when_actionable(primary, !busy && !empty, k).key("review/submit/post");
     let footer = row()
         .w_full()
         .gap(8.0)

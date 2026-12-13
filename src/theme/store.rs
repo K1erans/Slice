@@ -1,6 +1,6 @@
 //! Custom themes on disk: one `<id>.theme` file each (the [`super::to_text`] format) in
-//! `$XDG_CONFIG_HOME/mila/themes/` (or `~/.config/mila/themes/`), and the chosen theme's
-//! id in `$XDG_CONFIG_HOME/mila/theme`. `MILA_CONFIG_DIR` overrides the folder.
+//! `$XDG_CONFIG_HOME/slice/themes/` (or `~/.config/slice/themes/`), and the chosen theme's
+//! id in `$XDG_CONFIG_HOME/slice/theme`. `SLICE_CONFIG_DIR` overrides the folder.
 //!
 //! Every call is best effort: a missing folder or an unreadable file is skipped, so a
 //! broken theme file can never stop Slice starting. Tests never touch the disk.
@@ -15,9 +15,9 @@ pub fn config_dir() -> Option<PathBuf> {
         return None;
     }
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    env("MILA_CONFIG_DIR")
-        .or_else(|| env("XDG_CONFIG_HOME").map(|d| d.join("mila")))
-        .or_else(|| env("HOME").map(|d| d.join(".config/mila")))
+    env("SLICE_CONFIG_DIR")
+        .or_else(|| env("XDG_CONFIG_HOME").map(|d| d.join("slice")))
+        .or_else(|| env("HOME").map(|d| d.join(".config/slice")))
 }
 
 /// Where custom theme files live.
@@ -27,7 +27,7 @@ pub fn themes_dir() -> Option<PathBuf> {
 
 /// `themes_dir` for showing to people: `~` for the home folder.
 pub fn themes_dir_label() -> String {
-    let Some(dir) = themes_dir() else { return "~/.config/mila/themes".into() };
+    let Some(dir) = themes_dir() else { return "~/.config/slice/themes".into() };
     let dir = dir.to_string_lossy().into_owned();
     match std::env::var("HOME") {
         Ok(home) if !home.is_empty() && dir.starts_with(&home) => format!("~{}", &dir[home.len()..]),

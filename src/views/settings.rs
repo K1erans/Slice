@@ -18,7 +18,7 @@ use rune_kit::{Badge, Button, ButtonVariant, Keybind, Kit, NumberField, NumberFi
 use crate::app::keys;
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 
 /// Width of the tab list (narrow enough to leave room for the rows at 960pt).
@@ -135,7 +135,7 @@ fn set_font_size(s: &mut State, v: Option<f64>) {
 // Frame
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let m = mila();
+    let m = colors();
     let Route::Settings(tab) = s.route else { return col().key("settings") };
 
     let content = match tab {
@@ -179,7 +179,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 
 /// 52pt header: "Settings" and Done.
 fn header(k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     row()
         .key("settings/header")
         .w_full()
@@ -207,7 +207,7 @@ fn header(k: &Kit) -> El {
 }
 
 fn tab_list(current: SettingsTab, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut list = col()
         .key("settings/tabs")
         .w(TABS_W)
@@ -258,7 +258,7 @@ fn tab_list(current: SettingsTab, k: &Kit) -> El {
 
 /// Tab title and one-line description.
 fn page_title(title: &str, description: &str) -> El {
-    let m = mila();
+    let m = colors();
     col()
         .w_full()
         .gap(4.0)
@@ -268,7 +268,7 @@ fn page_title(title: &str, description: &str) -> El {
 
 /// An eyebrow heading and a bordered group of rows.
 fn group(key: &str, heading: &str, rows: Vec<El>) -> El {
-    let m = mila();
+    let m = colors();
     let mut body = col().w_full().radius(size::RADIUS_LG).fill(m.surface).border(1.0, m.border);
     for (i, r) in rows.into_iter().enumerate() {
         body = body.child(if i == 0 { r } else { r.border_sides([1.0, 0.0, 0.0, 0.0], m.border) });
@@ -293,7 +293,7 @@ fn later_badge(k: &Kit) -> El {
 }
 
 fn setting_row_ext(key: &str, label: &str, flag: Option<&str>, helper: Option<&str>, control: El, badge: Option<El>) -> El {
-    let m = mila();
+    let m = colors();
     let mut title = row().gap(8.0).center_y().child(text(label.to_owned()).font(ty::LABEL_MEDIUM).color(m.fg));
     if let Some(f) = flag {
         title = title.child(flag_chip(f));
@@ -326,7 +326,7 @@ fn setting_block(key: &str, label: &str, flag: Option<&str>, helper: Option<&str
 }
 
 fn setting_block_ext(key: &str, label: &str, flag: Option<&str>, helper: Option<&str>, control: El, badge: Option<El>) -> El {
-    let m = mila();
+    let m = colors();
     let mut title = row().gap(8.0).center_y().child(text(label.to_owned()).font(ty::LABEL_MEDIUM).color(m.fg));
     if let Some(f) = flag {
         title = title.child(flag_chip(f));
@@ -352,7 +352,7 @@ fn setting_block_ext(key: &str, label: &str, flag: Option<&str>, helper: Option<
 
 /// The CLI flag a setting mirrors, in mono.
 fn flag_chip(flag: &str) -> El {
-    let m = mila();
+    let m = colors();
     row()
         .px(4.0)
         .radius(size::RADIUS_SM)
@@ -375,7 +375,7 @@ fn switch_later(k: &Kit, key: &str, label: &str, on: bool) -> El {
 
 /// Small live diagrams of where navigation sits relative to the list and detail.
 fn layout_picker(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut cards = row().w_full().padding(14.0).gap(10.0);
     for layout in Layout::ALL {
         let selected = s.settings.layout == layout;
@@ -446,7 +446,7 @@ fn layout_picker(s: &State, k: &Kit) -> El {
 }
 
 fn appearance(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let font = NumberField::new(&s.settings_ui.diff_font)
         .label("Diff font size")
         .range(DIFF_FONT_MIN as f64..=DIFF_FONT_MAX as f64)
@@ -544,7 +544,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
 ];
 
 fn shortcuts(s:&State,k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut page = col()
         .w_full()
         .gap(28.0)

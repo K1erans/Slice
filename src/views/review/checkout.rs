@@ -4,7 +4,7 @@ use super::{shell_header, shell_pages};
 use crate::guide::ReviewTarget;
 use crate::local::{self, Target, actions::REMOTE_PREFIX};
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::views::{diff, toolbar};
 use crate::{icons, ui};
 use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, row, spacer, text};
@@ -179,7 +179,7 @@ pub(super) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 pub(super) fn header(bar: El, s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let walk = s.review_ui.checkout.as_ref();
     let branch = walk.is_some_and(|w| w.source == ReviewTarget::Branch);
     let mut bar = bar
@@ -220,7 +220,7 @@ pub(super) fn header(bar: El, s: &State, k: &Kit) -> El {
 }
 
 pub(super) fn view(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let page = col()
         .key("review")
         .grow(1.0)

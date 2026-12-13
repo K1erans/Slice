@@ -22,14 +22,14 @@ use crate::guide::{
 };
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 
 /// At most this many tries: the first, then one more after re-reading.
 pub const MAX_ATTEMPTS: usize = 2;
 
 /// Lucide `eye-off`.
 static EYE_OFF: rune::Icon = rune::Icon {
-    name: "mila-review-eye-off",
+    name: "slice-review-eye-off",
     view: 24.0,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" /><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242" /><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" /><path d="m2 2 20 20" /></g>"#,
 };
@@ -291,7 +291,7 @@ pub fn pseudocode(key: &str, src: &str, label_text: Option<&str>) -> Option<El> 
     if src.trim().is_empty() {
         return None;
     }
-    let m = mila();
+    let m = colors();
     let mut lines = col().w_full().min_w(0.0).py(6.0);
     for (n, line) in src.split('\n').enumerate() {
         let (body, mark) = split_marker(line);
@@ -384,13 +384,13 @@ fn split_marker(line: &str) -> (String, Option<&'static str>) {
 
 /// A deep-read panel: neutral border; a one-way (`deep`) one gets a danger stripe.
 fn panel_frame(key: String, deep: bool, body: El) -> El {
-    let m = mila();
+    let m = colors();
     stripe_box(deep.then_some(m.danger), m.surface, size::RADIUS_LG, body.w_full().padding(16.0)).key(key)
 }
 
 /// Icon, title and helper text: the first line of every panel here.
 fn panel_head(icon: &'static rune::Icon, tint: rune::Color, title: &str, help: &str) -> El {
-    let m = mila();
+    let m = colors();
     row()
         .w_full()
         .gap(8.0)
@@ -409,7 +409,7 @@ fn panel_head(icon: &'static rune::Icon, tint: rune::Color, title: &str, help: &
 
 /// A numbered step title: "① Merge danger".
 pub(super) fn step(n: usize, title: &str) -> El {
-    let m = mila();
+    let m = colors();
     row()
         .gap(8.0)
         .center_y()
@@ -425,7 +425,7 @@ pub(super) fn step(n: usize, title: &str) -> El {
 }
 
 fn danger_block(door: &Door, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let row_of = |dt: &str, dd: El| {
         row()
             .w_full()
@@ -451,7 +451,7 @@ fn danger_block(door: &Door, k: &Kit) -> El {
 }
 
 fn call_stack(key: &str, review: &Review, frames: &[CallFrame], k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut list = col().w_full().pl(28.0);
     let last = frames.len().saturating_sub(1);
     for (n, f) in frames.iter().enumerate() {
@@ -506,7 +506,7 @@ fn call_stack(key: &str, review: &Review, frames: &[CallFrame], k: &Kit) -> El {
 }
 
 fn evidence_block(ev: &crate::guide::ChangeEvidence) -> El {
-    let m = mila();
+    let m = colors();
     let card = |l: &str, body: &str, stripe: rune::Color| {
         col().grow(1.0).w(0.0).min_w(0.0).child(stripe_box(
             Some(stripe),
@@ -554,7 +554,7 @@ pub fn understand(s: &State, chapter_i: usize, k: &Kit) -> Option<El> {
         return None;
     }
     let door = sec.door.as_ref()?;
-    let m = mila();
+    let m = colors();
     let key = format!("review/dr/{chapter_i}/deep");
     let mut n = 0;
     let mut next = || {
@@ -626,7 +626,7 @@ pub fn two_way_panel(s: &State, chapter_i: usize, k: &Kit) -> Option<El> {
         return None;
     }
     let shown = r.code_shown.contains(&chapter_i);
-    let m = mila();
+    let m = colors();
     let key = format!("review/dr/{chapter_i}/skim");
     let files: Vec<&str> = sec.diffs.iter().map(|d| d.file.as_str()).collect();
     // The decisions on these files, as F lists them: the ones you didn't make
@@ -767,7 +767,7 @@ pub fn code_tail(s: &State, chapter_i: usize, k: &Kit) -> Option<El> {
 /// Two-way: one multiple-choice question, graded on the spot.
 fn chapter_check(review: &Review, chapter_i: usize, dr: &DeepRead, k: &Kit) -> El {
     let _ = k;
-    let m = mila();
+    let m = colors();
     let key = format!("review/dr/{chapter_i}/check");
     let answers = review.check_answers.get(&chapter_i).cloned().unwrap_or_default();
     let get = |q: usize| answers.get(q).copied().flatten();
@@ -824,7 +824,7 @@ fn chapter_check(review: &Review, chapter_i: usize, dr: &DeepRead, k: &Kit) -> E
 
 /// One-way: questions answered in the reviewer's own words.
 fn written_prompts(s: &State, review: &Review, chapter_i: usize, dr: &DeepRead, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let key = format!("review/dr/{chapter_i}/written");
     let attempts = review.attempts.get(&chapter_i);
     let tries = |p: usize| attempts.and_then(|v| v.get(p)).map(|v| v.as_slice()).unwrap_or(&[]);
@@ -874,7 +874,7 @@ fn answer_box(s: &State, chapter_i: usize, pi: usize, key: String, placeholder: 
 }
 
 fn grade_line(s: &State, chapter_i: usize, pi: usize, ai: usize, a: &Attempt, k: &Kit) -> Option<El> {
-    let m = mila();
+    let m = colors();
     match a.verdict {
         Some(v) => {
             let (l, variant, hint, mt, sp) = grade_text(v);
@@ -918,7 +918,7 @@ fn grade_line(s: &State, chapter_i: usize, pi: usize, ai: usize, a: &Attempt, k:
 }
 
 fn prompt_item(s: &State, chapter_i: usize, pi: usize, wp: &WrittenPrompt, tries: &[Attempt], key: &str, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let key = format!("{key}/{pi}");
     let question = md(&wp.question, QUESTION, m.fg).w_full();
     if tries.is_empty() {

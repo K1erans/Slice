@@ -31,7 +31,7 @@ use super::{briefing, chapters, deep_read, dialogs, memory, whiteboard};
 use crate::guide::{DoorKind, Guide, Review, ReviewStatus};
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 
 /// The acts of a one-way chapter.
@@ -269,7 +269,7 @@ pub fn act_visited(s: &State, ci: usize, a: usize) -> bool {
 
 /// The reader still has chapters to read: some chapter is unticked and the
 /// card's forward action is a reading step (not Defend it). While this holds
-/// the card's forward button is the screen's one primary (cherry), and the
+/// the card's forward button is the screen's primary action, and the
 /// header's Approve / Post review stay neutral.
 pub fn reading_on(s: &State) -> bool {
     let Some(r) = s.review.as_ref() else { return false };
@@ -555,7 +555,7 @@ fn screen_id(stop: Stop, act: usize) -> String {
 }
 
 fn card_frame(key: &str, row_: bool) -> El {
-    let m = mila();
+    let m = colors();
     let base = if row_ { row().items_stretch() } else { col() };
     base.key(key.to_owned())
         .w_full()
@@ -623,7 +623,7 @@ fn work_is_tight(s: &State, stop: Stop) -> bool {
 }
 
 fn two_columns(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let (stop, act) = current(s);
     let id = screen_id(stop, act);
     let tab = left_tab(s, r, g, stop);
@@ -681,7 +681,7 @@ fn two_columns(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
 /// The same commentable file cards as the chapter reader, without summaries or
 /// omitted chapters. Keep the current chapter's files together at the top.
 fn full_diff(s: &State, r: &Review, g: &Guide, stop: Stop, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let paths = match stop {
         Stop::Briefing => Vec::new(),
         Stop::Card(ci) => chapters::card_files(g, ci),
@@ -745,7 +745,7 @@ fn one_column(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
         .w_full()
         .h(HEAD_H)
         .min_h(HEAD_H)
-        .border_sides([0.0, 0.0, 1.0, 0.0], mila().border)
+        .border_sides([0.0, 0.0, 1.0, 0.0], colors().border)
         .child(col().grow(1.0).min_w(0.0).h_full().scroll_x().scroll_edge_fade(16.0).child(tabs.h_full()));
 
     let body = if show_left {
@@ -766,7 +766,7 @@ fn tab_strip(key: &str) -> El {
 }
 
 /// One underline tab: label, optional count and dot; the active one is ink with a 2pt rule.
-/// The dot marks something left to settle (amber): cherry is for the one primary action.
+/// An amber dot marks an unresolved item. The accent marks the primary action.
 fn tab_el(key: String, label: &str, count: Option<String>, dot: bool, active: bool, k: &Kit) -> El {
     tab_el_icon(key, None, label, true, count, dot, active, k)
 }
@@ -784,7 +784,7 @@ fn tab_el_icon(
     active: bool,
     k: &Kit,
 ) -> El {
-    let m = mila();
+    let m = colors();
     let ink = if active { m.fg } else { m.fg_muted };
     let mut inner = row().gap(6.0).center_y();
     if let Some(i) = icon {
@@ -917,7 +917,7 @@ fn left_content(s: &State, r: &Review, g: &Guide, stop: Stop, tab: LeftTab, k: &
 // ----- Work column
 
 fn work_head(s: &State, r: &Review, g: &Guide, stop: Stop, act: usize, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let head = row()
         .key("review/work/head")
         .w_full()
@@ -984,7 +984,7 @@ fn work_head(s: &State, r: &Review, g: &Guide, stop: Stop, act: usize, k: &Kit) 
 
 /// "① Understand › ② Read the code 2 files › ③ Explain it 0/2 ……… H L step".
 fn act_strip(s: &State, r: &Review, g: &Guide, ci: usize, act: usize, k: &Kit, head: El) -> El {
-    let m = mila();
+    let m = colors();
     let n = acts_of(g, ci);
     let reviewed = r.reviewed.get(ci).copied().unwrap_or(false);
     let mut strip = row().key("strip").gap(10.0).h_full().items_stretch().min_w(0.0).shrink();
@@ -1105,9 +1105,9 @@ pub fn defend_label(g: &Guide, r: &Review) -> Option<String> {
 /// The card footer: what comes next, Prev, and the screen's forward action. On
 /// a chapter's last screen "Reviewed & next" sits beside a plain "Next without
 /// ticking", so moving on never forces a tick. While there is reading left the
-/// forward button is the screen's one primary (cherry; see [`reading_on`]).
+/// forward button is the screen's primary action (see [`reading_on`]).
 fn footer(s: &State, r: &Review, g: &Guide, stop: Stop, act: usize, compact: bool, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let fw = forward(s);
     let h = if compact { FOOT_H_COMPACT } else { FOOT_H };
     let mut f = row()
@@ -1192,8 +1192,8 @@ fn footer(s: &State, r: &Review, g: &Guide, stop: Stop, act: usize, compact: boo
                 .key("review/footer/skip"),
         );
     }
-    let cherry = reading_on(s);
-    let ink = if cherry { m.primary_fg } else { m.fg };
+    let use_accent = reading_on(s);
+    let ink = if use_accent { m.primary_fg } else { m.fg };
     let mut b = Button::new(forward_label(s, fw, g)).help(match fw {
         Forward::NextAct(_) | Forward::Next | Forward::StartReading => "Next screen (L)",
         Forward::ReviewedAndNext => "Tick this chapter reviewed and go on",
@@ -1211,7 +1211,7 @@ fn footer(s: &State, r: &Review, g: &Guide, stop: Stop, act: usize, compact: boo
         b = b.trailing(rune::icon(&super::ARROW_RIGHT, 14.0).color(ink));
     }
     let b = b.control_size(ControlSize::Large).on_press(|s: &mut State, tx: &mut Tx| primary(s, tx));
-    f.child(ui::cherry_when_actionable(b, cherry, k).key("review/footer/next"))
+    f.child(ui::primary_when_actionable(b, use_accent, k).key("review/footer/next"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1591,7 +1591,7 @@ mod tests {
             }
         });
         run(&mut rt, 0.1);
-        assert!(!reading_on(&rt.state), "every chapter ticked: the header's submit takes the cherry back");
+        assert!(!reading_on(&rt.state), "every chapter ticked: the header's submit takes the primary action back");
         rt.update(|s, _| {
             chapters::set_reviewed(s, 2, false);
             go(s, Stop::Card(4), 0);
@@ -1760,7 +1760,7 @@ mod tests {
         });
         run(&mut rt, 0.1);
         assert_eq!(forward(&rt.state), Some(Forward::Finish), "quiz done: the last button is the review's next step");
-        assert!(!reading_on(&rt.state), "and it doesn't take the header's cherry");
+        assert!(!reading_on(&rt.state), "and it doesn't take the header's primary action");
         let r = rt.state.review.as_ref().unwrap();
         assert_eq!(forward_label(&rt.state, Forward::Finish, r.guide.as_ref().unwrap()), "Approve", "nothing written yet");
         rt.click("review/footer/next");

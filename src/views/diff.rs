@@ -31,7 +31,7 @@ use crate::guide::Side;
 pub use crate::state::DiffMode;
 use crate::icons;
 use crate::state::{FileDiff, State};
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 use model::{Expand, Gap, LineView, Parsed, Revealed, Seg};
 use select::{CommitFn, LineHit, OpenFn};
@@ -154,7 +154,7 @@ pub fn file_diff_with(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, com
 /// `+adds −dels`. [`size::PANE_HEADER_H`] tall, so its rule lines up with the list
 /// header beside it.
 pub fn file_header(key: &str, diff: &FileDiff, _k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let (adds, dels) = (diff.additions(), diff.deletions());
     let mut bar = row().gap(2.0).a11y_hidden();
     if adds + dels > 0 {
@@ -190,7 +190,7 @@ pub fn hunks(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, k: &Kit) -> 
 /// side, is its own horizontal viewport); code is selectable. The first header has
 /// no top rule, so it never doubles the line above it.
 pub fn hunks_with(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, comments: Option<Comments>, _k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let p = model::parsed(diff);
     let mut body = col().key(key).w_full().min_w(0.0).fill(m.bg);
     if p.hunks.is_empty() {
@@ -289,7 +289,7 @@ impl Cx<'_> {
                 body.child(h_scroll(&key, col().key("lines").w_full().children(run.unified)).w_full())
             }
             DiffMode::Split if !run.old.is_empty() => {
-                let m = mila();
+                let m = colors();
                 body.child(
                     row()
                         .key(format!("{key}/split"))
@@ -366,7 +366,7 @@ impl SelCx<'_> {
 
     /// The numbers as a pressable, draggable, focusable gutter.
     fn bind(&self, g: El, a: (Side, u32)) -> El {
-        let m = mila();
+        let m = colors();
         let side = if a.0 == Side::Deletions { "removed " } else { "" };
         let g = g
             .key("gutter")
@@ -404,7 +404,7 @@ fn h_scroll(key: &str, lines: El) -> El {
 
 /// `dir/` in fg_muted followed by the file name in fg (LABEL 13/20, one line).
 pub fn path_label(path: &str) -> El {
-    let m = mila();
+    let m = colors();
     let (dir, name) = match path.rfind('/') {
         Some(i) => (&path[..=i], &path[i + 1..]),
         None => ("", path),
@@ -416,7 +416,7 @@ pub fn path_label(path: &str) -> El {
 
 /// `+adds −dels` in success / danger (COUNT, tabular numerals); a zero is fg_faint.
 pub fn stats(adds: usize, dels: usize) -> El {
-    let m = mila();
+    let m = colors();
     row()
         .gap(6.0)
         .items_center()
@@ -436,7 +436,7 @@ pub struct Tint {
 }
 
 pub fn tint(kind: LineKind) -> Option<Tint> {
-    let m = mila();
+    let m = colors();
     let hue = match kind {
         LineKind::Added => m.success,
         LineKind::Removed => m.danger,
@@ -452,20 +452,20 @@ pub fn tint(kind: LineKind) -> Option<Tint> {
 
 /// The gutter of a line inside a selected range.
 pub fn selected_gutter() -> Color {
-    let m = mila();
+    let m = colors();
     crate::theme::tint(m.bg, m.fg, 0.2)
 }
 
 /// The whole row of a line inside a selected range.
 pub fn selected_line() -> Color {
-    let m = mila();
+    let m = colors();
     crate::theme::tint(m.bg, m.fg, 0.1)
 }
 
 /// The code text of a line in `font`: syntax colours, word changes on the tint's
 /// `word` background, whitespace shown as Settings says. Callers set wrapping.
 pub fn code_text(l: &LineView, t: Option<&Tint>, syn: Option<&FileSyntax>, font: rune::tok::TextStyle) -> El {
-    let m = mila();
+    let m = colors();
     let (shown, map) = syntax::display(l.text, show_whitespace());
     let colors = syn.map_or(&[][..], |f| f.line(l));
     let sp = syntax::spans(colors, l.changes, t.map(|t| t.word), &map);
@@ -481,7 +481,7 @@ pub fn code_text(l: &LineView, t: Option<&Tint>, syn: Option<&FileSyntax>, font:
 /// lines", then the `@@` header of the hunk below. Each is a button (Enter / Space).
 #[allow(clippy::too_many_arguments)]
 pub fn expander(key: &str, p: &Parsed, gi: usize, hidden: u32, (up, down): (bool, bool), header: Option<String>, h: f32, fill: Color, first: bool, gutter_w: f32) -> El {
-    let m = mila();
+    let m = colors();
     let (id, g, hunks) = (p.id, p.gaps[gi], p.hunks.len());
     let button = |k: &str, icon: &'static rune::Icon, label: String, a11y: String, how: Expand| {
         row()
@@ -553,7 +553,7 @@ pub fn expander(key: &str, p: &Parsed, gi: usize, hidden: u32, (up, down): (bool
 // Rows
 
 fn hunk_header(key: &str, header: &str, first: bool) -> El {
-    let m = mila();
+    let m = colors();
     row()
         .key(key)
         .w_full()
@@ -587,7 +587,7 @@ fn sign(kind: LineKind, t: Option<&Tint>) -> El {
         .h(line_h())
         .center()
         .a11y_hidden()
-        .child(text(s).font(mono()).color(t.map_or(mila().fg_faint, |t| t.sign)))
+        .child(text(s).font(mono()).color(t.map_or(colors().fg_faint, |t| t.sign)))
 }
 
 /// The code of a line. It keeps its natural width (the run scrolls sideways) and can
@@ -603,7 +603,7 @@ fn code(l: &LineView, t: Option<&Tint>, syn: Option<&FileSyntax>) -> El {
 
 /// The line numbers of a row: plain, or with comments a selecting gutter.
 fn gutter(l: &LineView, numbers: &[Option<u32>], t: Option<&Tint>, sel: Option<SelCx>) -> El {
-    let m = mila();
+    let m = colors();
     let anchor = anchor_of(l);
     let selected = sel.zip(anchor).is_some_and(|(c, a)| c.selected(a));
     let color = if selected {
@@ -655,7 +655,7 @@ fn unified_row(key: &str, l: &LineView, syn: Option<&FileSyntax>, sel: Option<Se
 
 /// One half of a split row: the old side shows old numbers, the new side new ones.
 fn half(key: &str, l: Option<&LineView>, old_side: bool, syn: Option<&FileSyntax>, sel: Option<SelCx>) -> El {
-    let m = mila();
+    let m = colors();
     let Some(l) = l else {
         // No line on this side: a quiet filler.
         return row().key(key).w_full().h(line_h()).fill(m.pane);

@@ -76,7 +76,7 @@ fn entry<'a>(s: &State, pr: &'a PullRequest, rules: &Rules) -> Entry<'a> {
 }
 
 fn filters(queue: &Queue, entries: &[Entry], k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut tabs = row().role("tablist").label("Merge status").center_y().gap(4.0);
     for (filter, key, title) in [
         (Filter::All, "all", "All"),
@@ -108,7 +108,7 @@ fn filters(queue: &Queue, entries: &[Entry], k: &Kit) -> El {
 }
 
 fn item(e: &Entry, expanded: bool, preview: bool, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let p = e.pr;
     let n = p.number;
     let (label, icon, color) = match e.status {
@@ -232,7 +232,7 @@ fn item(e: &Entry, expanded: bool, preview: bool, k: &Kit) -> El {
 
 pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     prs::controls::dialogs(s, k, layer);
-    let m = mila();
+    let m = colors();
     let queue = &s.prs_ui.auto_merge.queue;
     let default = Rules::default();
     let rules = policy(s).map_or(&default, |p| &p.rules);

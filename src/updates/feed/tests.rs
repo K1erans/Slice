@@ -6,7 +6,7 @@ const SHA: &str = "9e41c6ce52368ddaca5f692e1a58fd1314216f16";
 const DIGEST: &str = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
 fn runs() -> Value {
-    let repo = json!({"id": 1494298391, "full_name":"K1erans/mila"});
+    let repo = json!({"id": 1494298391, "full_name":"K1erans/slice"});
     json!({"total_count": 10, "workflow_runs": [{
         "id": 700, "run_number": 10, "event": "push", "status":"completed",
         "conclusion":"success", "path": ".github/workflows/macos.yml",
@@ -49,7 +49,7 @@ fn only_a_newer_main_push_from_the_packaging_workflow_is_eligible() {
         ("/head_sha", json!("x".repeat(40))),
         ("/path", json!(".github/workflows/test.yml")),
         ("/repository/id", json!(909)),
-        ("/head_repository/full_name", json!("someone/mila")),
+        ("/head_repository/full_name", json!("someone/slice")),
         ("/head_repository/id", json!(77)),
         ("/status", json!("waiting")),
         ("/conclusion", json!("failure")),
@@ -77,7 +77,7 @@ fn download_rejects_ambiguous_expired_or_unrelated_artifacts() {
     for (pointer, bad) in [
         ("/id", json!(0)),
         ("/name", json!("Slice-macOS-arm64 ")),
-        ("/name", json!("Mila-macOS-arm64")),
+        ("/name", json!("Other-macOS-arm64")),
         ("/expired", json!(true)),
         ("/digest", Value::Null),
         ("/digest", json!("sha256:abc")),
@@ -123,9 +123,9 @@ test "$PWD" = /
 test "$1 $2 $3" = 'api --hostname github.com'
 test -z "${GH_TOKEN-}${GH_HOST-}${GH_REPO-}${GIT_DIR-}"
 case "$4" in
-    repos/K1erans/mila/actions/workflows/macos.yml/runs\?*) cat "${0%/*}/runs" ;;
-    repos/K1erans/mila/actions/runs/700/artifacts\?name=Slice-macOS-arm64\&per_page=2) cat "${0%/*}/artifacts" ;;
-    repos/K1erans/mila/actions/artifacts/123/zip) cat "${0%/*}/payload" ;;
+    repos/K1erans/slice/actions/workflows/macos.yml/runs\?*) cat "${0%/*}/runs" ;;
+    repos/K1erans/slice/actions/runs/700/artifacts\?name=Slice-macOS-arm64\&per_page=2) cat "${0%/*}/artifacts" ;;
+    repos/K1erans/slice/actions/artifacts/123/zip) cat "${0%/*}/payload" ;;
     *) exit 4 ;;
 esac
 "#,

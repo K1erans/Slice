@@ -15,14 +15,12 @@ fn settle(rt: &mut Runtime<State>) {
 }
 
 #[test]
-fn welcome_offers_three_connections_and_a_local_path() {
+fn github_then_optional_providers_then_repository() {
     let mut rt = welcome(scene_base);
     assert_eq!(crate::spec().title, "Slice");
     for label in [
         "Welcome to Slice",
         "Sign in with GitHub",
-        "Sign in with ChatGPT",
-        "Sign in with Claude Code",
         "Continue without signing in",
     ] {
         assert!(
@@ -32,7 +30,24 @@ fn welcome_offers_three_connections_and_a_local_path() {
             "{label}"
         );
     }
+    assert!(rt.find("welcome/chatgpt").is_none());
     rt.click("welcome/local-only");
+    settle(&mut rt);
+    assert!(rt.find("welcome/providers").is_some());
+    assert!(rt.find("welcome/choose-repo").is_none());
+    for label in [
+        "Sign in with ChatGPT",
+        "Sign in with Claude Code",
+        "Skip for now",
+    ] {
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.text.as_deref() == Some(label)),
+            "{label}"
+        );
+    }
+    rt.click("welcome/continue");
     settle(&mut rt);
     for key in [
         "welcome/add-local",
@@ -79,6 +94,8 @@ fn failed_sign_in_is_recoverable_without_a_login() {
     rt.click("welcome/cancel");
     settle(&mut rt);
     rt.click("welcome/local-only");
+    settle(&mut rt);
+    rt.click("welcome/continue");
     settle(&mut rt);
     assert!(rt.find("welcome/choose-repo").is_some());
 }

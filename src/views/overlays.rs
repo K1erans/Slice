@@ -5,7 +5,7 @@ use rune_kit::{Kit, Toast, ToastRegion};
 
 use crate::icons;
 use crate::state::State;
-use crate::theme::{mila, size};
+use crate::theme::{colors, size};
 use crate::ui;
 
 /// Toast width in points.
@@ -16,7 +16,7 @@ const INSET_BOTTOM: f32 = 24.0;
 /// Bottom-centre toast stack from `s.toasts`, mounted in the overlay layer.
 /// Each toast slides in from the bottom edge and fades out when it expires.
 pub fn toasts(s: &State, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     // rune-kit's toast surface is `layer_01`; the design puts toasts on `raised`.
     let mut tk = k.clone();
     tk.c.layer_01 = m.raised;

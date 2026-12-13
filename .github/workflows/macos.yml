@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: mila-mac-main
+  group: slice-mac-main
   cancel-in-progress: true
 
 jobs:
@@ -17,8 +17,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     env:
-      MILA_BUILD_NUMBER: ${{ github.run_number }}
-      MILA_BUILD_SHA: ${{ github.sha }}
+      SLICE_BUILD_NUMBER: ${{ github.run_number }}
+      SLICE_BUILD_SHA: ${{ github.sha }}
       MACOSX_DEPLOYMENT_TARGET: '14.0'
       CARGO_PROFILE_RELEASE_STRIP: debuginfo
       CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
@@ -44,7 +44,7 @@ jobs:
         run: bash scripts/macos/package.sh
       - name: Exercise the updater on disposable app bundles
         env:
-          MILA_TEST_PACKAGE: ${{ github.workspace }}/target/mac-package
+          SLICE_TEST_PACKAGE: ${{ github.workspace }}/target/mac-package
         run: "cargo test --locked --release updates::"
       - name: Upload Slice
         id: artifact
@@ -55,17 +55,9 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           overwrite: true
-      - name: Upload compatibility package for existing installations
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: Mila-macOS-arm64
-          path: target/mac-package/Mila.zip
-          compression-level: 0
-          if-no-files-found: error
-          overwrite: true
       - name: Install instructions
         env:
           ARTIFACT: ${{ steps.artifact.outputs.artifact-url }}
         run: |
           echo "[Download Slice for Apple Silicon]($ARTIFACT)" >> "$GITHUB_STEP_SUMMARY"
-          echo 'Extract the artifact and Slice.zip, then move Slice.app to ~/Applications once. See [setup](https://github.com/K1erans/mila/blob/main/docs/MACOS.md).' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Extract the artifact and Slice.zip, then move Slice.app to ~/Applications once. See [setup](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/docs/MACOS.md).' >> "$GITHUB_STEP_SUMMARY"

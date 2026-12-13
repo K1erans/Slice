@@ -5,7 +5,7 @@ use rune_kit::{Button, ButtonVariant, Field, Kit, RadioGroup, RadioItem, TextAre
 use super::workspace::{self, Dialog};
 use crate::github::{Action, Method};
 use crate::state::{PrState, PullRequest, State};
-use crate::theme::{mila, ty};
+use crate::theme::{colors, ty};
 use crate::{icons, ui};
 
 fn open(s: &mut State, dialog: Dialog) {
@@ -61,7 +61,7 @@ pub fn connect_button(s: &State, k: &Kit) -> El {
 pub(super) fn toolbar(s: &State, k: &Kit) -> El {
     let live = s.github.live.as_ref().unwrap();
     let repo = &live.repo;
-    let m = mila();
+    let m = colors();
     let title = col()
         .grow(1.0)
         .min_w(0.0)
@@ -125,17 +125,17 @@ pub(super) fn branch_actions(s: &State, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .padding(12.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], mila().border)
+        .border_sides([1.0, 0.0, 0.0, 0.0], colors().border)
         .child(
             row()
                 .w_full()
                 .gap(7.0)
                 .center_y()
-                .child(ui::icon(&icons::GIT_BRANCH, mila().fg_muted))
+                .child(ui::icon(&icons::GIT_BRANCH, colors().fg_muted))
                 .child(
                     text(label.to_owned())
                         .font(ty::LABEL_MONO)
-                        .color(mila().fg_muted)
+                        .color(colors().fg_muted)
                         .truncate()
                         .shrink()
                         .min_w(0.0),
@@ -206,7 +206,7 @@ pub(super) fn pr_actions(s: &State, p: &PullRequest, k: &Kit) -> El {
 pub(super) fn error(message: &str) -> El {
     text(message.to_owned())
         .font(ty::LABEL)
-        .color(mila().danger)
+        .color(colors().danger)
         .w_full()
         .wrap()
         .selectable(true)

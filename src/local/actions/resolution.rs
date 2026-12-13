@@ -145,7 +145,7 @@ pub(super) fn stage(root: &Path, file: &ConflictFile) -> Result<()> {
 
 // Never truncate the user's file in place or replace an intervening edit.
 fn replace(path: &Path, expected: &str, replacement: &str) -> Result<()> {
-    let temp = path.with_extension(format!("mila-{}.tmp", std::process::id()));
+    let temp = path.with_extension(format!("slice-{}.tmp", std::process::id()));
     let mut file = fs::File::create_new(&temp).map_err(|e| e.to_string())?;
     let mut write = || -> Result<()> {
         let permissions = fs::metadata(path).map_err(|e| e.to_string())?.permissions();

@@ -55,27 +55,24 @@ fn only_a_confirmed_check_without_a_cancel_applies_on_exit() {
 #[cfg(target_os = "macos")]
 #[test]
 fn signed_package_updates_a_disposable_installation_and_rotates_backup() {
-    let Some(package) = std::env::var_os("MILA_TEST_PACKAGE").map(PathBuf::from) else {
+    let Some(package) = std::env::var_os("SLICE_TEST_PACKAGE").map(PathBuf::from) else {
         return;
     };
-    for name in ["Slice", "Mila"] {
-        check_package(&package, name);
-    }
-}
 
-#[cfg(target_os = "macos")]
-fn check_package(package: &Path, name: &str) {
     use std::process::Command;
     let current = Build {
-        number: std::env::var("MILA_BUILD_NUMBER").unwrap().parse().unwrap(),
-        sha: std::env::var("MILA_BUILD_SHA").unwrap(),
+        number: std::env::var("SLICE_BUILD_NUMBER")
+            .unwrap()
+            .parse()
+            .unwrap(),
+        sha: std::env::var("SLICE_BUILD_SHA").unwrap(),
     };
     let root = tempfile::tempdir().unwrap();
     let home = root.path().canonicalize().unwrap();
     let applications = home.join("Applications");
     fs::create_dir(&applications).unwrap();
-    let app = applications.join(format!("{name}.app"));
-    let backup = app.with_file_name(format!(".{name}-previous.app"));
+    let app = applications.join(APP_NAME);
+    let backup = app.with_file_name(BACKUP_NAME);
     let archive = package.join("artifact.zip");
     let previous = Build {
         number: current.number - 1,
@@ -95,10 +92,9 @@ fn check_package(package: &Path, name: &str) {
             .unwrap()
     };
     let run = |command: &mut Command| assert!(command.status().unwrap().success(), "{command:?}");
-    // Both downloads must launch from their original path and take Slice updates.
     run(Command::new("/usr/bin/unzip")
         .arg("-q")
-        .arg(package.join(format!("{name}.zip")))
+        .arg(package.join("Slice.zip"))
         .arg("-d")
         .arg(&applications));
     assert_eq!(fs::read_dir(&applications).unwrap().count(), 1);
@@ -108,10 +104,10 @@ fn check_package(package: &Path, name: &str) {
         .arg(&app));
     // Prove the packaged helper starts, recognizes its path, and respects
     // the shared opt-out before attempting any authenticated requests.
-    let updates = home.join("Library/Application Support/red.mila.Mila/Updates");
+    let updates = home.join("Library/Application Support/io.github.K1erans.Slice/Updates");
     fs::create_dir_all(&updates).unwrap();
     fs::write(updates.join("paused"), []).unwrap();
-    let result = Command::new(app.join("Contents/MacOS/mila"))
+    let result = Command::new(app.join("Contents/MacOS/slice"))
         .arg(lifecycle::HELPER)
         .env_clear()
         .env("HOME", &home)
@@ -124,7 +120,7 @@ fn check_package(package: &Path, name: &str) {
     assert_eq!(response, Err("Automatic updates are paused.".into()));
     for (field, value) in [
         ("CFBundleVersion", previous.number.to_string()),
-        ("MilaCommit", previous.sha.clone()),
+        ("SliceCommit", previous.sha.clone()),
     ] {
         run(Command::new("/usr/bin/plutil")
             .args(["-replace", field, "-string", &value])
@@ -155,7 +151,7 @@ fn check_package(package: &Path, name: &str) {
     fs::write(
         corrupt
             .path()
-            .join("Slice.app/Contents/Resources/Mila.icns"),
+            .join("Slice.app/Contents/Resources/Slice.icns"),
         "broken",
     )
     .unwrap();

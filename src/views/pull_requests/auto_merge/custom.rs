@@ -56,7 +56,7 @@ fn add(s: &mut State) {
 }
 
 pub(super) fn tabs(auto: &Automation, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut tabs = row()
         .center_y()
         .gap(3.0)
@@ -92,7 +92,7 @@ pub(super) fn tabs(auto: &Automation, k: &Kit) -> El {
 }
 
 fn entry(c: &Criterion, i: usize, n: Option<u32>, editing: bool, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let mut choices = row()
         .role("radiogroup")
         .label(c.text.clone())
@@ -169,7 +169,7 @@ fn entry(c: &Criterion, i: usize, n: Option<u32>, editing: bool, k: &Kit) -> El 
 }
 
 pub(super) fn view(a: &Automation, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let editing = a.editor.editing.is_some();
     let input = TextInput::new(&a.editor.input)
         .width(None)

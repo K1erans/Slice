@@ -12,7 +12,7 @@ use super::{
 use crate::icons;
 use crate::local::actions::REMOTE_PREFIX;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 
 pub(super) fn view(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -39,7 +39,7 @@ pub(super) fn view(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .fill(mila().bg)
+        .fill(colors().bg)
         .scroll(ScrollSpec::default())
         .child(body)
 }
@@ -47,7 +47,7 @@ pub(super) fn view(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
 fn local_briefing(body: El, s: &State, i: usize, k: &Kit) -> El {
     let b = &s.branches[i];
     let mut body = body
-        .child(text(b.last_commit_summary.clone()).key("branch/intent").font(ty::ROW_TITLE).color(mila().fg).wrap())
+        .child(text(b.last_commit_summary.clone()).key("branch/intent").font(ty::ROW_TITLE).color(colors().fg).wrap())
         .child(next_action(s, i, k));
     if i == s.current_branch && !s.commits.is_empty() {
         body = body.child(sections(s, i, k));
@@ -58,8 +58,8 @@ fn local_briefing(body: El, s: &State, i: usize, k: &Kit) -> El {
             .key("branch/comparison")
             .gap(8.0)
             .center_y()
-            .child(ui::icon(&icons::GIT_BRANCH, mila().fg_muted))
-            .child(text(count).font(ty::LABEL).color(mila().fg));
+            .child(ui::icon(&icons::GIT_BRANCH, colors().fg_muted))
+            .child(text(count).font(ty::LABEL).color(colors().fg));
         body = body.child(section("Compared with upstream", None, comparison));
     }
     body.child(details(s, i, k))
@@ -86,7 +86,7 @@ fn local_status(s: &State, i: usize) -> String {
 // 1 — title + status line ----------------------------------------------------
 
 fn title(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
-    let m = mila();
+    let m = colors();
     let b = &s.branches[i];
     let ui = &s.branch_ui;
 
@@ -134,7 +134,7 @@ fn title(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 fn status_line(s: &State, i: usize) -> El {
-    let m = mila();
+    let m = colors();
     let b = &s.branches[i];
     if s.is_local() {
         return text(local_status(s, i)).key("branch/status").pl(24.0).font(ty::META).color(m.fg_muted).wrap();
@@ -177,7 +177,7 @@ fn status_line(s: &State, i: usize) -> El {
 // 2 — intent headline -------------------------------------------------------
 
 fn intent(s: &State, i: usize) -> El {
-    let m = mila();
+    let m = colors();
     let b = &s.branches[i];
     let (ahead, behind) = compare_main(s, i);
     let plural = |n: usize, w: &str| format!("{n} {w}{}", if n == 1 { "" } else { "s" });
@@ -272,14 +272,14 @@ fn icon_for(a: Next) -> &'static rune::Icon {
 
 fn next_action(s: &State, i: usize, k: &Kit) -> El {
     let (primary, secondary) = next_actions(s, i);
-    // Cherry only when something is waiting on the user; "View PR" / "View history" stay secondary.
-    let cherry = is_waiting(primary);
-    let primary_btn = if cherry {
+    // Use the accent only when something is waiting on the user; "View PR" / "View history" stay secondary.
+    let use_accent = is_waiting(primary);
+    let primary_btn = if use_accent {
         Button::new(label(s, primary))
             .icon(icon_for(primary))
             .variant(ButtonVariant::Contrast)
             .on_press(move |s: &mut State, tx: &mut rune::Tx| actions::run(s, i, primary, tx))
-            .build(&crate::theme::cherry_kit(k))
+            .build(&crate::theme::primary_kit(k))
     } else {
         Button::new(label(s, primary))
             .icon(icon_for(primary))
@@ -292,7 +292,7 @@ fn next_action(s: &State, i: usize, k: &Kit) -> El {
             Button::new(label(s, secondary))
                 .icon(icon_for(secondary))
                 .disabled(secondary == Next::CreatePr && s.local.busy())
-                .variant(if cherry { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
+                .variant(if use_accent { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| actions::run(s, i, secondary, tx))
                 .build(k)
                 .key("branch/action/secondary"),
@@ -364,7 +364,7 @@ fn more_menu(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
 // 4 — sections ----------------------------------------------------------------
 
 fn sections(s: &State, i: usize, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let rows = commit_rows(s, i);
 
 
@@ -458,7 +458,7 @@ fn section(title: &str, action: Option<El>, body: El) -> El {
 }
 
 fn card(key: &str) -> El {
-    let m = mila();
+    let m = colors();
     col()
         .key(key.to_owned())
         .w_full()

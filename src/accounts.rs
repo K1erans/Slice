@@ -14,7 +14,7 @@ use std::thread;
 use crate::state::{Route, SettingsTab, State};
 use crate::views::add_repo::{self, AddTab};
 use rune::Tx;
-use rune_kit::CopyButtonState;
+use rune_kit::{CopyButtonState, SelectState};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -33,6 +33,14 @@ impl Provider {
             Self::GitHub => "GitHub",
             Self::Codex => "ChatGPT",
             Self::Claude => "Claude Code",
+        }
+    }
+
+    pub fn tool_name(self) -> &'static str {
+        if self == Self::Codex {
+            "Codex"
+        } else {
+            self.name()
         }
     }
 
@@ -72,16 +80,29 @@ pub enum Repositories {
     Failed(String),
 }
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    #[default]
+    GitHub,
+    Providers,
+    Repository,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 struct Preferences {
     onboarded: bool,
+    // Older versions went straight to the repository picker.
+    #[serde(default)]
+    providers_pending: bool,
     identities: BTreeMap<Provider, String>,
     preferred: Option<Provider>,
 }
 
 #[derive(Default)]
 pub struct Accounts {
-    pub choosing: bool,
+    pub step: Step,
+    pub provider_picker: SelectState,
+    installed: Vec<Provider>,
     pub flow: Flow,
     pub repos: Repositories,
     pub preferred: Option<Provider>,
@@ -157,7 +178,11 @@ impl Accounts {
         });
         match prefs {
             Ok(prefs) if prefs.onboarded => {
-                accounts.choosing = true;
+                accounts.show(if prefs.providers_pending {
+                    Step::Providers
+                } else {
+                    Step::Repository
+                });
                 accounts.remembered = prefs.identities;
                 accounts.preferred = prefs.preferred;
                 accounts.normalize_preference();
@@ -189,6 +214,22 @@ impl Accounts {
         accounts
     }
 
+    pub fn show(&mut self, step: Step) {
+        self.step = step;
+        self.provider_picker = SelectState::default();
+        if step == Step::Providers {
+            // Only look up executable paths. Contact a tool on explicit sign-in.
+            self.installed = [Provider::Codex, Provider::Claude]
+                .into_iter()
+                .filter(|&p| self.tools.installed(p))
+                .collect();
+        }
+    }
+
+    pub fn installed(&self, p: Provider) -> bool {
+        self.installed.contains(&p)
+    }
+
     pub fn status(&self, p: Provider) -> &Status {
         self.statuses.get(&p).unwrap_or(&Status::Disconnected)
     }
@@ -211,6 +252,7 @@ impl Accounts {
     fn save(&mut self, onboarded: bool) {
         let prefs = Preferences {
             onboarded,
+            providers_pending: self.step == Step::Providers,
             identities: self.remembered.clone(),
             preferred: self.preferred,
         };
@@ -294,8 +336,10 @@ impl Accounts {
         self.statuses.insert(p, Status::Connected(label.clone()));
         self.remembered.insert(p, label);
         self.normalize_preference();
+        if welcome {
+            self.show(Step::Providers);
+        }
         self.save(true);
-        self.choosing = welcome;
     }
 
     fn list_repos(&mut self) {
@@ -368,23 +412,30 @@ pub fn open_device(s: &mut State, tx: &mut Tx) {
     }
 }
 
-pub fn skip(s: &mut State, _: &mut Tx) {
+pub fn navigate(s: &mut State, step: Step) {
     let a = &mut s.accounts;
-    a.end_attempt();
-    a.choosing = true;
-    a.save(true);
-}
-
-pub fn back(s: &mut State, _: &mut Tx) {
-    if s.local.opening {
+    if s.local.opening || s.add_repo_ui.open || a.flow != Flow::Idle || a.step == step {
         return;
     }
-    let a = &mut s.accounts;
-    a.end_attempt();
-    a.stop(Task::Repos);
-    a.repos = Repositories::Idle;
-    a.choosing = false;
-    s.local.error = None;
+    if a.step == Step::Repository {
+        a.stop(Task::Repos);
+        a.repos = Repositories::Idle;
+        s.local.error = None;
+    }
+    a.show(step);
+    if step != Step::GitHub {
+        a.save(true);
+    }
+}
+
+pub fn back(s: &mut State) {
+    navigate(
+        s,
+        match s.accounts.step {
+            Step::Repository => Step::Providers,
+            Step::Providers | Step::GitHub => Step::GitHub,
+        },
+    );
 }
 
 pub fn sign_out(s: &mut State, tx: &mut Tx) {
@@ -400,7 +451,7 @@ pub fn sign_out(s: &mut State, tx: &mut Tx) {
     a.remembered.clear();
     a.statuses.clear();
     a.preferred = None;
-    a.choosing = false;
+    a.show(Step::GitHub);
     a.repos = Repositories::Idle;
     a.save(false);
     s.settings_ui = Default::default();
@@ -454,9 +505,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         a.end_attempt();
         changed = true;
     }
-    if !welcome && a.choosing {
-        a.choosing = false;
-    }
+
     for i in (0..a.jobs.len()).rev() {
         let job = &a.jobs[i];
         if !job.cancelled()
@@ -514,8 +563,8 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             _ => unreachable!("job response must match its task"),
         }
     }
-    let listing =
-        (welcome && a.choosing) || (s.add_repo_ui.open && s.add_repo_ui.tab == AddTab::Clone);
+    let listing = (welcome && a.step == Step::Repository)
+        || (s.add_repo_ui.open && s.add_repo_ui.tab == AddTab::Clone);
     if !listing && a.repos != Repositories::Idle {
         a.stop(Task::Repos);
         a.repos = Repositories::Idle;

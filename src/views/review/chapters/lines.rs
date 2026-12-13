@@ -21,7 +21,7 @@ use crate::views::review::whiteboard::atoms::{keyable, ring_color};
 use crate::guide::{CarryDecision, CarryEntry, CarryStatus, LineComment, Severity, Side};
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 use crate::views::diff::model::{self, LineView, Seg};
 use crate::views::diff::select::{self, Commit, LineHit};
@@ -179,7 +179,7 @@ fn set_hover(s: &mut State, at: (String, Side, u32), inside: bool) {
 /// One file: summary, then a bordered box with the header (fold, kind icon,
 /// path, comment count, +/-) over the diff in `s.diff_mode`.
 pub fn file_card(s: &State, path: &str, summary: Option<&str>, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let Some(r) = s.review.as_ref() else { return el() };
     let Some(fi) = r.files.iter().position(|f| f.path == path) else {
         return row()
@@ -325,7 +325,7 @@ pub fn select_range(s: &mut State, file: &str, side: Side, start: u32, end: u32,
 }
 
 fn body(s: &State, fi: usize, f: &FileDiff, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let p = model::parsed(f);
     let mut out = col().key(format!("review/file/{fi}/body")).w_full().min_w(0.0).fill(m.bg);
     if p.hunks.is_empty() {
@@ -451,12 +451,12 @@ pub fn diff_mode(s: &State) -> DiffMode {
 }
 
 fn header_fill() -> Color {
-    let m = mila();
+    let m = colors();
     crate::theme::tint(m.surface, m.bg, 0.4)
 }
 
 fn hunk_header(header: &str, first: bool) -> El {
-    let m = mila();
+    let m = colors();
     row()
         .w_full()
         .h(LINE_H + 6.0)
@@ -486,7 +486,7 @@ fn number(n: Option<u32>, color: Color) -> El {
 
 /// The "+" that shows over the sign column while the line's gutter is hovered.
 fn plus_or_sign(kind: LineKind, t: Option<&Tint>, hovered: bool) -> El {
-    let m = mila();
+    let m = colors();
     if hovered {
         return row().w(SIGN_W).h(LINE_H).center().child(
             row()
@@ -508,7 +508,7 @@ fn plus_or_sign(kind: LineKind, t: Option<&Tint>, hovered: bool) -> El {
 /// The pressable gutter: line number(s) and the sign / "+" column. Click, Enter
 /// or Space comments on the line; Shift-click or a drag picks a range.
 fn gutter(s: &State, f: &FileDiff, key: String, l: &LineView, numbers: &[Option<u32>], t: Option<&Tint>) -> El {
-    let m = mila();
+    let m = colors();
     let Some(a) = anchor_of(l) else {
         let mut g = row().min_h(LINE_H).items_start();
         for n in numbers {
@@ -588,7 +588,7 @@ fn unified_row(s: &State, fi: usize, f: &FileDiff, at: &str, l: &LineView, syn: 
 }
 
 fn half(s: &State, fi: usize, f: &FileDiff, l: Option<&LineView>, old_side: bool, syn: Option<&FileSyntax>) -> El {
-    let m = mila();
+    let m = colors();
     let Some(l) = l else {
         return row().grow(1.0).w(0.0).min_w(0.0).min_h(LINE_H).fill(m.pane);
     };
@@ -617,7 +617,7 @@ fn half(s: &State, fi: usize, f: &FileDiff, l: Option<&LineView>, old_side: bool
 }
 
 fn split_row(s: &State, fi: usize, f: &FileDiff, at: &str, old: Option<&LineView>, new: Option<&LineView>, syn: Option<&FileSyntax>) -> El {
-    let m = mila();
+    let m = colors();
     row()
         .key(format!("review/f{fi}/row/{at}"))
         .w_full()
@@ -662,7 +662,7 @@ fn comment_or_editor(s: &State, f: &FileDiff, c: &LineComment, k: &Kit) -> El {
 
 /// A saved line comment: severity, "From last round", the lines, the text, Edit / Delete.
 fn comment_card(c: &LineComment, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let id = c.id;
     let mut extra = Vec::new();
     if c.from_last_round {
@@ -688,7 +688,7 @@ fn comment_card(c: &LineComment, k: &Kit) -> El {
 /// A comment from the last review still to settle, on its line: "Still
 /// applies" puts it back as a line comment, "Resolved" drops it.
 fn carry_card(round_at: &str, e: &CarryEntry, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let id = e.id;
     let status = match e.status {
         CarryStatus::Same => "code unchanged",
@@ -749,7 +749,7 @@ fn carry_card(round_at: &str, e: &CarryEntry, k: &Kit) -> El {
 
 /// The inline composer under a line or range.
 fn composer(s: &State, f: &FileDiff, d: &Draft, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let ui = &s.review_ui.chapters;
     let label = if d.start == d.end { format!("Line {}", d.start) } else { format!("Lines {}–{}", d.start, d.end) };
     let snippet = kinds::lines_from_patch(&f.unified, d.side, d.start, d.end);

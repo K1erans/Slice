@@ -1,6 +1,6 @@
 # Slice — frontend design spec
 
-Slice (mila.red) is a Linux desktop git client written in Rust with [Rune](https://github.com/anomalyco/rune)
+Slice is a Linux desktop git client written in Rust with [Rune](https://github.com/anomalyco/rune)
 (GPU UI framework) and its component kit `rune-kit`, pinned to one `dev` rev in `Cargo.toml`.
 A local checkout of Rune for reading docs/source/examples is at
 `/tmp/claude-1000/-home-krkea--t3-chats-2026-12-09-create-a-gpui-project-called-294824a7/72e85f4e-36e2-4954-b6c3-d064b2de0d7d/scratchpad/rune-src/rune`
@@ -12,7 +12,7 @@ This spec is the "UI mixture" chosen for v1 of the frontend.
 | Taken from | What |
 |---|---|
 | Paper file "Guided Review — Desktop concepts" (00 · Overview) | Structure: three panes "like Mail", GitHub Desktop parity and naming, sizes, type scale, dark grey palette, Geist fonts, radii, button anatomy, "one sync button", "Briefing" overview order, "next action" rule |
-| Slice brand (red.mila.Mila icon) | Accent is **cherry red** (`theme.primary` #DC1F3D) instead of orange. Same rule: **at most one cherry button per screen; none when nothing is waiting on the user** |
+| Jade Coast boat icon | Teal marks the next action and active selection. Use at most one primary button per screen, and none when no action is ready. |
 | Linux / Hyprland | No macOS traffic lights. Shortcuts use **Ctrl** where the design shows ⌘ (`actions.rs`). Window is tiled by the compositor, so no custom titlebar |
 | Guided review | The demo uses sample chapters. Local and connected reviews use real patches. See [Guided review](GUIDED_REVIEW.md). |
 
@@ -24,7 +24,12 @@ demo. Keep Review in Changes, Review branch in Branches and the repository
 tools in their existing groups. Label previews and explain any required connection.
 <!-- 2026-12-13: "YOu should follow the design we have chosen" and "Can you add back the pages / buttons that you removed" -->
 
-On first launch, [sign in](SIGN_IN.md) or choose **Continue without signing in**.
+First launch follows [GitHub → Providers → Repository](SIGN_IN.md).
+Both sign-in steps are optional. Keep the GitHub, ChatGPT, Codex and Claude
+marks alongside their labels. Codex uses **Sign in with ChatGPT**.
+Connecting a coding tool keeps the Providers step open so users can connect
+the other tool and select their preferred provider. Choose individual models
+outside onboarding.
 The repository picker offers remembered local paths and GitHub repositories
 for a connected GitHub account. **Try the demo workspace** opens sample data.
 Example clones in the demo run offline. To use a real checkout, choose
@@ -33,7 +38,7 @@ also type a clone URL or create a new repository in an unused folder. Creation
 can add a README, a short ignore template and an SPDX identifier in LICENSE.
 Slice makes the initial commit when Git has a configured identity. Otherwise
 it leaves the files staged. Recent local paths appear in the picker on restart.
-Set `MILA_OPEN_REPO` to start in a particular checkout.
+Set `SLICE_OPEN_REPO` to start in a particular checkout.
 
 **Local repository** uses the installed Git client, including configured hooks
 and credential helpers. The toolbar refresh button or Ctrl+R reloads changes
@@ -119,16 +124,20 @@ The mock interactions below describe the demo workspace.
 ## Tokens
 
 `src/theme.rs`: `theme::kit()` returns the rune-kit `Kit` seeded with Slice's colours
-(use it for every rune-kit component), `theme::mila()` the exact design colours,
+(use it for every rune-kit component), `theme::colors()` the exact design colours,
 `theme::size::*` layout constants, `theme::ty::*` the type scale as `TextStyle`s.
 Colours are **themeable**: `theme::presets()` are built in (Slice Dark is the stock
 theme, plus Slice Light, Midnight, Forest, Sand, High Contrast), and people make their
 own in Settings → Appearance (`views/settings/theme.rs`), saved as text files in
-`~/.config/mila/themes/` (`theme::store`). `app::view` applies the chosen theme each
-frame, so read colours through `mila()` / `kit()` / `code()` every time; never cache
+`~/.config/slice/themes/` (`theme::store`). `app::view` applies the chosen theme each
+frame, so read colours through `colors()` / `kit()` / `code()` every time; never cache
 them (caches of derived colours key on `theme::generation()`).
 Never hard-code colours in views.
-Slice Dark uses graphite surfaces, a cherry primary and a tinted active destination.
+The default themes draw on the Jade Coast icon. Slice Dark pairs deep blue
+surfaces with bright teal (`#21C4BE`) and dark lettering. Slice Light uses pale
+blue surfaces and deep teal (`#006870`) with white lettering. Tint the active
+destination with the primary colour. Use sunset gold for warnings and coral
+for errors and deletions. Keep additions green.
 The exact interface and syntax palettes live in `src/theme.rs`.
 Radii 4 / 6 / 8. Fonts "Geist" / "Geist Mono" (bundled; `Family::Sans` / `Family::Mono`).
 
@@ -150,8 +159,7 @@ EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, c
   `avatar`, `unread_badge`.
 - **Icons**: `src/icons.rs` (Lucide line icons as `rune::Icon` statics, e.g.
   `icons::GIT_BRANCH`). Rune-kit also has `rune_kit::glyphs::*`.
-- The primary cherry button: rune-kit `Button` with the variant whose fill is the
-  kit accent (check `ButtonVariant` in rune-kit; the kit's accent is cherry). One per screen.
+- Use `ui::primary_when_actionable` or `theme::primary_kit` for the next action.
 
 ## Areas and what they show
 
@@ -163,7 +171,7 @@ EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, c
   <!-- 2026-12-13: "I feel llike hte left sidebar is a bit too full" and "I like grouped better" -->
   Collaboration keeps Pull requests and Auto-merge visible. All, Requests,
   Mine and Pending filter the PR list above search. The sidebar count shows
-  review requests and turns red when a request is unread.
+  review requests and uses the accent when a request is unread.
 - The icon rail and top tabs keep their individual destinations. The connected
   inbox and the hidden-sidebar layout show collaboration filters across the top.
 - The repository picker (Ctrl+T) supports filtering and adding repositories.
@@ -181,7 +189,7 @@ EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, c
 - Right: the ONE sync button driven by `state.sync_state()`:
   Idle "Fetch origin" (last fetch time in the tooltip), Ahead "Push origin ↑n",
   Behind "Pull origin ↓n", Unpublished "Publish branch", InProgress spinner-ish
-  label ("Pushing…"). Secondary style normally; it is the cherry primary ONLY
+  label ("Pushing…"). The sync button uses the primary colour only
   when it is the next action (Ahead/Behind/Unpublished AND no uncommitted
   included changes). Mock ops mutate state (push → ahead 0, commits.unpushed =
   false; pull → behind 0 and prepend fake commits; fetch → last_fetched "just
@@ -199,7 +207,7 @@ EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, c
   Clicking it or pressing Ctrl+Enter creates a mock commit from the
   included files (unpushed=true), removes them from `changes`, bumps
   `branch.ahead`, clears inputs, toast "Committed 3 files".
-  When there is no primary-worthy action, no cherry on screen.
+  Keep the button neutral until a commit is ready.
 - Detail: file diff via `diff::DiffView` (owned here: unified AND split modes,
   line numbers, +/- tints, hunk headers, fixed file header with path,
   +adds/−dels counts, mono 12/22). Empty state when no changes: "No local
@@ -329,8 +337,8 @@ links; every save is a revision (`State::autowiki`, mock data in
   of headings shows when the detail is 860px wide or more.
 - Editor (edit and new page): title field, Write | Preview tabs, a mono
   Markdown textarea, and a bottom bar with the edit summary, Cancel (Esc; asks
-  before discarding changes) and the cherry Save page / Create page (Ctrl+S),
-  which is cherry only when there is something to save. Single-letter keys are
+  before discarding changes) and Save page / Create page (Ctrl+S).
+  Use the accent only when there is something to save. Single-letter keys are
   ignored while typing.
 - History: revisions newest first (avatar, summary, author · age · revision n,
   +/−). The picked revision's change shows in the shared `diff::file_diff`

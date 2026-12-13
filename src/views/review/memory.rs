@@ -23,7 +23,7 @@ use rune_kit::{Badge, BadgeVariant};
 use crate::guide::{CarryDecision, CarryEntry, CarryPlace, CarryStatus, CodeRef, GlobalComment, LineComment, Review, SectionComment, Side};
 use crate::icons;
 use crate::state::*;
-use crate::theme::{mila, size, ty};
+use crate::theme::{colors, size, ty};
 use crate::ui;
 
 /// The column's text inset: the same as the tab labels and the other guide
@@ -157,7 +157,7 @@ fn line_ref(key: String, e: &CarryEntry) -> El {
 /// changed, then "Still applies" / "Resolved". Its status is the group it sits
 /// in, so it isn't repeated here.
 fn entry_row(e: &CarryEntry, k: &Kit) -> El {
-    let m = mila();
+    let m = colors();
     let id = e.id;
     let unchanged = matches!(e.status, CarryStatus::Same | CarryStatus::Moved);
     let mut tags = row().gap(8.0).items_center().w_full();
@@ -223,7 +223,7 @@ fn entry_row(e: &CarryEntry, k: &Kit) -> El {
 
 /// The decided entries, folded to one line ("2 still apply, 2 resolved").
 fn decided(r: &Review, open: bool, k: &Kit) -> Option<El> {
-    let m = mila();
+    let m = colors();
     let kept = r.carry_over.iter().filter(|e| e.decision == CarryDecision::Kept).count();
     let resolved = r.carry_over.iter().filter(|e| e.decision == CarryDecision::Resolved).count();
     if kept + resolved == 0 {
@@ -291,7 +291,7 @@ pub fn column(s: &State, k: &Kit) -> Option<El> {
     if r.carry_over.is_empty() {
         return None;
     }
-    let m = mila();
+    let m = colors();
     let ui = &s.review_ui.memory;
     let pending: Vec<&CarryEntry> = r.carry_over.iter().filter(|e| e.decision == CarryDecision::Pending).collect();
     let n_addressed = pending.iter().filter(|e| addressed(e)).count();

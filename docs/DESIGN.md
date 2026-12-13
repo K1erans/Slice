@@ -12,7 +12,7 @@ This spec is the "UI mixture" chosen for v1 of the frontend.
 | Taken from | What |
 |---|---|
 | Paper file "Guided Review — Desktop concepts" (00 · Overview) | Structure: three panes "like Mail", GitHub Desktop parity and naming, sizes, type scale, dark grey palette, Geist fonts, radii, button anatomy, "one sync button", "Briefing" overview order, "next action" rule |
-| Jade Coast boat icon | Teal marks the next action and active selection. Use at most one primary button per screen, and none when no action is ready. |
+| Jade Coast palette | Teal marks the next action and active selection. Use at most one primary button per screen, and none when no action is ready. |
 | Linux / Hyprland | No macOS traffic lights. Shortcuts use **Ctrl** where the design shows ⌘ (`actions.rs`). Window is tiled by the compositor, so no custom titlebar |
 | Guided review | The demo uses sample chapters. Local and connected reviews use real patches. See [Guided review](GUIDED_REVIEW.md). |
 
@@ -133,17 +133,36 @@ own in Settings → Appearance (`views/settings/theme.rs`), saved as text files 
 frame, so read colours through `colors()` / `kit()` / `code()` every time; never cache
 them (caches of derived colours key on `theme::generation()`).
 Never hard-code colours in views.
-The default themes draw on the Jade Coast icon. Slice Dark pairs deep blue
+The default themes retain the Jade Coast colours. Slice Dark pairs deep blue
 surfaces with bright teal (`#21C4BE`) and dark lettering. Slice Light uses pale
 blue surfaces and deep teal (`#006870`) with white lettering. Tint the active
 destination with the primary colour. Use sunset gold for warnings and coral
 for errors and deletions. Keep additions green.
 The exact interface and syntax palettes live in `src/theme.rs`.
+
 Radii 4 / 6 / 8. Fonts "Geist" / "Geist Mono" (bundled; `Family::Sans` / `Family::Mono`).
 
 Type scale (`theme::ty`): TITLE 20/28 600 · ROW_TITLE 15/22 600 · BODY 14/22
 (fg_muted) · LABEL 13/20 (LABEL_MEDIUM 500 when active) · COUNT 12/17 tnum ·
 EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, code).
+
+### App icon
+
+Use Apricot for light themes and Blue Hour for dark themes. The in-app mark
+follows the active palette, including custom themes. On macOS the running Dock
+icon follows system appearance. Finder uses the static Apricot bundle icon.
+Linux windows request the saved theme's icon at launch. Some desktops use the
+launcher icon instead.
+
+`assets/icons/slice.svg` contains both designs and selects one with
+`prefers-color-scheme`. To refresh the PNGs for Rune and macOS packaging, run
+these commands from the project root in Bash with librsvg installed.
+
+```bash
+rsvg-convert assets/icons/slice.svg -o assets/icons/slice.png
+rsvg-convert -s <(echo '#apricot { display: none !important } #blue-hour { display: inline !important }') \
+  assets/icons/slice.svg -o assets/icons/slice-dark.png
+```
 
 ## Building blocks
 

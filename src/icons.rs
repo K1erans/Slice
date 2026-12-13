@@ -8,15 +8,36 @@
 // A catalog: not every icon is used yet.
 #![allow(dead_code)]
 
+use rune::{AppIcon, Icon, Image};
+use std::sync::LazyLock;
 
-use rune::Icon;
+// Raster exports of slice.svg keep the embedded sky and filtered sidebar sizes.
+const APRICOT: &[u8] = include_bytes!("../assets/icons/slice.png");
+const BLUE_HOUR: &[u8] = include_bytes!("../assets/icons/slice-dark.png");
 
-/// Rune's SVG icon renderer skips the embedded sky in the Jade Coast artwork.
-pub static LOGO: std::sync::LazyLock<rune::Image> = std::sync::LazyLock::new(|| {
-    // Cache filtered sizes so the small sidebar mark keeps its fine detail.
-    rune::ImageCache::new(std::sync::Arc::new(|| {}))
-        .load(&include_bytes!("../assets/icons/slice.png")[..])
-});
+pub fn app_icon(light: bool) -> AppIcon {
+    if cfg!(target_os = "macos") {
+        // AppKit switches the running Dock icon as system appearance changes.
+        AppIcon::Pair { light: APRICOT.to_vec(), dark: BLUE_HOUR.to_vec() }
+    } else {
+        // Rune uses only the light half of a pair on Linux. Pick the window
+        // icon from the saved Slice theme before the first window opens.
+        AppIcon::Image(if light { APRICOT } else { BLUE_HOUR }.to_vec())
+    }
+}
+
+fn decode_logo(bytes: &'static [u8]) -> Image {
+    let logo = rune::ImageCache::new(std::sync::Arc::new(|| {})).load(bytes);
+    // The first frame can be the only frame on an idle welcome screen.
+    logo.wait().expect("decode the bundled Slice icon");
+    logo
+}
+
+pub fn logo() -> &'static Image {
+    static LIGHT: LazyLock<Image> = LazyLock::new(|| decode_logo(APRICOT));
+    static DARK: LazyLock<Image> = LazyLock::new(|| decode_logo(BLUE_HOUR));
+    if crate::theme::is_light() { &LIGHT } else { &DARK }
+}
 
 // Provider marks and attribution live together in assets/icons/providers.
 pub static GITHUB: Icon = Icon::svg("github", include_str!("../assets/icons/providers/github.svg"));

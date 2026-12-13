@@ -14,7 +14,7 @@ pub fn icon(i: &'static Icon, color: rune::Color) -> El {
 
 /// The Slice logo, `size` points square. Decorative: the name sits beside it.
 pub fn logo(size: f32) -> El {
-    rune::el().size(size, size).pixels(crate::icons::LOGO.pixels()).a11y_hidden()
+    rune::el().size(size, size).pixels(crate::icons::logo().pixels()).a11y_hidden()
 }
 
 /// Section eyebrow: 11/16, weight 500, UPPERCASE, fg_muted.

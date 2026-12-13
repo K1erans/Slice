@@ -46,6 +46,10 @@ fn startup_spec() -> AppSpec<State> {
     AppSpec {
         init: || {
             let mut state = State::new();
+            let icon = icons::app_icon(state.settings.theme().palette.is_light());
+            if let Err(error) = rune::set_app_icon_choice(icon) {
+                eprintln!("Could not set the Slice app icon: {error}");
+            }
             state.route = state::Route::Welcome;
             state.accounts = accounts::Accounts::restore();
             state

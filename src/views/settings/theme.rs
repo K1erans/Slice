@@ -634,11 +634,17 @@ mod tests {
     #[test]
     fn choosing_a_theme_recolours_the_app() {
         let mut rt = app();
+        let dark_logo = icons::logo().id();
         rt.click("settings/appearance/theme/slice-light");
         run(&mut rt);
         assert_eq!(rt.state.settings.theme_id, "slice-light");
         assert_eq!(colors().bg, theme::preset("slice-light").unwrap().palette.ui.bg);
+        assert_ne!(icons::logo().id(), dark_logo);
         assert!(rt.find("settings/appearance/theme-name").is_none(), "built-in themes have no editor");
+
+        rt.click("settings/appearance/theme/midnight");
+        run(&mut rt);
+        assert_eq!(icons::logo().id(), dark_logo);
     }
 
     #[test]

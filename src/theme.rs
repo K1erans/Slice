@@ -113,6 +113,10 @@ pub fn colors() -> Colors {
     ACTIVE.with(|a| a.borrow().palette.ui)
 }
 
+pub fn is_light() -> bool {
+    ACTIVE.with(|a| a.borrow().palette.is_light())
+}
+
 /// The rune-kit `Kit` for the active theme (built once per theme change).
 pub fn kit() -> Kit {
     ACTIVE.with(|a| a.borrow().kit.clone())

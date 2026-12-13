@@ -254,7 +254,7 @@ pub(super) fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .key("prs/folder");
             let title = if dialog == Dialog::ConnectForCreate { "Connect GitHub to create a PR" } else { "Connect GitHub" };
             ui::confirm_dialog("prs/confirm", title, "Connect", ui::ConfirmTone::Primary)
-                .description("Choose a trusted local checkout with a github.com origin. Mila uses Git and your GitHub CLI login (gh auth login). Reviews, comments and changes here are live.")
+                .description("Choose a trusted local checkout with a github.com origin. Slice uses Git and your GitHub CLI login (gh auth login). Reviews, comments and changes here are live.")
                 .width(510.0).enabled(!g.path.text.trim().is_empty()).child(Field::new().label("Local repository folder").control(path).build(k))
         }
         Dialog::Create => {

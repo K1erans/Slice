@@ -134,7 +134,7 @@ pub(super) fn set_color(s: &mut State, key: &'static str, hsv: Hsv, save: bool) 
 fn copy(s: &mut State, tx: &mut Tx) {
     let t = s.settings.theme();
     tx.copy(theme::to_text(t));
-    let msg = format!("Copied “{}”. Paste it into Mila on another computer to use it there.", t.name);
+    let msg = format!("Copied “{}”. Paste it into Slice on another computer to use it there.", t.name);
     s.toast(msg, false, tx);
 }
 
@@ -151,7 +151,7 @@ pub(super) fn import(s: &mut State, text: &str, tx: &mut Tx) {
             add_custom(s, t);
             s.toast(msg, false, tx);
         }
-        Err(e) => s.toast(format!("The clipboard doesn't hold a Mila theme. {e}."), true, tx),
+        Err(e) => s.toast(format!("The clipboard doesn't hold a Slice theme. {e}."), true, tx),
     }
 }
 
@@ -439,7 +439,7 @@ fn picker_for(s: &State, r: &'static theme::Role, hsv: Hsv, k: &Kit) -> El {
         .key(format!("settings/appearance/picker/{key}"))
 }
 
-/// A small mock of Mila in `p`: sidebar, list and a diff with real code colours, so
+/// A small mock of Slice in `p`: sidebar, list and a diff with real code colours, so
 /// every colour shows somewhere while you edit (Settings itself only shows some).
 fn live_preview(p: &theme::Palette) -> El {
     let (u, c) = (p.ui, p.code);
@@ -683,7 +683,7 @@ mod tests {
         rt.click("settings/appearance/delete");
         run(&mut rt);
         assert_eq!(rt.state.settings.custom_themes.len(), 1);
-        assert_eq!(rt.state.settings.theme_id, "mila-light", "a light theme falls back to Mila Light");
+        assert_eq!(rt.state.settings.theme_id, "mila-light", "a light theme falls back to Slice Light");
     }
 
     #[test]

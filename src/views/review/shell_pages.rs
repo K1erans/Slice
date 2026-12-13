@@ -482,7 +482,7 @@ pub fn done(s: &State, r: &Review, k: &Kit) -> El {
         }
         Some(Submitted::Printed { approved, comments }) => {
             let with = if *comments > 0 { format!(" with {}", plural(*comments, "comment")) } else { String::new() };
-            ((if *approved { "Approved" } else { "Feedback sent" }).to_owned(), format!("Mila printed your review{with}."))
+            ((if *approved { "Approved" } else { "Feedback sent" }).to_owned(), format!("Slice printed your review{with}."))
         }
         None => (String::new(), String::new()),
     };

@@ -38,7 +38,7 @@ impl AddTab {
     }
 }
 
-/// A fake clone / open / create in flight.
+/// A demo clone in flight.
 #[derive(Clone, Debug)]
 pub struct Busy {
     pub tab: AddTab,
@@ -78,13 +78,21 @@ pub struct AddRepoUi {
     pub busy: Option<Busy>,
 }
 
+impl AddRepoUi {
+    pub(crate) fn select_github_repo(&mut self, full: &str) {
+        // A real selection can have the exact same URL as a demo example.
+        self.sample = None;
+        self.url = TextEdit::new(format!("https://github.com/{full}"));
+    }
+}
+
 /// "Your repositories" on github.com (mock): owner, name, description, private.
 const YOUR_REPOS: &[(&str, &str, &str, bool)] = &[
     ("kk", "dotfiles", "Hyprland, Neovim and shell config", false),
     ("kk", "advent-of-code", "Solutions in Rust, 2019–2026", false),
     ("acme", "infra-terraform", "Terraform for the payments platform", true),
     ("acme", "mobile-app", "The Acme Pay app for iOS and Android", true),
-    ("mila-red", "mila.red", "Website for Mila", false),
+    ("slice-team", "website", "Website for Slice", false),
     ("kk", "rune-playground", "Small experiments with Rune", false),
     ("acme", "payments-api", "Payments API and ledger client", true),
 ];
@@ -124,7 +132,7 @@ pub fn open_tab(s: &mut State, tab: AddTab, from_welcome: bool, tx: &mut Tx) {
     focus_tab(tab, tx);
 }
 
-/// Advance a fake clone / create; finishes it when due. Called from `welcome::poll`.
+/// Advance a demo clone.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let Some(b) = s.add_repo_ui.busy.as_mut() else { return false };
     if b.hold {
@@ -185,6 +193,11 @@ fn create_name(ui: &AddRepoUi) -> String {
     ui.name.text.split_whitespace().collect::<Vec<_>>().join("-")
 }
 
+fn demo_clone(s: &State) -> bool {
+    let ui = &s.add_repo_ui;
+    !ui.from_welcome && !s.is_local() && ui.sample.as_deref() == Some(ui.url.text.as_str())
+}
+
 /// What the primary button would do now: (label, enabled).
 fn primary(s: &State) -> (String, bool) {
     let ui = &s.add_repo_ui;
@@ -197,7 +210,7 @@ fn primary(s: &State) -> (String, bool) {
         return (l.into(), false);
     }
     match ui.tab {
-        AddTab::Clone => (if ui.sample.is_some() { "Clone demo" } else { "Clone" }.into(), parse_url(&ui.url.text).is_some()),
+        AddTab::Clone => (if demo_clone(s) { "Clone demo" } else { "Clone" }.into(), parse_url(&ui.url.text).is_some()),
         AddTab::Local => ("Add repository".into(), !ui.local_path.text.trim().is_empty()),
         AddTab::Create => ("Create repository".into(), !create_name(ui).is_empty() && !ui.location.text.trim().is_empty()),
     }
@@ -282,7 +295,7 @@ pub fn submit(s: &mut State, tx: &mut Tx) {
                 s.local.error = Some("Check the repository name and clone folder in Settings → Git.".into());
                 return;
             }
-            if s.is_local() || ui.sample.as_deref() != Some(ui.url.text.as_str()) {
+            if !demo_clone(s) {
                 let mut url = ui.url.text.trim().to_owned();
                 if !url.contains(':') && !url.starts_with(['/', '.', '~']) && url.matches('/').count() == 1 {
                     url = format!("https://github.com/{url}");
@@ -301,9 +314,6 @@ pub fn submit(s: &mut State, tx: &mut Tx) {
         s.active_repo = i;
         s.add_repo_ui.open = false;
         s.toast(format!("{} is already added; switched to it", repo.full_name()), false, tx);
-        if s.add_repo_ui.from_welcome {
-            crate::views::welcome::finish(s, tx);
-        }
         return;
     }
     let start = tx.clock();
@@ -322,9 +332,6 @@ fn finish(s: &mut State, b: Busy, tx: &mut Tx) {
     };
     let on = if b.tab == AddTab::Create { format!(" on {}", s.settings.default_branch) } else { String::new() };
     s.toast(format!("{verb} {} in {}{on}", b.repo.full_name(), b.path), false, tx);
-    if s.add_repo_ui.from_welcome {
-        crate::views::welcome::finish(s, tx);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -425,7 +432,7 @@ pub fn overlays(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let description = if ui.from_welcome {
         "Clone one of your repositories, open a folder that is already a git repository, or start a new one."
     } else {
-        "Clone, open or create a repository. Mila switches to it when it is ready."
+        "Clone, open or create a repository. Slice switches to it when it is ready."
     };
     Dialog::new("add-repo", "Add repository")
         .description(description)
@@ -474,12 +481,14 @@ fn clone_tab(s: &State, k: &Kit) -> El {
         .error_opt(err)
         .build(k);
 
-    if s.is_local() {
+    let connected = s.accounts.connected(crate::accounts::Provider::GitHub).is_some();
+    if ui.from_welcome || s.is_local() || connected {
         return col()
             .w_full()
             .gap(16.0)
             .child(url)
-            .child(text("Mila uses your configured Git credentials.").font(ty::META).color(m.fg_muted));
+            .child(text("Slice uses your configured Git credentials.").font(ty::META).color(m.fg_muted))
+            .children((connected && !ui.from_welcome).then(|| crate::views::welcome::github_repositories(s, k)));
     }
     let q = ui.filter.text.trim().to_lowercase();
     let picked = parse_url(&ui.url.text);
@@ -838,7 +847,7 @@ mod tests {
     /// Drive the poll directly too, in case `state::poll` does not call it yet.
     fn settle(rt: &mut Runtime<State>) {
         let mut tx = Tx::default();
-        crate::views::welcome::poll(&mut rt.state, 1.0e6, &mut tx);
+        poll(&mut rt.state, 1.0e6, &mut tx);
     }
 
     #[test]

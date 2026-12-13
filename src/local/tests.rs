@@ -78,14 +78,33 @@ fn changes_clicks_share_the_index_preserve_partial_edits_and_restore_demo_drafts
     click(&mut rt, "changes/partial");
     click(&mut rt, "local/confirm/cancel");
     rt.state.changes_ui.summary = rune::TextEdit::new("Commit the staged version");
-    click(&mut rt, "sidebar/settings");
-    click(&mut rt, "settings/tab/git");
-    click(&mut rt, "settings/git/staging/segment1");
-    click(&mut rt, "settings/done");
-    assert!(rt.state.local.separate);
-    assert!(rt.find("changes/file/0/worktree").is_some());
-    assert!(rt.find("changes/file/0").is_some());
-    assert_eq!(repo.git(&["show", ":changes.txt"]), "first");
+    rt.state.changes_ui.description = rune::TextEdit::new("Keep the second edit for later.");
+    assert!(!rt.state.local.separate);
+    for separate in [true, false, true] {
+        click(&mut rt, "sidebar/settings");
+        click(&mut rt, "settings/tab/git");
+        click(
+            &mut rt,
+            &format!("settings/git/staging/segment{}", usize::from(separate)),
+        );
+        click(&mut rt, "settings/done");
+        assert_eq!(rt.state.local.separate, separate);
+        assert_eq!(rt.find("changes/file/0/worktree").is_some(), separate);
+        assert!(rt.find("changes/file/0").is_some());
+        assert_eq!(
+            rt.state.changes_ui.summary.text,
+            "Commit the staged version"
+        );
+        assert_eq!(
+            rt.state.changes_ui.description.text,
+            "Keep the second edit for later."
+        );
+        assert_eq!(repo.git(&["show", ":changes.txt"]), "first");
+        assert_eq!(
+            fs::read_to_string(repo.root.join("changes.txt")).unwrap(),
+            "second\n"
+        );
+    }
     click(&mut rt, "changes/commit");
     assert_eq!(repo.git(&["show", "HEAD:changes.txt"]), "first");
     assert_eq!(
@@ -426,6 +445,45 @@ fn fetching_does_not_prune_unpublished_tags_even_if_configured() {
     assert_eq!(r.git(&["tag"]), "private");
     action(&r, Action::Pull).unwrap();
     assert_eq!(r.git(&["tag"]), "private");
+}
+
+#[test]
+fn grouped_navigation_survives_switching_between_real_and_demo_repositories() {
+    let repo = Repo::new();
+    fs::write(repo.root.join("notes.txt"), "Review this change").unwrap();
+    let mut rt = open_local(&repo);
+    rt.set_viewport((960., 600.), 1.);
+    let local = rt.state.active_repo;
+    for index in [0, local] {
+        select(&mut rt.state, index, &mut Tx::default());
+        settle(&mut rt);
+        assert_eq!(rt.state.is_local(), index == local);
+        for key in [
+            "sidebar/changes",
+            "sidebar/history",
+            "sidebar/branches",
+            "sidebar/prs",
+            "sidebar/auto-merge",
+            "changes/review",
+        ] {
+            assert!(
+                rt.find(key).is_some(),
+                "missing {key} in repository {index}"
+            );
+        }
+        assert!(rt.find("sidebar/review").is_none());
+        assert!(rt.find("sidebar/tools").is_none());
+        click(&mut rt, "sidebar/more");
+        for tool in ["stashes", "tags", "autowiki", "api-bot"] {
+            assert!(
+                rt.find(&format!("sidebar/{tool}")).is_some(),
+                "missing {tool}"
+            );
+        }
+        click(&mut rt, "sidebar/more");
+        click(&mut rt, "sidebar/branches");
+        assert!(rt.find("branch/review").is_some());
+    }
 }
 
 #[test]

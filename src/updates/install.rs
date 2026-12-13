@@ -1,6 +1,6 @@
 //! Install only the four bundle files our macOS workflow produces. The feed
 //! authenticates the archive. Ad-hoc code signing alone cannot bind its bytes
-//! to that download across the wait for Mila to quit.
+//! to that download across the wait for Slice to quit.
 
 use super::Build;
 use std::{
@@ -13,21 +13,21 @@ use std::{
 
 const MIB: u64 = 1024 * 1024;
 const FILES: [(&str, u64); 4] = [
-    ("Mila.app/Contents/Info.plist", MIB),
-    ("Mila.app/Contents/MacOS/mila", 512 * MIB),
-    ("Mila.app/Contents/Resources/Mila.icns", 16 * MIB),
-    ("Mila.app/Contents/_CodeSignature/CodeResources", MIB),
+    ("Slice.app/Contents/Info.plist", MIB),
+    ("Slice.app/Contents/MacOS/mila", 512 * MIB),
+    ("Slice.app/Contents/Resources/Mila.icns", 16 * MIB),
+    ("Slice.app/Contents/_CodeSignature/CodeResources", MIB),
 ];
 const DIRS: [&str; 5] = [
-    "Mila.app/",
-    "Mila.app/Contents/",
-    "Mila.app/Contents/MacOS/",
-    "Mila.app/Contents/Resources/",
-    "Mila.app/Contents/_CodeSignature/",
+    "Slice.app/",
+    "Slice.app/Contents/",
+    "Slice.app/Contents/MacOS/",
+    "Slice.app/Contents/Resources/",
+    "Slice.app/Contents/_CodeSignature/",
 ];
-const INVALID: &str = "The Mila update is incomplete or damaged.";
+const INVALID: &str = "The Slice update is incomplete or damaged.";
 const STAGING: &str = "Could not prepare the update. Check available space and permissions.";
-const BLOCKED: &str = "Could not replace Mila. Check the app and its backup in ~/Applications.";
+const BLOCKED: &str = "Could not replace Slice. Check the app and its backup in ~/Applications.";
 
 #[derive(Debug)]
 pub(super) struct Staged {
@@ -37,7 +37,7 @@ pub(super) struct Staged {
 
 pub(super) fn stage(outer: &Path, stage_dir: &Path, build: &Build) -> Result<Staged, String> {
     extract(outer, stage_dir)?;
-    let path = stage_dir.join("Mila.app");
+    let path = stage_dir.join("Slice.app");
     let hash = fingerprint(&path)?;
     validate(&path, Some(build))?;
     Ok(Staged { path, hash })
@@ -46,12 +46,12 @@ pub(super) fn stage(outer: &Path, stage_dir: &Path, build: &Build) -> Result<Sta
 // No archive path or permission is ever passed to the filesystem. Even a
 // symlink entry can only be streamed into a new regular file at a fixed path.
 fn extract(outer: &Path, stage_dir: &Path) -> Result<(), String> {
-    members(&listing(outer)?, &["Mila.zip"], &[])?;
+    members(&listing(outer)?, &["Slice.zip"], &[])?;
     let mut inner = tempfile::Builder::new()
         .suffix(".zip")
         .tempfile_in(stage_dir)
         .map_err(|_| STAGING)?;
-    unzip(outer, Some("Mila.zip"), inner.as_file_mut(), 512 * MIB)?;
+    unzip(outer, Some("Slice.zip"), inner.as_file_mut(), 512 * MIB)?;
     members(&listing(inner.path())?, &FILES.map(|(path, _)| path), &DIRS)?;
     for dir in DIRS {
         fs::create_dir(stage_dir.join(dir)).map_err(|_| STAGING)?;
@@ -118,11 +118,15 @@ fn unzip(zip: &Path, entry: Option<&str>, out: &mut impl Write, cap: u64) -> Res
 
 fn fingerprint(app: &Path) -> Result<blake3::Hash, String> {
     let mut hash = blake3::Hasher::new();
-    // A backup gets rotated only if its tree contains exactly a Mila bundle.
+    // A backup gets rotated only if its tree contains exactly the expected bundle.
     // Refuse unexpected contents and links, including in the parent directories.
     for dir in DIRS {
         // Joining an empty path adds a slash, which makes lstat follow a link.
-        let path = match dir.strip_prefix("Mila.app/").unwrap().trim_end_matches('/') {
+        let path = match dir
+            .strip_prefix("Slice.app/")
+            .unwrap()
+            .trim_end_matches('/')
+        {
             "" => app.to_path_buf(),
             relative => app.join(relative),
         };
@@ -140,7 +144,7 @@ fn fingerprint(app: &Path) -> Result<blake3::Hash, String> {
         }
     }
     for (name, limit) in FILES {
-        let path = app.join(name.strip_prefix("Mila.app/").unwrap());
+        let path = app.join(name.strip_prefix("Slice.app/").unwrap());
         let metadata = fs::symlink_metadata(&path).map_err(|_| INVALID)?;
         if !metadata.is_file()
             || metadata.len() == 0
@@ -199,9 +203,17 @@ fn validate(app: &Path, expected: Option<&Build>) -> Result<(), String> {
         .stderr(Stdio::null())
         .status();
     if !signature.is_ok_and(|s| s.success()) {
-        return Err("Mila failed the macOS signature check.".into());
+        return Err("Slice failed the macOS signature check.".into());
     }
     Ok(())
+}
+
+fn backup_path(installed: &Path) -> Option<PathBuf> {
+    let name = installed.file_name()?.to_str()?;
+    super::INSTALLATIONS
+        .into_iter()
+        .find(|(app, _)| *app == name)
+        .map(|(_, backup)| installed.with_file_name(backup))
 }
 
 pub(super) fn apply(
@@ -210,14 +222,11 @@ pub(super) fn apply(
     current: &Build,
     next: &Build,
 ) -> Result<(), String> {
-    if next.number <= current.number
-        || installed.file_name() != Some("Mila.app".as_ref())
-        || fingerprint(&staged.path)? != staged.hash
-    {
+    let backup = backup_path(installed).ok_or(INVALID)?;
+    if next.number <= current.number || fingerprint(&staged.path)? != staged.hash {
         return Err(INVALID.into());
     }
     validate(&staged.path, Some(next))?;
-    let backup = installed.with_file_name(".Mila-previous.app");
     let rotate = backup.try_exists().map_err(|_| BLOCKED)?;
     if rotate {
         fingerprint(&backup)?;
@@ -248,9 +257,9 @@ fn replace(
         return Ok(());
     }
     move_bundle(installed, backup, true)
-        .map_err(|_| "Restore ~/Applications/.Mila-previous.app to recover the prior version.")?;
+        .map_err(|_| format!("Restore {} to recover the prior version.", backup.display()))?;
     let _ = move_bundle(backup, &staged.path, rotate);
-    Err("The update failed validation. Restored the previous Mila.".into())
+    Err("The update failed validation. Restored the previous version.".into())
 }
 
 #[cfg(target_os = "macos")]

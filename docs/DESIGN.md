@@ -1,6 +1,6 @@
-# Mila — frontend design spec
+# Slice — frontend design spec
 
-Mila (mila.red) is a Linux desktop git client written in Rust with [Rune](https://github.com/anomalyco/rune)
+Slice (mila.red) is a Linux desktop git client written in Rust with [Rune](https://github.com/anomalyco/rune)
 (GPU UI framework) and its component kit `rune-kit`, pinned to one `dev` rev in `Cargo.toml`.
 A local checkout of Rune for reading docs/source/examples is at
 `/tmp/claude-1000/-home-krkea--t3-chats-2026-12-09-create-a-gpui-project-called-294824a7/72e85f4e-36e2-4954-b6c3-d064b2de0d7d/scratchpad/rune-src/rune`
@@ -12,29 +12,41 @@ This spec is the "UI mixture" chosen for v1 of the frontend.
 | Taken from | What |
 |---|---|
 | Paper file "Guided Review — Desktop concepts" (00 · Overview) | Structure: three panes "like Mail", GitHub Desktop parity and naming, sizes, type scale, dark grey palette, Geist fonts, radii, button anatomy, "one sync button", "Briefing" overview order, "next action" rule |
-| Mila brand (red.mila.Mila icon) | Accent is **cherry red** (`theme.primary` #DC1F3D) instead of orange. Same rule: **at most one cherry button per screen; none when nothing is waiting on the user** |
+| Slice brand (red.mila.Mila icon) | Accent is **cherry red** (`theme.primary` #DC1F3D) instead of orange. Same rule: **at most one cherry button per screen; none when nothing is waiting on the user** |
 | Linux / Hyprland | No macOS traffic lights. Shortcuts use **Ctrl** where the design shows ⌘ (`actions.rs`). Window is tiled by the compositor, so no custom titlebar |
-| Guided review | Mock guides for local changes, branches and PRs. See [Guided review](GUIDED_REVIEW.md). |
+| Guided review | The demo uses sample chapters. Local and connected reviews use real patches. See [Guided review](GUIDED_REVIEW.md). |
 
 ## Workspaces
 
-The default **Demo** workspace uses sample data. The example clones in the
-demo also run offline. To use a real checkout, choose the repository picker
-→ **Add repository** → **Open local**. Enter a trusted checkout path. You can
+**Keep approved pages and actions reachable when connecting a real repository.**
+Changing the data source should preserve the workflow people learned in the
+demo. Keep Review in Changes, Review branch in Branches and the repository
+tools in their existing groups. Label previews and explain any required connection.
+<!-- 2026-12-13: "YOu should follow the design we have chosen" and "Can you add back the pages / buttons that you removed" -->
+
+On first launch, [sign in](SIGN_IN.md) or choose **Continue without signing in**.
+The repository picker offers remembered local paths and GitHub repositories
+for a connected GitHub account. **Try the demo workspace** opens sample data.
+Example clones in the demo run offline. To use a real checkout, choose
+**Open a local repository** and enter a trusted checkout path. You can
 also type a clone URL or create a new repository in an unused folder. Creation
 can add a README, a short ignore template and an SPDX identifier in LICENSE.
-Mila makes the initial commit when Git has a configured identity. Otherwise
+Slice makes the initial commit when Git has a configured identity. Otherwise
 it leaves the files staged. Recent local paths appear in the picker on restart.
 Set `MILA_OPEN_REPO` to start in a particular checkout.
 
 **Local repository** uses the installed Git client, including configured hooks
 and credential helpers. The toolbar refresh button or Ctrl+R reloads changes
-made in another tool. Mila refreshes after operations and rejects a write
+made in another tool. Slice refreshes after operations and rejects a write
 if the reviewed repository state has changed. Switching back to the demo
 restores its drafts. Local commit drafts stay separate by checkout for the
 current session.
 
-- Changes starts in **Checkboxes** mode. Checking a file stages it. Clearing
+- **Default to the simpler view and put advanced alternatives in Settings.**
+  This keeps routine actions easy to find while supporting different workflows.
+  Switching staging views must preserve the Git index and the commit draft.
+  <!-- 2026-12-13: "C" in response to both staging modes with checkboxes as the default. -->
+  Changes starts in **Checkboxes** mode. Checking a file stages it. Clearing
   it unstages it. A dash marks partial staging. Choose **Staged** or
   **Unstaged** above the diff to inspect each version. The confirmation
   explains which edits a whole-file operation will replace.
@@ -73,8 +85,13 @@ The optional Guided review shortcut opens the picker directly. The demo keeps
 its generated example chapters. The connected inbox retains its real patch
 walkthrough. In local repositories Ctrl+Enter commits only in Changes.
 
+**Keep planned features discoverable.** Give unfinished pages a labelled
+placeholder and show unavailable settings disabled with a **Coming later**
+badge. People can find planned controls and see what works today.
+<!-- 2026-12-13: "Add these back please" about the API Bot page and inactive settings. -->
+
 **More tools** includes AutoWiki and API Bot. Each local checkout has its own
-AutoWiki pages and drafts for this session. Closing Mila clears them. API Bot
+AutoWiki pages and drafts for this session. Closing Slice clears them. API Bot
 remains a placeholder. **Auto-merge** previews rules against sample pull
 requests while a local repository is open. Updating the preview never merges
 a PR. **Demo PR** switches to the demo workspace to open a sample review.
@@ -95,23 +112,23 @@ The mock interactions below describe the demo workspace.
 - The diagram shows the default Sidebar layout. Settings → Appearance also offers
   a 58pt Icon rail and 56pt Top tabs. Narrow windows use icons in the tab strip.
 - Ctrl+\ temporarily hides or shows navigation. The palette button opens Appearance.
-- Workspace layout, review layout and file density persist in the Mila config directory in `layout`.
+- Workspace layout, review layout and file density persist in the Slice config directory in `layout`.
   The scenes `layout-sidebar`, `layout-rail`, `layout-tabs` and `changes-compact`
   preview these options. The toolbar spans the list and detail only.
 
 ## Tokens
 
-`src/theme.rs`: `theme::kit()` returns the rune-kit `Kit` seeded with Mila's colours
+`src/theme.rs`: `theme::kit()` returns the rune-kit `Kit` seeded with Slice's colours
 (use it for every rune-kit component), `theme::mila()` the exact design colours,
 `theme::size::*` layout constants, `theme::ty::*` the type scale as `TextStyle`s.
-Colours are **themeable**: `theme::presets()` are built in (Mila Dark is the stock
-theme, plus Mila Light, Midnight, Forest, Sand, High Contrast), and people make their
+Colours are **themeable**: `theme::presets()` are built in (Slice Dark is the stock
+theme, plus Slice Light, Midnight, Forest, Sand, High Contrast), and people make their
 own in Settings → Appearance (`views/settings/theme.rs`), saved as text files in
 `~/.config/mila/themes/` (`theme::store`). `app::view` applies the chosen theme each
 frame, so read colours through `mila()` / `kit()` / `code()` every time; never cache
 them (caches of derived colours key on `theme::generation()`).
 Never hard-code colours in views.
-Mila Dark uses graphite surfaces, a cherry primary and a tinted active destination.
+Slice Dark uses graphite surfaces, a cherry primary and a tinted active destination.
 The exact interface and syntax palettes live in `src/theme.rs`.
 Radii 4 / 6 / 8. Fonts "Geist" / "Geist Mono" (bundled; `Family::Sans` / `Family::Mono`).
 
@@ -129,7 +146,7 @@ EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, c
   `shell::SidebarRow`/`Sidebar`, `diff::{parse, DiffState, DiffView}` (unified +
   split). Overlays take `.build(&k, layer)` and push into the `layer` vec your
   `view` receives (mounted at the root by `rune_kit::root`).
-- **Mila atoms** in `src/ui.rs`: `icon(&icons::X, color)`, `eyebrow`, `count`,
+- **Slice atoms** in `src/ui.rs`: `icon(&icons::X, color)`, `eyebrow`, `count`,
   `avatar`, `unread_badge`.
 - **Icons**: `src/icons.rs` (Lucide line icons as `rune::Icon` statics, e.g.
   `icons::GIT_BRANCH`). Rune-kit also has `rune_kit::glyphs::*`.
@@ -140,8 +157,10 @@ EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, c
 
 ### Navigation
 
-- The grouped sidebar keeps Changes, History, Branches and any active Conflicts
-  visible. More tools expands to Stashes, Tags, AutoWiki and API Bot.
+- **Group secondary repository tools under More tools** to keep the sidebar
+  short. Leave Changes, History, Branches and any active Conflicts visible.
+  More tools expands to Stashes, Tags, AutoWiki and API Bot.
+  <!-- 2026-12-13: "I feel llike hte left sidebar is a bit too full" and "I like grouped better" -->
   Collaboration keeps Pull requests and Auto-merge visible. All, Requests,
   Mine and Pending filter the PR list above search. The sidebar count shows
   review requests and turns red when a request is unread.
@@ -150,7 +169,8 @@ EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, c
 - The repository picker (Ctrl+T) supports filtering and adding repositories.
 - Pull requests shows all open PRs. Review requests (Ctrl+3) shows direct
   requests and My pull requests (Ctrl+4) shows your work. Pending reviews
-  lists PRs with unpublished inline comments. Ctrl+R opens the selected guide.
+  lists PRs with unpublished inline comments. Ctrl+R opens the selected guide
+  in the demo PR workspace and connected inbox. In a local checkout it refreshes Git.
 - Review local work opens the demo source picker or resumes a local review.
 
 ### Toolbar (52px, border-bottom, spans list + detail)
@@ -209,9 +229,14 @@ EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, c
 
 ### Pull requests (Route::PullRequests(filter))
 
-- Conversation, Diff and Review tools share one selected PR. **Diff** opens
-  the regular split or unified patch. The reader's Diff tab returns to the
-  same PR. Settings → Appearance → Review layout offers three demo options.
+- **Keep all PR review methods in one workspace.** Conversation, Diff, Guided
+  review and Review tools share the selected PR. Switching methods should
+  preserve review progress because these are different ways to review the same change.
+  <!-- 2026-12-13: "merge Guided review and PRs because they are the same things in different formats" -->
+- **Keep the regular Diff accessible throughout guided PR review.** Reviewers
+  can inspect the split or unified patch at any point without losing their place.
+  <!-- 2026-12-13: "can we have guided review and see a regular diff?" -->
+  Settings → Appearance → Review layout offers three demo options.
   **Paired** puts Guided review next to Diff and opens the PR guide alongside
   the full diff, with the current chapter's files first. Switch to **Chapter
   steps** for individual exercises. Both views keep your place when you
@@ -225,8 +250,11 @@ EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, c
   patches one file at a time. The file navigator groups files by folder,
   searches paths and can hide reviewed files. Unchanged files keep their
   reviewed marks when new commits arrive.
-- **Collaboration → Auto-merge** opens a repository-wide queue in the demo.
-  It includes every open PR and draft, independent of the inbox search or filter.
+- **Give repository-wide automation a dedicated overview with visible blockers.**
+  People need to see what is waiting and why, even when their inbox is filtered.
+  **Collaboration → Auto-merge** lists every open PR and draft in the demo,
+  independent of inbox search or filters. Local checkouts show a labelled preview.
+  <!-- 2026-12-13: "I want a dedicated Auto-merge tab where I can see every PR and what’s blocking it." -->
   Filter by Ready, Blocked or Drafts. Each blocked PR lists its unmet
   requirements. Expand a row for the full checks or use Open PR to review it.
   With auto-merge off the queue previews the rules without merging anything.
@@ -245,7 +273,7 @@ EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, c
   links back to each file. Finish review previews comments and submits them
   together with the verdict and summary. Changed patches flag outdated drafts
   and block submission until those comments are removed or reselected.
-- Connected reviews save queued comments and file marks locally in the Mila
+- Connected reviews save queued comments and file marks locally in the Slice
   configuration directory, scoped to account, repository and PR. Unqueued
   text, review summaries and demo reviews stay in memory.
 - To connect, install Git and GitHub CLI with support for `gh api --slurp`,
@@ -332,7 +360,7 @@ API Bot opens a placeholder under the toolbar in all three layouts. The
   crates/rune/README.md "Layout rules".
 - Global shortcuts are routed in `app::on_key` to functions your area exposes.
 - Verify visually and headlessly: `cargo build`, then
-  `target/debug/mila --snap target/snaps/<area>.png --scene <scene> --settle`
+  `target/debug/slice --snap target/snaps/<area>.png --scene <scene> --settle`
   (scenes in `app::SCENES`; add `<area>-…` scenes there for states like an open
   menu), and look at the PNG. `--tree out.json` dumps the element tree.
   Scripted input: `--script file.json` (see Rune docs) or `Runtime` in tests.

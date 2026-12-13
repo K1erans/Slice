@@ -378,7 +378,7 @@ Put the *why* in the description, not the *what*.
 3. Request review from the owner listed on [[Home]].
 4. Squash-merge once it is approved and green.
 
-Reviewers: use **Guided review** in Mila for anything over 300 lines.
+Reviewers: use **Guided review** in Slice for anything over 300 lines.
 
 ## Tests
 
@@ -387,7 +387,7 @@ Run `pnpm test` before pushing. Ledger tests use the stub from [[Getting started
 
 fn contributing() -> Vec<Rev> {
     let v2 = CONTRIBUTING.to_owned();
-    let v1 = edit(&v2, "Reviewers: use **Guided review** in Mila for anything over 300 lines.\n\n", "");
+    let v1 = edit(&v2, "Reviewers: use **Guided review** in Slice for anything over 300 lines.\n\n", "");
     let v1 = edit(&v1, "- Keep a branch to one change. Stacked PRs are fine for big work.\n", "- Keep a branch to one change.\n");
     vec![
         ("kk", "2 weeks ago", "Create Contributing", "Contributing", v1),

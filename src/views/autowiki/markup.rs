@@ -1,4 +1,4 @@
-//! The AutoWiki's Markdown: a small dialect parsed into blocks and drawn with Mila's
+//! The AutoWiki's Markdown: a small dialect parsed into blocks and drawn with Slice's
 //! type scale.
 //!
 //! Blocks: `#`–`###` headings, paragraphs, `-`/`*` bullets and `1.` numbered lists

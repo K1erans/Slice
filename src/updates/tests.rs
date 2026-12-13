@@ -55,10 +55,17 @@ fn only_a_confirmed_check_without_a_cancel_applies_on_exit() {
 #[cfg(target_os = "macos")]
 #[test]
 fn signed_package_updates_a_disposable_installation_and_rotates_backup() {
-    use std::process::Command;
     let Some(package) = std::env::var_os("MILA_TEST_PACKAGE").map(PathBuf::from) else {
         return;
     };
+    for name in ["Slice", "Mila"] {
+        check_package(&package, name);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn check_package(package: &Path, name: &str) {
+    use std::process::Command;
     let current = Build {
         number: std::env::var("MILA_BUILD_NUMBER").unwrap().parse().unwrap(),
         sha: std::env::var("MILA_BUILD_SHA").unwrap(),
@@ -67,8 +74,8 @@ fn signed_package_updates_a_disposable_installation_and_rotates_backup() {
     let home = root.path().canonicalize().unwrap();
     let applications = home.join("Applications");
     fs::create_dir(&applications).unwrap();
-    let app = applications.join("Mila.app");
-    let backup = app.with_file_name(".Mila-previous.app");
+    let app = applications.join(format!("{name}.app"));
+    let backup = app.with_file_name(format!(".{name}-previous.app"));
     let archive = package.join("artifact.zip");
     let previous = Build {
         number: current.number - 1,
@@ -88,9 +95,16 @@ fn signed_package_updates_a_disposable_installation_and_rotates_backup() {
             .unwrap()
     };
     let run = |command: &mut Command| assert!(command.status().unwrap().success(), "{command:?}");
-    // Make a prior build and a second backup, using only private fixtures.
-    run(Command::new("/usr/bin/ditto")
-        .arg(package.join("Mila.app"))
+    // Both downloads must launch from their original path and take Slice updates.
+    run(Command::new("/usr/bin/unzip")
+        .arg("-q")
+        .arg(package.join(format!("{name}.zip")))
+        .arg("-d")
+        .arg(&applications));
+    assert_eq!(fs::read_dir(&applications).unwrap().count(), 1);
+    run(Command::new("/usr/bin/diff")
+        .arg("-r")
+        .arg(package.join("Slice.app"))
         .arg(&app));
     // Prove the packaged helper starts, recognizes its path, and respects
     // the shared opt-out before attempting any authenticated requests.
@@ -139,7 +153,9 @@ fn signed_package_updates_a_disposable_installation_and_rotates_backup() {
     let corrupt = tempfile::tempdir_in(root.path()).unwrap();
     let staged = install::stage(&archive, corrupt.path(), &current).unwrap();
     fs::write(
-        corrupt.path().join("Mila.app/Contents/Resources/Mila.icns"),
+        corrupt
+            .path()
+            .join("Slice.app/Contents/Resources/Mila.icns"),
         "broken",
     )
     .unwrap();

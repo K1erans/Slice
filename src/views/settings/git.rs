@@ -1,6 +1,6 @@
 //! Settings → Git: identity (name and email, applied on Enter or when the field loses
 //! focus, with inline email validation), default branch, clone folder and the
-//! confirmations. Settings Mila can't act on yet are disabled with "Coming later".
+//! confirmations. Settings Slice can't act on yet are disabled with "Coming later".
 
 use rune::{El, Tx, col};
 use rune_kit::{Callout, Field, Kit, Select, SelectAppearance, TextInput};
@@ -165,7 +165,7 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let warning = missing.then(|| {
         Callout::warning()
             .title("Commits need a name and an email")
-            .description("Git records them as the author of every commit. Mila won't commit until both are set.")
+            .description("Git records them as the author of every commit. Slice won't commit until both are set.")
             .build(k)
             .key("settings/git/warning")
     });
@@ -173,7 +173,7 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     col()
         .w_full()
         .gap(28.0)
-        .child(page_title("Git", "Your identity and how Mila works with repositories."))
+        .child(page_title("Git", "Your identity and how Slice works with repositories."))
         .children(warning)
         .child(identity)
         .children(s.is_local().then(|| {

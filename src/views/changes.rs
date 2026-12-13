@@ -509,7 +509,7 @@ fn detail(s: &State, k: &Kit) -> El {
 /// The empty detail's copy, from the one next-action source.
 fn empty_copy(s: &State) -> (String, String) {
     if s.is_local() {
-        return ("No local changes".into(), "Refresh after editing files outside Mila.".into());
+        return ("No local changes".into(), "Refresh after editing files outside Slice.".into());
     }
     let commits = |n: usize| if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") };
     match s.next_action() {

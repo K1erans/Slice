@@ -307,7 +307,7 @@ fn file_header(s: &State, merge: &MergeInProgress, fi: usize, f: &ConflictFile, 
     if s.is_local() && f.hunks.is_empty() {
         return col().w_full().gap(12.0)
             .child(text(f.path.clone()).font(ty::ROW_TITLE).color(m.fg).wrap())
-            .child(text("Resolve this file outside Mila and refresh. Mark it resolved to stage its current contents or deletion.")
+            .child(text("Resolve this file outside Slice and refresh. Mark it resolved to stage its current contents or deletion.")
                 .font(ty::BODY).color(m.fg_muted).wrap())
             .child(Button::new("Mark resolved…").on_press(move |s: &mut State, tx: &mut Tx| stage_file(s, fi, tx))
                 .build(k).key("conflicts/mark-resolved"));

@@ -42,7 +42,7 @@ pub enum Route {
     Conflicts,
     /// Settings, on one tab.                            Ctrl+,
     Settings(SettingsTab),
-    /// First run: sign in and pick a repository (`State::signed_in == false`).
+    /// Sign in or continue locally, then pick a repository.
     Welcome,
 }
 
@@ -544,8 +544,8 @@ pub struct State {
     pub toasts: Vec<Toast>,
     next_toast: u64,
 
-    /// Signed in to a forge; false shows the Welcome page.
-    pub signed_in: bool,
+    /// App-level connections are independent of the checkout and its Git author.
+    pub accounts: crate::accounts::Accounts,
     /// The guided review in progress (Route::Review).
     pub review: Option<crate::guide::Review>,
     pub stashes: Vec<Stash>,
@@ -570,7 +570,6 @@ pub struct State {
     pub autowiki_ui: views::autowiki::AutoWikiUi,
     pub conflicts_ui: views::conflicts::ConflictsUi,
     pub settings_ui: views::settings::SettingsUi,
-    pub welcome_ui: views::welcome::WelcomeUi,
     pub add_repo_ui: views::add_repo::AddRepoUi,
     /// Expanded unchanged lines and gutter drags, for every diff (`views/diff.rs`).
     pub diff_ui: views::diff::DiffUi,
@@ -601,7 +600,7 @@ impl State {
             op: None,
             toasts: Vec::new(),
             next_toast: 0,
-            signed_in: true,
+            accounts: Default::default(),
             review: None,
             stashes: crate::mock::stashes(),
             tags: crate::mock::tags(),
@@ -630,7 +629,6 @@ impl State {
             autowiki_ui: Default::default(),
             conflicts_ui: Default::default(),
             settings_ui: Default::default(),
-            welcome_ui: Default::default(),
             add_repo_ui: Default::default(),
             diff_ui: Default::default(),
         }
@@ -796,7 +794,8 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= views::tags::poll(s, now, tx);
     changed |= views::review::dialogs::poll(s, now, tx);
     changed |= views::review::deep_read::poll(s, now, tx);
-    changed |= views::welcome::poll(s, now, tx);
+    changed |= crate::accounts::poll(s, now, tx);
+    changed |= views::add_repo::poll(s, now, tx);
     if let Some((op, due)) = s.op.clone() {
         if now >= due {
             s.op = None;

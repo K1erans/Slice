@@ -183,7 +183,7 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .gap(28.0)
         .child(page_title(
             "Guided review",
-            "Choose how Mila presents the sample review.",
+            "Choose how Slice presents the sample review.",
         ))
         .child(organizer)
         .child(tests)

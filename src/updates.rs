@@ -19,6 +19,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 
+// Updates stay in place, including for users who first installed Mila.
+const INSTALLATIONS: [(&str, &str); 2] = [
+    ("Slice.app", ".Slice-previous.app"),
+    ("Mila.app", ".Mila-previous.app"),
+];
+
 thread_local! {
     // Local checkout changes replace State, but leave the event loop intact.
     static UPDATER: RefCell<Option<Controller>> = const { RefCell::new(None) };
@@ -226,14 +232,14 @@ pub fn info() -> Option<Info> {
         let u = u.as_ref()?;
         let message = match &u.status {
             _ if u.directory.is_none() => {
-                "Move Mila.app to ~/Applications and reopen it to enable updates.".into()
+                "Move Slice.app to ~/Applications and reopen it to enable updates.".into()
             }
             Status::Checking(_) => "Checking private builds on GitHub…".into(),
-            Status::Current => "Mila is up to date.".into(),
+            Status::Current => "Slice is up to date.".into(),
             Status::Idle if !u.auto => "Automatic updates are paused.".into(),
             Status::Idle => "Ready to check for updates.".into(),
             Status::Ready(pending) => format!(
-                "Build {} is ready. Quit Mila to install it.",
+                "Build {} is ready. Quit Slice to install it.",
                 pending.number
             ),
             Status::Error(e) => e.clone(),

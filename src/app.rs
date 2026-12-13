@@ -7,7 +7,7 @@ use crate::state::{DiffMode, Layout, PrFilter, Route, State};
 use crate::theme;
 use crate::views;
 
-/// Headless scenes: `target/debug/mila --snap out.png --scene <name>`.
+/// Headless scenes: `target/debug/slice --snap out.png --scene <name>`.
 /// Areas may append their own scenes here (keep names prefixed by area).
 pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("changes", |s| s.route = Route::Changes),
@@ -155,10 +155,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("conflicts-empty", views::conflicts::scene_empty),
     // --- settings / welcome / add repository ---
     ("settings", |s| s.route = Route::Settings(crate::state::SettingsTab::Account)),
-    ("welcome", |s| {
-        s.signed_in = false;
-        s.route = Route::Welcome;
-    }),
+    ("welcome", views::welcome::scene_base),
     ("settings-account", views::settings::scene_account),
     ("settings-git", views::settings::scene_git),
     ("settings-guide", views::settings::scene_guide),
@@ -266,6 +263,14 @@ fn chord(spec: &str) -> Chord {
 /// Areas expose the handlers; this only routes keys to them.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let is = |spec: &str| chord(spec).matches(ev);
+    if s.route == Route::Welcome {
+        if is("mod+q") {
+            crate::accounts::cancel(s, tx);
+            tx.quit();
+            return true;
+        }
+        return false;
+    }
     if s.github.live.is_some() || s.github.dialog.is_some() || s.github.busy() {
         if is("mod+q") {
             tx.quit();

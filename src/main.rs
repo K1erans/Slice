@@ -1,9 +1,10 @@
-//! Mila — a git desktop client (mila.red). Local Git, demo workspace and opt-in GitHub inbox.
+//! Slice — a git desktop client (mila.red). Local Git, demo workspace and opt-in GitHub inbox.
 //!
-//! Headless checks (debug builds): `target/debug/mila --list-scenes`,
-//! `target/debug/mila --snap out.png --scene history --settle`,
-//! `target/debug/mila --tree tree.json --scene changes`.
+//! Headless checks (debug builds): `target/debug/slice --list-scenes`,
+//! `target/debug/slice --snap out.png --scene history --settle`,
+//! `target/debug/slice --tree tree.json --scene changes`.
 
+mod accounts;
 mod app;
 mod github;
 mod local;
@@ -27,7 +28,7 @@ use state::State;
 #[cfg(test)]
 mod tests;
 
-/// The app definition, shared by `main` and the headless tests.
+/// Base app for explicitly selected scenes and demo interaction tests.
 fn spec() -> AppSpec<State> {
     AppSpec::<State> {
         min_size: Some((960.0, 600.0)),
@@ -36,7 +37,20 @@ fn spec() -> AppSpec<State> {
         poll: Some(state::poll),
         on_key: Some(app::on_key),
         scenes: app::SCENES,
-        ..AppSpec::new("Mila", (1440.0, 900.0), State::new, app::view)
+        ..AppSpec::new("Slice", (1440.0, 900.0), State::new, app::view)
+    }
+}
+
+/// Start real launches in Welcome. Named scenes supply their own initial route.
+fn startup_spec() -> AppSpec<State> {
+    AppSpec {
+        init: || {
+            let mut state = State::new();
+            state.route = state::Route::Welcome;
+            state.accounts = accounts::Accounts::restore();
+            state
+        },
+        ..spec()
     }
 }
 
@@ -49,5 +63,6 @@ fn main() {
     #[cfg(any(target_os = "macos", all(test, unix)))]
     if updates::start() { return; }
     rune::set_app_id(APP_ID);
-    rune::run(spec());
+    let scene = cfg!(debug_assertions) && std::env::args_os().any(|arg| arg == "--scene");
+    rune::run(if scene { spec() } else { startup_spec() });
 }

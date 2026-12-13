@@ -93,7 +93,7 @@ impl Rule {
     }
 }
 
-// Both ratings are illustrative Mila demo values, on a common five-point scale.
+// Both ratings are illustrative Slice demo values, on a common five-point scale.
 // Tie evidence to the sample patch. A different patch needs fresh evidence.
 struct Evidence {
     files: Vec<crate::state::FileDiff>,

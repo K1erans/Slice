@@ -262,7 +262,7 @@ pub fn view(s: &State, (width, height): (f32, f32), k: &Kit, layer: &mut Vec<El>
             .pl(18.0)
             .pr(10.0)
             .child(ui::logo(25.0))
-            .child(text("Mila").font(ty::H2).color(m.fg))
+            .child(text("Slice").font(ty::H2).color(m.fg))
             .child(rune::spacer())
             .child(hide())
     };

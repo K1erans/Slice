@@ -123,6 +123,7 @@ fn paired_review_keeps_the_diff_and_chapter_steps_on_the_same_pr() {
     let mut rt = app();
     rt.update(|s, _| {
         review::scene_ready_pr(s);
+        frame::go(s, Stop::Card(1), frame::READ);
         s.open_pull_request(1482);
     });
     run(&mut rt, 0.2);
@@ -149,6 +150,15 @@ fn paired_review_keeps_the_diff_and_chapter_steps_on_the_same_pr() {
     run(&mut rt, 0.2);
     assert!(rt.find("review/work-mode").is_none());
     assert!(rt.find("prs/files").is_some());
+    rt.click("prs/files");
+    run(&mut rt, 0.2);
+    assert!(rt.find("prs/1482/file/0/card").is_some());
+    assert!(shows(&rt, "Resume review · 1/3"));
+    rt.click("prs/guided-review");
+    run(&mut rt, 0.2);
+    assert_eq!(rt.state.selected_pr, Some(1482));
+    assert_eq!(frame::current(&rt.state), (Stop::Card(1), frame::READ));
+    assert!(rt.find("prs/guide-tab").is_some());
     rt.set_viewport((1360.0, 820.0), 1.0);
     run(&mut rt, 0.2);
     assert!(rt.find("review/full-diff").is_some());

@@ -129,7 +129,7 @@ pub(super) fn stage(root: &Path, file: &ConflictFile) -> Result<()> {
         if let Ok(text) = read_text(&path)
             && text.lines().any(marker)
         {
-            return Err("Resolve the remaining markers outside Mila, then refresh.".into());
+            return Err("Resolve the remaining markers outside Slice, then refresh.".into());
         }
         return stage();
     }

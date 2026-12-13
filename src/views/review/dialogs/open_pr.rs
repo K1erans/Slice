@@ -60,7 +60,7 @@ pub(super) fn check(input: &str) -> Result<u32, String> {
     parse_pr_link(input)
 }
 
-/// Whether Mila can open PR `n`: one in the inbox, or a layer of the mock stack.
+/// Whether Slice can open PR `n`: one in the inbox, or a layer of the mock stack.
 fn known(s: &State, n: u32) -> bool {
     s.pull_requests.iter().any(|p| p.number == n) || crate::mock_guide::pr_1482_stack().iter().any(|l| l.number == n)
 }
@@ -99,7 +99,7 @@ impl LinkForm {
     }
 }
 
-/// Open PR `n` if Mila knows it (closing the dialog), else say so on `form`.
+/// Open PR `n` if Slice knows it (closing the dialog), else say so on `form`.
 fn open(s: &mut State, form: LinkForm, n: u32, tx: &mut Tx) {
     if !known(s, n) {
         *form.error(s) = Some(format!("Could not open that pull request: #{n} was not found."));

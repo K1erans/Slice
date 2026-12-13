@@ -239,7 +239,9 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             settings.git_name = name;
             settings.git_email = email;
             let repos = std::mem::take(&mut s.repos);
+            let accounts = std::mem::take(&mut s.accounts);
             *s = *demo;
+            s.accounts = accounts;
             s.settings = settings;
             s.repos = repos;
             local.target = None;
@@ -249,7 +251,6 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
         }
         s.active_repo = i;
         s.route = Route::Changes;
-        s.signed_in = true;
         s.toast(
             format!("Switched to demo · {}", s.repo().full_name()),
             false,
@@ -276,6 +277,7 @@ fn activate(s: &mut State, root: &Path) {
     save_draft(s);
     let mut local = std::mem::take(&mut s.local);
     let mut fresh = State::new();
+    fresh.accounts = std::mem::take(&mut s.accounts);
     fresh.settings = s.settings.clone();
     fresh.diff_mode = s.diff_mode;
     fresh.sidebar_visible = s.sidebar_visible;

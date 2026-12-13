@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Mila
+Name=Slice
 GenericName=Git Client
 Comment=A git desktop app
-Exec=mila %F
+Exec=slice %F
 Icon=red.mila.Mila
 Terminal=false
 Categories=Development;RevisionControl;

@@ -217,7 +217,7 @@ fn undo(t: &Target, sha: &str) -> Result<()> {
     }
     git(
         root,
-        &["update-ref", "-m", "Mila: undo tip", &branch, parent, sha],
+        &["update-ref", "-m", "Slice: undo tip", &branch, parent, sha],
     )
     .map(|_| ())
 }

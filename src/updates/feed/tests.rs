@@ -16,7 +16,7 @@ fn runs() -> Value {
 
 fn artifacts() -> Value {
     json!({"total_count": 1, "artifacts":[{
-        "id":123, "name":"Mila-macOS-arm64","expired":false, "digest":DIGEST, "size_in_bytes":3,
+        "id":123, "name":"Slice-macOS-arm64","expired":false, "digest":DIGEST, "size_in_bytes":3,
         "workflow_run":{"id":700,"head_branch":"main","head_sha":SHA,
             "repository_id":1494298391,"head_repository_id":1494298391}
     }]})
@@ -76,7 +76,8 @@ fn download_rejects_ambiguous_expired_or_unrelated_artifacts() {
     assert_eq!(select(artifacts()).unwrap().id, 123);
     for (pointer, bad) in [
         ("/id", json!(0)),
-        ("/name", json!("Mila-macOS-arm64 ")),
+        ("/name", json!("Slice-macOS-arm64 ")),
+        ("/name", json!("Mila-macOS-arm64")),
         ("/expired", json!(true)),
         ("/digest", Value::Null),
         ("/digest", json!("sha256:abc")),
@@ -123,7 +124,7 @@ test "$1 $2 $3" = 'api --hostname github.com'
 test -z "${GH_TOKEN-}${GH_HOST-}${GH_REPO-}${GIT_DIR-}"
 case "$4" in
     repos/K1erans/mila/actions/workflows/macos.yml/runs\?*) cat "${0%/*}/runs" ;;
-    repos/K1erans/mila/actions/runs/700/artifacts\?*) cat "${0%/*}/artifacts" ;;
+    repos/K1erans/mila/actions/runs/700/artifacts\?name=Slice-macOS-arm64\&per_page=2) cat "${0%/*}/artifacts" ;;
     repos/K1erans/mila/actions/artifacts/123/zip) cat "${0%/*}/payload" ;;
     *) exit 4 ;;
 esac

@@ -1,5 +1,5 @@
 //! The GUI keeps its end of a private pipe open. Only a staged, acknowledged
-//! download may install, and only after every copy of Mila has exited.
+//! download may install, and only after every copy of Slice has exited.
 use super::{Build, feed, install};
 use std::{
     fs::{self, File},
@@ -12,17 +12,21 @@ use std::{
 
 pub(super) const HELPER: &str = "--mila-update-helper";
 const FAILED: &str = "The updater stopped. Check the installation and try again.";
-const STORAGE: &str = "Mila needs write access to your Applications folder.";
+const STORAGE: &str = "Slice needs write access to your Applications folder.";
 static RUNNING: OnceLock<File> = OnceLock::new();
+
+fn installed_app(home: &Path, executable: &Path) -> Option<PathBuf> {
+    let applications = home.join("Applications");
+    let installed = super::INSTALLATIONS
+        .into_iter()
+        .map(|(app, _)| applications.join(app))
+        .find(|app| app.join("Contents/MacOS/mila") == executable)?;
+    (executable.canonicalize().ok()? == executable).then_some(installed)
+}
 
 pub(super) fn paths() -> Option<(PathBuf, PathBuf)> {
     let home = std::env::home_dir()?.canonicalize().ok()?;
-    let installed = home.join("Applications/Mila.app");
-    let executable = installed.join("Contents/MacOS/mila");
-    if executable != std::env::current_exe().ok()? || executable.canonicalize().ok()? != executable
-    {
-        return None;
-    }
+    let installed = installed_app(&home, &std::env::current_exe().ok()?)?;
     let dir = home.join("Library/Application Support/red.mila.Mila/Updates");
     fs::DirBuilder::new()
         .recursive(true)
@@ -49,7 +53,7 @@ pub(super) fn lock(dir: &Path, name: &str, shared: bool) -> Result<File, String>
     } else {
         file.try_lock()
     };
-    result.map_err(|_| "Another copy of Mila is updating.".to_owned())?;
+    result.map_err(|_| "Another copy of Slice is updating.".to_owned())?;
     Ok(file)
 }
 
@@ -199,6 +203,28 @@ pub(super) fn helper(current: &Build, installed: &Path, dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_canonical_install_locations_enable_updates() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        for (path, accepted) in [
+            ("Applications/Slice.app", true),
+            ("Applications/Mila.app", true),
+            ("Applications/Slice 2.app", false),
+            ("Downloads/Slice.app", false),
+            ("Applications/nested/Mila.app", false),
+        ] {
+            let app = home.join(path);
+            let exe = app.join("Contents/MacOS/mila");
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, []).unwrap();
+            assert_eq!(installed_app(&home, &exe), accepted.then_some(app));
+            fs::remove_file(&exe).unwrap();
+            std::os::unix::fs::symlink("/bin/sh", &exe).unwrap();
+            assert!(installed_app(&home, &exe).is_none());
+        }
+    }
 
     #[test]
     fn helper_that_exits_after_acknowledgement_is_detected() {

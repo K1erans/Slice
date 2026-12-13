@@ -3,13 +3,13 @@
 //! id in `$XDG_CONFIG_HOME/mila/theme`. `MILA_CONFIG_DIR` overrides the folder.
 //!
 //! Every call is best effort: a missing folder or an unreadable file is skipped, so a
-//! broken theme file can never stop Mila starting. Tests never touch the disk.
+//! broken theme file can never stop Slice starting. Tests never touch the disk.
 
 use std::path::PathBuf;
 
 use super::{Theme, from_text, to_text};
 
-/// Mila's config folder, or `None` in tests and when there's no home folder.
+/// Slice's config folder, or `None` in tests and when there's no home folder.
 pub fn config_dir() -> Option<PathBuf> {
     if cfg!(test) {
         return None;

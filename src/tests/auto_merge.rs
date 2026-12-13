@@ -149,6 +149,29 @@ fn queue_click(rt: &mut Runtime<State>, key: &str) {
 }
 
 #[test]
+fn empty_inbox_search_still_shows_open_prs_and_drafts_in_the_queue() {
+    let mut rt = app();
+    rt.update(|s, _| {
+        s.pull_requests[1].state = PrState::Closed;
+        s.pull_requests[3].state = PrState::Merged;
+    });
+    queue_click(&mut rt, "sidebar/prs");
+    queue_click(&mut rt, "prs/search");
+    type_text(&mut rt, "#9999");
+    assert!(shows(&rt, "No matching pull requests"));
+    queue_click(&mut rt, "sidebar/auto-merge");
+    for pr in &rt.state.pull_requests {
+        assert_eq!(
+            rt.find(&format!("queue/row/{}", pr.number)).is_some(),
+            matches!(pr.state, PrState::Open | PrState::Draft),
+            "PR #{}",
+            pr.number,
+        );
+    }
+    assert!(shows(&rt, "Awaiting approval"));
+}
+
+#[test]
 fn queue_shows_every_pr_and_all_blockers_across_layouts() {
     let mut rt = app();
     rt.set_viewport((960., 600.), 1.);

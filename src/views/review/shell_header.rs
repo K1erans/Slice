@@ -204,7 +204,7 @@ pub fn header(s: &State, k: &Kit, minimal: bool) -> El {
     bar
 }
 
-/// The Mila logo.
+/// The Slice logo.
 fn brand_mark() -> El {
     ui::logo(20.0).key("review/brand")
 }

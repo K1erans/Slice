@@ -62,7 +62,7 @@ pub(super) fn apply(t: &Target, op: &Action) -> Result<()> {
     let path = &t.root;
     if read::target(path)? != *t {
         return Err(
-            "The repository changed outside Mila. Review the refreshed changes and try again."
+            "The repository changed outside Slice. Review the refreshed changes and try again."
                 .into(),
         );
     }

@@ -1,11 +1,11 @@
 # Guided review and the remaining pages
 
-Mila's review flow follows **K1erans/guided-review**. A read-only checkout is at
+Slice's review flow follows **K1erans/guided-review**. A read-only checkout is at
 `/tmp/claude-1000/-home-krkea--t3-chats-2026-12-09-create-a-gpui-project-called-294824a7/72e85f4e-36e2-4954-b6c3-d064b2de0d7d/scratchpad/gr/repo`.
 Start with its `README.md`. The UI lives in `src/web/*.tsx`, `src/viewer/*.tsx` and `src/web/styles.css`.
 
 Read the files for your area before writing anything. Port the structure, the states and the **exact copy** (labels, empty states, helper text) to Rune.
-Use Mila's dark palette and its cherry accent, not guided-review's colours. Mila's rules still apply (see `docs/DESIGN.md`):
+Use Slice's dark palette and its cherry accent, not guided-review's colours. Slice's rules still apply (see `docs/DESIGN.md`):
 - At most one cherry button per screen.
 - Use Ctrl where the web app shows ⌘.
 
@@ -17,7 +17,7 @@ The reviewer can comment at four levels: on a line, on a range, on a chapter, or
 
 How a chapter is read depends on its door ("read by risk"):
 - **Two-way door** chapters are cheap to undo. They show pseudocode and the whiteboard decisions with the code folded, then one multiple-choice check.
-- **One-way door** chapters get a call stack, before/after evidence, pseudocode, the code in full, and then 1–2 questions the reviewer answers in their own words. Jev grades those answers; in Mila it's a mock.
+- **One-way door** chapters get a call stack, before/after evidence, pseudocode, the code in full, and then 1–2 questions the reviewer answers in their own words. Jev grades those answers; in Slice it's a mock.
 
 The **whiteboard** holds the decisions (stated, inferred, default or guess), "look here first", the hardest question, failures, things not verified and any plan deviations. It is a tab of the guide column, so it can sit beside the code. **Defend it** is a quiz on the whiteboard (a dialog).
 
@@ -134,10 +134,18 @@ Letters work with Caps Lock on. Keys route through `app::on_key` → `review::on
 
 ### Entry points
 
-- The four **Collaboration** tabs open the same PR workspace. Choose
-  **Start guided review** beside the PR title or press **Ctrl+R** to enter
-  the focused reader. Back returns to the originating view when the PR still
-  belongs there.
+- Open **Collaboration → Pull requests**. The grouped sidebar keeps All,
+  Requests, Mine and Pending above the inbox search. Each filter opens the
+  same PR workspace.
+- In the default **Paired** demo layout, choose **Start guided review** next
+  to **Diff**. Wide windows show the guide alongside the full patch. Narrow
+  windows keep **Diff** in the reader header. Return to the guide to resume
+  the same PR, chapter and step. **Back** returns to the originating view
+  when the PR still belongs there.
+- **Settings → Appearance → Review layout → Sidebar** adds a Guided review
+  source picker under Collaboration. The connected inbox offers the guide
+  beside the PR title. **Ctrl+R** opens the selected PR guide in the demo
+  and connected inbox. In a local checkout it refreshes the repository.
 - **Resume review** counts chapters in the demo and files in a connected
   checkout. Switching PRs preserves the demo chapter and step for this session.
   **Review new changes** opens an updated guide. **Review complete** reopens
@@ -157,7 +165,7 @@ Letters work with Caps Lock on. Keys route through `app::on_key` → `review::on
 ## Other pages (the settings and git-pages agents)
 
 - **Settings** (`Route::Settings(tab)`): its own page header ("Settings") with a left tab list and a content column of max ~640pt.
-  - Account shows the signed-in account and host. Sign out returns to Welcome.
+  - Account manages GitHub, Codex and Claude Code connections and the preferred harness. Sign out returns to Welcome.
   - Git includes identity, default branch, clone folder and discard confirmation.
   - Guided review includes model, standing instructions, sample plan context,
     simulated Jev grading and folding generated files.
@@ -166,8 +174,8 @@ Letters work with Caps Lock on. Keys route through `app::on_key` → `review::on
   - Appearance includes navigation layout, compact file rows, built-in and
     custom themes, diff font size and whitespace.
   - Shortcuts: the table from `app::keys`.
-- **Welcome** (`Route::Welcome`, `signed_in == false`): Mila brand, "Sign in to GitHub" (mock device-code flow: shows a code like `MILA-4F2K`, then "Waiting for GitHub…", then signed in), then pick a repository or clone one (opens Add repository). Sign out in Settings leads here.
-- **Add repository dialog**: tabs Clone (URL field plus a list of "your repositories" with a filter), Open local (folder path), Create (name, location, README, .gitignore, licence). Mock progress "Cloning…" adds a repo to `s.repos` and switches to it. Open it from the repo picker (a "Add repository…" row or button; edit `sidebar.rs` minimally) and from Welcome.
+- **Welcome** offers [sign-in and local access](SIGN_IN.md). Choose a repository or try the demo workspace.
+- **Add repository** can clone a URL, open a local checkout or create a new repository. Only demo examples simulate cloning.
 - **Stashes** (`Route::Stashes`): list (`stash@{n}`, message, branch, age) + detail (files with diffs). Actions: Apply, Pop, Drop (confirm), and "Stash changes" from the Changes page (moves `s.changes` into a new stash).
 - **Tags** (`Route::Tags`): list + detail (commit, message, tagger, pushed or not). Actions: Create tag (dialog: name, target commit, message), Push tag, Delete (confirm), Copy name.
 - **Conflicts** (`Route::Conflicts`, `s.merge`): a banner "Merging origin/main into kk/…" with a count; per file, each conflict block shows Ours and Theirs with **Use ours / Use theirs / Use both**; Mark resolved; **Continue merge** (cherry, only when all are resolved, which commits a merge and clears `s.merge`) and **Abort merge**. Trigger: a "Simulate conflicting pull" or the toolbar Pull when the branch is behind. Keep the trigger in your own file and expose `conflicts::start(s, tx)`; the lead wires it.

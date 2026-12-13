@@ -455,7 +455,7 @@ fn list_pane(s: &State, k: &Kit) -> El {
         .border_sides([0.0, 1.0, 0.0, 0.0], m.border)
         .child(header)
         .children(s.is_local().then(|| {
-            text("Session only · Pages are cleared when Mila closes.")
+            text("Session only · Pages are cleared when Slice closes.")
                 .key("autowiki/session")
                 .px(14.0)
                 .py(10.0)

@@ -9,8 +9,8 @@ fn archive(base: &Path) -> PathBuf {
         fs::write(&path, name.as_bytes()).unwrap();
         assert!(name.len() < limit as usize);
     }
-    zip(base, "Mila.zip", "Mila.app");
-    zip(base, "outer.zip", "Mila.zip");
+    zip(base, "Slice.zip", "Slice.app");
+    zip(base, "outer.zip", "Slice.zip");
     base.join("outer.zip")
 }
 
@@ -30,7 +30,7 @@ fn only_known_bundle_members_are_written_and_modes_are_restored() {
     let base = tempdir().unwrap();
     let out = tempdir().unwrap();
     extract(&archive(base.path()), out.path()).unwrap();
-    let app = out.path().join("Mila.app");
+    let app = out.path().join("Slice.app");
     let before = fingerprint(&app).unwrap();
     let alias = out.path().join("alias.app");
     symlink(&app, &alias).unwrap();
@@ -46,7 +46,7 @@ fn only_known_bundle_members_are_written_and_modes_are_restored() {
     );
     fs::remove_file(&extras).unwrap();
     let exe = app.join("Contents/MacOS/mila");
-    assert_eq!(fs::read(&exe).unwrap(), b"Mila.app/Contents/MacOS/mila");
+    assert_eq!(fs::read(&exe).unwrap(), b"Slice.app/Contents/MacOS/mila");
     assert_eq!(
         fs::metadata(&exe).unwrap().permissions().mode() & 0o777,
         0o755
@@ -77,7 +77,7 @@ fn reject_corruption_and_unexpected_members_before_installing() {
     assert!(extract(&outer, fresh.path()).is_err());
     fs::write(&outer, b"not an archive").unwrap();
     assert!(extract(&outer, fresh.path()).is_err());
-    assert!(!fresh.path().join("Mila.app").exists());
+    assert!(!fresh.path().join("Slice.app").exists());
 }
 
 #[test]
@@ -85,36 +85,66 @@ fn do_not_extract_archive_supplied_paths_or_overwrite_existing_content() {
     let base = tempdir().unwrap();
     let outer = archive(base.path());
     let out = tempdir().unwrap();
-    symlink(base.path().join("Mila.app"), out.path().join("Mila.app")).unwrap();
+    symlink(base.path().join("Slice.app"), out.path().join("Slice.app")).unwrap();
     assert!(extract(&outer, out.path()).is_err());
     let fresh = tempdir().unwrap();
-    symlink("../../unrelated", base.path().join("Mila.app/link")).unwrap();
-    zip(base.path(), "Mila.zip", "Mila.app");
-    zip(base.path(), "outer.zip", "Mila.zip");
+    symlink("../../unrelated", base.path().join("Slice.app/link")).unwrap();
+    zip(base.path(), "Slice.zip", "Slice.app");
+    zip(base.path(), "outer.zip", "Slice.zip");
     assert!(extract(&outer, fresh.path()).is_err());
-    assert!(!fresh.path().join("Mila.app/link").is_symlink());
+    assert!(!fresh.path().join("Slice.app/link").is_symlink());
+}
+
+#[test]
+fn reject_legacy_archive_and_bundle_even_with_valid_contents() {
+    let base = tempdir().unwrap();
+    let out = tempdir().unwrap();
+    archive(base.path());
+    fs::rename(base.path().join("Slice.zip"), base.path().join("Mila.zip")).unwrap();
+    zip(base.path(), "legacy.zip", "Mila.zip");
+    assert!(extract(&base.path().join("legacy.zip"), out.path()).is_err());
+
+    fs::rename(base.path().join("Slice.app"), base.path().join("Mila.app")).unwrap();
+    zip(base.path(), "Slice.zip", "Mila.app");
+    zip(base.path(), "mixed.zip", "Slice.zip");
+    assert!(extract(&base.path().join("mixed.zip"), out.path()).is_err());
 }
 
 #[test]
 fn duplicates_and_traversal_are_invalid() {
     for names in [
-        "Mila.zip\nMila.zip\n",
-        "../Mila.zip\n",
-        "/Mila.zip",
+        "Slice.zip\nSlice.zip\n",
+        "../Slice.zip\n",
+        "/Slice.zip",
         "",
-        "Mila.zip\nother\n",
+        "Slice.zip\nother\n",
     ] {
-        assert!(members(names, &["Mila.zip"], &[]).is_err(), "{names:?}");
+        assert!(members(names, &["Slice.zip"], &[]).is_err(), "{names:?}");
     }
+}
+
+#[test]
+fn each_installation_has_its_own_backup() {
+    let applications = Path::new("/home/test/Applications");
+    for (app, backup) in [
+        ("Slice.app", ".Slice-previous.app"),
+        ("Mila.app", ".Mila-previous.app"),
+    ] {
+        assert_eq!(
+            backup_path(&applications.join(app)),
+            Some(applications.join(backup))
+        );
+    }
+    assert_eq!(backup_path(&applications.join("Copy.app")), None);
 }
 
 #[test]
 fn never_install_older_or_same_build() {
     let dir = tempdir().unwrap();
-    let app = dir.path().join("Mila.app");
+    let app = dir.path().join("Slice.app");
     fs::create_dir(&app).unwrap();
     let staged = Staged {
-        path: dir.path().join("update/Mila.app"),
+        path: dir.path().join("update/Slice.app"),
         hash: blake3::hash(b""),
     };
     let current = Build {
@@ -128,7 +158,7 @@ fn never_install_older_or_same_build() {
         };
         assert!(apply(&app, &staged, &current, &next).is_err());
         assert!(app.exists());
-        assert!(!dir.path().join(".Mila-previous.app").exists());
+        assert!(!dir.path().join(".Slice-previous.app").exists());
     }
 }
 
@@ -136,9 +166,9 @@ fn never_install_older_or_same_build() {
 #[test]
 fn failed_post_swap_check_restores_both_app_and_previous_backup() {
     let dir = tempdir().unwrap();
-    let installed = dir.path().join("Mila.app");
-    let backup = dir.path().join(".Mila-previous.app");
-    let pending = dir.path().join("staged/Mila.app");
+    let installed = dir.path().join("Slice.app");
+    let backup = dir.path().join(".Slice-previous.app");
+    let pending = dir.path().join("staged/Slice.app");
     for (bundle, marker) in [
         (&installed, "installed"),
         (&backup, "previous"),

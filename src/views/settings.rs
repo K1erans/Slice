@@ -3,10 +3,11 @@
 //! text on the left, the control on the right. Everything binds to
 //! `s.settings` and persists in `State` while the app runs.
 //!
-//! Tabs: Account and Appearance and Shortcuts live here; Git and Guided review
-//! in `settings/{git,guide}.rs`, and Appearance's theme picker and editor in
+//! Appearance and Shortcuts live here. Account, Git and Guided review live
+//! in `settings/{account,git,guide}.rs`, and the theme picker and editor in
 //! `settings/theme.rs`.
 
+mod account;
 mod git;
 mod guide;
 mod theme;
@@ -138,7 +139,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let Route::Settings(tab) = s.route else { return col().key("settings") };
 
     let content = match tab {
-        SettingsTab::Account => account(s, k),
+        SettingsTab::Account => account::view(s, k),
         SettingsTab::Git => git::view(s, k, layer),
         SettingsTab::GuidedReview => guide::view(s, k, layer),
         SettingsTab::Appearance => appearance(s, k),
@@ -280,7 +281,7 @@ fn setting_row(key: &str, label: &str, flag: Option<&str>, helper: Option<&str>,
     setting_row_ext(key, label, flag, helper, control, None)
 }
 
-/// A setting Mila can't act on yet: its control is built disabled by the caller, and the
+/// A setting Slice can't act on yet: its control is built disabled by the caller, and the
 /// label says so with a "Coming later" badge instead of pretending to work.
 fn setting_row_later(k: &Kit, key: &str, label: &str, flag: Option<&str>, helper: Option<&str>, control: El) -> El {
     setting_row_ext(key, label, flag, helper, control, Some(later_badge(k)))
@@ -367,97 +368,6 @@ fn switch(k: &Kit, key: &str, label: &str, on: bool, toggle: fn(&mut State)) -> 
 /// A switch for a setting that isn't wired yet: shown, disabled.
 fn switch_later(k: &Kit, key: &str, label: &str, on: bool) -> El {
     Switch::new(on).label(label.to_owned()).hide_label().disabled(true).build(k).key(key.to_owned())
-}
-
-// ---------------------------------------------------------------------------
-// Account
-
-fn account(s: &State, k: &Kit) -> El {
-    let m = mila();
-    let a = &s.account;
-    let local = s.welcome_ui.local_only;
-    let card = if s.is_local() {
-        setting_row("settings/account/card","Local repository",None,
-            Some("Connect GitHub in Pull requests to review this repository online."),
-            Button::new("Pull requests").variant(ButtonVariant::Neutral)
-               .on_press(|s:&mut State| s.route=Route::PullRequests(PrFilter::All))
-               .build(k).key("settings/account/prs"))
-    } else if local {
-        setting_row(
-            "settings/account/card",
-            "Not signed in",
-            None,
-            Some("Mila works with local repositories only. Sign in to see pull requests and review requests."),
-            Button::new("Sign in to GitHub")
-                .variant(ButtonVariant::Neutral)
-                .icon(&icons::LOG_IN)
-                .on_press(|s: &mut State| {
-                    s.signed_in = false;
-                    s.welcome_ui = Default::default();
-                    crate::views::welcome::start_sign_in(s);
-                    s.route = Route::Welcome;
-                })
-                .build(k)
-                .key("settings/account/sign-in"),
-        )
-    } else {
-        row()
-            .key("settings/account/card")
-            .w_full()
-            .px(16.0)
-            .py(16.0)
-            .gap(16.0)
-            .center_y()
-            .child(ui::avatar(&a.initials, 44.0, true))
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .child(text(a.login.clone()).font(ty::ROW_TITLE).color(m.fg))
-                    .child(text(format!("Signed in to {}", a.host)).font(ty::LABEL).color(m.fg_muted)),
-            )
-            .child(
-                Button::new("Sign out")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(crate::views::welcome::sign_out)
-                    .build(k)
-                    .key("settings/account/sign-out"),
-            )
-    };
-    let host_row = setting_row(
-        "settings/account/host",
-        "Host",
-        None,
-        Some("GitHub Enterprise comes later."),
-        text(a.host.clone()).font(ty::MONO).color(m.fg_muted),
-    );
-    let repos_row = setting_row(
-        "settings/account/repos",
-        "Repositories",
-        None,
-        Some("Added to Mila on this computer."),
-        row()
-            .gap(12.0)
-            .center_y()
-            .child(ui::count(if s.is_local(){s.local.paths.len()}else{s.repos.len()}))
-            .child(
-                Button::new("Add repository…")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(crate::views::add_repo::open)
-                    .build(k)
-                    .key("settings/account/add-repo"),
-            ),
-    );
-    col()
-        .w_full()
-        .gap(28.0)
-        .child(page_title("Account", "The GitHub account Mila signs in with."))
-        .child(group(
-            "settings/account",
-            "GitHub",
-            if local || s.is_local() { vec![card, repos_row] } else { vec![card, host_row, repos_row] },
-        ))
 }
 
 // ---------------------------------------------------------------------------
@@ -630,7 +540,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Cancel editing, or back to the page", keys::AUTOWIKI_CANCEL),
         ],
     ),
-    ("General", &[("Quit Mila", "Ctrl Q")]),
+    ("General", &[("Quit Slice", "Ctrl Q")]),
 ];
 
 fn shortcuts(s:&State,k: &Kit) -> El {
@@ -638,7 +548,7 @@ fn shortcuts(s:&State,k: &Kit) -> El {
     let mut page = col()
         .w_full()
         .gap(28.0)
-        .child(page_title("Shortcuts", "Keyboard shortcuts work everywhere in Mila."));
+        .child(page_title("Shortcuts", "Keyboard shortcuts work everywhere in Slice."));
     for (gi, (heading, items)) in SHORTCUTS.iter().enumerate() {
         let rows = items
             .iter()
@@ -718,10 +628,10 @@ fn updates(k: &Kit) -> El {
         .w_full()
         .gap(28.0)
         .child(page_title("Updates", "Get private Mac builds using your GitHub CLI sign-in."))
-        .child(group("updates/build", "Mila for Mac", vec![
+        .child(group("updates/build", "Slice for Mac", vec![
             setting_row("updates/version", &info.version, None, Some(&info.message), check),
             setting_row("updates/preference", "Automatic updates", None,
-                Some("Check on launch and every hour. Verified updates install when you quit Mila."), auto),
+                Some("Check on launch and every hour. Verified updates install when you quit Slice."), auto),
         ]))
 }
 
@@ -749,10 +659,11 @@ mod tests {
         rt.state.route = Route::History;
         rt.update(|s, _| open(s, SettingsTab::Account));
         run(&mut rt, 0.2);
-        assert!(rt.find("settings/account/host").is_some());
+        for provider in ["github", "codex", "claude"] {
+            assert!(rt.find(&format!("settings/account/{provider}/connect")).is_some());
+        }
         rt.click("settings/account/sign-out");
         run(&mut rt, 0.2);
-        assert!(!rt.state.signed_in);
         assert_eq!(rt.state.route, Route::Welcome);
         assert!(rt.find("welcome/sign-in").is_some(), "the Welcome page shows");
     }

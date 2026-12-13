@@ -11,7 +11,7 @@
 
 use rune::Icon;
 
-/// The Mila app logo (the red.mila.Mila launcher icon), drawn in its own colours.
+/// The Slice app logo (the red.mila.Mila launcher icon), drawn in its own colours.
 pub static LOGO: Icon = Icon::svg("mila-logo", include_str!("../assets/icons/red.mila.Mila.svg"));
 
 pub static ARROW_DOWN: Icon = Icon { name: "mila-arrow-down", view: 24.0, body: r#"<g fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14" /> <path d="m19 12-7 7-7-7" /></g>"# };

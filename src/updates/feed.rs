@@ -1,5 +1,5 @@
 //! Only authenticated Actions metadata selects an update. Never download a URL
-//! supplied in a response or use the repository currently open in Mila.
+//! supplied in a response or use the repository currently open in Slice.
 use super::Build;
 use serde::Deserialize;
 use std::io::{self, Read, Seek, Write};
@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 const REPO: &str = "K1erans/mila";
 const REPO_ID: u64 = 1494298391;
 const WORKFLOW: &str = "macos.yml";
-const ARTIFACT: &str = "Mila-macOS-arm64";
+const ARTIFACT: &str = "Slice-macOS-arm64";
 const INVALID: &str = "GitHub returned incomplete or unexpected build information.";
 const ACCESS: &str =
-    "Cannot reach Mila builds. Check your connection and run gh auth login for GitHub.com.";
+    "Cannot reach Slice builds. Check your connection and run gh auth login for GitHub.com.";
 const STORAGE: &str = "Could not save the update. Check available disk space.";
 const METADATA_LIMIT: u64 = 256 * 1024;
 const ARCHIVE_LIMIT: u64 = 256 * 1024 * 1024;

@@ -1,7 +1,7 @@
-//! Mila's design tokens, layered on rune-kit.
+//! Slice's design tokens, layered on rune-kit.
 //!
 //! Structure, greys, type scale and radii come from the "Guided Review — Desktop
-//! concepts" Paper file (page 00 · Overview). The accent is Mila's cherry red (from
+//! concepts" Paper file (page 00 · Overview). The accent is Slice's cherry red (from
 //! the red.mila.Mila icon) in place of that design's orange.
 //!
 //! The colours are themeable: [`presets`] are built in, users make their own in
@@ -11,7 +11,7 @@
 //!
 //! Use rune-kit components with [`kit`] (they read `Kit` semantic tokens, which are
 //! seeded from the same colours), and [`Mila`] for the exact design greys and type
-//! scale when building Mila-specific layout. Never hard-code colours in views.
+//! scale when building Slice-specific layout. Never hard-code colours in views.
 //!
 //! Rule from the design: at most ONE cherry (primary) button per screen, and none
 //! when nothing is waiting on the user.
@@ -122,7 +122,7 @@ pub fn kit() -> Kit {
 /// The rune-kit `Kit` for `m`: seeded from its bg/fg and primary,
 /// with the greys, borders and text tones pinned to its exact values.
 fn build_kit(m: &Mila) -> Kit {
-    // Focus rings in ink, not the kit's default blue (Mila has no blue).
+    // Focus rings in ink, not the kit's default blue (Slice has no blue).
     let mut k = Kit::from_palette_focus(PaletteSeed { bg: m.bg, fg: m.fg, accent: m.primary }, PaletteFocus::Ink);
     // Control heights: 20 / 24 / 28 / 32 / 36. Regular (28) is the default page action,
     // Large (32 = size::BUTTON_H) matches the toolbar and review header controls.
@@ -277,8 +277,8 @@ pub fn presets() -> &'static [Theme] {
     static PRESETS: std::sync::LazyLock<Vec<Theme>> = std::sync::LazyLock::new(|| {
         let t = |id: &str, name: &str, palette: Palette| Theme { id: id.into(), name: name.into(), palette, custom: false };
         vec![
-            t(DEFAULT_ID, "Mila Dark", mila_dark()),
-            t("mila-light", "Mila Light", mila_light()),
+            t(DEFAULT_ID, "Slice Dark", mila_dark()),
+            t("mila-light", "Slice Light", mila_light()),
             t("midnight", "Midnight", midnight()),
             t("forest", "Forest", forest()),
             t("sand", "Sand", sand()),
@@ -329,7 +329,7 @@ fn light_code(fg: Color) -> Code {
     }
 }
 
-/// The stock theme: the design's greys and Mila's cherry.
+/// The stock theme: the design's greys and Slice's cherry.
 fn mila_dark() -> Palette {
     let ui = Mila {
         bg: c("#111318"),
@@ -562,7 +562,7 @@ pub fn role(key: &str) -> Option<&'static Role> {
 /// A theme as text: `key = #RRGGBB` lines under a `name = …` line. This is the format of
 /// theme files and of a copied theme, so a theme can be shared by pasting it.
 pub fn to_text(t: &Theme) -> String {
-    let mut out = String::from("# Mila theme\n");
+    let mut out = String::from("# Slice theme\n");
     out.push_str(&format!("name = {}\n", t.name));
     for r in ROLES {
         out.push_str(&format!("{} = {}\n", r.key, to_hex((r.get)(&t.palette))));
@@ -570,8 +570,8 @@ pub fn to_text(t: &Theme) -> String {
     out
 }
 
-/// Reads [`to_text`]'s format. Colours it doesn't set come from Mila Light when its
-/// background is light, else from Mila Dark; unknown keys are skipped. The id is
+/// Reads [`to_text`]'s format. Colours it doesn't set come from Slice Light when its
+/// background is light, else from Slice Dark; unknown keys are skipped. The id is
 /// left empty for the caller to give.
 pub fn from_text(text: &str) -> Result<Theme, String> {
     let mut name = None;
@@ -783,6 +783,12 @@ mod tests {
         apply(&light);
         assert_eq!(generation(), g, "same theme: nothing rebuilt");
         apply(&presets()[0].palette);
+    }
+
+    #[test]
+    fn saved_theme_ids_resolve_to_slice_presets() {
+        assert_eq!(preset("mila-dark").unwrap().name, "Slice Dark");
+        assert_eq!(preset("mila-light").unwrap().name, "Slice Light");
     }
 
     #[test]

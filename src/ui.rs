@@ -1,4 +1,4 @@
-//! Small Mila-specific building blocks shared by every area. Prefer rune-kit
+//! Small Slice-specific building blocks shared by every area. Prefer rune-kit
 //! components (Button, IconButton, Checkbox, TextInput, SegmentedControl, Badge,
 //! Keybind, Popover, Menu, Dialog, …) built with `theme::kit()`; use these for
 //! the design's own atoms.
@@ -12,7 +12,7 @@ pub fn icon(i: &'static Icon, color: rune::Color) -> El {
     rune::icon(i, 16.0).color(color)
 }
 
-/// The Mila logo, `size` points square. Decorative: the name sits beside it.
+/// The Slice logo, `size` points square. Decorative: the name sits beside it.
 pub fn logo(size: f32) -> El {
     rune::icon(&crate::icons::LOGO, size).a11y_hidden()
 }

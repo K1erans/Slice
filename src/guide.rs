@@ -4,7 +4,7 @@
 //!
 //! An agent sorts a diff into chapters (the heart of the change first, then
 //! its effects, then the glue) and the reviewer reads it chapter by chapter:
-//! each chapter puts a short overview next to the real diff. Mila's PR review
+//! each chapter puts a short overview next to the real diff. Slice's PR review
 //! and "Review changes" both run through this model. All data is MOCK
 //! (`mock_guide.rs`); "generating" is a fake timed progress log.
 

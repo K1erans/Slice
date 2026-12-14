@@ -178,7 +178,7 @@ fn settle(rt: &mut Runtime<State>) {
         rt.frame(1.0 / 60.0);
     }
     let start = std::time::Instant::now();
-    while rt.state.local.busy() {
+    while rt.state.local.busy() || rt.state.local.reading_stats() {
         assert!(start.elapsed().as_secs() < 10, "Git action timed out");
         std::thread::sleep(std::time::Duration::from_millis(5));
         rt.frame(0.05);
@@ -214,10 +214,16 @@ fn history_loads_selected_patch_and_cancel_preserves_tip() {
     let mut rt = app(&r);
     rt.state.route = Route::History;
     settle(&mut rt);
+    // Cards read each commit's files without loading its patch.
+    let stats = rt.state.commits[1].stats.as_ref().expect("stats for an older commit");
+    assert_eq!((stats.len(), stats[0].additions), (1, 1));
+    assert!(rt.state.commits[1].files.is_empty());
     rt.click(&format!("history/commit/{first}"));
     settle(&mut rt);
     assert!(rt.state.commits[1].files[0].unified.contains("+before"));
     assert!(rt.find("history/undo").is_none());
+    rt.click("history/back");
+    settle(&mut rt);
     rt.click(&format!("history/commit/{second}"));
     settle(&mut rt);
     rt.click("history/undo");

@@ -6,8 +6,8 @@ mod patches;
 mod tests;
 
 use super::{Result, Snapshot, Target, actions, command, git, run};
-use crate::state::{Branch, Commit, MergeInProgress, Stash, Tag};
-use std::collections::HashSet;
+use crate::state::{Branch, Commit, FileStat, MergeInProgress, Stash, Tag};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub use patches::{branch_patch, patch};
@@ -337,6 +337,7 @@ fn history(target: &Target, tags: &[Tag]) -> Result<Vec<Commit>> {
         let author = fields.next().ok_or("Missing commit author.")?;
         let age = fields.next().ok_or("Missing commit date.")?;
         commits.push(Commit {
+            stats: None,
             sha: sha.into(),
             summary: summary.into(),
             description: body.trim_end().into(),
@@ -356,4 +357,45 @@ fn history(target: &Target, tags: &[Tag]) -> Result<Vec<Commit>> {
         tip.files = patch(&target.root, &tip.sha)?;
     }
     Ok(commits)
+}
+
+/// Each commit's changed files and line counts, keyed by SHA, without reading the patches.
+/// Merges count against their first parent, as [`patch`] shows them. Paths are for display,
+/// so a non-UTF-8 name is shown lossily instead of failing the batch.
+pub fn stats(root: &Path, shas: &[String]) -> Result<HashMap<String, Vec<FileStat>>> {
+    for sha in shas {
+        actions::commit_id(sha)?;
+    }
+    let mut args = vec!["show", "-z", "-M", "--no-show-signature", "--root", "--diff-merges=first-parent", "--format=%x01%H", "--numstat"];
+    args.extend(shas.iter().map(String::as_str));
+    args.push("--");
+    let out = run(root, &args, None)?;
+    if !out.status.success() {
+        return Err(command::failure(&out));
+    }
+    Ok(parse_numstat(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// `\x01<sha>\0` then `added\tdeleted\tpath\0` per file; a rename leaves the path empty and
+/// follows with `old\0new\0`; a binary file counts `-`.
+fn parse_numstat(out: &str) -> HashMap<String, Vec<FileStat>> {
+    let mut map = HashMap::new();
+    for record in out.split('\x01').filter(|r| !r.is_empty()) {
+        let mut fields = record.split('\0');
+        let Some(sha) = fields.next() else { continue };
+        let mut files = Vec::new();
+        while let Some(field) = fields.next() {
+            let mut parts = field.trim_start_matches('\n').splitn(3, '\t');
+            let (Some(adds), Some(dels), Some(path)) = (parts.next(), parts.next(), parts.next()) else { continue };
+            let path = if path.is_empty() {
+                fields.next();
+                fields.next().unwrap_or_default()
+            } else {
+                path
+            };
+            files.push(FileStat { path: path.into(), additions: adds.parse().unwrap_or(0), deletions: dels.parse().unwrap_or(0) });
+        }
+        map.insert(sha.to_owned(), files);
+    }
+    map
 }

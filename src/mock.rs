@@ -204,6 +204,7 @@ fn commit(
     files: Vec<FileDiff>,
 ) -> Commit {
     Commit {
+        stats: None,
         sha: sha.to_string().into(),
         summary: summary.to_string().into(),
         description: description.to_string().into(),

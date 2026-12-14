@@ -126,6 +126,13 @@ The mock interactions below describe the demo workspace.
 - Workspace layout, review layout and file density persist in the Slice config directory in `layout`.
   The scenes `layout-sidebar`, `layout-rail`, `layout-tabs` and `changes-compact`
   preview these options. The toolbar spans the list and detail only.
+- **Fit every page to the window from 960×600 up.** `app::view` mounts each page
+  at `min_w(0)`, so long content such as a diff line scrolls inside its own
+  viewport instead of widening the page. Rows without flexible content give way
+  first: the top-tab repository picker shrinks to 132pt, and compact Review drops
+  its chapter pips. Check new scenes with `--tree` at 960x600, using `--chrome` and
+  all three layouts. No element should end past the window edge.
+  <!-- 2026-12-14: "the UI doesnt fit" (split diff in History on a MacBook) and "You need to make the screen responsive" -->
 
 ## Tokens
 
@@ -239,15 +246,35 @@ rsvg-convert -s <(echo '#apricot { display: none !important } #blue-hour { displ
   changes" with a hint to switch branch or fetch.
 
 ### History (Route::History)
-- Middle list: search TextInput (filters by summary/author/sha). Commit rows
-  (two lines: summary 13/500 truncated; meta "author · age" + short sha mono),
-  unpushed commits show an ↑ marker, tags as small pills. Click selects.
-  Up/Down arrow keys move selection when the list is focused.
-- Detail: commit header (summary as title 20/28, description body, author
-  avatar + name + age, full sha mono with copy IconButton → toast), list of
-  changed files (+/− counts) as collapsible sections each rendering DiffView.
-  Context actions: "Revert this commit" secondary (confirmation, then toast),
-  "Copy SHA". Unpushed commit: "Undo commit" (moves files back into Changes).
+**List commits as dense rows. Focus an open commit on its diff.** The rows let
+you pick a commit at a glance. An open commit hides navigation, so on a laptop
+the diff gets nearly the whole window.
+<!-- 2026-12-14: "Dont like the initial cards and the Ui should focus on the diff so the sidebar should go?" then "I like this one" about the v2 HTML mockup -->
+- List: the search field and a **Not pushed** toggle sit in a 44pt header row.
+  Search matches summary, author, SHA and file path. Each 52pt row shows an
+  avatar and a summary with ↑, PR and tag markers. Below the summary is
+  "author · age — first message line". Aligned columns follow for
+  `+adds −dels` with the six-block bar, the file count and the short SHA. Markers
+  stay neutral because teal marks only the next action. Local repositories
+  read row stats in the background with `git show --numstat`, in batches of 100,
+  cached by SHA. The read never blocks Git operations.
+- Return or a click opens a row. Up/Down in the search field moves the
+  highlight and Return opens it. Arrow keys move between rows.
+- Open commit: navigation hides (`history_ui.navigation`, Ctrl+\ shows it
+  without changing the global setting). The toolbar holds **History** (Esc),
+  the title (truncated, full text on hover), the short SHA, "n of m", newer /
+  older (K / J), Split / Unified and sync. A slim strip holds author, age, push
+  state, tags and the full SHA with copy. **Undo commit** (unpushed tip only)
+  and **Revert** (confirmation) sit on the right. The message below is clamped
+  to two lines with **More**. A 220pt changed-files list sits beside the diffs
+  when a commit touches more than one file. Selecting a file scrolls to its
+  diff.
+- Branches, Tags and a completed merge open their commit this way. With
+  navigation shown over a commit, selecting History returns to the list.
+- Scenes: `history`, `history-search`, `history-file-search`,
+  `history-unpushed-only`, `history-no-results`, `history-unpushed`,
+  `history-pushed`, `history-split`, `history-many-files`,
+  `history-revert-dialog`.
 
 ### Branch overview (Route::Branch(i)) — "Your branch" / "The Briefing"
 - Filter branches by name and select one to inspect its status, recent commits,

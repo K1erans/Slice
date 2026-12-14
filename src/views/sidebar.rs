@@ -13,6 +13,8 @@ use crate::views::pull_requests;
 pub fn visible(s: &State) -> bool {
     if pull_requests::guided::focused(s) {
         s.prs_ui.reader_navigation
+    } else if crate::views::history::focused(s) {
+        s.history_ui.navigation
     } else {
         s.sidebar_visible
     }
@@ -21,6 +23,8 @@ pub fn visible(s: &State) -> bool {
 pub fn set_visible(s: &mut State, visible: bool) {
     if pull_requests::guided::focused(s) {
         s.prs_ui.reader_navigation = visible;
+    } else if crate::views::history::focused(s) {
+        s.history_ui.navigation = visible;
     } else {
         s.sidebar_visible = visible;
     }
@@ -139,6 +143,8 @@ fn destination(s: &State, route: Route, icons_only: bool, tabs: bool) -> El {
         Route::PullRequests(f) => pull_requests::filter(s, f, tx),
         Route::AutoMerge => pull_requests::auto_merge::queue::show(s),
         Route::Review => crate::views::review::choose_source(s),
+        // The open History entry goes back from a commit to the list.
+        Route::History if s.route == Route::History => s.history_ui.open = None,
         _ => s.navigate(route.clone()),
     })
 }
@@ -410,7 +416,8 @@ fn repo_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     .build(k, layer);
 
     let wrap = row().key("sidebar/repo-wrap").child(picker);
-    if tabs { wrap.w(192.0) } else { wrap.w_full().px(10.0) }
+    // In the tab strip the picker gives way first, so every destination fits a narrow window.
+    if tabs { wrap.w(192.0).shrink().min_w(132.0) } else { wrap.w_full().px(10.0) }
 }
 
 /// Open (or close) the repository picker popover.

@@ -100,7 +100,21 @@ pub struct Workspace {
     drafts: HashMap<PathBuf, Drafts>,
     patch: Option<(String, Result<()>)>,
     startup: Option<PathBuf>,
+    /// Per-commit file stats for History cards, by SHA, for the checkout at `stats_root`.
+    /// A commit's files never change, so refreshes keep them and read only new commits.
+    stats: HashMap<String, Vec<FileStat>>,
+    stats_root: Option<PathBuf>,
+    /// The batch being read: checkout, requested SHAs, worker. Separate from `job` so it
+    /// never makes the workspace busy or blocks a Git operation.
+    stats_job: Option<StatsJob>,
+    /// A batch failed: stop reading until the next refresh (cards just omit their stats).
+    stats_failed: bool,
 }
+
+type StatsJob = (PathBuf, Vec<String>, JoinHandle<Result<HashMap<String, Vec<FileStat>>>>);
+
+/// Commits whose stats one worker run reads.
+const STATS_BATCH: usize = 100;
 
 struct Drafts {
     summary: String,
@@ -129,6 +143,12 @@ impl Workspace {
 
     pub fn busy(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// History is reading commit stats in the background (never blocks Git operations).
+    #[cfg(test)]
+    pub fn reading_stats(&self) -> bool {
+        self.stats_job.is_some()
     }
 
     pub fn init(repos: &mut Vec<Repo>) -> Self {
@@ -325,6 +345,12 @@ fn replace(s: &mut State, snap: Snapshot) {
     s.branches = snap.branches;
     s.current_branch = snap.current;
     s.commits = snap.commits;
+    if s.local.stats_root.as_deref() != s.local.target.as_ref().map(|t| t.root.as_path()) {
+        s.local.stats.clear();
+        s.local.stats_root = s.local.target.as_ref().map(|t| t.root.clone());
+    }
+    s.local.stats_failed = false;
+    fill_stats(s);
     s.local.patch = None;
     views::diff::model::clear_cache();
     s.stashes = snap.stashes;
@@ -503,6 +529,62 @@ fn completion(s: &mut State, op: Action, tx: &mut Tx) {
 }
 
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    poll_stats(s, now, tx) | poll_jobs(s, now, tx)
+}
+
+/// Copy cached stats onto the loaded commits.
+fn fill_stats(s: &mut State) {
+    for c in s.commits.iter_mut().filter(|c| c.stats.is_none()) {
+        c.stats = s.local.stats.get(&c.sha).cloned();
+    }
+}
+
+/// While History is open, read the files and line counts its cards show, a batch at a time.
+fn poll_stats(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if let Some((_, _, job)) = &s.local.stats_job {
+        if !job.is_finished() {
+            tx.wake_at(now + 0.05);
+            return false;
+        }
+        let (root, shas, job) = s.local.stats_job.take().unwrap();
+        match job.join() {
+            Ok(Ok(mut found)) => {
+                // Discard a batch read from a checkout that is no longer open.
+                if s.local.stats_root.as_ref() == Some(&root) {
+                    for sha in shas {
+                        let files = found.remove(&sha).unwrap_or_default();
+                        s.local.stats.insert(sha, files);
+                    }
+                    fill_stats(s);
+                }
+            }
+            _ => s.local.stats_failed = true,
+        }
+        tx.wake_at(now + 0.03);
+        return true;
+    }
+    if s.route != Route::History || !s.is_local() || s.local.stats_failed {
+        return false;
+    }
+    let Some(root) = s.local.stats_root.clone() else { return false };
+    let shas: Vec<String> = s
+        .history()
+        .into_iter()
+        .map(|i| &s.commits[i])
+        .filter(|c| c.stats.is_none())
+        .take(STATS_BATCH)
+        .map(|c| c.sha.clone())
+        .collect();
+    if shas.is_empty() {
+        return false;
+    }
+    let (path, ids) = (root.clone(), shas.clone());
+    s.local.stats_job = Some((root, shas, std::thread::spawn(move || read::stats(&path, &ids))));
+    tx.wake_at(now + 0.05);
+    false
+}
+
+fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if let Some(path) = s.local.startup.take() {
         open(s, Open::Existing(path), tx);
         return true;
@@ -581,7 +663,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if s.route == Route::History
         && let Some(t) = s.local.target.as_ref()
-        && let Some(sha) = views::history::selected_sha(s)
+        && let Some(sha) = views::history::open_sha(s)
         && sha != t.head
         && s.local.patch_status(&sha).is_none()
         && s.github.live.is_none()

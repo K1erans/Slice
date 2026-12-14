@@ -481,3 +481,72 @@ mod review_tools;
 
 mod guided_button;
 mod auto_merge;
+
+#[test]
+fn history_rows_open_a_diff_focused_commit_that_steps_and_returns() {
+    let key = |rt: &mut Runtime<State>, key: Key| {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        run(rt, 0.1);
+    };
+    let mut rt = app();
+    rt.state.route = Route::History;
+    run(&mut rt, 0.1);
+    let history = rt.state.history();
+    let (first, second) = (rt.state.commits[history[0]].sha.clone(), rt.state.commits[history[1]].sha.clone());
+    assert!(rt.find("history/back").is_none(), "History starts on the list");
+
+    rt.click(&format!("history/commit/{second}"));
+    run(&mut rt, 0.1);
+    assert_eq!(rt.state.history_ui.open.as_ref(), Some(&second));
+    assert!(rt.find("history/back").is_some());
+    assert!(rt.find(&format!("history/commit/{first}")).is_none(), "the commit screen replaces the list");
+
+    key(&mut rt, Key::Text("k".into()));
+    assert_eq!(rt.state.history_ui.open.as_ref(), Some(&first), "K shows the newer commit");
+    key(&mut rt, Key::Text("k".into()));
+    assert_eq!(rt.state.history_ui.open.as_ref(), Some(&first), "nothing is newer than the tip");
+    key(&mut rt, Key::Text("j".into()));
+    assert_eq!(rt.state.history_ui.open.as_ref(), Some(&second), "J shows the older commit");
+
+    key(&mut rt, Key::Escape);
+    assert_eq!(rt.state.history_ui.open, None);
+    assert_eq!(rt.state.history_ui.selected.as_ref(), Some(&second), "the card just shown stays highlighted");
+    assert!(rt.find(&format!("history/commit/{first}")).is_some());
+
+    // An open commit hides navigation so the diff gets the window; Ctrl+\ brings it back,
+    // and the sidebar's History entry then goes back to the list.
+    assert!(rt.find("sidebar/history").is_some());
+    rt.click(&format!("history/commit/{first}"));
+    run(&mut rt, 0.1);
+    assert!(rt.find("sidebar/history").is_none(), "navigation hides over an open commit");
+    assert!(rt.find("history/title").is_some(), "the toolbar carries the commit's title");
+    ctrl(&mut rt, '\\', false);
+    assert!(rt.find("sidebar/history").is_some());
+    assert!(rt.state.sidebar_visible, "the global setting is untouched");
+    rt.click("sidebar/history");
+    run(&mut rt, 0.1);
+    assert_eq!(rt.state.history_ui.open, None);
+    assert!(rt.find("sidebar/history").is_some(), "the list keeps navigation");
+
+    rt.click("history/unpushed-only");
+    run(&mut rt, 0.1);
+    let unpushed = rt.state.unpushed_count();
+    assert!(unpushed > 0 && unpushed < history.len());
+    assert!(rt.find(&format!("history/commit/{first}")).is_some(), "the unpushed tip stays");
+    assert!(history.iter().filter(|&&i| !rt.state.is_unpushed(&rt.state.commits[i])).all(|&i| rt.find(&format!("history/commit/{}", rt.state.commits[i].sha)).is_none()));
+}
+
+#[test]
+fn history_search_matches_file_paths() {
+    let mut rt = app();
+    rt.state.route = Route::History;
+    rt.state.history_ui.search = rune::TextEdit::new("metrics.ts");
+    run(&mut rt, 0.1);
+    let shown: Vec<_> = rt.state.history().into_iter().filter(|&i| rt.find(&format!("history/commit/{}", rt.state.commits[i].sha)).is_some()).collect();
+    assert!(!shown.is_empty());
+    for i in shown {
+        let c = &rt.state.commits[i];
+        assert!(!c.summary.to_lowercase().contains("metrics.ts"));
+        assert!(c.file_stats().unwrap().iter().any(|f| f.path.contains("metrics.ts")));
+    }
+}

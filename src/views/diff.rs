@@ -156,14 +156,6 @@ pub fn file_diff_with(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, com
 pub fn file_header(key: &str, diff: &FileDiff, _k: &Kit) -> El {
     let m = colors();
     let (adds, dels) = (diff.additions(), diff.deletions());
-    let mut bar = row().gap(2.0).a11y_hidden();
-    if adds + dels > 0 {
-        let green = (adds * 6 + (adds + dels) / 2) / (adds + dels);
-        let green = green.clamp(usize::from(adds > 0), 6 - usize::from(dels > 0));
-        for i in 0..6 {
-            bar = bar.child(row().w(5.0).h(10.0).radius(1.0).fill(if i < green { m.success } else { m.danger }));
-        }
-    }
     row()
         .key(key)
         .w_full()
@@ -177,7 +169,21 @@ pub fn file_header(key: &str, diff: &FileDiff, _k: &Kit) -> El {
         .child(path_label(&diff.path).shrink().min_w(0.0).selectable(true))
         .child(row().grow(1.0))
         .child(stats(adds, dels))
-        .child(bar)
+        .child(stat_bar(adds, dels))
+}
+
+/// Six blocks split green / red in proportion to added and deleted lines (empty for none).
+pub fn stat_bar(adds: usize, dels: usize) -> El {
+    let m = colors();
+    let mut bar = row().gap(2.0).a11y_hidden();
+    if adds + dels > 0 {
+        let green = (adds * 6 + (adds + dels) / 2) / (adds + dels);
+        let green = green.clamp(usize::from(adds > 0), 6 - usize::from(dels > 0));
+        for i in 0..6 {
+            bar = bar.child(row().w(5.0).h(10.0).radius(1.0).fill(if i < green { m.success } else { m.danger }));
+        }
+    }
+    bar
 }
 
 /// Just the hunks of [`file_diff`], without the header.

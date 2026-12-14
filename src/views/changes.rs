@@ -419,6 +419,7 @@ pub fn commit(s: &mut State, tx: &mut Tx) {
     s.commits.insert(
         0,
         Commit {
+            stats: None,
             sha,
             summary,
             description,

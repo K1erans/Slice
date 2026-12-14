@@ -352,9 +352,7 @@ fn commit_card(s: &State, t: &Tag, k: &Kit) -> El {
             Button::new("Show in History")
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut State| {
-                    s.history_ui.search.clear();
-                    s.history_ui.selected = Some(sha.clone());
-                    s.navigate(Route::History);
+                    crate::views::history::show_commit(s, sha.clone());
                 })
                 .build(k)
                 .key("tags/show-commit"),

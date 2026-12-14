@@ -65,6 +65,10 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("history-unpushed", views::history::scene_unpushed),
     ("history-pushed", views::history::scene_pushed),
     ("history-revert-dialog", views::history::scene_revert_dialog),
+    ("history-split", views::history::scene_split),
+    ("history-unpushed-only", views::history::scene_unpushed_only),
+    ("history-file-search", views::history::scene_file_search),
+    ("history-many-files", views::history::scene_many_files),
     ("toolbar-branch-picker", views::toolbar::scene_branch_picker),
     ("toolbar-pushing", views::toolbar::scene_pushing),
     ("toolbar-push-primary", views::toolbar::scene_push_primary),
@@ -243,7 +247,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if !own_header {
         main = main.child(views::toolbar::view(s, &k, &mut layer));
     }
-    let main = main.child(row().key("section").grow(1.0).min_h(0.0).w_full().child(section));
+    // `min_w(0)` on the page lets it shrink to the window. Without it a page is at least as
+    // wide as its widest content, so a long diff line pushes the right edge off-screen.
+    let main = main.child(row().key("section").grow(1.0).min_h(0.0).w_full().child(section.min_w(0.0)));
 
     let tabs = s.settings.layout == Layout::Tabs;
     let mut shell = if tabs { col() } else { row() }.key("shell").w_full().h_full().fill(m.bg);
@@ -349,6 +355,9 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // J / K or ] / [ chapter, H / L or the arrows screen, W whiteboard,
         // Esc back. `review::on_key` keeps typing away from these keys.
         return views::review::on_key(s, ev, tx);
+    } else if s.route == Route::History {
+        // Esc back to the list, J / K older / newer commit; never while typing.
+        return views::history::on_key(s, ev, tx);
     } else if s.route == Route::AutoWiki {
         // E edit, H history, / find, Ctrl+S save, Esc cancel; never while typing.
         return views::autowiki::on_key(s, ev, tx);

@@ -168,7 +168,9 @@ pub fn header(s: &State, k: &Kit, minimal: bool) -> El {
 
     let ready = review.is_some_and(|r| r.status == ReviewStatus::Ready && r.guide.is_some());
     if let Some(r) = review.filter(|_| ready) {
-        if let Some(p) = progress(s, r) {
+        // One column already shows the chapters and their progress below the header, and
+        // the header needs the room for its buttons.
+        if let Some(p) = progress(s, r).filter(|_| !compact) {
             bar = bar.child(p);
         }
         bar = bar.child(diff_toggle(s, k)).child(divider());

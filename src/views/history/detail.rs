@@ -1,8 +1,9 @@
-//! History detail pane: commit header, actions, changed files with diffs, and
-//! the revert confirmation dialog.
+//! An open History commit: a slim strip with its details, message and actions, then the
+//! changed files beside their diffs, and the revert confirmation dialog. The title, Back and
+//! newer / older sit in the toolbar (`history::toolbar_lead`).
 
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Collapsible, ControlSize, CopyButton, Divider, Kit};
+use rune_kit::{Button, ButtonVariant, Collapsible, ControlSize, CopyButton, Kit};
 
 use super::{ask_revert, dot, revert, undo};
 use crate::icons;
@@ -22,48 +23,95 @@ pub fn empty(title: &str, hint: &str) -> El {
         .child(ui::empty_state("history/detail-empty/body", ui::EmptyKind::Detail, &icons::HISTORY, title, hint, None))
 }
 
+/// Changed-file list beside the diffs.
+const FILES_W: f32 = 220.0;
+/// A message longer than this (or than two lines) starts clamped to two lines.
+const LONG_MESSAGE: usize = 160;
+
+/// The open commit's strip, then its files and diffs (or why they are not shown yet).
 pub fn view(s: &State, c: &Commit, k: &Kit, layer: &mut Vec<El>) -> El {
     revert_dialog(s, k, layer);
-    let unpushed = s.is_unpushed(c);
-
-    let can_undo = unpushed && (!s.is_local() || s.local.target.as_ref().is_some_and(|t| !t.detached && t.head == c.sha));
-    let mut body = col()
-        .key(format!("history/detail/{}", c.sha))
-        .w_full()
-        .px(size::DETAIL_PX)
-        .pt(size::DETAIL_PT)
-        .pb(40.0)
-        .gap(16.0)
-        .child(header(c, unpushed, k))
-        .child(actions(c, can_undo, k))
-        .child(Divider::horizontal().build(k))
-        .child(files_header(c));
-    for f in &c.files {
-        body = body.child(file_section(s, c, f, k));
-    }
-
-    col()
-        .key("history/detail")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0)
-        .fill(colors().bg)
-        .child(col().key("history/detail-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(body))
+    // A local repository loads each patch on demand; its tip arrives with the snapshot.
+    let tip = s.commits.first().is_some_and(|t| t.sha == c.sha);
+    let pending = if s.is_local() && !tip {
+        match s.local.patch_status(&c.sha) {
+            None => Some(empty("Loading commit…", "Reading the patch from Git.")),
+            Some(Err(_)) => Some(empty("Cannot load this patch", "Refresh the repository to retry.")),
+            Some(Ok(())) => None,
+        }
+    } else {
+        None
+    };
+    let body = if let Some(pending) = pending {
+        pending
+    } else if c.files.is_empty() {
+        empty("No file changes", "This commit records no changes to files.")
+    } else {
+        let sections = c.files.iter().map(|f| file_section(s, c, f, k));
+        // One file needs no list beside it: its diff keeps the width.
+        let files = (c.files.len() > 1).then(|| files_pane(c, k));
+        row().key("history/detail-body").w_full().grow(1.0).min_h(0.0).children(files).child(
+            col()
+                .key("history/detail-scroll")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(col().w_full().px(16.0).pt(12.0).pb(32.0).gap(12.0).children(sections)),
+        )
+    };
+    col().key("history/detail").w_full().grow(1.0).min_h(0.0).child(strip(s, c, k)).child(body)
 }
 
-/// Summary, description, author line and full SHA with a copy button.
-fn header(c: &Commit, unpushed: bool, k: &Kit) -> El {
+/// "N changed files  +a −d" over one row per file; a row scrolls to its diff.
+fn files_pane(c: &Commit, k: &Kit) -> El {
     let m = colors();
-    let mut h = col().w_full().gap(8.0).child(text(c.summary.clone()).font(ty::TITLE).color(m.fg).wrap().selectable(true));
-    if !c.description.is_empty() {
-        h = h.child(text(c.description.clone()).font(ty::BODY).color(m.fg_muted).wrap().selectable(true));
-    }
+    let n = c.files.len();
+    let adds: usize = c.files.iter().map(FileDiff::additions).sum();
+    let dels: usize = c.files.iter().map(FileDiff::deletions).sum();
+    let head = ui::list_header("history/files-head")
+        .child(ui::eyebrow(&format!("{n} changed {}", if n == 1 { "file" } else { "files" })))
+        .child(spacer())
+        .child(diff::stats(adds, dels));
+    let rows = c.files.iter().map(|f| {
+        let (dir, name) = f.path.rsplit_once('/').map_or(("", f.path.as_str()), |(d, n)| (d, n));
+        let id = section_id(c, f);
+        let mut names = col().grow(1.0).min_w(0.0).child(text(name.to_owned()).font(ty::LABEL_MEDIUM).color(m.fg).truncate());
+        if !dir.is_empty() {
+            names = names.child(text(dir.to_owned()).font(ty::META).color(m.fg_muted).truncate_head());
+        }
+        ui::list_row(format!("history/files/{id}"), f.path.clone(), false, k)
+            .child(row().w_full().gap(8.0).center_y().child(names).child(diff::stats(f.additions(), f.deletions())))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                s.history_ui.collapsed.remove(&id);
+                tx.scroll_into_view(format!("history/file/{id}"));
+            })
+    });
+    col()
+        .key("history/files")
+        .w(FILES_W)
+        .h_full()
+        .min_h(0.0)
+        .fill(m.pane)
+        .border_sides([0.0, 1.0, 0.0, 0.0], m.border)
+        .child(head)
+        .child(ui::list_body("history/file-list", "Changed files").children(rows))
+}
 
+fn section_id(c: &Commit, f: &FileDiff) -> String {
+    format!("{}:{}", c.sha, f.path)
+}
+
+/// Author, age, push state, tags and the full SHA with Undo / Revert on the right, over the
+/// message (two lines, with More for the rest).
+fn strip(s: &State, c: &Commit, k: &Kit) -> El {
+    let m = colors();
+    let unpushed = s.is_unpushed(c);
+    let can_undo = unpushed && (!s.is_local() || s.local.target.as_ref().is_some_and(|t| !t.detached && t.head == c.sha));
     let mut meta = row()
         .w_full()
         .gap(8.0)
-        .pt(4.0)
         .center_y()
         .flex_wrap()
         .child(ui::avatar(&c.author_initials, 20.0, true))
@@ -82,11 +130,10 @@ fn header(c: &Commit, unpushed: bool, k: &Kit) -> El {
                 .child(text(tag.clone()).font(ty::META_MONO).color(m.fg_muted)),
         );
     }
-
     let sha = row()
         .gap(4.0)
         .center_y()
-        .child(text(c.sha.clone()).font(ty::MONO).color(m.fg_muted).truncate().selectable(true))
+        .child(text(c.sha.clone()).font(ty::LABEL_MONO).color(m.fg_muted).selectable(true))
         .child(
             CopyButton::new(c.sha.clone())
                 .label("Copy full SHA")
@@ -95,19 +142,57 @@ fn header(c: &Commit, unpushed: bool, k: &Kit) -> El {
                 .build(k)
                 .key("history/copy-sha-icon"),
         );
+    meta = meta.child(dot()).child(sha).child(spacer()).child(actions(c, can_undo, k));
 
-    h.child(meta).child(sha)
+    let mut strip = col()
+        .key(format!("history/detail/{}", c.sha))
+        .w_full()
+        .px(20.0)
+        .py(10.0)
+        .gap(4.0)
+        .fill(m.pane)
+        .border_sides([0.0, 0.0, 1.0, 0.0], m.border)
+        .child(meta);
+    if !c.description.is_empty() {
+        let long = c.description.len() > LONG_MESSAGE || c.description.lines().count() > 2;
+        let full = s.history_ui.full_message;
+        let message = |t: String| text(t).font(ty::LABEL).color(m.fg_muted).selectable(true);
+        let message = if !long {
+            message(c.description.clone()).wrap()
+        } else if full {
+            // The diff keeps most of the window: a long message scrolls inside the strip.
+            col().key("history/message").w_full().max_h(200.0).scroll(ScrollSpec::default()).child(message(c.description.clone()).wrap())
+        } else {
+            // Clamped, the paragraphs run together so both lines carry text.
+            message(c.description.split_whitespace().collect::<Vec<_>>().join(" ")).max_lines(2)
+        };
+        let mut line = row().w_full().max_w(size::READING_W + 80.0).gap(8.0).items_end().child(col().grow(1.0).min_w(0.0).child(message));
+        if long {
+            line = line.child(
+                Button::new(if full { "Less" } else { "More" })
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .help(if full { "Show less of the message" } else { "Show the whole message" })
+                    .on_press(|s: &mut State| s.history_ui.full_message ^= true)
+                    .build(k)
+                    .key("history/full-message"),
+            );
+        }
+        strip = strip.child(line);
+    }
+    strip
 }
 
-/// Undo (unpushed only) and Revert. Nothing here is the "next action", so no primary button; when
-/// both show, Undo leads and Revert is Ghost. (Copy SHA lives next to the SHA.)
-fn actions(c: &Commit, unpushed: bool, k: &Kit) -> El {
-    let mut r = row().w_full().gap(8.0).center_y();
-    if unpushed {
+/// Undo (the unpushed tip only) and Revert. Nothing here is the "next action", so no primary
+/// button; when both show, Undo leads and Revert is Ghost. (Copy SHA sits next to the SHA.)
+fn actions(c: &Commit, can_undo: bool, k: &Kit) -> El {
+    let mut r = row().gap(4.0).center_y();
+    if can_undo {
         let sha = c.sha.clone();
         r = r.child(
             Button::new("Undo commit")
                 .icon(&icons::UNDO_2)
+                .control_size(ControlSize::Small)
                 .on_press(move |s: &mut State, tx: &mut Tx| undo(s, &sha, tx))
                 .build(k)
                 .key("history/undo"),
@@ -115,36 +200,21 @@ fn actions(c: &Commit, unpushed: bool, k: &Kit) -> El {
     }
     let sha = c.sha.clone();
     r.child(
-        Button::new("Revert this commit")
+        Button::new("Revert")
             .icon(&icons::ROTATE_CCW)
-            .variant(if unpushed { ButtonVariant::Ghost } else { ButtonVariant::Neutral })
+            .control_size(ControlSize::Small)
+            .variant(if can_undo { ButtonVariant::Ghost } else { ButtonVariant::Neutral })
+            .help("Revert this commit: a new commit that undoes it")
             .on_press(move |s: &mut State| ask_revert(s, &sha))
             .build(k)
             .key("history/revert"),
     )
 }
 
-/// "N changed files  +a −d" (the totals only when there is more than one file).
-fn files_header(c: &Commit) -> El {
-    let n = c.files.len();
-    let mut r = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(ui::eyebrow(&format!("{n} changed {}", if n == 1 { "file" } else { "files" })))
-        .child(spacer());
-    if n > 1 {
-        let adds: usize = c.files.iter().map(FileDiff::additions).sum();
-        let dels: usize = c.files.iter().map(FileDiff::deletions).sum();
-        r = r.child(diff::stats(adds, dels));
-    }
-    r
-}
-
 /// One collapsible file section (bordered card) rendering the shared diff's hunks.
 fn file_section(s: &State, c: &Commit, f: &FileDiff, k: &Kit) -> El {
     let m = colors();
-    let id = format!("{}:{}", c.sha, f.path);
+    let id = section_id(c, f);
     let key = format!("history/file/{id}");
     let open = !s.history_ui.collapsed.contains(&id);
     let path = f.path.clone();

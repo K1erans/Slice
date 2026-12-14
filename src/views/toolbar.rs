@@ -38,6 +38,8 @@ pub struct ToolbarUi {
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let m = colors();
+    let nav = crate::views::sidebar::visible(s);
+    let commit = crate::views::history::focused(s);
     let mut bar = row()
         .key("toolbar")
         .on_layout(|s: &mut State, rect: [f32; 4]| s.toolbar_ui.width = rect[2])
@@ -45,21 +47,22 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .w_full()
         .h(size::TOOLBAR_H)
         // With navigation hidden the toolbar reaches the window's left edge.
-        .pl(if s.sidebar_visible { 20.0 } else { ui::leading(20.0) }).pr(14.0)
+        .pl(if nav { 20.0 } else { ui::leading(if commit { 12.0 } else { 20.0 }) }).pr(14.0)
         .gap(12.0)
         .center_y()
         .fill(m.pane)
         .border_sides([0.0, 0.0, 1.0, 0.0], m.border)
         .window_drag();
 
-    if !s.sidebar_visible {
+    // An open History commit hides navigation on purpose: its Back button leads out.
+    if !nav && !commit {
         bar = bar.child(
             IconButton::new(&icons::PANEL_LEFT)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(rune_kit::ControlSize::Large)
                 .label("Show navigation")
                 .shortcut(keys::TOGGLE_SIDEBAR)
-                .on_press(|s: &mut State| s.sidebar_visible = true)
+                .on_press(|s: &mut State| crate::views::sidebar::set_visible(s, true))
                 .build(k)
                 .key("toolbar/show-sidebar"),
         );
@@ -86,12 +89,17 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         Route::Conflicts => "Conflicts",
         _ => unreachable!("this page has its own header"),
     };
-    bar = bar.child(text(title).font(ty::H2).color(m.fg))
-        .children((!s.is_local() && (!s.sidebar_visible || s.settings.layout!=Layout::Sidebar)
-            && !matches!(s.route,Route::PullRequests(_))).then(||text("Demo").font(ty::META).color(m.fg_muted)))
-        .child(row().w(1.0).h(18.0).fill(m.border_strong))
-        .child(branch_switcher(s, k, layer).min_w(0.0).shrink());
+    if let Some(lead) = crate::views::history::toolbar_lead(s, k) {
+        bar = bar.child(lead);
+    } else {
+        bar = bar.child(text(title).font(ty::H2).color(m.fg))
+            .children((!s.is_local() && (!nav || s.settings.layout!=Layout::Sidebar)
+                && !matches!(s.route,Route::PullRequests(_))).then(||text("Demo").font(ty::META).color(m.fg_muted)))
+            .child(row().w(1.0).h(18.0).fill(m.border_strong))
+            .child(branch_switcher(s, k, layer).min_w(0.0).shrink());
+    }
     bar = bar.child(row().key("toolbar/spacer").grow(1.0).a11y_hidden());
+    bar = bar.children(crate::views::history::toolbar_steps(s, k));
     if s.is_local() {
         bar = bar.child(IconButton::new(&icons::REFRESH_CW).label("Refresh local repository · Ctrl R")
             .variant(IconButtonVariant::GhostMuted).disabled(s.local.busy()).on_press(local::refresh)

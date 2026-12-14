@@ -110,6 +110,7 @@ fn fake_commit(seq: u32, i: usize) -> Commit {
         "@@ -12,3 +12,4 @@\n   // {summary}\n-  const legacy = true;\n+  const legacy = false;\n+  // {author}\n }}\n"
     );
     Commit {
+        stats: None,
         sha,
         summary: summary.into(),
         description: description.into(),

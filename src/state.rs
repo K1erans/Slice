@@ -193,12 +193,49 @@ pub struct Commit {
     pub unpushed: bool,
     pub tags: Vec<String>,
     pub files: Vec<FileDiff>,
+    /// Per-file line counts read without the patch (local repositories load patches only
+    /// for the open commit). `None` until read; the demo derives them from `files`.
+    pub stats: Option<Vec<FileStat>>,
 }
 
 impl Commit {
     pub fn short_sha(&self) -> &str {
         &self.sha[..7.min(self.sha.len())]
     }
+
+    /// The changed files with their line counts, or `None` while they are still being read.
+    pub fn file_stats(&self) -> Option<std::borrow::Cow<'_, [FileStat]>> {
+        if let Some(stats) = &self.stats {
+            return Some(std::borrow::Cow::Borrowed(stats));
+        }
+        (!self.files.is_empty()).then(|| {
+            std::borrow::Cow::Owned(
+                self.files.iter().map(|f| FileStat { path: f.path.clone(), additions: f.additions(), deletions: f.deletions() }).collect(),
+            )
+        })
+    }
+
+    /// The pull request a merge or squash commit names: "Merge pull request #12 …" or "… (#12)".
+    pub fn pull_request(&self) -> Option<u32> {
+        let s = &self.summary;
+        let digits = |t: &str| {
+            let n: String = t.chars().take_while(char::is_ascii_digit).collect();
+            n.parse().ok()
+        };
+        if let Some(rest) = s.strip_prefix("Merge pull request #") {
+            return digits(rest);
+        }
+        let open = s.strip_suffix(')')?.rfind("(#")?;
+        digits(&s[open + 2..])
+    }
+}
+
+/// One file of a commit with its added and deleted line counts (binary files count 0).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStat {
+    pub path: String,
+    pub additions: usize,
+    pub deletions: usize,
 }
 
 /// Mock data does not produce every state yet; the views handle all of them.

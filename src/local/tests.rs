@@ -621,3 +621,24 @@ fn restored_tools_do_not_commit_an_unrelated_changes_draft() {
     assert_eq!(rt.state.changes_ui.summary.text, "Draft commit");
     assert_eq!(r.git(&["diff", "--cached", "--name-only"]), "draft.md");
 }
+
+#[test]
+fn commit_stats_count_lines_per_file_and_follow_renames() {
+    let r = Repo::new();
+    fs::write(r.root.join("a.txt"), "one\ntwo\n").unwrap();
+    r.git(&["add", "."]);
+    r.git(&["commit", "-m", "first"]);
+    let first = r.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    r.git(&["mv", "a.txt", "b.txt"]);
+    fs::write(r.root.join("b.txt"), "one\ntwo\nthree\n").unwrap();
+    fs::write(r.root.join("logo.bin"), [0u8, 159, 146, 150, 0]).unwrap();
+    r.git(&["add", "."]);
+    r.git(&["commit", "-m", "second"]);
+    let second = r.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    let stats = read::stats(&r.root, &[first.clone(), second.clone()]).unwrap();
+    let stat = |path: &str, additions, deletions| crate::state::FileStat { path: path.into(), additions, deletions };
+    assert_eq!(stats[&first], vec![stat("a.txt", 2, 0)]);
+    assert_eq!(stats[&second], vec![stat("b.txt", 1, 0), stat("logo.bin", 0, 0)]);
+    assert!(read::stats(&r.root, &["not-a-sha".into()]).is_err());
+}

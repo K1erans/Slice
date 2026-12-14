@@ -126,9 +126,7 @@ pub(super) fn commit_row(s: &State, branch: usize, r: usize, c: &super::CommitRo
     )
     .on_press(move |s: &mut State, tx: &mut Tx| match (&full, in_history) {
         (Some(sha), true) => {
-            s.history_ui.selected = Some(sha.clone());
-            s.history_ui.search.clear();
-            s.navigate(Route::History);
+            crate::views::history::show_commit(s, sha.clone());
         }
         _ => s.toast(format!("Switch to {name} to browse its history"), false, tx),
     })

@@ -1,17 +1,20 @@
-//! History (Route::History): the current branch's commits in the middle list,
-//! the selected commit's header, actions and file diffs in the detail pane.
+//! History (Route::History): the current branch's commits as dense full-width rows (files,
+//! line counts, push state, PR and tags). Opening one focuses on its diff: navigation hides,
+//! the toolbar carries the commit's title, Back and newer / older, and a slim strip holds its
+//! details and actions above the changed files and diffs.
 
 mod detail;
+mod rows;
 
 use std::collections::HashSet;
 
-use rune::{El, Key, KeyEvent, TextEdit, Tx, col, row};
-use rune_kit::{Button, ButtonVariant, Kit, TextInput};
+use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, row, text};
+use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Kit, TextInput};
 
 use crate::icons;
 use crate::local::{self, Action};
 use crate::state::*;
-use crate::theme::{colors, size};
+use crate::theme::{colors, ty};
 use crate::ui;
 
 /// Key of the commit listbox.
@@ -20,10 +23,18 @@ const LIST_KEY: &str = "history/list";
 /// View-local state for this area (embedded in `State`).
 #[derive(Default)]
 pub struct HistoryUi {
-    /// Filter over summary / author / sha.
+    /// Filter over summary / author / sha / file path.
     pub search: TextEdit,
-    /// SHA of the selected commit; `None` selects the first visible one.
+    /// Only commits that are not pushed yet.
+    pub unpushed_only: bool,
+    /// SHA of the highlighted card; `None` highlights the first visible one.
     pub selected: Option<String>,
+    /// SHA of the commit shown on the commit screen; `None` shows the list.
+    pub open: Option<String>,
+    /// The open commit's whole message, past the first lines.
+    pub full_message: bool,
+    /// Navigation shown over an open commit (Ctrl+\); hidden by default to give the diff room.
+    pub navigation: bool,
     /// Collapsed file sections, as `"<sha>:<path>"` (files start expanded).
     pub collapsed: HashSet<String>,
     /// SHA of the commit the revert confirmation dialog is open for.
@@ -36,41 +47,94 @@ impl HistoryUi {
     }
 }
 
-/// Whether `c` matches the lower-cased search query.
+/// Whether `c` matches the lower-cased search query (a file path matches once its stats load).
 fn matches(c: &Commit, q: &str) -> bool {
     q.is_empty()
         || c.summary.to_lowercase().contains(q)
         || c.author.to_lowercase().contains(q)
         || c.sha.to_lowercase().starts_with(q)
+        || c.file_stats().is_some_and(|files| files.iter().any(|f| f.path.to_lowercase().contains(q)))
 }
 
-/// Indices into `s.commits` of the checked-out branch's history that pass the search
-/// filter, newest first.
+/// Indices into `s.commits` of the checked-out branch's history that pass the filters,
+/// newest first.
 fn visible(s: &State) -> Vec<usize> {
     let q = s.history_ui.query();
-    s.history().into_iter().filter(|&i| matches(&s.commits[i], &q)).collect()
+    let unpushed_only = s.history_ui.unpushed_only;
+    s.history()
+        .into_iter()
+        .filter(|&i| matches(&s.commits[i], &q) && (!unpushed_only || s.is_unpushed(&s.commits[i])))
+        .collect()
 }
 
-/// Index into `s.commits` of the selected commit, falling back to the first visible one.
+/// Index into `s.commits` of the highlighted card, falling back to the first visible one.
 fn selected_index(s: &State, vis: &[usize]) -> Option<usize> {
     let sel = s.history_ui.selected.as_deref();
     vis.iter().copied().find(|&i| Some(s.commits[i].sha.as_str()) == sel).or_else(|| vis.first().copied())
 }
 
-pub fn selected_sha(s: &State) -> Option<String> {
-    selected_index(s, &visible(s)).map(|i| s.commits[i].sha.clone())
+/// Index into `s.commits` of the commit on the commit screen. A commit that left the list
+/// (undone, or filtered out) returns to the list.
+fn open_index(s: &State, vis: &[usize]) -> Option<usize> {
+    let open = s.history_ui.open.as_deref()?;
+    vis.iter().copied().find(|&i| s.commits[i].sha == open)
+}
+
+/// SHA of the commit on the commit screen (local repositories load its patch).
+pub fn open_sha(s: &State) -> Option<String> {
+    open_index(s, &visible(s)).map(|i| s.commits[i].sha.clone())
+}
+
+/// Whether a commit is open on screen: navigation hides and the toolbar carries the commit.
+pub fn focused(s: &State) -> bool {
+    s.route == Route::History && open_index(s, &visible(s)).is_some()
 }
 
 /// Whether History currently shows a commit's diff (for the toolbar's Split | Unified).
 pub fn shows_diff(s: &State) -> bool {
-    selected_index(s, &visible(s)).is_some_and(|i| !s.commits[i].files.is_empty())
+    open_index(s, &visible(s)).is_some_and(|i| !s.commits[i].files.is_empty())
+}
+
+/// Show one commit on the commit screen from another page (Branches, Tags, a merge).
+pub fn show_commit(s: &mut State, sha: String) {
+    s.history_ui.search.clear();
+    s.history_ui.unpushed_only = false;
+    open(s, sha);
+    s.navigate(Route::History);
+}
+
+fn open(s: &mut State, sha: String) {
+    if s.history_ui.open.as_ref() != Some(&sha) {
+        s.history_ui.full_message = false;
+    }
+    s.history_ui.selected = Some(sha.clone());
+    s.history_ui.open = Some(sha);
+}
+
+/// Back to the list, with the card just shown highlighted and in view.
+fn close(s: &mut State, tx: &mut Tx) {
+    if let Some(sha) = s.history_ui.open.take() {
+        tx.scroll_into_view(row_key(&sha));
+        tx.focus(row_key(&sha), false);
+    }
+}
+
+/// Show the next (`delta` 1, older) or previous (-1, newer) commit in the list.
+fn step(s: &mut State, delta: isize) {
+    let vis = visible(s);
+    let Some(pos) = open_index(s, &vis).and_then(|i| vis.iter().position(|&v| v == i)) else { return };
+    let next = pos as isize + delta;
+    if (0..vis.len() as isize).contains(&next) {
+        let sha = s.commits[vis[next as usize]].sha.clone();
+        open(s, sha);
+    }
 }
 
 fn row_key(sha: &str) -> String {
     format!("history/commit/{sha}")
 }
 
-/// Move the selection `delta` rows within the filtered list and scroll it into view.
+/// Move the highlight `delta` cards within the filtered list and scroll it into view.
 fn move_selection(s: &mut State, delta: isize, tx: &mut Tx) {
     let vis = visible(s);
     if vis.is_empty() {
@@ -83,7 +147,7 @@ fn move_selection(s: &mut State, delta: isize, tx: &mut Tx) {
     s.history_ui.selected = Some(sha);
 }
 
-/// Up/Down in the search field move the list selection.
+/// Up/Down in the search field move the highlight; Return opens it.
 fn on_search_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.mods.cmd || ev.mods.alt {
         return false;
@@ -91,44 +155,46 @@ fn on_search_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         Key::Up => move_selection(s, -1, tx),
         Key::Down => move_selection(s, 1, tx),
+        Key::Enter => match selected_index(s, &visible(s)) {
+            Some(i) => open(s, s.commits[i].sha.clone()),
+            None => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// On the commit screen: Esc back to the list, K newer, J older. Never while typing.
+pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let m = ev.mods;
+    if tx.text_focused() || m.cmd || m.ctrl || m.alt || s.history_ui.open.is_none() || s.history_ui.confirm_revert.is_some() {
+        return false;
+    }
+    match &ev.key {
+        Key::Escape => close(s, tx),
+        Key::Text(t) if t.eq_ignore_ascii_case("j") => step(s, 1),
+        Key::Text(t) if t.eq_ignore_ascii_case("k") => step(s, -1),
         _ => return false,
     }
     true
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let m = colors();
     let vis = visible(s);
-    let sel = selected_index(s, &vis);
-
-    let list = col()
-        .key("history/list-pane")
-        .w(size::LIST_W)
-        .h_full()
-        .min_h(0.0)
-        .fill(m.pane)
-        .border_sides([0.0, 1.0, 0.0, 0.0], m.border)
-        .child(search_bar(s, k))
-        .child(commit_list(s, k, &vis, sel));
-
-    let detail = match sel {
-        Some(i) if s.is_local() && i != 0 => match s.local.patch_status(&s.commits[i].sha) {
-            None => detail::empty("Loading commit…", "Reading the patch from Git."),
-            Some(Err(_)) => detail::empty("Cannot load this patch", "Refresh the repository to retry."),
-            Some(Ok(())) => detail::view(s, &s.commits[i], k, layer),
-        },
-        Some(i) => detail::view(s, &s.commits[i], k, layer),
-        None if s.history().is_empty() => detail::empty("No commits yet", "Commits on this branch show up here."),
-        None => detail::empty("No commit selected", "Pick a commit in the list to see its changes."),
-    };
-
-    row().key("history").grow(1.0).h_full().min_h(0.0).child(list).child(detail)
+    let page = col().key("history").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(colors().bg);
+    match open_index(s, &vis) {
+        Some(i) => page.child(detail::view(s, &s.commits[i], k, layer)),
+        None => page.child(search_bar(s, k)).child(list(s, &vis, k)),
+    }
 }
 
-/// The list's pane header: the search field, in the shared 44pt header row.
+// ---------------------------------------------------------------------------
+// The list
+
+/// The search field and the "Not pushed" filter, in the shared 44pt header row.
 fn search_bar(s: &State, k: &Kit) -> El {
     let mut input = TextInput::new(&s.history_ui.search)
-        .placeholder("Filter by summary, author or SHA")
+        .placeholder("Filter by summary, author, SHA or file")
         .label("Filter commits")
         .leading_icon(&icons::SEARCH)
         .width(None)
@@ -137,53 +203,133 @@ fn search_bar(s: &State, k: &Kit) -> El {
     if !s.history_ui.search.text.is_empty() {
         input = input.clear_button();
     }
-    ui::list_header("history/search-bar").px(8.0).child(input.build(k).key("history/search").grow(1.0))
+    let mut bar = ui::list_header("history/search-bar").child(input.build(k).key("history/search").grow(1.0));
+    let any_unpushed = s.history().into_iter().any(|i| s.is_unpushed(&s.commits[i]));
+    if any_unpushed || s.history_ui.unpushed_only {
+        bar = bar.child(
+            Button::new("Not pushed")
+                .icon(&icons::ARROW_UP)
+                .variant(ButtonVariant::Ghost)
+                .pressed(s.history_ui.unpushed_only)
+                .help("Show only commits that are not pushed yet")
+                .on_press(|s: &mut State| s.history_ui.unpushed_only ^= true)
+                .build(k)
+                .key("history/unpushed-only"),
+        );
+    }
+    bar
 }
 
-fn commit_list(s: &State, k: &Kit, vis: &[usize], sel: Option<usize>) -> El {
+fn list(s: &State, vis: &[usize], k: &Kit) -> El {
     if vis.is_empty() {
         return no_results(s, k);
     }
-    let rows: Vec<El> = vis
-        .iter()
-        .map(|&i| {
-            let c = &s.commits[i];
-            let sha = c.sha.clone();
-            ui::commit_row(
-                row_key(&c.sha),
-                ui::CommitRowInfo {
-                    summary: &c.summary,
-                    author: &c.author,
-                    age: &c.age,
-                    short_sha: c.short_sha(),
-                    unpushed: s.is_unpushed(c),
-                    tags: &c.tags,
-                },
-                Some(i) == sel,
-                k,
-            )
-            .on_press(move |s: &mut State| s.history_ui.selected = Some(sha.clone()))
-        })
-        .collect();
-    ui::list_body(LIST_KEY, "Commits").children(rows)
+    let sel = selected_index(s, vis);
+    // Arrow keys move focus between rows; Return or a click opens one.
+    col()
+        .key(LIST_KEY)
+        .role("listbox")
+        .label("Commits")
+        .focus_group()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(8.0)
+        .py(6.0)
+        .gap(2.0)
+        .scroll(ScrollSpec::default())
+        .children(vis.iter().map(|&i| rows::view(s, &s.commits[i], Some(i) == sel, k)))
 }
 
 /// Empty search result state in the list.
 fn no_results(s: &State, k: &Kit) -> El {
     let q = s.history_ui.search.text.trim().to_owned();
-    let (title, hint) = if q.is_empty() {
-        ("No commits yet".to_owned(), "")
+    let filtered = !q.is_empty() || s.history_ui.unpushed_only;
+    let (title, hint) = if !q.is_empty() {
+        (format!("No commits match “{q}”"), "Search matches summaries, authors, SHAs and file paths.")
+    } else if filtered {
+        ("Every commit is pushed".to_owned(), "")
     } else {
-        (format!("No commits match “{q}”"), "Search matches summaries, authors and SHAs.")
+        ("No commits yet".to_owned(), "Commits on this branch show up here.")
     };
-    let clear = (!q.is_empty()).then(|| {
-        Button::new("Clear filter")
+    let clear = filtered.then(|| {
+        Button::new("Clear filters")
             .variant(ButtonVariant::Neutral)
-            .on_press(|s: &mut State| s.history_ui.search = TextEdit::default())
+            .on_press(|s: &mut State| {
+                s.history_ui.search = TextEdit::default();
+                s.history_ui.unpushed_only = false;
+            })
             .build(k)
             .key("history/clear-search")
     });
-    ui::empty_state("history/no-results", ui::EmptyKind::List, &icons::SEARCH, &title, hint, clear)
+    ui::empty_state("history/no-results", ui::EmptyKind::Detail, &icons::HISTORY, &title, hint, clear)
+}
+
+// ---------------------------------------------------------------------------
+// The commit screen
+
+/// The toolbar's leading side over an open commit: Back to History, the title and short SHA.
+pub fn toolbar_lead(s: &State, k: &Kit) -> Option<El> {
+    let m = colors();
+    let c = &s.commits[open_index(s, &visible(s)).filter(|_| s.route == Route::History)?];
+    Some(
+        row()
+            .key("history/commit-lead")
+            .shrink()
+            .min_w(0.0)
+            .gap(10.0)
+            .center_y()
+            .child(
+                Button::new("History")
+                    .icon(&crate::views::review::shell_header::CHEVRON_LEFT)
+                    .variant(ButtonVariant::Ghost)
+                    .help("Back to the list")
+                    .shortcut("Esc")
+                    .on_press(close)
+                    .build(k)
+                    .key("history/back"),
+            )
+            .child(row().w(1.0).h(18.0).fill(m.border_strong))
+            .child(
+                text(c.summary.clone())
+                    .key("history/title")
+                    .font(ty::ROW_TITLE)
+                    .color(m.fg)
+                    .help(c.summary.clone())
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(text(c.short_sha().to_owned()).font(ty::META_MONO).color(m.fg_faint)),
+    )
+}
+
+/// "n of m" and newer / older, in the toolbar over an open commit.
+pub fn toolbar_steps(s: &State, k: &Kit) -> Option<El> {
+    let m = colors();
+    let vis = visible(s);
+    let i = open_index(s, &vis).filter(|_| s.route == Route::History)?;
+    let pos = vis.iter().position(|&v| v == i).unwrap_or(0);
+    let nav = |icon: &'static rune::Icon, key: &str, label: &str, shortcut: &str, delta: isize, enabled: bool| {
+        IconButton::new(icon)
+            .variant(IconButtonVariant::GhostMuted)
+            .label(label)
+            .shortcut(shortcut)
+            .disabled(!enabled)
+            .on_press(move |s: &mut State| step(s, delta))
+            .build(k)
+            .key(key.to_owned())
+    };
+    Some(
+        row()
+            .key("history/steps")
+            .gap(2.0)
+            .center_y()
+            .child(text(format!("{} of {}", pos + 1, vis.len())).font(ty::COUNT).color(m.fg_muted).pr(6.0))
+            .child(nav(&icons::CHEVRON_UP, "history/newer", "Newer commit", "K", -1, pos > 0))
+            .child(nav(&icons::CHEVRON_DOWN, "history/older", "Older commit", "J", 1, pos + 1 < vis.len()))
+            .child(row().w(1.0).h(18.0).ml(10.0).fill(m.border_strong)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -203,6 +349,7 @@ fn revert(s: &mut State, tx: &mut Tx) {
     let Some(orig) = s.commits.iter().find(|c| c.sha == sha).cloned() else { return };
     let new_sha = mock_sha(&orig.sha, s.commits.len());
     let commit = Commit {
+        stats: None,
         sha: new_sha.clone(),
         summary: format!("Revert \"{}\"", orig.summary),
         description: format!("This reverts commit {}.", orig.sha),
@@ -215,7 +362,7 @@ fn revert(s: &mut State, tx: &mut Tx) {
     };
     s.commits.insert(0, commit);
     s.branch_mut().ahead += 1;
-    s.history_ui.selected = Some(new_sha);
+    open(s, new_sha);
     s.toast(format!("Reverted {}", orig.short_sha()), false, tx);
 }
 
@@ -243,6 +390,7 @@ fn undo(s: &mut State, sha: &str, tx: &mut Tx) {
     let b = s.branch_mut();
     b.ahead = b.ahead.saturating_sub(1);
     s.history_ui.selected = None;
+    s.history_ui.open = None;
     let files = if n == 1 { "1 file".to_owned() } else { format!("{n} files") };
     s.toast(format!("Undid {short} · {files} back in Changes"), false, tx);
 }
@@ -311,20 +459,56 @@ pub fn scene_no_results(s: &mut State) {
     s.history_ui.search = TextEdit::new("zzz");
 }
 
-/// An unpushed commit selected (shows "Undo commit").
+/// An unpushed commit open (shows "Undo commit").
 pub fn scene_unpushed(s: &mut State) {
     s.route = Route::History;
-    s.history_ui.selected = s.commits.iter().find(|c| c.unpushed).map(|c| c.sha.clone());
+    if let Some(sha) = s.commits.iter().find(|c| c.unpushed).map(|c| c.sha.clone()) {
+        open(s, sha);
+    }
 }
 
-/// A pushed commit with a description selected.
+/// A pushed commit with a description open.
 pub fn scene_pushed(s: &mut State) {
     s.route = Route::History;
-    s.history_ui.selected = s.commits.iter().find(|c| !c.unpushed && !c.description.is_empty()).map(|c| c.sha.clone());
+    if let Some(sha) = s.commits.iter().find(|c| !c.unpushed && !c.description.is_empty()).map(|c| c.sha.clone()) {
+        open(s, sha);
+    }
 }
 
 /// The revert confirmation dialog open.
 pub fn scene_revert_dialog(s: &mut State) {
     scene_pushed(s);
-    s.history_ui.confirm_revert = s.history_ui.selected.clone();
+    s.history_ui.confirm_revert = s.history_ui.open.clone();
+}
+
+/// An open commit in split mode: each side scrolls on its own and the card fits the window.
+pub fn scene_split(s: &mut State) {
+    scene_unpushed(s);
+    s.diff_mode = DiffMode::Split;
+}
+
+/// Only the commits that are not pushed.
+pub fn scene_unpushed_only(s: &mut State) {
+    s.route = Route::History;
+    s.history_ui.unpushed_only = true;
+}
+
+/// A search that matches a file path, not a summary.
+pub fn scene_file_search(s: &mut State) {
+    s.route = Route::History;
+    s.history_ui.search = TextEdit::new("metrics.ts");
+}
+
+/// A commit with several files and a long message: the file list and the clamped message.
+pub fn scene_many_files(s: &mut State) {
+    scene_unpushed(s);
+    let extra: Vec<FileDiff> = s.changes.iter().map(|c| c.diff.clone()).collect();
+    if let Some(c) = s.commits.iter_mut().find(|c| Some(&c.sha) == s.history_ui.open.as_ref()) {
+        c.files.extend(extra);
+        c.description = "Moves the hard-coded 5s timeout into LedgerConfig so ops can tune it per environment.\n\n\
+            Refund batches regularly take longer than five seconds, and the only fix so far has been a redeploy. \
+            The timeout now comes from LEDGER_TIMEOUT_MS, with a separate refund timeout for slow batches.\n\n\
+            The client reads both once at start-up. Tests cover the defaults and the overrides."
+            .into();
+    }
 }

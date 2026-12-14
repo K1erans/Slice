@@ -644,6 +644,7 @@ pub fn continue_merge(s: &mut State, tx: &mut Tx) {
     s.commits.insert(
         0,
         Commit {
+            stats: None,
             sha: sha.clone(),
             summary: summary.clone(),
             description: format!("# Conflicts:\n#\t{}", paths.join("\n#\t")),
@@ -661,8 +662,7 @@ pub fn continue_merge(s: &mut State, tx: &mut Tx) {
     b.last_commit_summary = summary.clone();
     b.last_commit_age = "just now".into();
     s.conflicts_ui = ConflictsUi::default();
-    s.history_ui.selected = Some(sha);
-    s.navigate(Route::History);
+    crate::views::history::show_commit(s, sha);
     s.toast(format!("Merged {} into {}", merge.from, merge.into), false, tx);
 }
 

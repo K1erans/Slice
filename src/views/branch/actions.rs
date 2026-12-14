@@ -172,6 +172,7 @@ pub(super) fn merge_into_current(s: &mut State, i: usize, tx: &mut Tx) {
         return local::confirm(s, Action::Merge(from), message);
     }
     let commit = Commit {
+        stats: None,
         sha: super::fake_sha(&format!("merge {from} {into} {}", s.commits.len())),
         summary: format!("Merge branch '{from}' into {into}"),
         description: String::new(),

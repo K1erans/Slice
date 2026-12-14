@@ -21,7 +21,7 @@ mod views;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod updates;
 
-use rune::AppSpec;
+use rune::{AppSpec, Chrome};
 
 use state::State;
 
@@ -58,6 +58,12 @@ fn startup_spec() -> AppSpec<State> {
     }
 }
 
+/// A standard titled window. Rune's default draws the content under a transparent macOS
+/// titlebar, which puts the traffic lights over the sidebar logo and page headers. Slice has
+/// no custom titlebar (docs/DESIGN.md), so the native one holds them. Other platforms keep
+/// their native frame either way.
+const CHROME: Chrome = Chrome { full_size_content: false, traffic_lights: None, drag_regions: false };
+
 /// The Wayland app ID and X11 WM_CLASS match the launcher in `assets/slice.desktop`.
 const APP_ID: &str = "slice";
 
@@ -66,5 +72,5 @@ fn main() {
     if updates::start() { return; }
     rune::set_app_id(APP_ID);
     let scene = cfg!(debug_assertions) && std::env::args_os().any(|arg| arg == "--scene");
-    rune::run(if scene { spec() } else { startup_spec() });
+    rune::App::new(if scene { spec() } else { startup_spec() }).chrome(CHROME).run();
 }

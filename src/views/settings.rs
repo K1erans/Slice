@@ -155,7 +155,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .min_h(0.0)
         // Esc leaves Settings, like Done (an open Select hears it first).
         .on_escape(|s: &mut State, _tx: &mut rune::Tx| done(s))
-        .child(header(k))
+        .child(header(crate::views::sidebar::visible(s), k))
         .child(
             row()
                 .key("settings/body")
@@ -177,17 +177,20 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         )
 }
 
-/// 52pt header: "Settings" and Done.
-fn header(k: &Kit) -> El {
+/// 52pt header: "Settings" and Done. Without navigation beside it, it starts at the
+/// window's left edge and clears the macOS traffic lights.
+fn header(navigation: bool, k: &Kit) -> El {
     let m = colors();
     row()
         .key("settings/header")
         .w_full()
         .h(size::TOOLBAR_H)
-        .px(20.0)
+        .pl(if navigation { 20.0 } else { ui::leading(20.0) })
+        .pr(20.0)
         .center_y()
         .justify_between()
         .border_sides([0.0, 0.0, 1.0, 0.0], m.border)
+        .window_drag()
         .child(
             row()
                 .gap(8.0)

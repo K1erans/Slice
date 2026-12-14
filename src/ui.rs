@@ -3,9 +3,33 @@
 //! Keybind, Popover, Menu, Dialog, …) built with `theme::kit()`; use these for
 //! the design's own atoms.
 
+use std::cell::Cell;
+
 use rune::{El, Icon, row, text};
 
 use crate::theme::{Colors, colors, size, ty};
+
+thread_local! {
+    static WINDOW_CONTROLS: Cell<f32> = const { Cell::new(0.0) };
+}
+
+/// Record how far the macOS traffic lights reach from the window's left edge this frame
+/// (`Cx::titlebar_inset`: 0 on other platforms and in full screen). `app::view` calls it.
+pub fn set_window_controls(inset: f32) {
+    WINDOW_CONTROLS.set(inset);
+}
+
+/// Whether the traffic lights are drawn over the content this frame.
+pub fn has_window_controls() -> bool {
+    WINDOW_CONTROLS.get() > 0.0
+}
+
+/// Leading padding for a header that starts at the window's left edge: `base`, or enough to
+/// clear the traffic lights with a 14pt gap.
+pub fn leading(base: f32) -> f32 {
+    let inset = WINDOW_CONTROLS.get();
+    if inset > 0.0 { base.max(inset + 14.0) } else { base }
+}
 
 /// A 16pt line icon tinted `color`.
 pub fn icon(i: &'static Icon, color: rune::Color) -> El {

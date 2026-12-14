@@ -116,6 +116,12 @@ The mock interactions below describe the demo workspace.
 
 - The diagram shows the default Sidebar layout. Settings → Appearance also offers
   a 58pt Icon rail and 56pt Top tabs. Narrow windows use icons in the tab strip.
+- On macOS the window has no titlebar band. The traffic lights sit in the 52pt
+  header row and the top-left header pads past them, as in the Mac build of Winograd.
+  The sidebar header uses an 18pt logo with the name in ROW_TITLE so both fit after
+  the lights. The icon rail widens to hold the lights in its header. Header bands move
+  the window. Linux keeps its native frame.
+<!-- 2026-12-14: "remove this I dont like this bar … by making the logos and text smaller" -->
 - Ctrl+\ temporarily hides or shows navigation. The palette button opens Appearance.
 - Workspace layout, review layout and file density persist in the Slice config directory in `layout`.
   The scenes `layout-sidebar`, `layout-rail`, `layout-tabs` and `changes-compact`

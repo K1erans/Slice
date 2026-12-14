@@ -58,11 +58,25 @@ fn startup_spec() -> AppSpec<State> {
     }
 }
 
-/// A standard titled window. Rune's default draws the content under a transparent macOS
-/// titlebar, which puts the traffic lights over the sidebar logo and page headers. Slice has
-/// no custom titlebar (docs/DESIGN.md), so the native one holds them. Other platforms keep
-/// their native frame either way.
-const CHROME: Chrome = Chrome { full_size_content: false, traffic_lights: None, drag_regions: false };
+/// macOS: no titlebar band. The content fills the window and the traffic lights sit in the
+/// 52pt header row, centred on it. The header in the top-left corner leaves room for them
+/// (`ui::leading`), and only header bands marked `.window_drag()` move the window, so the
+/// buttons under AppKit's titlebar stay clickable.
+const MAC_CHROME: Chrome = Chrome {
+    full_size_content: true,
+    traffic_lights: Some((16.0, (theme::size::TOOLBAR_H - Chrome::TRAFFIC_LIGHT) / 2.0)),
+    drag_regions: true,
+};
+
+/// Other platforms keep their native frame and report no traffic lights, also in headless
+/// runs. `--chrome` previews the Mac window from any platform.
+fn chrome() -> Chrome {
+    if cfg!(target_os = "macos") || std::env::args_os().any(|arg| arg == "--chrome") {
+        MAC_CHROME
+    } else {
+        Chrome { full_size_content: false, traffic_lights: None, drag_regions: false }
+    }
+}
 
 /// The Wayland app ID and X11 WM_CLASS match the launcher in `assets/slice.desktop`.
 const APP_ID: &str = "slice";
@@ -72,5 +86,5 @@ fn main() {
     if updates::start() { return; }
     rune::set_app_id(APP_ID);
     let scene = cfg!(debug_assertions) && std::env::args_os().any(|arg| arg == "--scene");
-    rune::App::new(if scene { spec() } else { startup_spec() }).chrome(CHROME).run();
+    rune::App::new(if scene { spec() } else { startup_spec() }).chrome(chrome()).run();
 }

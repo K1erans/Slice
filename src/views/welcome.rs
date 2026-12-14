@@ -44,6 +44,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .h_full()
         .min_h(0.0)
         .fill(m.bg)
+        // No header band here: the page's empty space moves the window on macOS.
+        .window_drag()
         .scroll(ScrollSpec::default())
         .child(col().w_full().grow(1.0).py(28.0).center().child(column))
 }

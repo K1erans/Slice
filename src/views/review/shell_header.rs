@@ -106,11 +106,13 @@ pub fn header(s: &State, k: &Kit, minimal: bool) -> El {
         .role("toolbar")
         .w_full()
         .h(size::TOOLBAR_H)
-        .px(16.0)
+        .pl(if crate::views::sidebar::visible(s) { 16.0 } else { crate::ui::leading(16.0) })
+        .pr(16.0)
         .gap(8.0)
         .center_y()
         .fill(m.bg)
-        .border_sides([0.0, 0.0, 1.0, 0.0], m.border);
+        .border_sides([0.0, 0.0, 1.0, 0.0], m.border)
+        .window_drag();
 
     if !crate::views::sidebar::visible(s) {
         bar = bar.child(

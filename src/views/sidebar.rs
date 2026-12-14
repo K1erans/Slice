@@ -209,11 +209,13 @@ pub fn view(s: &State, (width, height): (f32, f32), k: &Kit, layer: &mut Vec<El>
         return nav
             .w_full()
             .h(56.0)
-            .px(14.0)
+            .pl(ui::leading(14.0))
+            .pr(14.0)
             .gap(4.0)
             .center_y()
             .border_sides([0.0, 0.0, 1.0, 0.0], m.border)
-            .child(ui::logo(24.0).mr(8.0))
+            .window_drag()
+            .child(ui::logo(18.0).mr(8.0))
             .child(repo.mr(12.0))
             .children(repository.into_iter().chain(collaboration).map(items))
             .child(rune::spacer())
@@ -221,12 +223,14 @@ pub fn view(s: &State, (width, height): (f32, f32), k: &Kit, layer: &mut Vec<El>
             .child(settings)
             .child(hide());
     }
+    // On macOS the rail widens to hold the traffic lights in its header.
+    let rail_w = if ui::has_window_controls() { ui::leading(0.0) - 4.0 } else { 58.0 };
     nav = nav
-        .w(if rail { 58.0 } else { size::SIDEBAR_W })
+        .w(if rail { rail_w.max(58.0) } else { size::SIDEBAR_W })
         .h_full()
         .min_h(0.0)
         .border_sides([0.0, 1.0, 0.0, 0.0], m.border);
-    let header = row().key("sidebar/header").w_full().h(size::TOOLBAR_H).center_y().gap(9.0);
+    let header = row().key("sidebar/header").w_full().h(size::TOOLBAR_H).center_y().gap(8.0).window_drag();
     let footer = if rail {
         col()
             .w_full()
@@ -256,13 +260,14 @@ pub fn view(s: &State, (width, height): (f32, f32), k: &Kit, layer: &mut Vec<El>
             .child(settings)
     };
     let header = if rail {
-        header.center().child(ui::logo(26.0))
+        // The traffic lights fill the rail's header on macOS.
+        if ui::has_window_controls() { header } else { header.center().child(ui::logo(26.0)) }
     } else {
         header
-            .pl(18.0)
+            .pl(ui::leading(18.0))
             .pr(10.0)
-            .child(ui::logo(25.0))
-            .child(text("Slice").font(ty::H2).color(m.fg))
+            .child(ui::logo(18.0))
+            .child(text("Slice").font(ty::ROW_TITLE).color(m.fg))
             .child(rune::spacer())
             .child(hide())
     };

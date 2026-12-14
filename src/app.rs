@@ -201,6 +201,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     theme::apply(&s.settings.theme().palette);
     // Settings → Appearance: diff font size and whitespace, for every diff this frame.
     views::diff::set_display(s.settings.diff_font_size, s.settings.show_whitespace);
+    // macOS traffic lights over the header row: the top-left header pads past them.
+    crate::ui::set_window_controls(cx.titlebar_inset());
     let k = theme::kit();
     let m = theme::colors();
     let mut layer: Vec<El> = Vec::new();

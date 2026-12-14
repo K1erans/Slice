@@ -76,11 +76,13 @@ pub(super) fn toolbar(s: &State, k: &Kit) -> El {
         .key("prs/live")
         .w_full()
         .h(62.0)
-        .px(16.0)
+        .pl(ui::leading(16.0))
+        .pr(16.0)
         .center_y()
         .gap(12.0)
         .fill(m.surface)
         .border_sides([0.0, 0.0, 1.0, 0.0], m.border)
+        .window_drag()
         .child(ui::logo(26.0))
         .child(title);
     if super::shows_diff(s, live.filter) {

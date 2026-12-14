@@ -7,15 +7,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-// Pin the repository ID even if the repository is renamed. Official builds
-// take the exact owner/name from Actions, never from the user's checkout.
-#[cfg(not(test))]
-const REPO: &str = match option_env!("GITHUB_REPOSITORY") {
-    Some(repo) => repo,
-    None => "K1erans/slice",
-};
-#[cfg(test)]
-const REPO: &str = "K1erans/slice";
+// Address the repository by its ID, never by owner/name: a rename (mila → Slice)
+// changes the name GitHub reports, and builds that compared it could no longer
+// update. Never use the repository currently open in Slice.
 const REPO_ID: u64 = 1494298391;
 const WORKFLOW: &str = "macos.yml";
 const ARTIFACT: &str = "Slice-macOS-arm64";
@@ -29,12 +23,11 @@ const ARCHIVE_LIMIT: u64 = 256 * 1024 * 1024;
 #[derive(Deserialize)]
 struct Repository {
     id: u64,
-    full_name: String,
 }
 
 impl Repository {
     fn expected(&self) -> bool {
-        self.id == REPO_ID && self.full_name == REPO
+        self.id == REPO_ID
     }
 }
 
@@ -141,7 +134,7 @@ fn fetch(gh: &Path, current: &Build, output: &Path) -> Result<Option<Build>, Str
     let metadata = |suffix: &str| {
         request(
             gh,
-            &format!("repos/{REPO}/actions/{suffix}"),
+            &format!("repositories/{REPO_ID}/actions/{suffix}"),
             Vec::new(),
             METADATA_LIMIT,
             Duration::from_secs(25),
@@ -162,7 +155,7 @@ fn fetch(gh: &Path, current: &Build, output: &Path) -> Result<Option<Build>, Str
         tempfile::NamedTempFile::new_in(output.parent().ok_or(STORAGE)?).map_err(|_| STORAGE)?;
     let mut verified = request(
         gh,
-        &format!("repos/{REPO}/actions/artifacts/{}/zip", file.id),
+        &format!("repositories/{REPO_ID}/actions/artifacts/{}/zip", file.id),
         tmp,
         file.size_in_bytes,
         Duration::from_secs(180),

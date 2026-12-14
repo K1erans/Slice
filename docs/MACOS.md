@@ -4,6 +4,8 @@ Use macOS 14 or later and an account with read access to the private Slice repos
 
 **Moving from a build with the previous bundle identifier?** Quit the app and install the new build manually once. Move any existing `Slice.app` and hidden `.Slice-previous.app` backup out of `~/Applications` first. The new updater only accepts bundles with the `io.github.K1erans.Slice` identifier.
 
+**Updates stopped with "GitHub returned incomplete or unexpected build information"?** Builds 4 and earlier check the repository's old name, so they cannot update since the rename to Slice. Install build 6 or later manually once. Later builds identify the repository by its ID and keep updating after a rename.
+
 Settings now live in `~/.config/slice` by default. To keep your preferences, copy the contents of your previous configuration directory into the new folder before first launch. Select your theme again in Settings → Appearance and check your automatic update preference in Settings → Updates.
 
 ## Install once

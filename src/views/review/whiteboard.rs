@@ -207,7 +207,7 @@ fn count_chips(w: &Whiteboard) -> El {
     let m = colors();
     let default = w.decisions.iter().filter(|d| d.provenance == Provenance::Default).count();
     let guess = w.decisions.iter().filter(|d| d.provenance == Provenance::Guess).count();
-    let font = ty::COUNT.family(rune::tok::Family::Mono);
+    let font = ty::COUNT;
     let mut r = row().center_y().child(text(format!("{} decisions", w.decisions.len())).font(font).color(m.fg_muted));
     if default + guess > 0 {
         let mut parts = Vec::new();

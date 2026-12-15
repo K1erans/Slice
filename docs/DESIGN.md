@@ -344,15 +344,66 @@ the diff gets nearly the whole window.
   links back to each file. Finish review previews comments and submits them
   together with the verdict and summary. Changed patches flag outdated drafts
   and block submission until those comments are removed or reselected.
-- Connected reviews save queued comments and file marks locally in the Slice
-  configuration directory, scoped to account, repository and PR. Unqueued
-  text, review summaries and demo reviews stay in memory.
-- To connect, install Git and GitHub CLI with support for `gh api --slurp`,
+- Connected reviews save their unsent work locally in the Slice configuration
+  directory, per account, repository and PR: queued comments, file marks, the
+  review summary and verdict, an open line comment or suggestion, the
+  conversation comment and thread replies. Text is saved a second after typing
+  stops, on PR switch, on disconnect and on quit. A queued comment keeps the
+  lines it was written on and shows them under **Written on** once a push makes
+  it outdated. A restored line comment whose lines changed comes back as text
+  with **Select the lines again**. Demo reviews stay in memory.
+- **Suggest edit** works on live PRs too, on new-side lines of the patch. An
+  empty replacement suggests deleting the lines. A **Preview** under the comment
+  shows the replacement or deletion before it is queued or posted, and it posts
+  as a GitHub suggestion (the fence grows past any backticks in the code).
+- To connect, install Git and GitHub CLI with support for `gh api --slurp`
+  and `gh api graphql`,
   run `gh auth login` and enter the path to a trusted checkout. The origin
   must use GitHub.com HTTPS or SSH. Git pushes use Git’s configured credentials.
   The live header identifies the active GitHub login, repository and folder.
 - Search the current list by title, author or PR number. Refresh reloads
-  the checkout, PRs and selected conversation.
+  the checkout, PRs and selected conversation. Typing `#N`, `N` or a
+  github.com PR URL for this repository offers **Open #N** when the PR isn't
+  listed; it opens in any state. A URL for another repository says which
+  repository it belongs to. Closed and merged PRs open read-only: the header
+  shows the Closed or Merged pill and every write action is hidden, while
+  threads and Files stay readable.
+- **Show what blocks a merge before anyone presses Merge.** Live rows and the
+  header show the head commit's checks: passed, failed, pending, or a neutral
+  **No checks reported**. A readiness strip under the detail tabs gives
+  GitHub's verdict in one line with the review decision, unresolved threads and
+  a checks summary that opens each check in place. A failed check links to its
+  log on GitHub. A blocked strip shows only the verdict and the checks summary,
+  so it fits one line. Merge follows GitHub's merge state: teal only when GitHub
+  says ready and no review control is the next action (one teal button per
+  screen), enabled with a gold warning when
+  only an optional check failed, and otherwise disabled with the reason as its
+  tooltip (missing approval, requested changes, unresolved threads, a required
+  check, **Behind main**, **Conflicts with main**, **Draft, mark ready first**,
+  **Checking…**).
+- While Pull requests shows, the connected inbox re-reads the open list and the
+  selected PR every 60 seconds on a worker thread. A refresh never shows
+  progress or moves the selection, tab, scroll or drafts, and never changes the
+  head under an open confirmation. A push that leaves an open line comment's
+  lines alone keeps the composer; one that changes them keeps the text and
+  suggestion and asks to select the lines again. A failed refresh shows a muted **Last
+  updated N min ago** beside Refresh until a later read succeeds.
+- **Review threads** group inline discussion in Conversation, in time order
+  with the timeline's comments and review verdicts. Open threads show the code
+  lines, the comments, Resolve and a Reply box that posts at once. Resolved and
+  outdated threads collapse to one row that expands in place, with Reopen or
+  Resolve; consecutive collapsed rows share one card. Review verdicts carry an
+  **Approved**, **Changes requested** or **Review dismissed** tag, and live ages
+  read relative ("20 min ago"). A thread's `path:line` opens that line in Files. **All · Unresolved**
+  and **Hide bots** filter the list and are saved per repository; bot authors
+  carry a **bot** tag.
+- The live header offers **Open on GitHub**, which opens the PR's https URL in
+  the browser, and **Check out branch**, which runs where the repository's Git
+  runs. A same-repository PR uses its head branch, fast-forwarding a local copy
+  that is behind; a fork PR uses `pr/<N>`. With uncommitted changes a
+  confirmation names the count first. Nothing is stashed, reset or forced, a
+  diverged local branch stops the checkout, and Git's refusal shows in the
+  error strip.
 - Approve, Request changes and Comment submit reviews on other authors’ PRs.
   The conversation composer and diff line selections can post comments.
   Close PR keeps the branch. Merge PR offers enabled merge methods and

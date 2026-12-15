@@ -14,12 +14,14 @@ Reviewed against `1fc1882` on 13 December 2026. The order below is a recommendat
 
 ## 1. Connected pull requests
 
-- [ ] Show checks for the current PR commit in the list and detail view. Distinguish passed, failed, pending and unavailable results. Link failures to their logs.
-- [ ] Show required approvals, requests for changes, conflicts and unresolved discussions beside the merge decision. Refresh them when the PR changes.
-- [ ] Group replies into threads. Filter resolved, outdated and bot comments, jump to the relevant lines, and support resolving and reopening threads.
-- [ ] Bring the demo’s suggested edits to live diffs. Preview replacements and deletions before queuing or posting them.
-- [ ] Restore unfinished review summaries and unqueued comments after restart. Keep the original excerpt when a changed patch makes a draft outdated.
-- [ ] Open a live PR by URL or number, open it on GitHub, and offer branch checkout with a warning if local work could be affected.
+Verified on 15 December 2026 against GitHub CLI fixtures for local and remote repositories. The list and detail reads were also checked read-only against a live public repository. Writes (resolve, reply, merge) have only been exercised against the fixtures.
+
+- [x] Show checks for the current PR commit in the list and detail view. Distinguish passed, failed, pending and unavailable results. Link failures to their logs.
+- [x] Show required approvals, requests for changes, conflicts and unresolved discussions beside the merge decision. Refresh them when the PR changes.
+- [x] Group replies into threads. Filter resolved, outdated and bot comments, jump to the relevant lines, and support resolving and reopening threads.
+- [x] Bring the demo’s suggested edits to live diffs. Preview replacements and deletions before queuing or posting them.
+- [x] Restore unfinished review summaries and unqueued comments after restart. Keep the original excerpt when a changed patch makes a draft outdated.
+- [x] Open a live PR by URL or number, open it on GitHub, and offer branch checkout with a warning if local work could be affected.
 
 ## 2. Guided review and AI tools
 

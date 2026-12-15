@@ -20,11 +20,14 @@ fragment Summary on PullRequest {
   reviewRequests(first: 50) { nodes { requestedReviewer { __typename ... on User { login } } } }
 }";
 
-/// Up to 100 open PRs, newest first, with the head commit's check rollup.
+/// One page of open PRs, newest first, with the head commit's check rollup. Pages stay
+/// small because GitHub computes merge state per PR and times out (HTTP 502) on a page of
+/// 100 in a busy repository.
 pub(super) const LIST: &str = "
-query PullRequests($owner: String!, $name: String!) {
+query PullRequests($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
+    pullRequests(states: OPEN, first: 40, after: $after, orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
       nodes { ...Summary commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }
     }
   }
@@ -88,6 +91,23 @@ pub(super) fn data(reply: Value) -> Result<Value> {
         Some(data) if data.is_object() => Ok(data.clone()),
         _ => Err("Invalid GitHub response. No data.".into()),
     }
+}
+
+/// The cursor of the page after this list reply, when GitHub says there is one.
+pub(super) fn next_page(data: &Value) -> Option<String> {
+    let info = &data["repository"]["pullRequests"]["pageInfo"];
+    (info["hasNextPage"] == true)
+        .then(|| info["endCursor"].as_str())
+        .flatten()
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned)
+}
+
+/// A `gh` failure that a second read may not hit: GitHub's gateway timing out a costly query.
+pub(super) fn transient(error: &str) -> bool {
+    ["HTTP 502", "HTTP 504", "unexpected end of JSON input"]
+        .iter()
+        .any(|e| error.contains(e))
 }
 
 /// The open PRs of a list reply.
@@ -182,12 +202,7 @@ fn summary(v: &Value, login: &str) -> Result<PullRequest> {
         base,
         state,
         checks: ChecksState::Unavailable,
-        age: v["createdAt"]
-            .as_str()
-            .unwrap_or("")
-            .chars()
-            .take(10)
-            .collect(),
+        age: super::ago(v["createdAt"].as_str().unwrap_or("")),
         additions: v["additions"].as_u64().unwrap_or(0) as usize,
         deletions: v["deletions"].as_u64().unwrap_or(0) as usize,
         review_requested: requested,
@@ -298,13 +313,9 @@ fn comment(v: &Value) -> PrComment {
     PrComment {
         author_initials: initials(&author),
         author,
-        age: v["createdAt"]
-            .as_str()
-            .unwrap_or("")
-            .chars()
-            .take(16)
-            .collect::<String>()
-            .replace('T', " "),
+        age: super::ago(v["createdAt"].as_str().unwrap_or("")),
+        at: v["createdAt"].as_str().unwrap_or("").into(),
+        verdict: None,
         body: v["body"].as_str().unwrap_or("").into(),
         location: None,
         bot,

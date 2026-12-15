@@ -4,6 +4,7 @@ use super::{LineDraft, PrTab, PullRequestsUi, ReviewKind};
 use crate::github::{Inline, Repo};
 use crate::guide::Side;
 use crate::state::{FileDiff, PullRequest, State};
+use crate::theme::store::config_dir;
 use rune::{TextEdit, Tx};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -160,6 +161,9 @@ impl Drafts {
         }
         let Some(line) = &self.line else { return true };
         fill(&mut ui.line_text, &line.text);
+        if ui.line_draft.is_none() && ui.suggestion.is_none() {
+            ui.suggestion = line.suggestion.as_deref().map(TextEdit::new);
+        }
         let Some(at) = &line.at else { return true };
         if ui.line_draft.is_some() {
             return true;
@@ -177,7 +181,6 @@ impl Drafts {
             .find(|f| f.path == at.path)
             .is_some_and(|f| super::tools::excerpt(f, &draft) == at.excerpt);
         if fits {
-            ui.suggestion = line.suggestion.as_deref().map(TextEdit::new);
             ui.line_draft = Some(draft);
         }
         fits
@@ -255,15 +258,6 @@ pub(super) fn toggle(s: &mut State, n: u32, i: usize) {
     save(s, n);
 }
 
-/// Where review records live: the Slice configuration directory, which tests have only
-/// inside the connected-inbox fixture's own folder.
-fn dir() -> Option<PathBuf> {
-    if cfg!(test) {
-        return std::env::var_os("SLICE_INBOX_FIXTURE").and(std::env::var_os("SLICE_CONFIG_DIR")).map(PathBuf::from);
-    }
-    crate::theme::store::config_dir()
-}
-
 fn path_for(dir: &Path, repo: &Repo, n: u32) -> PathBuf {
     let key = format!("github.com/{}/{}/{}", repo.login, repo.name, n).to_lowercase();
     dir.join("reviews").join(format!("{}.json", blake3::hash(key.as_bytes())))
@@ -271,7 +265,7 @@ fn path_for(dir: &Path, repo: &Repo, n: u32) -> PathBuf {
 
 /// Read the pending list on the inbox worker so unopened PRs can appear after a restart.
 pub(super) fn pending_index(repo: &Repo, prs: &[PullRequest]) -> std::collections::BTreeSet<u32> {
-    let Some(dir) = dir() else {
+    let Some(dir) = config_dir() else {
         return Default::default();
     };
     prs.iter()
@@ -318,24 +312,34 @@ fn write(path: &Path, data: &Record) -> io::Result<()> {
 
 /// Load the saved record the first time `p` opens, bringing back its text drafts, then
 /// mark notes whose file changed as outdated. The error is a sentence for the reviewer.
+/// A record that can't be read is moved aside to `<name>.json.bad` and the review starts
+/// empty, so what is typed next is still saved.
 pub(super) fn restore(ui: &mut PullRequestsUi, repo: &Repo, p: &PullRequest) -> Result<(), String> {
     let n = p.number;
-    let mut fits = true;
+    let mut result = Ok(());
     if !ui.records.contains_key(&n)
-        && let Some(dir) = dir()
+        && let Some(dir) = config_dir()
     {
-        let record = read(&path_for(&dir, repo, n)).map_err(|e| format!("Could not restore review. {e}"))?;
-        fits = record.drafts.apply(ui, p);
+        let path = path_for(&dir, repo, n);
+        let record = match read(&path) {
+            Ok(record) => {
+                if !record.drafts.apply(ui, p) {
+                    result = Err("This patch changed. Select the lines again to attach your draft.".into());
+                }
+                record
+            }
+            Err(e) => {
+                let _ = fs::rename(&path, path.with_extension("json.bad"));
+                result = Err(format!("Could not restore review. {e}"));
+                Record::default()
+            }
+        };
         ui.records.insert(n, record);
     }
     if let Some(r) = ui.records.get_mut(&n) {
         r.reconcile(&p.files);
     }
-    if fits {
-        Ok(())
-    } else {
-        Err("This patch changed. Select the lines again to attach your draft.".into())
-    }
+    result
 }
 
 pub(super) fn save(s: &mut State, n: u32) {
@@ -348,7 +352,7 @@ pub(super) fn save(s: &mut State, n: u32) {
     let Some(record) = s.prs_ui.records.get_mut(&n) else { return };
     record.drafts = drafts;
     record.typed = None;
-    if let Some(dir) = dir()
+    if let Some(dir) = config_dir()
         && let Err(e) = write(&path_for(&dir, &live.repo, n), record)
     {
         s.github.error = Some(format!("Could not save review progress. {e}"));
@@ -513,12 +517,14 @@ mod tests {
         assert!(!back.replies.contains_key("PRRT_2"), "blank replies are not drafts");
         assert_eq!(Drafts::of(&back, &p), record.drafts);
 
-        // A push that changed the picked lines brings the text back without the selection.
+        // A push that changed the picked lines brings the text and the suggestion back
+        // without the selection; reselecting lines carries the suggestion over.
         let mut moved = PullRequestsUi::default();
         let pushed = pr_with(vec![FileDiff::new("a.rs", "@@ -1 +1,3 @@\n keep\n+other\n+lines")]);
         assert!(!loaded.drafts.apply(&mut moved, &pushed));
         assert_eq!(moved.line_text.text, "Rename this");
-        assert!(moved.line_draft.is_none() && moved.suggestion.is_none());
+        assert!(moved.line_draft.is_none());
+        assert_eq!(moved.suggestion.as_ref().map(|e| e.text.as_str()), Some(""));
     }
 
     #[test]

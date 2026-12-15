@@ -216,11 +216,24 @@ pub struct Thread {
     pub comments: Vec<PrComment>,
 }
 
+/// A submitted review's verdict, shown as a tag on its timeline entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Approved,
+    ChangesRequested,
+    Dismissed,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrComment {
     pub author: String,
     pub author_initials: String,
+    /// Display text: "40 min ago".
     pub age: String,
+    /// When it was written, ISO 8601 as GitHub sends it; orders a live timeline. Empty in the demo.
+    pub at: String,
+    /// The review verdict this timeline entry carries, if it is a review.
+    pub verdict: Option<Verdict>,
     pub body: String,
     /// (path, line) for inline review comments.
     pub location: Option<(String, u32)>,
@@ -250,10 +263,8 @@ pub struct PullRequest {
     pub comments: Vec<PrComment>,
     pub files: Vec<FileDiff>,
     /// Opened from a fork (isCrossRepository); `head` is then "owner:branch".
-    #[allow(dead_code)] // Lane D (Check out) reads it.
     pub fork: bool,
     /// The head branch name alone (headRefName).
-    #[allow(dead_code)]
     pub head_ref: String,
     /// Each check on the head commit. Detail only; empty in the list.
     pub check_runs: Vec<Check>,

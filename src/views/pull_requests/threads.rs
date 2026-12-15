@@ -1,7 +1,7 @@
 //! Review threads in a live PR's Conversation: a filter row, then timeline cards and
 //! thread cards in time order. Open threads show expanded with their hunk and a Reply
-//! box; resolved and outdated ones collapse to a row that expands in place. The filter
-//! is saved per repository in the Slice config directory.
+//! box; resolved and outdated ones collapse to a row that expands in place, and a run of
+//! them shares one card. The filter is saved per repository in the Slice config directory.
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::{PrTab, PullRequestsUi, workspace};
 use crate::github::{Action, Repo};
 use crate::icons;
-use crate::state::{PrComment, PullRequest, State, Thread};
+use crate::state::{PrComment, PullRequest, State, Thread, Verdict};
 use crate::theme::{colors, size, ty};
 use crate::ui;
 
@@ -39,20 +39,10 @@ pub(super) struct Filter {
 impl Filter {
     /// The saved filter for `repo`, or the default when none is saved or the file is unreadable.
     pub(super) fn load(repo: &Repo) -> Filter {
-        dir().map_or_else(Filter::default, |dir| {
+        crate::theme::store::config_dir().map_or_else(Filter::default, |dir| {
             read(&dir.join(FILE)).remove(&key(repo)).unwrap_or_default()
         })
     }
-}
-
-/// The Slice config directory. `config_dir` is off in tests; the inbox fixture child names
-/// its own temporary one so the filter can survive a reconnect there.
-fn dir() -> Option<std::path::PathBuf> {
-    #[cfg(test)]
-    if std::env::var_os("SLICE_INBOX_FIXTURE").is_some() {
-        return std::env::var_os("SLICE_CONFIG_DIR").map(Into::into);
-    }
-    crate::theme::store::config_dir()
 }
 
 fn key(repo: &Repo) -> String {
@@ -94,7 +84,7 @@ fn set_filter(s: &mut State, change: impl Fn(&mut Filter)) {
     };
     change(&mut live.thread_filter);
     let (key, filter) = (key(&live.repo), live.thread_filter);
-    if let Some(dir) = dir()
+    if let Some(dir) = crate::theme::store::config_dir()
         && let Err(e) = save_to(&dir.join(FILE), key, filter)
     {
         s.github.error = Some(format!("Could not save the thread filter. {e}"));
@@ -190,14 +180,15 @@ fn items(p: &PullRequest, f: Filter) -> Vec<Item<'_>> {
         .filter(|(_, t)| shown(f, t))
         .map(|(i, t)| Item::Thread(i, t));
     let mut all: Vec<_> = comments.chain(threads).collect();
-    all.sort_by(|a, b| age(a).cmp(age(b)));
+    all.sort_by(|a, b| at(a).cmp(at(b)));
     all
 }
 
-fn age<'a>(item: &Item<'a>) -> &'a str {
+/// When the item was written (ISO 8601 sorts as text).
+fn at<'a>(item: &Item<'a>) -> &'a str {
     match item {
-        Item::Comment(_, c) => &c.age,
-        Item::Thread(_, t) => t.comments.first().map_or("", |c| &c.age),
+        Item::Comment(_, c) => &c.at,
+        Item::Thread(_, t) => t.comments.first().map_or("", |c| &c.at),
     }
 }
 
@@ -213,21 +204,49 @@ pub(super) fn feed(s: &State, p: &PullRequest, k: &Kit, mut feed: El) -> El {
     if !p.threads.is_empty() || p.comments.iter().any(|c| c.bot) {
         feed = feed.child(filter_row(p, f, k));
     }
+    // A run of resolved or outdated threads shares one card, a divider between rows.
+    let mut group: Option<El> = None;
     for item in items(p, f) {
-        feed = feed.child(match item {
-            Item::Comment(i, c) => super::entry(
-                &format!("prs/{n}/comment/{i}"),
-                &c.author_initials,
-                &c.author,
-                &c.age,
-                None,
-                &c.body,
-                k,
-            ),
-            Item::Thread(i, t) => thread(s, p, i, t, k),
-        });
+        match item {
+            Item::Thread(i, t) if collapsed(t) => {
+                let section = thread(s, p, i, t, k);
+                group = Some(match group.take() {
+                    Some(g) => g
+                        .child(col().w_full().h(1.0).fill(colors().border))
+                        .child(section),
+                    None => card()
+                        .key(format!("prs/{n}/threads/group/{i}"))
+                        .child(section),
+                });
+            }
+            item => {
+                if let Some(g) = group.take() {
+                    feed = feed.child(g);
+                }
+                feed = feed.child(match item {
+                    Item::Comment(i, c) => {
+                        let key = format!("prs/{n}/comment/{i}");
+                        card()
+                            .padding(12.0)
+                            .child(comment(&format!("{key}/body"), c, k))
+                            .key(key)
+                    }
+                    Item::Thread(i, t) => card().child(thread(s, p, i, t, k)),
+                });
+            }
+        }
     }
-    feed
+    feed.children(group)
+}
+
+/// The bordered card timeline entries and threads sit in.
+fn card() -> El {
+    col()
+        .w_full()
+        .min_w(0.0)
+        .radius(size::RADIUS_LG)
+        .border(1.0, colors().border)
+        .clip_rounded(size::RADIUS_LG)
 }
 
 fn filter_row(p: &PullRequest, f: Filter, k: &Kit) -> El {
@@ -270,13 +289,7 @@ fn filter_row(p: &PullRequest, f: Filter, k: &Kit) -> El {
 fn thread(s: &State, p: &PullRequest, i: usize, t: &Thread, k: &Kit) -> El {
     let key = format!("prs/{}/thread/{i}", p.number);
     let expanded = !collapsed(t) || s.prs_ui.expanded.contains(&t.id);
-    let card = col()
-        .key(key.clone())
-        .w_full()
-        .min_w(0.0)
-        .radius(size::RADIUS_LG)
-        .border(1.0, colors().border)
-        .clip_rounded(size::RADIUS_LG);
+    let card = col().key(key.clone()).w_full().min_w(0.0);
     if !expanded {
         return card.child(header(s, p, &key, t, false, k));
     }
@@ -345,7 +358,11 @@ fn header(s: &State, p: &PullRequest, key: &str, t: &Thread, expanded: bool, k: 
     h = h.child(
         Link::new(place(t))
             .variant(LinkVariant::Neutral)
-            .underline(LinkUnderline::Always)
+            .underline(if expanded {
+                LinkUnderline::Always
+            } else {
+                LinkUnderline::Hover
+            })
             .font(ty::LABEL_MONO)
             .help(format!("Open {} in Files", t.path))
             .truncate()
@@ -468,17 +485,42 @@ fn hunk(key: &str, hunk: &str) -> El {
     c
 }
 
-/// One comment inside a thread: avatar, author (and a bot label), age, markdown body.
+/// One comment: avatar, author (a bot label unless the login says so), age, the review
+/// verdict as a tag, then the markdown body.
 fn comment(key: &str, c: &PrComment, k: &Kit) -> El {
     let m = colors();
     let mut who = row()
         .gap(8.0)
         .items_center()
         .child(text(c.author.clone()).font(ty::LABEL_SEMIBOLD).color(m.fg))
-        .child(text(c.age.clone()).font(ty::META).color(m.fg_muted));
-    if c.bot {
+        .child(
+            text(c.age.clone())
+                .font(ty::META)
+                .color(m.fg_muted)
+                .nowrap(),
+        );
+    if c.bot && !c.author.ends_with("[bot]") {
         who = who.child(text("bot").font(ty::META).color(m.fg_faint));
     }
+    if let Some(v) = c.verdict {
+        let (label, variant) = match v {
+            Verdict::Approved => ("Approved", BadgeVariant::Success),
+            Verdict::ChangesRequested => ("Changes requested", BadgeVariant::Danger),
+            Verdict::Dismissed => ("Review dismissed", BadgeVariant::Neutral),
+        };
+        who = who.child(
+            Badge::new(label)
+                .variant(variant)
+                .build(k)
+                .key(format!("{key}/verdict")),
+        );
+    }
+    let body = (!c.body.trim().is_empty()).then(|| {
+        rune_kit::markdown::Markdown::new(c.body.clone())
+            .selectable(true)
+            .build(k)
+            .w_full()
+    });
     row()
         .key(key.to_owned())
         .w_full()
@@ -486,12 +528,12 @@ fn comment(key: &str, c: &PrComment, k: &Kit) -> El {
         .items_start()
         .child(ui::avatar(&c.author_initials, 24.0, true))
         .child(
-            col().grow(1.0).min_w(0.0).gap(2.0).child(who).child(
-                rune_kit::markdown::Markdown::new(c.body.clone())
-                    .selectable(true)
-                    .build(k)
-                    .w_full(),
-            ),
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(who)
+                .children(body),
         )
 }
 
@@ -600,18 +642,25 @@ fn line_key(f: &crate::state::FileDiff, mode: crate::state::DiffMode, line: u32)
     })
 }
 
-/// Live PR #1482 with a verdict, a top-level comment and mixed threads: two open (one by a
-/// bot), two resolved (the first expanded) and one outdated.
+/// Live PR #1482 with a verdict, a top-level comment and mixed threads as in the approved
+/// mock: two open (one by a bot), then two resolved and one outdated sharing one card.
 pub fn scene_live_threads(s: &mut State) {
     let mut prs = crate::mock::pull_requests();
     prs.truncate(2);
-    let say = |author: &str, bot: bool, age: &str, body: &str| PrComment {
-        author: author.into(),
-        author_initials: crate::github::initials(author),
-        age: age.into(),
-        body: body.into(),
-        location: None,
-        bot,
+    // Ages read against a fixed clock so the snapshot never changes.
+    let now = 1_797_264_000; // 2026-12-14T16:00:00Z
+    let say = |author: &str, bot: bool, at: &str, body: &str| {
+        let at = format!("{}:00Z", at.replace(' ', "T"));
+        PrComment {
+            author: author.into(),
+            author_initials: crate::github::initials(author),
+            age: crate::github::ago_at(&at, now),
+            at,
+            verdict: None,
+            body: body.into(),
+            location: None,
+            bot,
+        }
     };
     let thread = |id: &str,
                   path: &str,
@@ -638,12 +687,15 @@ pub fn scene_live_threads(s: &mut State) {
             "2026-12-14 09:10",
             "Thanks, this matches what finance asked for. A couple of notes inline.",
         ),
-        say(
-            "ben",
-            false,
-            "2026-12-14 15:40",
-            "Approved\n\nLooks good once the bump lands.",
-        ),
+        PrComment {
+            verdict: Some(Verdict::Approved),
+            ..say(
+                "ben",
+                false,
+                "2026-12-14 15:40",
+                "Looks good once the bump lands.",
+            )
+        },
     ];
     p.threads = vec![
         thread(
@@ -678,7 +730,7 @@ pub fn scene_live_threads(s: &mut State) {
             vec![say(
                 "renovate[bot]",
                 true,
-                "2026-12-14 09:30",
+                "2026-12-14 10:30",
                 "decimal.js 10.4.3 is available.",
             )],
         ),
@@ -728,13 +780,11 @@ pub fn scene_live_threads(s: &mut State) {
         ),
     ];
     super::workspace::scene_live(s, prs, 1482);
-    s.prs_ui.expanded.insert("T3".into());
 }
 
 /// [`scene_live_threads`] filtered to Unresolved with Hide bots checked.
 pub fn scene_live_threads_unresolved(s: &mut State) {
     scene_live_threads(s);
-    s.prs_ui.expanded.clear();
     if let Some(live) = &mut s.github.live {
         live.thread_filter = Filter {
             unresolved: true,
@@ -760,7 +810,7 @@ impl PullRequestsUi {
 mod tests {
     use super::*;
 
-    fn thread(id: &str, resolved: bool, outdated: bool, bot: bool, age: &str) -> Thread {
+    fn thread(id: &str, resolved: bool, outdated: bool, bot: bool, at: &str) -> Thread {
         Thread {
             id: id.into(),
             path: "a.rs".into(),
@@ -772,7 +822,10 @@ mod tests {
             comments: vec![PrComment {
                 author: "x".into(),
                 author_initials: "X".into(),
-                age: age.into(),
+                // The same display text everywhere: order must come from `at`.
+                age: "just now".into(),
+                at: at.into(),
+                verdict: None,
                 body: "b".into(),
                 location: None,
                 bot,
@@ -859,16 +912,16 @@ mod tests {
     fn timeline_orders_threads_by_their_first_comment() {
         let mut p = crate::mock::pull_requests().remove(0);
         p.comments = vec![
-            thread("c", false, false, false, "2026-12-01 10:00")
+            thread("c", false, false, false, "2026-12-01T10:00:00Z")
                 .comments
                 .remove(0),
-            thread("c", false, false, true, "2026-12-01 12:00")
+            thread("c", false, false, true, "2026-12-01T12:00:00Z")
                 .comments
                 .remove(0),
         ];
         p.threads = vec![
-            thread("late", false, false, false, "2026-12-01 13:00"),
-            thread("tie", false, false, false, "2026-12-01 10:00"),
+            thread("late", false, false, false, "2026-12-01T13:00:00Z"),
+            thread("tie", false, false, false, "2026-12-01T10:00:00Z"),
             thread("empty", false, false, false, ""),
         ];
         p.threads[2].comments.clear();

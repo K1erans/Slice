@@ -297,7 +297,6 @@ fn detail_reply() -> Value {
 }
 
 /// Writes the fixture's reply to GraphQL operation or mutation field `name`.
-#[allow(dead_code)] // Lanes use it.
 pub(super) fn gql(name: &str, reply: Value) {
     fs::create_dir_all("gql").unwrap();
     fs::write(format!("gql/{name}.json"), reply.to_string()).unwrap();
@@ -396,7 +395,7 @@ fn exercise(opened: Opened) {
     let live = rt.state.github.live.as_ref().unwrap();
     assert_eq!(live.selected, Some(42));
     assert_eq!(live.prs[0].files[0].path, "test.rs");
-    assert_eq!(live.prs[0].comments[0].body, "Approved");
+    assert_eq!(live.prs[0].comments[0].verdict, Some(crate::state::Verdict::Approved));
     assert!(rt.state.prs_ui.comment.text.is_empty());
     assert!(rt.find("sidebar").is_none());
     assert!(rt.find("prs/tools-tab").is_none());

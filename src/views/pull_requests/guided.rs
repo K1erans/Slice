@@ -69,7 +69,8 @@ fn progress(s: &State, p: &PullRequest) -> Progress {
 }
 
 pub(super) fn primary(s: &State, p: &PullRequest) -> bool {
-    matches!(s.prs_ui.tab, PrTab::Conversation | PrTab::Files)
+    super::writable(s, p)
+        && matches!(s.prs_ui.tab, PrTab::Conversation | PrTab::Files)
         && s.prs_ui.notes(p.number).is_empty()
         && !p.files.is_empty()
         && progress(s, p) != Progress::Complete

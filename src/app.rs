@@ -88,6 +88,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("prs-live-list", views::pull_requests::scene_live_list),
     ("prs-live-checks", views::pull_requests::readiness::scene_checks),
     ("prs-live-ready", views::pull_requests::readiness::scene_ready),
+    ("prs-live-reviewed", views::pull_requests::readiness::scene_reviewed),
     ("prs-live-unstable", views::pull_requests::readiness::scene_unstable),
     ("prs-live-blocked", views::pull_requests::readiness::scene_blocked),
     ("prs-live-behind", views::pull_requests::readiness::scene_behind),

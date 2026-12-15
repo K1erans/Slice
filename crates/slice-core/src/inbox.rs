@@ -93,21 +93,33 @@ pub fn dirty(path: &Path) -> Result<usize> {
 }
 
 /// Switches the checkout at `path` to the PR's branch and answers with its name. A
-/// same-repository PR uses the head branch's own name, a fork PR `pr/<number>`. Git carries
-/// uncommitted changes along or refuses; nothing is stashed, reset or forced, and a local
-/// branch that has diverged from the PR is left where it is.
+/// same-repository PR uses the head branch's own name, a fork PR `pr/<number>`; a local
+/// branch behind the PR fast-forwards to it. Git carries uncommitted changes along or
+/// refuses; nothing is stashed, reset or forced, and a local branch that has diverged from
+/// the PR is left where it is. When the fetched head isn't `head.sha` (the one the reviewer
+/// loaded), the checkout stops before it moves.
 pub fn check_out_pr(path: &Path, head: &PrHead) -> Result<String> {
     if head.number == 0 {
         return Err("This pull request has no number.".into());
     }
     if head.fork {
-        check_out_fork(path, head.number)
+        check_out_fork(path, head.number, &head.sha)
     } else {
-        check_out_branch(path, &head.branch)
+        check_out_branch(path, &head.branch, &head.sha)
     }
 }
 
-fn check_out_branch(path: &Path, branch: &str) -> Result<String> {
+/// Stops unless the fetched `rev` is the commit `sha`. GitHub always sends a full object
+/// name; anything shorter (or nothing) isn't one Slice can compare, so it isn't checked.
+fn expect_head(path: &Path, rev: &str, sha: &str) -> Result<()> {
+    let full = matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    if full && trimmed(path, &["rev-parse", "--verify", rev])? != sha.to_ascii_lowercase() {
+        return Err("The pull request changed. Refresh and try again.".into());
+    }
+    Ok(())
+}
+
+fn check_out_branch(path: &Path, branch: &str, sha: &str) -> Result<String> {
     let valid = !branch.starts_with('-')
         && run(path, &["check-ref-format", "--branch", branch], None).is_ok_and(|out| {
             out.status.success() && out.stdout.trim_ascii_end() == branch.as_bytes()
@@ -129,6 +141,7 @@ fn check_out_branch(path: &Path, branch: &str) -> Result<String> {
             &format!("+{local}:{tracking}"),
         ],
     )?;
+    expect_head(path, &tracking, sha)?;
     let exists = run(path, &["rev-parse", "--verify", "--quiet", &local], None)?
         .status
         .success();
@@ -147,15 +160,18 @@ fn check_out_branch(path: &Path, branch: &str) -> Result<String> {
         ));
     }
     git(path, &["switch", branch])?;
+    // The ancestry check above makes this a fast-forward; Git refuses a conflicting change.
+    git(path, &["merge", "--ff-only", &tracking])?;
     Ok(branch.to_owned())
 }
 
-fn check_out_fork(path: &Path, number: u32) -> Result<String> {
+fn check_out_fork(path: &Path, number: u32, sha: &str) -> Result<String> {
     let branch = format!("pr/{number}");
     let pull = format!("refs/pull/{number}/head");
     if trimmed(path, &["branch", "--show-current"])? == branch {
         // Git won't fetch into the checked-out branch, so fetch and fast-forward it.
         git(path, &["fetch", "--no-tags", "origin", &pull])?;
+        expect_head(path, "FETCH_HEAD", sha)?;
         git(path, &["merge", "--ff-only", "FETCH_HEAD"])?;
     } else {
         // No `+`: Git refuses to move a `pr/<number>` that has diverged.
@@ -168,6 +184,7 @@ fn check_out_fork(path: &Path, number: u32) -> Result<String> {
                 &format!("{pull}:refs/heads/{branch}"),
             ],
         )?;
+        expect_head(path, &format!("refs/heads/{branch}"), sha)?;
         git(path, &["switch", &branch])?;
     }
     Ok(branch)
@@ -272,14 +289,35 @@ mod tests {
     }
 
     #[test]
-    fn an_existing_branch_behind_the_pr_is_switched_to() {
+    fn an_existing_branch_behind_the_pr_fast_forwards_to_its_head() {
         let pair = Pair::new();
         pair.local.git(&["branch", "feature", "main"]);
-        assert_eq!(
-            check_out_pr(&pair.local.root, &pair.head("feature")).unwrap(),
-            "feature"
-        );
+        let head = pair.head("feature");
+        assert_eq!(check_out_pr(&pair.local.root, &head).unwrap(), "feature");
         assert_eq!(pair.current(), "feature");
+        assert_eq!(pair.tip(), head.sha);
+    }
+
+    #[test]
+    fn a_pr_whose_head_moved_since_it_loaded_stops_before_the_checkout_moves() {
+        let pair = Pair::new();
+        let before = pair.tip();
+        let loaded = pair.origin.git(&["rev-parse", "main"]);
+        for head in [pair.head("feature"), pair.fork()] {
+            let stale = PrHead {
+                sha: loaded.clone(),
+                ..head
+            };
+            assert_eq!(
+                check_out_pr(&pair.local.root, &stale).unwrap_err(),
+                "The pull request changed. Refresh and try again."
+            );
+            assert_eq!(pair.current(), "main");
+            assert_eq!(pair.tip(), before);
+        }
+        // The same-repository branch was never created; a fork's `pr/7` may already hold
+        // the newer head, but nothing was switched to it.
+        assert_eq!(pair.local.git(&["branch", "--list", "feature"]), "");
     }
 
     #[test]

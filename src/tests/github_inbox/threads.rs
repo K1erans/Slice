@@ -12,6 +12,10 @@ use crate::state::State;
 /// resolved (two comments), `PRRT_3` open by a bot, `PRRT_4` outdated and unresolved
 /// with its line gone.
 fn mixed() {
+    gql("PullRequest", mixed_reply());
+}
+
+fn mixed_reply() -> serde_json::Value {
     let mut reply = detail_reply();
     let pr = &mut reply["data"]["repository"]["pullRequest"];
     let comment = |login: &str, kind: &str, body: &str, at: &str| {
@@ -59,7 +63,7 @@ fn mixed() {
             vec![comment("alex", "User", "Old line", "2026-12-01T09:00:00Z")]
         ),
     ]);
-    gql("PullRequest", reply);
+    reply
 }
 
 fn opened(o: Opened) -> Runtime<State> {
@@ -249,4 +253,48 @@ fn jump(o: Opened) {
     click(&mut rt, "prs/42/thread/3/path");
     assert_eq!(rt.state.prs_ui.tab, PrTab::Files);
     assert_eq!(rt.state.prs_ui.focused_file(), Some(0));
+}
+
+pair!(
+    timeline_matches_the_mock,
+    timeline_matches_the_mock_on_a_remote_repository,
+    timeline
+);
+
+/// Resolved and outdated threads in a row share one card; a review verdict is a tag; ages
+/// read relative, never as raw timestamps.
+fn timeline(o: Opened) {
+    let mut rt = o.rt;
+    let mut reply = mixed_reply();
+    // PRRT_2 (resolved) now comes right before PRRT_4 (outdated, 09:00).
+    reply["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][1]["comments"]["nodes"]
+        [0]["createdAt"] = json!("2026-12-01T08:00:00Z");
+    gql("PullRequest", reply);
+    connect(&mut rt);
+    let all = rt.elements();
+    let parent = |key: &str| {
+        let e = all.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+        e.parent.and_then(|p| all[p].key.clone())
+    };
+    let group = Some("prs/42/threads/group/1".to_owned());
+    assert_eq!(parent("prs/42/thread/1"), group);
+    assert_eq!(parent("prs/42/thread/3"), group, "one card for the run");
+    assert_ne!(
+        parent("prs/42/thread/0"),
+        group,
+        "an open thread keeps its own card"
+    );
+    assert!(has(&rt, "prs/42/comment/0/body/verdict"));
+    assert!(shows(&rt, "Approved"));
+    let texts: Vec<_> = all.iter().filter_map(|e| e.text.clone()).collect();
+    assert!(
+        !texts.iter().any(|t| t.contains("2026-12-01")),
+        "no raw timestamps"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("opened this ") && t.ends_with(" ago") && !t.contains(" on ")),
+        "{texts:?}"
+    );
 }

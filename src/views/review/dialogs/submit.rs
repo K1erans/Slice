@@ -162,6 +162,8 @@ pub(super) fn finish_post(s: &mut State, tx: &mut Tx) {
             author: account.login,
             author_initials: account.initials,
             age: "just now".into(),
+            at: String::new(),
+            verdict: None,
             body,
             location: None,
             bot: false,

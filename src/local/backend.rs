@@ -117,7 +117,6 @@ impl Backend {
     }
 
     /// How many paths have uncommitted changes, on the repository's machine.
-    #[allow(dead_code, reason = "lane D wires Check out")]
     pub fn dirty(&self, path: &Path) -> Result<usize> {
         match self.call(Request::Dirty {
             path: path.to_owned(),
@@ -129,7 +128,6 @@ impl Backend {
 
     /// Switches the repository to the pull request's branch on its own machine; answers with
     /// the local branch now checked out.
-    #[allow(dead_code, reason = "lane D wires Check out")]
     pub fn check_out_pr(&self, path: &Path, head: &PrHead) -> Result<String> {
         match self.call(Request::CheckOutPr {
             path: path.to_owned(),

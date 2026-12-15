@@ -172,7 +172,11 @@ fn gating(opened: Opened) {
         shown(&rt, "prs/readiness/verdict").as_deref(),
         Some(blocked)
     );
-    assert!(guided_button::shows(&rt, "Review required"));
+    assert!(
+        !guided_button::shows(&rt, "Review required")
+            && !guided_button::shows(&rt, "1 unresolved thread"),
+        "the strip names each blocker once, in the verdict"
+    );
 
     detail(|pr| pr["mergeStateStatus"] = json!("BEHIND"));
     refresh(&mut rt);
@@ -346,4 +350,62 @@ fn quiet(opened: Opened) {
     gql("PullRequests", list_reply());
     tick(&mut rt);
     assert!(rt.find("prs/stale").is_none());
+}
+
+pair!(
+    refresh_tick_holds_a_new_head_while_a_dialog_is_open,
+    refresh_tick_holds_a_new_head_while_a_dialog_is_open_on_a_remote_repository,
+    holds
+);
+
+/// A push lands while the Merge confirmation is open: the tick keeps the sha and files the
+/// reviewer is confirming, so Merge is refused as changed instead of merging the new head.
+/// The first tick after the dialog closes loads the new head.
+fn holds(opened: Opened) {
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    let sha = |rt: &Runtime<State>| rt.state.github.live.as_ref().unwrap().sha.clone();
+    let files = |rt: &Runtime<State>| {
+        let live = rt.state.github.live.as_ref().unwrap();
+        live.prs
+            .iter()
+            .find(|p| p.number == 42)
+            .unwrap()
+            .files
+            .len()
+    };
+    assert_eq!(sha(&rt).as_deref(), Some("abc"));
+    rt.click("prs/merge");
+    run(&mut rt, 0.2);
+    assert!(rt.find("prs/confirm/confirm").is_some());
+    fs::write("changed", "").unwrap();
+    tick(&mut rt);
+    assert!(
+        rt.find("prs/confirm/confirm").is_some(),
+        "the dialog stays open"
+    );
+    assert_eq!(
+        sha(&rt).as_deref(),
+        Some("abc"),
+        "the head the reviewer saw"
+    );
+    assert_eq!(files(&rt), 1, "its files stay");
+
+    rt.click("prs/confirm/confirm");
+    settle(&mut rt);
+    let error = rt.state.github.error.clone().unwrap_or_default();
+    assert!(error.contains("changed"), "{error}");
+    let request = fs::read_to_string("last-request").unwrap_or_default();
+    assert!(!request.contains("/merge"), "nothing merged: {request}");
+
+    rt.click("prs/confirm/cancel");
+    settle(&mut rt);
+    assert!(rt.state.github.dialog.is_none());
+    tick(&mut rt);
+    assert_eq!(
+        sha(&rt).as_deref(),
+        Some("def"),
+        "the next tick loads the new head"
+    );
+    assert_eq!(files(&rt), 1);
 }

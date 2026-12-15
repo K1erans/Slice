@@ -2,6 +2,7 @@
 use rune::{El, TextEdit, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Field, Kit, RadioGroup, RadioItem, TextArea, TextInput};
 
+use super::PrTab;
 use super::workspace::{self, Dialog};
 use crate::github::{Action, Method};
 use crate::state::{PrState, PullRequest, State};
@@ -200,8 +201,9 @@ pub(super) fn pr_actions(s: &State, p: &PullRequest, k: &Kit) -> El {
         .child(merge_button(s, p, method, k))
 }
 
-/// Merge follows GitHub's verdict for live PRs: teal only when ready, otherwise disabled with
-/// the reason as its tooltip (an unstable PR stays enabled).
+/// Merge follows GitHub's verdict for live PRs: teal only when ready and no review control is
+/// the next action, otherwise disabled with the reason as its tooltip (an unstable PR stays
+/// enabled).
 fn merge_button(s: &State, p: &PullRequest, method: Option<Method>, k: &Kit) -> El {
     use super::readiness::Merge;
     let n = p.number;
@@ -219,8 +221,27 @@ fn merge_button(s: &State, p: &PullRequest, method: Option<Method>, k: &Kit) -> 
     if let Some(g) = gate.as_ref().filter(|_| blocked) {
         button = button.help(g.text.clone());
     }
-    let primary = !disabled && gate.is_some_and(|g| g.merge == Merge::Primary);
+    let primary = !disabled && gate.is_some_and(|g| g.merge == Merge::Primary) && !review_next(s, p);
     ui::primary_when_actionable(button, primary, k).key("prs/merge")
+}
+
+/// Whether the guided review, "Submit review" or the pending footer's button is teal for `p`,
+/// so Merge stays neutral and the window shows one teal button.
+fn review_next(s: &State, p: &PullRequest) -> bool {
+    if super::guided::primary(s, p) {
+        return true;
+    }
+    if !super::can_review(s, p) {
+        return false;
+    }
+    let ui = &s.prs_ui;
+    match ui.tab {
+        // The review bar: "Submit review" is teal once it can be sent.
+        PrTab::Conversation if ui.notes(p.number).is_empty() => super::can_submit(s, p),
+        PrTab::Tools if ui.notes(p.number).is_empty() => false,
+        // The pending footer's button is teal whenever the guide isn't.
+        _ => true,
+    }
 }
 
 pub(super) fn error(message: &str) -> El {
@@ -450,4 +471,44 @@ pub(super) fn finish_demo(s: &mut State, number: u32, method: Option<Method>, au
         s.selected_pr = Some(number);
     }
     s.toast(message, false, tx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::pull_requests::readiness;
+
+    fn review_next_on(s: &State) -> bool {
+        review_next(s, super::super::progress::pr(s, 1482).unwrap())
+    }
+
+    #[test]
+    fn merge_is_neutral_while_the_review_is_the_next_action() {
+        let mut s = State::new();
+        readiness::scene_ready(&mut s);
+        assert!(review_next_on(&s), "Start guided review is the teal button");
+
+        readiness::scene_reviewed(&mut s);
+        s.prs_ui.review = TextEdit::new("Looks good");
+        assert!(review_next_on(&s), "a sendable Submit review is the teal button");
+    }
+
+    #[test]
+    fn a_merged_pr_has_no_teal_guide() {
+        let mut s = State::new();
+        readiness::scene_ready(&mut s);
+        let p = &mut s.github.live.as_mut().unwrap().prs[0];
+        p.state = PrState::Merged;
+        let p = super::super::progress::pr(&s, 1482).unwrap();
+        assert!(!super::super::guided::primary(&s, p));
+    }
+
+    #[test]
+    fn merge_is_teal_once_the_review_is_done_and_github_says_ready() {
+        let mut s = State::new();
+        readiness::scene_reviewed(&mut s);
+        assert!(!review_next_on(&s));
+        let p = super::super::progress::pr(&s, 1482).unwrap();
+        assert_eq!(readiness::gate(p).unwrap().merge, readiness::Merge::Primary);
+    }
 }

@@ -126,22 +126,38 @@ fn note_card(note: &progress::Note, action: El) -> El {
         .child(body(&c.body))
 }
 
-/// A GitHub suggestion replacing the selected lines with `code`; empty deletes them.
+/// A GitHub suggestion replacing the selected lines with `code`; empty deletes them. The
+/// fence outruns every backtick run in `code`, so a replacement holding ``` stays inside it.
 pub(super) fn suggestion_block(code: &str) -> String {
+    let longest = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest.max(2) + 1);
     if code.is_empty() {
-        "```suggestion\n```".into()
+        format!("{fence}suggestion\n{fence}")
     } else {
-        format!("```suggestion\n{code}\n```")
+        format!("{fence}suggestion\n{code}\n{fence}")
     }
+}
+
+/// Splits a note's body written by [`suggestion_block`] into its comment and replacement.
+fn split_suggestion(body: &str) -> Option<(&str, &str)> {
+    let inner = body.trim_end_matches('`');
+    let fence = &body[inner.len()..];
+    if fence.len() < 3 {
+        return None;
+    }
+    let open = format!("{fence}suggestion\n");
+    let at = inner.rfind(&open)?;
+    if !body[..at].is_empty() && !body[..at].ends_with('\n') {
+        return None;
+    }
+    let code = &inner[at + open.len()..];
+    Some((&body[..at], code.strip_suffix('\n').unwrap_or(code)))
 }
 
 /// A note's text, with a suggested edit shown as its replacement or as a deletion.
 pub(super) fn body(body: &str) -> El {
     let m = colors();
-    let suggestion = body.rsplit_once("```suggestion\n").and_then(|(comment, rest)| {
-        let code = rest.strip_suffix("```")?;
-        Some((comment, code.strip_suffix('\n').unwrap_or(code)))
-    });
+    let suggestion = split_suggestion(body);
     if let Some((comment, code)) = suggestion {
         col()
             .w_full()
@@ -311,4 +327,23 @@ pub fn scene_live_outdated_note(s: &mut State) {
     note.outdated = true;
     s.prs_ui.records.entry(1482).or_default().notes.push(note);
     s.github.live.as_mut().unwrap().filter = PrFilter::Pending;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replacement_holding_a_fence_gets_a_longer_one_and_reads_back_whole() {
+        assert_eq!(suggestion_block(""), "```suggestion\n```");
+        assert_eq!(suggestion_block("let a = `b`;"), "```suggestion\nlet a = `b`;\n```");
+        let code = "/// ```\n/// f()\n/// ```";
+        let block = suggestion_block(code);
+        assert_eq!(block, format!("````suggestion\n{code}\n````"));
+        let body = format!("Fix the doc\n\n{block}");
+        assert_eq!(split_suggestion(&body), Some(("Fix the doc\n\n", code)));
+        assert_eq!(split_suggestion(&suggestion_block("")), Some(("", "")));
+        assert_eq!(split_suggestion("Ends with `code`"), None);
+        assert_eq!(split_suggestion("Plain ```"), None);
+    }
 }

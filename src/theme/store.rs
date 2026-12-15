@@ -3,18 +3,20 @@
 //! id in `$XDG_CONFIG_HOME/slice/theme`. `SLICE_CONFIG_DIR` overrides the folder.
 //!
 //! Every call is best effort: a missing folder or an unreadable file is skipped, so a
-//! broken theme file can never stop Slice starting. Tests never touch the disk.
+//! broken theme file can never stop Slice starting. Tests never touch the disk, except
+//! inside the connected-inbox fixture, whose `SLICE_CONFIG_DIR` is its own temporary folder.
 
 use std::path::PathBuf;
 
 use super::{Theme, from_text, to_text};
 
-/// Slice's config folder, or `None` in tests and when there's no home folder.
+/// Slice's config folder, or `None` when there's no home folder. Tests have one only inside
+/// the connected-inbox fixture (`SLICE_INBOX_FIXTURE`): its `SLICE_CONFIG_DIR`.
 pub fn config_dir() -> Option<PathBuf> {
-    if cfg!(test) {
-        return None;
-    }
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    if cfg!(test) {
+        return env("SLICE_INBOX_FIXTURE").and(env("SLICE_CONFIG_DIR"));
+    }
     env("SLICE_CONFIG_DIR")
         .or_else(|| env("XDG_CONFIG_HOME").map(|d| d.join("slice")))
         .or_else(|| env("HOME").map(|d| d.join(".config/slice")))

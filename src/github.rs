@@ -5,7 +5,7 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use crate::local::Location;
-use crate::state::{FileDiff, PrComment, PullRequest};
+use crate::state::{FileDiff, PrComment, PullRequest, Verdict};
 use serde_json::{Value, json};
 
 mod graphql;
@@ -88,11 +88,8 @@ pub enum Action {
     },
     Push,
     /// Review-thread writes, by the thread's GraphQL node id.
-    #[allow(dead_code)] // Lane B (review threads) sends these.
     Resolve(String),
-    #[allow(dead_code)]
     Reopen(String),
-    #[allow(dead_code)]
     Reply {
         thread: String,
         body: String,
@@ -144,6 +141,17 @@ fn api(method: &str, endpoint: &str, body: Option<Value>, pages: bool) -> Result
 /// One GraphQL request through `gh api graphql`, the body on stdin.
 fn graphql(query: &str, variables: Value) -> Result<Value> {
     graphql::data(api("POST", "graphql", Some(graphql::body(query, variables)), false)?)
+}
+
+/// A read that GitHub's gateway timed out is tried once more. Writes never are.
+fn read(query: &str, variables: Value) -> Result<Value> {
+    graphql(query, variables.clone()).or_else(|e| {
+        if graphql::transient(&e) {
+            graphql(query, variables)
+        } else {
+            Err(e)
+        }
+    })
 }
 
 fn get(endpoint: &str) -> Result<Value> {
@@ -230,14 +238,22 @@ impl Repo {
         Ok((repo, prs))
     }
 
-    /// The open PRs (up to 100, newest first) with checks and readiness: one GraphQL
-    /// request, no Git.
+    /// The open PRs, newest first, with checks and readiness: one GraphQL request per 40
+    /// PRs (up to 1,000), no Git.
     pub fn list(&self) -> Result<Vec<PullRequest>> {
-        let data = graphql(graphql::LIST, self.variables(None))?;
-        graphql::list(&data, &self.login)
+        let mut prs = vec![];
+        let mut vars = self.variables(None);
+        for _ in 0..25 {
+            let data = read(graphql::LIST, vars.clone())?;
+            prs.extend(graphql::list(&data, &self.login)?);
+            match graphql::next_page(&data) {
+                Some(cursor) if vars["after"] != cursor.as_str() => vars["after"] = json!(cursor),
+                _ => break,
+            }
+        }
+        Ok(prs)
     }
 
-    #[allow(dead_code)] // Lane D (Open on GitHub) uses it.
     pub fn url(&self, n: u32) -> String {
         format!("https://github.com/{}/pull/{n}", self.name)
     }
@@ -255,7 +271,7 @@ impl Repo {
     /// from GraphQL; files, top-level comments and review verdicts from REST. Fails if the
     /// head moved while reading.
     pub fn detail(&self, n: u32) -> Result<(PullRequest, String)> {
-        let data = graphql(graphql::DETAIL, self.variables(Some(n)))?;
+        let data = read(graphql::DETAIL, self.variables(Some(n)))?;
         let (mut pr, sha, changed) = graphql::detail(&data, &self.login, n)?;
         let endpoint = format!("repos/{}/pulls/{n}", self.name);
         for f in list(&format!("{endpoint}/files"))? {
@@ -379,25 +395,59 @@ fn request(action: &Action, n: u32, sha: &str, branch: &str) -> (&'static str, S
 fn timestamp(v: &Value) -> &str {
     v["submitted_at"].as_str().or_else(|| v["created_at"].as_str()).unwrap_or("")
 }
+
+/// Seconds since the Unix epoch of GitHub's `2026-12-14T09:10:00Z`; None if it is not one.
+fn unix(iso: &str) -> Option<i64> {
+    let b = iso.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| iso.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Days from 1970-01-01 to the civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    Some(days * 86_400 + n(11..13)? * 3600 + n(14..16)? * 60 + n(17..19)?)
+}
+
+/// How long before `now` (Unix seconds) GitHub's timestamp `iso` was: "4 min ago",
+/// "2 hours ago". Empty when GitHub sent none.
+pub fn ago_at(iso: &str, now: i64) -> String {
+    unix(iso).map_or_else(String::new, |at| crate::views::review::dialogs::posted::ago((now - at) as f64))
+}
+
+/// [`ago_at`] against the clock.
+pub(crate) fn ago(iso: &str) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    ago_at(iso, now)
+}
+
 /// A top-level comment or review verdict for the timeline.
 fn comment(v: &Value) -> Option<PrComment> {
     let author = v["user"]["login"].as_str().unwrap_or("ghost").to_owned();
     let bot = v["user"]["type"] == "Bot" || author.ends_with("[bot]");
-    let body = v["body"].as_str().unwrap_or("");
-    let label = match v["state"].as_str() {
-        Some("APPROVED") => "Approved",
-        Some("CHANGES_REQUESTED") => "Requested changes",
-        Some("DISMISSED") => "Review dismissed",
-        _ => "",
+    let body = v["body"].as_str().unwrap_or("").to_owned();
+    let verdict = match v["state"].as_str() {
+        Some("APPROVED") => Some(Verdict::Approved),
+        Some("CHANGES_REQUESTED") => Some(Verdict::ChangesRequested),
+        Some("DISMISSED") => Some(Verdict::Dismissed),
+        _ => None,
     };
-    let body = [label, body].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
-    if body.is_empty() {
+    if body.is_empty() && verdict.is_none() {
         return None;
     }
     Some(PrComment {
         author_initials: initials(&author),
         author,
-        age: timestamp(v).chars().take(16).collect::<String>().replace('T', " "),
+        age: ago(timestamp(v)),
+        at: timestamp(v).to_owned(),
+        verdict,
         body,
         location: None,
         bot,
@@ -442,6 +492,27 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn timeline_entries_keep_the_time_and_show_a_relative_age_and_verdict() {
+        let review = json!({"user":{"login":"ben","type":"User"},"body":"","state":"APPROVED","submitted_at":"2026-12-14T15:40:00Z"});
+        let c = comment(&review).unwrap();
+        assert_eq!((c.at.as_str(), c.verdict, c.body.as_str()), ("2026-12-14T15:40:00Z", Some(Verdict::Approved), ""));
+        assert!(c.age.ends_with(" ago") || c.age == "just now", "{}", c.age);
+        let note = json!({"user":{"login":"sam"},"body":"Hi","created_at":"2026-12-14T09:10:00Z"});
+        let c = comment(&note).unwrap();
+        assert_eq!((c.at.as_str(), c.verdict, c.body.as_str()), ("2026-12-14T09:10:00Z", None, "Hi"));
+        assert!(comment(&json!({"user":{"login":"x"},"body":"","state":"COMMENTED"})).is_none());
+
+        let now = unix("2026-12-14T16:00:00Z").unwrap();
+        assert_eq!(unix("1970-01-02T00:00:01Z"), Some(86_401));
+        assert_eq!(unix("2000-03-01T00:00:00Z"), Some(951_868_800));
+        assert_eq!(ago_at("2026-12-14T15:40:00Z", now), "20 min ago");
+        assert_eq!(ago_at("2026-12-14T09:10:00Z", now), "6 hours ago");
+        assert_eq!(ago_at("2026-12-12T09:10:00Z", now), "2 days ago");
+        assert_eq!(ago_at("", now), "");
+        assert_eq!(ago_at("yesterday", now), "");
     }
 
     #[test]

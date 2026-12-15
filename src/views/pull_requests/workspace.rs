@@ -165,22 +165,8 @@ pub fn select(s: &mut State, n: Option<u32>, tx: &mut Tx) {
     if s.github.busy() {
         return;
     }
-    super::progress::flush(s);
-    let Some(live) = &mut s.github.live else { return };
-    if n != live.selected {
-        if let Some(old) = live.selected {
-            s.github.drafts.insert(old, std::mem::take(&mut s.prs_ui));
-        }
-        s.prs_ui = n
-            .and_then(|number| s.github.drafts.remove(&number))
-            .unwrap_or_else(|| PullRequestsUi {
-                review_kind: ReviewKind::Comment,
-                ..Default::default()
-            });
-    }
-    live.selected = n;
-    live.sha = None;
-    let Some(n) = n else { return };
+    switch(s, n);
+    let (Some(live), Some(n)) = (&s.github.live, n) else { return };
     let repo = live.repo.clone();
     s.github.start("Loading conversation and files…", tx, move || {
         let (pr, sha) = repo.detail(n)?;
@@ -418,7 +404,7 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         match result {
             Ok((prs, detail)) => merge(s, prs, detail, now),
-            Err(_) => s.github.stale = Some(format!("Last updated {}", age(now - s.github.loaded_at))),
+            Err(_) => s.github.stale = Some(format!("Last updated {}", crate::views::review::dialogs::posted::ago(now - s.github.loaded_at))),
         }
         return true;
     }
@@ -447,29 +433,29 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 /// Replace the open-PR rows keyed by number, keeping the selected PR when it left the list,
-/// then show the selected PR's detail the way a reload does.
+/// then show the selected PR's detail the way a reload does. While a dialog is open, a new
+/// head waits for the first tick after it closes: the selected PR keeps the sha and files
+/// the reviewer is confirming against, so a moved head is refused rather than written.
 fn merge(s: &mut State, mut prs: Vec<PullRequest>, detail: Option<(PullRequest, String)>, now: f64) {
     s.github.refreshed(now);
     let Some(live) = &mut s.github.live else { return };
+    let held = s.github.dialog.is_some() && detail.as_ref().is_some_and(|(_, sha)| live.sha.as_ref() != Some(sha));
     if let Some(n) = live.selected
-        && !prs.iter().any(|p| p.number == n)
         && let Some(old) = live.prs.iter().find(|p| p.number == n)
     {
-        prs.push(old.clone());
+        match prs.iter_mut().find(|p| p.number == n) {
+            // The detailed row stays until its fresh detail replaces it, so a new head is
+            // compared against the files the reviewer saw.
+            Some(row) if held || detail.is_some() => *row = old.clone(),
+            Some(_) => {}
+            None => prs.push(old.clone()),
+        }
     }
     live.prs = prs;
-    if let Some((pr, sha)) = detail {
+    if let Some((pr, sha)) = detail
+        && !held
+    {
         apply_detail(s, pr, sha);
-    }
-}
-
-/// "just now", "5 min ago", "2 h ago".
-fn age(secs: f64) -> String {
-    let min = (secs / 60.0).floor() as u64;
-    match min {
-        0 => "just now".into(),
-        1..60 => format!("{min} min ago"),
-        _ => format!("{} h ago", min / 60),
     }
 }
 
@@ -485,7 +471,14 @@ fn apply_detail(s: &mut State, pr: PullRequest, sha: String) {
             s.prs_ui.step = 0;
             s.prs_ui.focus_file = None;
             s.prs_ui.review_kind = ReviewKind::Comment;
-            if s.prs_ui.line_draft.take().is_some() {
+            // A push elsewhere keeps the open composer; changed lines drop only the selection.
+            let unchanged = s.prs_ui.line_draft.as_ref().is_some_and(|d| {
+                let lines = |files: &[crate::state::FileDiff]| {
+                    files.iter().find(|f| f.path == d.file).map(|f| super::tools::excerpt(f, d))
+                };
+                lines(&row.files).is_some_and(|old| !old.is_empty() && lines(&pr.files) == Some(old))
+            });
+            if !unchanged && s.prs_ui.line_draft.take().is_some() {
                 s.github.error = Some("This patch changed. Select the lines again to attach your draft.".into());
             }
         }
@@ -517,23 +510,32 @@ pub fn open(s: &mut State, n: u32, tx: &mut Tx) {
 
 /// Lists `pr`, fetched by number, and selects it, keeping drafts as `select` does.
 fn opened(s: &mut State, pr: &PullRequest) {
-    super::progress::flush(s);
     let Some(live) = &mut s.github.live else { return };
     if !live.prs.iter().any(|p| p.number == pr.number) {
         live.prs.push(pr.clone());
     }
-    let old = live.selected.replace(pr.number);
-    live.sha = None;
-    if old != Some(pr.number) {
-        if let Some(old) = old {
+    switch(s, Some(pr.number));
+    s.github.search.clear();
+}
+
+/// Makes `n` the selected PR with its detail unloaded. Saves the drafts on screen first, then
+/// parks the old PR's drafts and brings back `n`'s.
+fn switch(s: &mut State, n: Option<u32>) {
+    super::progress::flush(s);
+    let Some(live) = &mut s.github.live else { return };
+    if n != live.selected {
+        if let Some(old) = live.selected {
             s.github.drafts.insert(old, std::mem::take(&mut s.prs_ui));
         }
-        s.prs_ui = s.github.drafts.remove(&pr.number).unwrap_or_else(|| PullRequestsUi {
-            review_kind: ReviewKind::Comment,
-            ..Default::default()
-        });
+        s.prs_ui = n
+            .and_then(|number| s.github.drafts.remove(&number))
+            .unwrap_or_else(|| PullRequestsUi {
+                review_kind: ReviewKind::Comment,
+                ..Default::default()
+            });
     }
-    s.github.search.clear();
+    live.selected = n;
+    live.sha = None;
 }
 
 /// Check out PR `n`'s branch where the repository's Git runs. Uncommitted changes ask

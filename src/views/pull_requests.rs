@@ -133,13 +133,13 @@ pub struct LineDraft {
 // ---------------------------------------------------------------------------
 // Selection
 
-/// PRs listed under `filter`.
 /// Whether write controls show for `p`: always in the demo; on GitHub only while it is
 /// open or a draft (closed and merged PRs open read-only).
 pub(super) fn writable(s: &State, p: &PullRequest) -> bool {
     s.github.live.is_none() || matches!(p.state, PrState::Open | PrState::Draft)
 }
 
+/// PRs listed under `filter`.
 fn listed(s: &State, filter: PrFilter) -> Vec<&PullRequest> {
     let prs = s.github.live.as_ref().map_or(&s.pull_requests, |l| &l.prs);
     prs.iter()
@@ -241,7 +241,6 @@ fn can_review(s: &State, p: &PullRequest) -> bool {
     (p.review_requested || s.github.live.is_some() || !s.prs_ui.notes(p.number).is_empty())
         && !p.mine
         && matches!(p.state, PrState::Open | PrState::Draft)
-        && writable(s, p)
 }
 
 fn can_submit(s: &State, p: &PullRequest) -> bool {
@@ -328,7 +327,10 @@ fn pick_lines(s: &mut State, number: u32, file: &str, c: crate::views::diff::sel
         Some(d) if c.shift && d.number == number && d.file == file && d.side == c.side => (d.start.min(c.start), d.end.max(c.end)),
         _ => (c.start, c.end),
     };
-    ui.suggestion = None;
+    // A suggestion left without lines by a push carries over to the reselected lines.
+    if ui.line_draft.is_some() {
+        ui.suggestion = None;
+    }
     ui.line_draft = Some(LineDraft {
         number,
         file: file.to_owned(),
@@ -393,6 +395,8 @@ fn own_comment(s: &State, body: String) -> PrComment {
         author: s.account.login.clone(),
         author_initials: s.account.initials.clone(),
         age: "just now".into(),
+        at: String::new(),
+        verdict: None,
         body,
         location: None,
         bot: false,
@@ -973,7 +977,7 @@ fn conversation(s: &State, p: &PullRequest, k: &Kit) -> El {
         &format!("prs/{number}/opened"),
         &p.author_initials,
         &p.author,
-        &format!("opened this {}{}", if s.github.live.is_some() { "on " } else { "" }, p.age),
+        &format!("opened this {}", p.age),
         None,
         if p.body.is_empty() { "No description provided." } else { &p.body },
         k,
@@ -1206,7 +1210,13 @@ fn line_composer(s: &State, d: &LineDraft, k: &Kit) -> El {
     let batch = progress::pr(s, d.number).is_some_and(|p| can_review(s, p));
     col()
         .key("prs/line-composer")
-        .on_mount(|_: &mut State, tx: &mut Tx| tx.scroll_into_view("prs/line-composer"))
+        // Buttons first; then, when the detail is too short for both, the suggestion editor.
+        .on_mount(|s: &mut State, tx: &mut Tx| {
+            tx.scroll_into_view("prs/line-composer");
+            if s.prs_ui.suggestion.is_some() {
+                tx.scroll_into_view("prs/line-composer/replacement");
+            }
+        })
         .w_full()
         .gap(8.0)
         .px(16.0)

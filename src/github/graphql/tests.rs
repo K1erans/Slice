@@ -42,7 +42,11 @@ fn a_list_entry_maps_the_summary_with_real_stats() {
         ("fix", "fix", false)
     );
     assert!(p.review_requested && !p.mine);
-    assert_eq!(p.age, "2026-12-01");
+    assert!(
+        p.age.ends_with(" ago"),
+        "a relative age, not a date: {}",
+        p.age
+    );
     assert_eq!(p.state, PrState::Open);
     let r = p.readiness.unwrap();
     assert_eq!((r.status, r.decision), (MergeStatus::Unknown, None));
@@ -245,7 +249,8 @@ fn detail_reads_threads_with_bots_and_latest_verdicts() {
             ("ghost", false)
         ]
     );
-    assert_eq!(t.comments[0].age, "2026-12-01 10:05");
+    assert_eq!(t.comments[0].at, "2026-12-01T10:05:00Z");
+    assert!(t.comments[0].age.ends_with(" ago"), "{}", t.comments[0].age);
     assert!(t.comments.iter().all(|c| c.location.is_none()));
     assert!(p.threads[1].resolved && p.threads[1].hunk.is_empty());
     assert_eq!(p.threads[1].line, Some(9));
@@ -276,4 +281,48 @@ fn request_bodies_are_one_line_with_the_fragment() {
             .starts_with("mutation Resolve($thread: ID!) { resolveReviewThread(")
     );
     assert!(!m["query"].as_str().unwrap().contains("fragment"));
+}
+
+#[test]
+fn a_list_page_names_the_next_one_only_when_there_is_one() {
+    let page =
+        |info: Value| json!({"repository": {"pullRequests": {"pageInfo": info, "nodes": []}}});
+    assert_eq!(
+        next_page(&page(json!({"hasNextPage": true, "endCursor": "Y3Vy"}))),
+        Some("Y3Vy".to_owned())
+    );
+    assert_eq!(
+        next_page(&page(json!({"hasNextPage": false, "endCursor": "Y3Vy"}))),
+        None
+    );
+    assert_eq!(
+        next_page(&page(json!({"hasNextPage": true, "endCursor": null}))),
+        None
+    );
+    assert_eq!(
+        next_page(&page(json!({"hasNextPage": true, "endCursor": ""}))),
+        None
+    );
+    assert_eq!(
+        next_page(&json!({"repository": {"pullRequests": {"nodes": []}}})),
+        None
+    );
+}
+
+#[test]
+fn only_gateway_timeouts_are_worth_a_second_read() {
+    for e in [
+        "gh: HTTP 502",
+        "gh: HTTP 504",
+        "unexpected end of JSON input",
+    ] {
+        assert!(transient(e), "{e}");
+    }
+    for e in [
+        "gh: HTTP 401",
+        "Could not resolve to a Repository",
+        "GitHub account changed.",
+    ] {
+        assert!(!transient(e), "{e}");
+    }
 }

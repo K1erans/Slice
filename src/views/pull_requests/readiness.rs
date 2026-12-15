@@ -151,6 +151,26 @@ fn decision(r: &crate::state::Readiness) -> Option<String> {
     })
 }
 
+/// The strip's facts beside the verdict: the review decision and unresolved threads, minus
+/// what a Blocked verdict already names.
+fn facts(p: &PullRequest, r: &crate::state::Readiness) -> Vec<String> {
+    let named = r.status == MergeStatus::Blocked;
+    let decision = decision(r).filter(|_| {
+        !(named
+            && matches!(
+                r.decision,
+                Some(ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested)
+            ))
+    });
+    let threads = match unresolved(&p.threads) {
+        _ if named => None,
+        0 => None,
+        1 => Some("1 unresolved thread".to_owned()),
+        n => Some(format!("{n} unresolved threads")),
+    };
+    decision.into_iter().chain(threads).collect()
+}
+
 /// The readiness strip under the detail tabs: the verdict, then compact facts; the checks
 /// summary opens the per-check list in place. Live open PRs only.
 pub(super) fn strip(s: &State, p: &PullRequest, k: &Kit) -> Option<El> {
@@ -196,11 +216,6 @@ pub(super) fn strip(s: &State, p: &PullRequest, k: &Kit) -> Option<El> {
             .shrink()
             .min_w(0.0)
     };
-    let threads = match unresolved(&p.threads) {
-        0 => None,
-        1 => Some("1 unresolved thread".to_owned()),
-        n => Some(format!("{n} unresolved threads")),
-    };
     let open = s.github.checks_open;
     let toggle = Button::new(summary(&p.check_runs))
         .icon(if open {
@@ -221,8 +236,7 @@ pub(super) fn strip(s: &State, p: &PullRequest, k: &Kit) -> Option<El> {
         .center_y()
         .flex_wrap()
         .child(verdict)
-        .children(decision(r).map(fact))
-        .children(threads.map(fact))
+        .children(facts(p, r).into_iter().map(fact))
         .child(spacer())
         .child(toggle);
     let mut strip = col()
@@ -366,6 +380,18 @@ pub fn scene_checks(s: &mut State) {
 
 pub fn scene_ready(s: &mut State) {
     scene(s, MergeStatus::Clean, |_| {});
+}
+
+/// Ready, with every file viewed and no summary typed: Merge is the next action.
+pub fn scene_reviewed(s: &mut State) {
+    scene(s, MergeStatus::Clean, |_| {});
+    let p = super::progress::pr(s, 1482).unwrap();
+    let viewed = p
+        .files
+        .iter()
+        .map(|f| (f.path.clone(), String::new()))
+        .collect();
+    s.prs_ui.records.entry(1482).or_default().viewed = viewed;
 }
 
 pub fn scene_unstable(s: &mut State) {
@@ -624,6 +650,31 @@ mod tests {
             check("d", ChecksState::Pending, false),
         ];
         assert_eq!(summary(&checks), "2 passed, 1 failed, 1 pending");
+    }
+
+    #[test]
+    fn blocked_facts_skip_what_the_verdict_names() {
+        let mut p = pr(MergeStatus::Blocked, Some(ReviewDecision::ReviewRequired));
+        p.threads = vec![thread(false)];
+        let facts_of = |p: &PullRequest| facts(p, p.readiness.as_ref().unwrap());
+        assert_eq!(facts_of(&p), Vec::<String>::new());
+        p.readiness.as_mut().unwrap().decision = Some(ReviewDecision::ChangesRequested);
+        assert_eq!(facts_of(&p), Vec::<String>::new());
+
+        // Approved isn't in a Blocked verdict, so it stays.
+        let r = p.readiness.as_mut().unwrap();
+        r.decision = Some(ReviewDecision::Approved);
+        r.approved_by = vec!["alex".into()];
+        assert_eq!(facts_of(&p), vec!["Approved by alex".to_owned()]);
+
+        // Other states keep both facts: their verdicts name neither.
+        let r = p.readiness.as_mut().unwrap();
+        r.status = MergeStatus::Dirty;
+        r.decision = Some(ReviewDecision::ReviewRequired);
+        assert_eq!(
+            facts_of(&p),
+            vec!["Review required".to_owned(), "1 unresolved thread".into()]
+        );
     }
 
     #[test]

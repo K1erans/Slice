@@ -13,6 +13,11 @@ pair!(
     suggestions
 );
 pair!(
+    a_push_keeps_an_open_suggestion,
+    a_push_keeps_an_open_suggestion_on_a_remote_repository,
+    pushed
+);
+pair!(
     an_outdated_note_shows_its_lines,
     an_outdated_note_shows_its_lines_on_a_remote_repository,
     outdated
@@ -228,4 +233,116 @@ fn outdated(opened: Opened) {
         rt.find("prs/view-note/0").is_some(),
         "the note can be reselected"
     );
+}
+
+pair!(
+    an_unreadable_record_is_set_aside_and_drafts_still_save,
+    an_unreadable_record_is_set_aside_and_drafts_still_save_on_a_remote_repository,
+    unreadable
+);
+
+/// A saved review Slice can't parse shows its error once, moves to `<name>.json.bad`, and the
+/// review starts empty, so what is typed next is written as usual.
+fn unreadable(opened: Opened) {
+    let mut rt = opened.rt;
+    let key = "github.com/tester/test/project/42";
+    let path = format!("reviews/{}.json", blake3::hash(key.as_bytes()));
+    fs::create_dir_all("reviews").unwrap();
+    fs::write(&path, r#"{"viewed":[]}"#).unwrap();
+    fs::write(format!("{path}.bad"), "older").unwrap();
+    rt.click("prs/connect");
+    settle(&mut rt);
+    rt.click("prs/confirm/confirm");
+    settle(&mut rt);
+    let error = rt.state.github.error.take().unwrap_or_default();
+    assert!(error.starts_with("Could not restore review."), "{error}");
+    assert_eq!(
+        fs::read_to_string(format!("{path}.bad")).unwrap(),
+        r#"{"viewed":[]}"#
+    );
+    assert!(!Path::new(&path).exists());
+
+    rt.update(|s, _| s.prs_ui.review.replace_text("A long review I typed"));
+    run(&mut rt, 1.5);
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("A long review I typed")
+    );
+    assert_eq!(rt.state.github.error, None, "the error shows once");
+
+    reconnect(&mut rt);
+    assert_eq!(rt.state.prs_ui.review.text, "A long review I typed");
+}
+
+/// One auto-refresh interval passes and its read lands.
+fn refresh_tick(rt: &mut Runtime<State>) {
+    rt.frame(crate::views::pull_requests::REFRESH_SECS + 1.0);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rt.state.github.refreshing() {
+        assert!(
+            std::time::Instant::now() < until,
+            "stuck waiting for the refresh tick"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        rt.frame(0.08);
+    }
+    settle(rt);
+}
+
+/// An auto-refresh after a push keeps the open composer when its lines are unchanged, and
+/// never loses a half-written suggestion, also across a restart.
+fn pushed(opened: Opened) {
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    pick(&mut rt, Side::Additions, "Rename it");
+    rt.click("prs/line-composer/suggest");
+    settle(&mut rt);
+    rt.update(|s, _| {
+        s.prs_ui
+            .suggestion_draft()
+            .as_mut()
+            .unwrap()
+            .replace_text("newer")
+    });
+    settle(&mut rt);
+    // A push that leaves these lines alone.
+    fs::write("changed", "").unwrap();
+    refresh_tick(&mut rt);
+    assert_eq!(
+        rt.state.github.live.as_ref().unwrap().sha.as_deref(),
+        Some("def")
+    );
+    assert!(
+        rt.state.prs_ui.line_draft.is_some(),
+        "unchanged lines keep the composer"
+    );
+    assert_eq!(rt.state.prs_ui.suggestion_text(), Some("newer"));
+    assert_eq!(rt.state.github.error, None);
+    // A push that changes them drops the selection, not the text.
+    let gh = fs::read_to_string("gh").unwrap();
+    script(
+        Path::new("gh"),
+        &gh.replace(r#"-old\n+new"}]]"#, r#"-old\n+newest"}]]"#),
+    );
+    fs::remove_file("changed").unwrap();
+    refresh_tick(&mut rt);
+    assert!(rt.state.prs_ui.line_draft.is_none());
+    assert!(
+        rt.state
+            .github
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Select the lines again"))
+    );
+    assert_eq!(rt.state.prs_ui.suggestion_text(), Some("newer"));
+    assert_eq!(rt.state.prs_ui.line_text.text, "Rename it");
+    run(&mut rt, 1.5);
+    reconnect(&mut rt);
+    assert_eq!(
+        rt.state.prs_ui.suggestion_text(),
+        Some("newer"),
+        "the suggestion survives a restart"
+    );
+    assert_eq!(rt.state.prs_ui.line_text.text, "Rename it");
 }

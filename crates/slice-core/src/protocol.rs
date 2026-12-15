@@ -4,7 +4,7 @@
 //! no request that runs a command.
 use crate::command::Children;
 use crate::harness::{Harness, HarnessStatus, Prompt, Tools};
-use crate::inbox::{self, Checkout};
+use crate::inbox::{self, Checkout, PrHead};
 use crate::worktree::Open;
 use crate::{Action, FileDiff, FileStat, Result, Snapshot, Target, read, worktree};
 use serde::de::DeserializeOwned;
@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Bumped whenever a request or reply changes shape.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Written by the Slice server on stdout before its first frame. The client discards whatever
 /// comes before it, up to [`MARKER_WITHIN`] bytes, so a login banner can't break the connection.
@@ -70,6 +70,15 @@ pub enum Request {
     Push {
         expected: Checkout,
     },
+    /// How many paths in the checkout at `path` have uncommitted changes.
+    Dirty {
+        path: PathBuf,
+    },
+    /// Switches the checkout at `path` to the pull request's branch.
+    CheckOutPr {
+        path: PathBuf,
+        head: PrHead,
+    },
     /// Whether the harness is installed and signed in on this machine.
     Harness {
         harness: Harness,
@@ -105,6 +114,9 @@ pub enum Response {
     Prepare(Result<PathBuf>),
     Checkout(Result<Checkout>),
     Push(Result<()>),
+    Dirty(Result<usize>),
+    /// The local branch now checked out.
+    CheckOutPr(Result<String>),
     Harness(Result<HarnessStatus>),
     /// Interim: more replies with the same id follow.
     Prompt(Prompt),
@@ -386,6 +398,10 @@ pub fn answer(request: Request) -> Response {
         Request::Prepare { open } => Response::Prepare(open.prepare()),
         Request::Checkout { path } => Response::Checkout(inbox::read(&path)),
         Request::Push { expected } => Response::Push(inbox::push(&expected)),
+        Request::Dirty { path } => Response::Dirty(inbox::dirty(&path)),
+        Request::CheckOutPr { path, head } => {
+            Response::CheckOutPr(inbox::check_out_pr(&path, &head))
+        }
         // A harness runs with the tools `serve` was given, and a sign-in needs the connection
         // for its prompts; Slice checks its own computer's harnesses through the accounts module.
         Request::Harness { .. } | Request::SignIn { .. } | Request::Cancel { .. } => {

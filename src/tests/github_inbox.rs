@@ -1,7 +1,15 @@
 //! Isolate CLI fixtures in a child test process so other tests keep their PATH.
-//! Git pushes go only to a temporary bare repository. No network or auth required.
+//! Git pushes and fetches go only to a temporary bare repository. No network or auth required.
+//!
+//! The fixture `gh` answers REST calls for PR #42 and GraphQL from `gql/<OperationName>.json`
+//! in the fixture directory (`@SHA@` becomes the head sha: `abc`, or `def` once a file
+//! `changed` exists). A mutation appends `GRAPHQL <field>` to `graphql-log` and its body to
+//! `graphql-bodies`, and answers `gql/<field>.json` or `{"data":{}}`. A file `reject` makes
+//! every write fail. Lanes add tests in the submodules below with [`pair!`].
 use super::*;
+use crate::github;
 use crate::views::pull_requests::{LineDraft, PrTab, ReviewKind};
+use serde_json::{Value, json};
 use std::{
     env, fs,
     os::unix::fs::PermissionsExt,
@@ -9,6 +17,26 @@ use std::{
     process::Command,
     time::{Duration, Instant},
 };
+
+/// Declares two tests running `body: fn(Opened)` in the fixture: `$local` with the checkout
+/// opened locally (the demo connects it) and `$remote` with it opened as a remote repository.
+macro_rules! pair {
+    ($local:ident, $remote:ident, $body:expr) => {
+        #[test]
+        fn $local() {
+            $crate::tests::github_inbox::variant(module_path!(), stringify!($local), false, $body);
+        }
+        #[test]
+        fn $remote() {
+            $crate::tests::github_inbox::variant(module_path!(), stringify!($remote), true, $body);
+        }
+    };
+}
+
+mod checks;
+mod drafts;
+mod open;
+mod threads;
 
 fn script(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
@@ -38,10 +66,75 @@ fn connected_pr_actions_on_a_remote_repository() {
     in_fixture("connected_pr_actions_on_a_remote_repository", Some(server));
 }
 
-/// Runs `test` again in a child process whose PATH starts with fixture `git` and `gh` scripts,
-/// inside a checkout that pushes to a temporary bare repository.
+/// One variant of a [`pair!`] test: in the child process, `body` runs on the opened
+/// checkout; otherwise the child is started. `module` is the caller's `module_path!()`.
+pub(super) fn variant(module: &str, name: &str, remote: bool, body: fn(Opened)) {
+    if remote && let Some(server) = env::var_os("SLICE_INBOX_SERVER") {
+        let ssh = crate::remote::test_sshd::FakeSsh::new();
+        body(self::remote(&ssh, Path::new(&server)));
+        return;
+    }
+    if !remote && env::var_os("SLICE_INBOX_FIXTURE").is_some() {
+        body(demo());
+        return;
+    }
+    let (_, below) = module.split_once("tests::github_inbox").expect("a test under tests::github_inbox");
+    let test = match below.strip_prefix("::") {
+        Some(module) => format!("{module}::{name}"),
+        None => name.to_owned(),
+    };
+    let server = remote.then(crate::remote::test_sshd::server_binary);
+    in_fixture(&test, server);
+}
+
+pair!(thread_actions_send_their_mutation, thread_actions_send_their_mutation_on_a_remote_repository, thread_actions);
+
+/// Resolve, Reopen and Reply each send one GraphQL mutation naming the thread, then reload.
+fn thread_actions(opened: Opened) {
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    let live = rt.state.github.live.as_ref().unwrap();
+    let pr = &live.prs[0];
+    assert_eq!(pr.checks, crate::state::ChecksState::Failing);
+    assert_eq!(pr.check_runs.len(), 2);
+    assert_eq!(pr.threads[0].id, "PRRT_1");
+    assert_eq!(pr.threads[0].comments[0].body, "Why new?");
+    assert!(pr.comments.iter().all(|c| c.location.is_none()), "inline comments live in threads");
+    let actions = [
+        (github::Action::Resolve("PRRT_1".into()), "resolveReviewThread", "Thread resolved"),
+        (github::Action::Reopen("PRRT_1".into()), "unresolveReviewThread", "Thread reopened"),
+        (
+            github::Action::Reply {
+                thread: "PRRT_1".into(),
+                body: "Because".into(),
+            },
+            "addPullRequestReviewThreadReply",
+            "Reply posted",
+        ),
+    ];
+    for (i, (action, field, toast)) in actions.into_iter().enumerate() {
+        rt.update(|s, tx| crate::views::pull_requests::send(s, 42, action, tx));
+        settle(&mut rt);
+        assert_eq!(rt.state.github.error, None);
+        assert_eq!(graphql_log().len(), i + 1);
+        assert_eq!(graphql_log()[i], format!("GRAPHQL {field}"));
+        assert_eq!(last_graphql()["variables"]["thread"], "PRRT_1");
+        assert!(rt.state.toasts.iter().any(|t| t.message == toast), "{toast}");
+        assert!(rt.state.github.live.as_ref().unwrap().sha.is_some(), "the PR reloaded");
+    }
+    assert_eq!(last_graphql()["variables"]["body"], "Because");
+    fs::write("reject", "").unwrap();
+    rt.update(|s, tx| crate::views::pull_requests::send(s, 42, github::Action::Resolve("PRRT_1".into()), tx));
+    settle(&mut rt);
+    fs::remove_file("reject").unwrap();
+    assert_eq!(rt.state.github.error.as_deref(), Some("Permission denied"));
+}
+
+/// Runs `test` (its path under `tests::github_inbox`) again in a child process whose PATH
+/// starts with fixture `git` and `gh` scripts, inside a checkout that pushes to and fetches
+/// from a temporary bare repository.
 fn in_fixture(test: &str, server: Option<&Path>) {
-    let dir = env::temp_dir().join(format!("slice-pr-test-{}-{test}", std::process::id()));
+    let dir = env::temp_dir().join(format!("slice-pr-test-{}-{}", std::process::id(), test.replace("::", "-")));
     fs::create_dir(&dir).unwrap();
     let git = |args: &[&str]| {
         assert!(
@@ -77,6 +170,15 @@ case "$1" in
     test "$3" = --no-follow-tags
     test "$4" = https://github.com/test/project.git
     exec /usr/bin/git push "$2" "$3" ./remote.git "$5" ;;
+  fetch)
+    shift
+    n=$#
+    for a in "$@"; do
+      case "$a" in origin|https://github.com/test/project.git) a=./remote.git ;; esac
+      set -- "$@" "$a"
+    done
+    shift "$n"
+    exec /usr/bin/git fetch "$@" ;;
   *) exec /usr/bin/git "$@" ;;
 esac
 "#,
@@ -88,6 +190,25 @@ set -eu
 test "$1 $2 $3 $4" = "api --hostname github.com --method"
 method="$5"
 endpoint="$6"
+sha=abc
+if test -f changed; then sha=def; fi
+if test "$endpoint" = graphql; then
+    test "$method $7 $8" = "POST --input -"
+    cat > graphql-body
+    if grep -q '"query":"mutation' graphql-body; then
+        field=$(sed -n 's/.*"query":"mutation[^{]*{ *\([A-Za-z]*\).*/\1/p' graphql-body)
+        echo "GRAPHQL $field" >> graphql-log
+        cat graphql-body >> graphql-bodies
+        echo >> graphql-bodies
+        if test -f reject; then echo "Permission denied" >&2; exit 1; fi
+        if test -f "gql/$field.json"; then cat "gql/$field.json"; else echo '{"data":{}}'; fi
+    else
+        op=$(sed -n 's/.*"query":"query \([A-Za-z]*\).*/\1/p' graphql-body)
+        if ! test -f "gql/$op.json"; then echo "No fixture reply gql/$op.json" >&2; exit 1; fi
+        sed "s/@SHA@/$sha/g" "gql/$op.json"
+    fi
+    exit
+fi
 if test "$method" != GET; then
     test "$7 $8" = "--input -"
     cat > last-body
@@ -101,13 +222,10 @@ if test "$method" != GET; then
     esac
     exit
 fi
-sha=abc
-if test -f changed; then sha=def; fi
 pr='{"number":42,"user":{"login":"sam"},"title":"Example","state":"open","requested_reviewers":[{"login":"tester"}],"head":{"ref":"feature","sha":"'$sha'"},"base":{"ref":"main"},"changed_files":1}'
 case "$endpoint" in
   user) echo '{"login":"tester"}' ;;
   repos/test/project) echo '{"full_name":"test/project","default_branch":"main","allow_merge_commit":false}' ;;
-  */pulls\?per_page=100) echo "[[$pr]]" ;;
   */pulls/42) echo "$pr" ;;
   */files\?per_page=100) printf '%s\n' '[[{"filename":"test.rs","patch":"@@ -1 +1 @@\n-old\n+new"}]]' ;;
   */reviews\?per_page=100) echo '[[{"user":{"login":"alex"},"state":"APPROVED"}]]' ;;
@@ -117,6 +235,10 @@ case "$endpoint" in
 esac
 "#,
     );
+    fs::create_dir(dir.join("gql")).unwrap();
+    for (name, reply) in [("PullRequests", list_reply()), ("PullRequest", detail_reply())] {
+        fs::write(dir.join(format!("gql/{name}.json")), reply.to_string()).unwrap();
+    }
     let mut child = Command::new(env::current_exe().unwrap());
     if let Some(server) = server {
         child.env("SLICE_INBOX_SERVER", server);
@@ -134,7 +256,75 @@ esac
     assert!(result.unwrap().success());
 }
 
-fn settle(rt: &mut Runtime<State>) {
+/// PR #42 as the list query returns it: requested from `tester`, one optional check failing.
+fn pr_42() -> Value {
+    json!({
+        "number": 42, "title": "Example", "body": "", "createdAt": "2026-12-01T10:00:00Z",
+        "state": "OPEN", "isDraft": false, "isCrossRepository": false,
+        "headRefName": "feature", "headRefOid": "@SHA@", "baseRefName": "main",
+        "additions": 1, "deletions": 1, "author": {"login": "sam"},
+        "reviewRequests": {"nodes": [{"requestedReviewer": {"__typename": "User", "login": "tester"}}]},
+        "reviewDecision": "APPROVED", "mergeable": "MERGEABLE", "mergeStateStatus": "UNSTABLE",
+    })
+}
+
+fn list_reply() -> Value {
+    let mut pr = pr_42();
+    pr["commits"] = json!({"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]});
+    json!({"data": {"repository": {"pullRequests": {"nodes": [pr]}}}})
+}
+
+/// PR #42 in detail: a required passing `build`, an optional failing `lint`, alex's approval
+/// and one open thread `PRRT_1` on test.rs line 1.
+fn detail_reply() -> Value {
+    let mut pr = pr_42();
+    pr["changedFiles"] = json!(1);
+    pr["latestOpinionatedReviews"] = json!({"nodes": [{"author": {"login": "alex"}, "state": "APPROVED"}]});
+    pr["commits"] = json!({"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE", "contexts": {"nodes": [
+        {"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS",
+         "detailsUrl": "https://github.com/test/project/actions/runs/1", "isRequired": true},
+        {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE",
+         "detailsUrl": "https://github.com/test/project/actions/runs/2", "isRequired": false},
+    ]}}}}]});
+    pr["reviewThreads"] = json!({"nodes": [{
+        "id": "PRRT_1", "isResolved": false, "isOutdated": false, "path": "test.rs", "line": 1, "originalLine": 1,
+        "comments": {"nodes": [{"author": {"__typename": "User", "login": "alex"}, "body": "Why new?",
+            "createdAt": "2026-12-01T11:00:00Z", "diffHunk": "@@ -1 +1 @@\n-old\n+new"}]},
+    }]});
+    json!({"data": {"repository": {"pullRequest": pr}}})
+}
+
+/// Writes the fixture's reply to GraphQL operation or mutation field `name`.
+#[allow(dead_code)] // Lanes use it.
+pub(super) fn gql(name: &str, reply: Value) {
+    fs::create_dir_all("gql").unwrap();
+    fs::write(format!("gql/{name}.json"), reply.to_string()).unwrap();
+}
+
+/// `GRAPHQL <mutation field>` for each mutation sent so far.
+pub(super) fn graphql_log() -> Vec<String> {
+    fs::read_to_string("graphql-log").unwrap_or_default().lines().map(String::from).collect()
+}
+
+/// The body (`query` and `variables`) of the last mutation sent.
+pub(super) fn last_graphql() -> Value {
+    let bodies = fs::read_to_string("graphql-bodies").expect("no mutation was sent");
+    serde_json::from_str(bodies.lines().last().unwrap()).unwrap()
+}
+
+/// Connects the opened checkout (Connect, then confirm) and waits for PR #42's detail.
+pub(super) fn connect(rt: &mut Runtime<State>) {
+    rt.click("prs/connect");
+    settle(rt);
+    rt.click("prs/confirm/confirm");
+    settle(rt);
+    assert_eq!(rt.state.github.error, None);
+    let live = rt.state.github.live.as_ref().unwrap();
+    assert_eq!(live.selected, Some(42));
+    assert!(live.sha.is_some(), "the detail is loaded");
+}
+
+pub(super) fn settle(rt: &mut Runtime<State>) {
     let until = Instant::now() + Duration::from_secs(10);
     run(rt, 0.15);
     while rt.state.github.busy() {
@@ -146,14 +336,14 @@ fn settle(rt: &mut Runtime<State>) {
 }
 
 /// Where the inbox connects from, and how its page looks once disconnected.
-struct Opened {
-    rt: Runtime<State>,
+pub(super) struct Opened {
+    pub(super) rt: Runtime<State>,
     /// Checks the state `prs/disconnect` returns to.
-    back: fn(&Runtime<State>),
+    pub(super) back: fn(&Runtime<State>),
 }
 
 /// The demo, connecting the folder the dialog suggests: the fixture checkout.
-fn demo() -> Opened {
+pub(super) fn demo() -> Opened {
     let mut rt = app();
     rt.state.open_pull_request(1482);
     Opened {
@@ -163,7 +353,7 @@ fn demo() -> Opened {
 }
 
 /// The fixture checkout opened as a remote repository through `ssh`.
-fn remote(ssh: &crate::remote::test_sshd::FakeSsh, server: &Path) -> Opened {
+pub(super) fn remote(ssh: &crate::remote::test_sshd::FakeSsh, server: &Path) -> Opened {
     let host = crate::remote::Host::parse("inbox-host").unwrap();
     let servers = crate::remote::test_sshd::servers(server);
     crate::remote::Client::register(&host, ssh.transport(servers));

@@ -415,6 +415,7 @@ fn sections(s: &State, i: usize, k: &Kit) -> El {
             ChecksState::Passing => (&icons::CIRCLE_CHECK, m.success, "Checks passing"),
             ChecksState::Failing => (&icons::CIRCLE_X, m.danger, "Checks failing"),
             ChecksState::Pending => (&icons::CIRCLE_DOT, m.warning, "Checks pending"),
+            ChecksState::Unavailable => (&icons::CIRCLE_HELP, m.fg_faint, "Checks unavailable"),
         };
         let number = pr.number;
         let pr_row = row()

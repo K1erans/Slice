@@ -164,6 +164,7 @@ pub(super) fn finish_post(s: &mut State, tx: &mut Tx) {
             age: "just now".into(),
             body,
             location: None,
+            bot: false,
         });
     }
     let what = match action {

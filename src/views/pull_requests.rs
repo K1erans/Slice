@@ -12,6 +12,8 @@ mod workspace;
 use crate::github::{self, Action};
 pub use controls::{ask_push, connect_button, connect_for_create};
 pub use workspace::{Workspace, filter};
+#[cfg(test)]
+pub(crate) use workspace::send;
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Kit, RadioGroup, RadioItem, TextArea, TextInput};
@@ -101,6 +103,9 @@ pub struct PullRequestsUi {
     /// their composer is open under the last one.
     pub line_draft: Option<LineDraft>,
     pub line_text: TextEdit,
+    /// Reply drafts by review thread id.
+    #[allow(dead_code)] // Lane B (review threads) reads it; lane C persists it.
+    pub(super) replies: std::collections::BTreeMap<String, TextEdit>,
 }
 
 /// A range of one file of a PR, being commented on.
@@ -117,6 +122,13 @@ pub struct LineDraft {
 // Selection
 
 /// PRs listed under `filter`.
+/// Whether write controls show for `p`: always in the demo; on GitHub only while it is
+/// open or a draft (closed and merged PRs open read-only).
+#[allow(dead_code)] // Lanes adopt it; D makes the existing controls honor it.
+pub(super) fn writable(s: &State, p: &PullRequest) -> bool {
+    s.github.live.is_none() || matches!(p.state, PrState::Open | PrState::Draft)
+}
+
 fn listed(s: &State, filter: PrFilter) -> Vec<&PullRequest> {
     let prs = s.github.live.as_ref().map_or(&s.pull_requests, |l| &l.prs);
     prs.iter()
@@ -373,6 +385,7 @@ fn own_comment(s: &State, body: String) -> PrComment {
         age: "just now".into(),
         body,
         location: None,
+        bot: false,
     }
 }
 
@@ -620,6 +633,7 @@ fn checks_glyph(checks: ChecksState, size: f32) -> El {
         ChecksState::Passing => (&icons::CIRCLE_CHECK, m.success, "Checks passing"),
         ChecksState::Failing => (&icons::CIRCLE_X, m.danger, "Checks failing"),
         ChecksState::Pending => (&icons::CIRCLE_DOT, m.warning, "Checks pending"),
+        ChecksState::Unavailable => (&icons::CIRCLE_HELP, m.fg_faint, "Checks unavailable"),
     };
     rune::icon(icon, size).color(color).label(help).help(help)
 }
@@ -1320,6 +1334,29 @@ fn review_bar(s: &State, p: &PullRequest, k: &Kit) -> El {
 
 // ---------------------------------------------------------------------------
 // Headless scenes (`app::SCENES`)
+
+/// Connected inbox with two live PRs: #1482 selected (checks passing, one required check)
+/// and #1479 (checks failing). `prs-live-*` scenes are fit-tested in every layout.
+pub fn scene_live_list(s: &mut State) {
+    let mut prs = crate::mock::pull_requests();
+    prs.truncate(2);
+    for p in &mut prs {
+        p.head_ref = p.head.clone();
+        p.readiness = Some(Readiness {
+            status: MergeStatus::Clean,
+            decision: Some(ReviewDecision::Approved),
+            approved_by: vec![],
+            changes_by: vec![],
+        });
+    }
+    prs[0].check_runs = vec![Check {
+        name: "build".into(),
+        state: ChecksState::Passing,
+        required: true,
+        url: Some("https://github.com/acme/slice/actions/runs/1".into()),
+    }];
+    workspace::scene_live(s, prs, 1482);
+}
 
 /// PR #1482, "Files changed" tab.
 pub fn scene_files(s: &mut State) {

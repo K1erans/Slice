@@ -85,6 +85,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("prs-pending", views::pull_requests::scene_pending),
     ("prs-progress", views::pull_requests::scene_progress),
     ("prs-pending-list", views::pull_requests::scene_pending_list),
+    ("prs-live-list", views::pull_requests::scene_live_list),
     // --- review shell (views/review.rs) ---
     ("review", |s| s.route = Route::Review),
     ("review-idle", views::review::scene_idle),

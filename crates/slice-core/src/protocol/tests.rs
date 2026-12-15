@@ -265,6 +265,35 @@ fn snapshot_apply_patch_and_stats_run_on_the_repository() {
 }
 
 #[test]
+fn dirty_and_check_out_pr_run_on_the_repository() {
+    let origin = Repo::new();
+    origin.git(&["commit", "--allow-empty", "-m", "base"]);
+    origin.git(&["update-ref", "refs/pull/3/head", "HEAD"]);
+    let repo = Repo::new();
+    let url = format!("file://{}", origin.root.display());
+    repo.git(&["remote", "add", "origin", &url]);
+    fs::write(repo.root.join("x"), "").unwrap();
+    let mut s = Session::hello();
+    let dirty = Request::Dirty {
+        path: repo.root.clone(),
+    };
+    assert!(matches!(s.call(2, &dirty), Response::Dirty(Ok(1))));
+    let head = inbox::PrHead {
+        number: 3,
+        branch: "feature".into(),
+        fork: true,
+        sha: origin.git(&["rev-parse", "HEAD"]),
+    };
+    let check_out = Request::CheckOutPr {
+        path: repo.root.clone(),
+        head: head.clone(),
+    };
+    assert!(matches!(s.call(3, &check_out), Response::CheckOutPr(Ok(b)) if b == "pr/3"));
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), head.sha);
+    s.close().unwrap();
+}
+
+#[test]
 fn requests_on_one_connection_run_at_once() {
     let repo = Repo::new();
     fs::write(repo.root.join("a"), "a\n").unwrap();

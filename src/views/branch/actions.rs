@@ -86,6 +86,11 @@ pub(super) fn create_pr(s: &mut State, i: usize, tx: &mut Tx) {
         unread: false,
         comments: Vec::new(),
         files,
+        fork: false,
+        head_ref: String::new(),
+        check_runs: Vec::new(),
+        readiness: None,
+        threads: Vec::new(),
     };
     s.pull_requests.insert(0, pr);
     s.branches[i].pull_request = Some(number);

@@ -220,7 +220,7 @@ fn history_reads_stats_from_the_server_while_a_commit_waits_in_a_hook() {
     assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "waits in a hook");
 }
 
-/// A `gh` that knows one repository, `test/project`, with no open pull requests, and answers
+/// A `gh` that knows one repository, `test/project`, with no open pull requests (GraphQL), and answers
 /// a PR create. `$SLICE_GH_FIXTURE/head` holds the commit GitHub has for the branch.
 const GH: &str = r#"#!/bin/sh
 set -eu
@@ -228,7 +228,7 @@ test "$1 $2 $3 $4" = "api --hostname github.com --method"
 case "$5 $6" in
   "GET user") echo '{"login":"tester"}' ;;
   "GET repos/test/project") echo '{"full_name":"test/project","default_branch":"main"}' ;;
-  "GET repos/test/project/pulls?per_page=100") echo '[[]]' ;;
+  "POST graphql") cat > /dev/null; echo '{"data":{"repository":{"pullRequests":{"nodes":[]}}}}' ;;
   "GET repos/test/project/git/ref/heads/main") echo "{\"object\":{\"sha\":\"$(cat "$SLICE_GH_FIXTURE/head")\"}}" ;;
   "POST repos/test/project/pulls") cat > /dev/null; echo '{"number":43}' ;;
   *) echo "Unexpected request $5 $6" >&2; exit 1 ;;

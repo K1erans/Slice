@@ -154,9 +154,69 @@ pub enum ChecksState {
     Passing,
     Failing,
     Pending,
+    /// No checks reported, or GitHub can't report them. Never shown as a pass.
+    Unavailable,
 }
 
-#[derive(Clone, Debug)]
+/// One check (CheckRun or StatusContext) on the PR's head commit. `state` is never Unavailable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check {
+    pub name: String,
+    pub state: ChecksState,
+    pub required: bool,
+    /// Its log: an `https://` URL GitHub returned, or none.
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewDecision {
+    Approved,
+    ChangesRequested,
+    ReviewRequired,
+}
+
+/// GitHub's mergeStateStatus, with HAS_HOOKS folded into Clean and mergeable=CONFLICTING into Dirty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeStatus {
+    Clean,
+    Unstable,
+    Blocked,
+    Behind,
+    Dirty,
+    Draft,
+    Unknown,
+}
+
+/// What GitHub says about merging a live PR.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Readiness {
+    pub status: MergeStatus,
+    /// None: the repository requires no review.
+    pub decision: Option<ReviewDecision>,
+    /// Latest approving reviewers. Detail only; empty in the list.
+    pub approved_by: Vec<String>,
+    /// Latest reviewers requesting changes. Detail only; empty in the list.
+    pub changes_by: Vec<String>,
+}
+
+/// An inline discussion on a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Thread {
+    /// GraphQL node id, used to resolve, reopen and reply.
+    pub id: String,
+    pub path: String,
+    /// Current line on the PR head; None when the line is gone.
+    pub line: Option<u32>,
+    pub original_line: Option<u32>,
+    pub resolved: bool,
+    pub outdated: bool,
+    /// The first comment's diff hunk, as GitHub returns it.
+    pub hunk: String,
+    /// Oldest first, `location` None.
+    pub comments: Vec<PrComment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrComment {
     pub author: String,
     pub author_initials: String,
@@ -164,6 +224,8 @@ pub struct PrComment {
     pub body: String,
     /// (path, line) for inline review comments.
     pub location: Option<(String, u32)>,
+    /// Written by a bot: GitHub author type Bot, or a login ending in `[bot]`.
+    pub bot: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +249,18 @@ pub struct PullRequest {
     pub unread: bool,
     pub comments: Vec<PrComment>,
     pub files: Vec<FileDiff>,
+    /// Opened from a fork (isCrossRepository); `head` is then "owner:branch".
+    #[allow(dead_code)] // Lane D (Check out) reads it.
+    pub fork: bool,
+    /// The head branch name alone (headRefName).
+    #[allow(dead_code)]
+    pub head_ref: String,
+    /// Each check on the head commit. Detail only; empty in the list.
+    pub check_runs: Vec<Check>,
+    /// None for demo PRs.
+    pub readiness: Option<Readiness>,
+    /// Review threads. Detail only; empty in the list and the demo.
+    pub threads: Vec<Thread>,
 }
 
 #[derive(Clone, Debug)]

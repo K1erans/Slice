@@ -5,7 +5,7 @@ use crate::remote::{Client, Host};
 use crate::state::{FileDiff, FileStat};
 use serde::{Deserialize, Serialize};
 use slice_core::harness::{Harness, HarnessStatus, Prompt};
-use slice_core::inbox::Checkout;
+use slice_core::inbox::{Checkout, PrHead};
 use slice_core::protocol::{self, Request, Response};
 use slice_core::worktree::Open;
 use std::collections::HashMap;
@@ -112,6 +112,30 @@ impl Backend {
             expected: expected.clone(),
         })? {
             Response::Push(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    /// How many paths have uncommitted changes, on the repository's machine.
+    #[allow(dead_code, reason = "lane D wires Check out")]
+    pub fn dirty(&self, path: &Path) -> Result<usize> {
+        match self.call(Request::Dirty {
+            path: path.to_owned(),
+        })? {
+            Response::Dirty(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    /// Switches the repository to the pull request's branch on its own machine; answers with
+    /// the local branch now checked out.
+    #[allow(dead_code, reason = "lane D wires Check out")]
+    pub fn check_out_pr(&self, path: &Path, head: &PrHead) -> Result<String> {
+        match self.call(Request::CheckOutPr {
+            path: path.to_owned(),
+            head: head.clone(),
+        })? {
+            Response::CheckOutPr(r) => r,
             _ => Err(UNEXPECTED.into()),
         }
     }

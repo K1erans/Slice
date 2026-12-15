@@ -5,8 +5,10 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use crate::local::Location;
-use crate::state::{ChecksState, FileDiff, PrComment, PrState, PullRequest};
+use crate::state::{FileDiff, PrComment, PullRequest};
 use serde_json::{Value, json};
+
+mod graphql;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -85,6 +87,16 @@ pub enum Action {
         base: String,
     },
     Push,
+    /// Review-thread writes, by the thread's GraphQL node id.
+    #[allow(dead_code)] // Lane B (review threads) sends these.
+    Resolve(String),
+    #[allow(dead_code)]
+    Reopen(String),
+    #[allow(dead_code)]
+    Reply {
+        thread: String,
+        body: String,
+    },
 }
 
 fn run(mut cmd: Command, input: Option<Value>) -> Result<String> {
@@ -127,6 +139,11 @@ fn api(method: &str, endpoint: &str, body: Option<Value>, pages: bool) -> Result
     }
     let raw = run(cmd, body)?;
     serde_json::from_str(&raw).map_err(|e| format!("Invalid GitHub response. {e}"))
+}
+
+/// One GraphQL request through `gh api graphql`, the body on stdin.
+fn graphql(query: &str, variables: Value) -> Result<Value> {
+    graphql::data(api("POST", "graphql", Some(graphql::body(query, variables)), false)?)
 }
 
 fn get(endpoint: &str) -> Result<Value> {
@@ -209,75 +226,72 @@ impl Repo {
             base: required(&info, "default_branch")?,
             methods,
         };
-        let prs = list(&format!("repos/{}/pulls", repo.name))?
-            .iter()
-            .map(|v| repo.summary(v))
-            .collect::<Result<_>>()?;
+        let prs = repo.list()?;
         Ok((repo, prs))
     }
 
-    fn summary(&self, v: &Value) -> Result<PullRequest> {
-        let author = v["user"]["login"].as_str().unwrap_or("ghost").to_owned();
-        let mine = author.eq_ignore_ascii_case(&self.login);
-        let requested = v["requested_reviewers"]
-            .as_array()
-            .is_some_and(|rs| rs.iter().any(|r| r["login"] == self.login));
-        let mut head = required(&v["head"], "ref")?;
-        if v["head"]["repo"]["full_name"]
-            .as_str()
-            .is_none_or(|n| !n.eq_ignore_ascii_case(&self.name))
-        {
-            head = v["head"]["label"].as_str().unwrap_or(&head).to_owned();
-        }
-        Ok(PullRequest {
-            number: number(v)?,
-            title: required(v, "title")?,
-            body: v["body"].as_str().unwrap_or("").into(),
-            author_initials: initials(&author),
-            author,
-            head,
-            base: required(&v["base"], "ref")?,
-            state: if v["draft"] == true { PrState::Draft } else { PrState::Open },
-            checks: ChecksState::Pending,
-            age: date(&v["created_at"]),
-            additions: v["additions"].as_u64().unwrap_or(0) as usize,
-            deletions: v["deletions"].as_u64().unwrap_or(0) as usize,
-            review_requested: requested,
-            mine,
-            unread: false,
-            comments: vec![],
-            files: vec![],
-        })
+    /// The open PRs (up to 100, newest first) with checks and readiness: one GraphQL
+    /// request, no Git.
+    pub fn list(&self) -> Result<Vec<PullRequest>> {
+        let data = graphql(graphql::LIST, self.variables(None))?;
+        graphql::list(&data, &self.login)
     }
 
-    pub fn detail(&self, n: u32) -> Result<(PullRequest, String)> {
-        let endpoint = format!("repos/{}/pulls/{n}", self.name);
-        let meta = get(&endpoint)?;
-        if meta["state"] != "open" || number(&meta)? != n {
-            return Err("This PR is no longer open. Refresh the list.".into());
+    #[allow(dead_code)] // Lane D (Open on GitHub) uses it.
+    pub fn url(&self, n: u32) -> String {
+        format!("https://github.com/{}/pull/{n}", self.name)
+    }
+
+    fn variables(&self, n: Option<u32>) -> Value {
+        let (owner, name) = self.name.split_once('/').unwrap_or((&self.name, ""));
+        let mut vars = json!({"owner":owner,"name":name});
+        if let Some(n) = n {
+            vars["n"] = json!(n);
         }
-        let sha = required(&meta["head"], "sha")?;
-        let mut pr = self.summary(&meta)?;
+        vars
+    }
+
+    /// One PR in any state (open, draft, closed, merged). Checks, threads and readiness come
+    /// from GraphQL; files, top-level comments and review verdicts from REST. Fails if the
+    /// head moved while reading.
+    pub fn detail(&self, n: u32) -> Result<(PullRequest, String)> {
+        let data = graphql(graphql::DETAIL, self.variables(Some(n)))?;
+        let (mut pr, sha, changed) = graphql::detail(&data, &self.login, n)?;
+        let endpoint = format!("repos/{}/pulls/{n}", self.name);
         for f in list(&format!("{endpoint}/files"))? {
             let mut file = FileDiff::new(&required(&f, "filename")?, f["patch"].as_str().unwrap_or(""));
             file.blob = f["sha"].as_str().map(str::to_owned);
             pr.files.push(file);
         }
-        if meta["changed_files"].as_u64().is_some_and(|count| count != pr.files.len() as u64) {
+        if changed.is_some_and(|count| count != pr.files.len() as u64) {
             return Err("GitHub returned an incomplete file list. Review this PR on GitHub.".into());
         }
+        // Inline review comments live in `threads`; the timeline keeps the rest.
         let mut feed = list(&format!("repos/{}/issues/{n}/comments", self.name))?;
-        feed.extend(list(&format!("{endpoint}/comments"))?);
         feed.extend(list(&format!("{endpoint}/reviews"))?);
         feed.sort_by(|a, b| timestamp(a).cmp(timestamp(b)));
         pr.comments = feed.iter().filter_map(comment).collect();
-        check_head(&get(&endpoint)?, &sha, &pr.base)?;
+        let meta = get(&endpoint)?;
+        if number(&meta)? != n || meta["head"]["sha"] != sha.as_str() || meta["base"]["ref"] != pr.base.as_str() {
+            return Err("This pull request changed while loading. Refresh to load the latest version.".into());
+        }
         Ok((pr, sha))
     }
 
     pub fn apply(&self, action: Action, n: u32, sha: &str, base: &str) -> Result<Option<u32>> {
         if login()? != self.login {
             return Err("GitHub account changed. Refresh first.".into());
+        }
+        // Thread writes don't depend on the reviewed commit.
+        let thread = match &action {
+            Action::Resolve(id) => Some((graphql::RESOLVE, json!({"thread":id}))),
+            Action::Reopen(id) => Some((graphql::REOPEN, json!({"thread":id}))),
+            Action::Reply { thread, body } => Some((graphql::REPLY, json!({"thread":thread,"body":body}))),
+            _ => None,
+        };
+        if let Some((mutation, variables)) = thread {
+            graphql(mutation, variables)?;
+            return Ok(None);
         }
         if matches!(action, Action::Push | Action::Create { .. }) {
             let backend = self.location.backend();
@@ -358,17 +372,17 @@ fn request(action: &Action, n: u32, sha: &str, branch: &str) -> (&'static str, S
         Action::Merge(method) => ("PUT", format!("{pr}/merge"), json!({"sha":sha,"merge_method":method.key()})),
         Action::Create { title, body, base } => ("POST", "pulls".into(), json!({"head":branch,"base":base,"title":title,"body":body})),
         Action::Push => unreachable!("Git handles pushes"),
+        Action::Resolve(_) | Action::Reopen(_) | Action::Reply { .. } => unreachable!("GraphQL handles threads"),
     }
 }
 
 fn timestamp(v: &Value) -> &str {
     v["submitted_at"].as_str().or_else(|| v["created_at"].as_str()).unwrap_or("")
 }
-fn date(v: &Value) -> String {
-    v.as_str().unwrap_or("").chars().take(10).collect()
-}
+/// A top-level comment or review verdict for the timeline.
 fn comment(v: &Value) -> Option<PrComment> {
     let author = v["user"]["login"].as_str().unwrap_or("ghost").to_owned();
+    let bot = v["user"]["type"] == "Bot" || author.ends_with("[bot]");
     let body = v["body"].as_str().unwrap_or("");
     let label = match v["state"].as_str() {
         Some("APPROVED") => "Approved",
@@ -380,18 +394,13 @@ fn comment(v: &Value) -> Option<PrComment> {
     if body.is_empty() {
         return None;
     }
-    let location = v["path"].as_str().and_then(|path| {
-        v["line"]
-            .as_u64()
-            .or_else(|| v["original_line"].as_u64())
-            .map(|line| (path.to_owned(), line as u32))
-    });
     Some(PrComment {
         author_initials: initials(&author),
         author,
         age: timestamp(v).chars().take(16).collect::<String>().replace('T', " "),
         body,
-        location,
+        location: None,
+        bot,
     })
 }
 

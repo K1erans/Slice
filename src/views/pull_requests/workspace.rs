@@ -62,6 +62,9 @@ enum Sent {
     Merge,
     Create,
     Push,
+    Resolve,
+    Reopen,
+    Reply,
 }
 
 impl Workspace {
@@ -200,6 +203,9 @@ pub fn send(s: &mut State, n: u32, action: Action, tx: &mut Tx) {
         Action::Close => Sent::Close,
         Action::Create { .. } => Sent::Create,
         Action::Push => Sent::Push,
+        Action::Resolve(_) => Sent::Resolve,
+        Action::Reopen(_) => Sent::Reopen,
+        Action::Reply { .. } => Sent::Reply,
     };
     let repo = live.repo.clone();
     let (sha, base) = if matches!(sent, Sent::Push | Sent::Create) {
@@ -322,6 +328,9 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 Sent::Merge => "Pull request merged",
                 Sent::Create => "Pull request created",
                 Sent::Push => "Branch pushed",
+                Sent::Resolve => "Thread resolved",
+                Sent::Reopen => "Thread reopened",
+                Sent::Reply => "Reply posted",
             };
             s.toast(msg, false, tx);
             let Some(live) = &mut s.github.live else { return true };
@@ -340,4 +349,39 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     true
+}
+
+/// A connected workspace for headless scenes: `acme/slice` as `you`, `prs` listed and
+/// `selected` with its detail loaded at sha `abc123`. No job runs and nothing calls GitHub.
+pub fn scene_live(s: &mut State, prs: Vec<PullRequest>, selected: u32) {
+    let repo = Repo {
+        location: Location::Local("/tmp/acme-slice".into()),
+        name: "acme/slice".into(),
+        login: "you".into(),
+        branch: "main".into(),
+        commit: "abc123".into(),
+        base: "main".into(),
+        methods: Method::ALL.to_vec(),
+    };
+    let demo = std::mem::replace(
+        &mut s.prs_ui,
+        PullRequestsUi {
+            review_kind: ReviewKind::Comment,
+            revision: Some("abc123".into()),
+            ..Default::default()
+        },
+    );
+    s.github = Workspace {
+        live: Some(Live {
+            repo,
+            prs,
+            filter: PrFilter::All,
+            selected: Some(selected),
+            sha: Some("abc123".into()),
+            demo,
+            saved_pending: BTreeSet::new(),
+        }),
+        ..Default::default()
+    };
+    s.route = crate::state::Route::PullRequests(PrFilter::All);
 }

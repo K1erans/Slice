@@ -99,7 +99,7 @@ fn stash_row(st: &Stash, selected: bool, k: &Kit) -> El {
         .child(text(st.branch.clone()).font(ty::META).color(m.fg_muted).truncate().shrink().min_w(0.0))
         .child(spacer())
         .child(text(st.age.clone()).font(ty::META).color(m.fg_muted).nowrap());
-    ui::list_row(format!("stashes/stash/{index}"), stash_title(st), selected, k)
+    ui::list_option(format!("stashes/stash/{index}"), stash_title(st), selected, k)
         .on_press(move |s: &mut State| s.stashes_ui.selected = Some(index))
         .child(text(stash_title(st).to_owned()).font(ty::LABEL_MEDIUM).color(m.fg).truncate().w_full())
         .child(bottom)
@@ -314,7 +314,6 @@ fn request(s: &mut State, index: usize, pop_it: bool, tx: &mut Tx) {
         apply(s, index, tx);
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Actions (mock)

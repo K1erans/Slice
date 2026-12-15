@@ -432,18 +432,13 @@ fn code_lines(key: &str, body: &str, color: impl Fn(&str) -> rune::Color) -> El 
     let mut lines = col().w_full().py(4.0);
     for (i, l) in body.lines().enumerate() {
         let l = l.replace('\t', "    ");
-        // The indent is its own unwrapped run, so a continuation hangs under the code.
-        let rest = l.trim_start();
-        let indent = &l[..l.len() - rest.len()];
-        let c = color(&l);
         lines = lines.child(
             row()
                 .key(format!("{key}/l{i}"))
                 .w_full()
                 .min_h(22.0)
                 .px(12.0)
-                .children((!indent.is_empty()).then(|| text(indent.to_owned()).font(ty::MONO).color(c).nowrap()))
-                .child(text(rest.to_owned()).font(ty::MONO).color(c).wrap().grow(1.0).min_w(0.0)),
+                .child(text(l.clone()).font(ty::MONO).color(color(&l)).wrap().w_full()),
         );
     }
     lines

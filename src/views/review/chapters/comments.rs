@@ -140,9 +140,13 @@ pub struct ComposerSpec {
     pub cancel: fn(&mut State),
 }
 
-/// A context tag for [`ComposerSpec::context`]: a quiet mono badge.
+/// A context tag for [`ComposerSpec::context`]: a quiet badge, in mono for a ref with a
+/// number ("Line 30", "Chapter 02") and in sans for words ("Whole change").
 pub fn context_tag(label: impl Into<String>, k: &Kit) -> El {
-    Badge::new(label.into()).variant(BadgeVariant::Subtle).mono().build(k)
+    let label = label.into();
+    let is_ref = label.chars().any(|c| c.is_ascii_digit());
+    let badge = Badge::new(label).variant(BadgeVariant::Subtle);
+    if is_ref { badge.mono() } else { badge }.build(k)
 }
 
 /// Cancel: keep the draft, close, focus the opener.

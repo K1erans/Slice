@@ -119,7 +119,7 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .on_select(move |s: &mut State| s.settings.guide.tests = mode),
         );
     }
-    let cards = cards.build(k).key("settings/guide/tests");
+    let cards = cards.build(k).label("Where test files go").key("settings/guide/tests");
 
     let organizer = group(
         "settings/guide/organizer",

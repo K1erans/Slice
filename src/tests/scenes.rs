@@ -1,5 +1,5 @@
-//! Every `prs-live-*` scene fits a 960×600 window in each layout: no element drawn past the
-//! window edge. New scenes need only the prefix to be covered.
+//! Every scene fits a 960×600 window in each layout: no element drawn past the window edge.
+//! New scenes are covered automatically.
 use super::*;
 
 const WINDOW: (f32, f32) = (960.0, 600.0);

@@ -135,7 +135,7 @@ fn tag_row(s: &State, i: usize, t: &Tag, selected: bool, k: &Kit) -> El {
         .child(spacer())
         .child(text(t.age.clone()).font(ty::META).color(m.fg_muted));
     let name = t.name.clone();
-    ui::list_row(format!("tags/tag/{i}"), t.name.clone(), selected, k)
+    ui::list_option(format!("tags/tag/{i}"), t.name.clone(), selected, k)
         .on_press(move |s: &mut State| s.tags_ui.selected = Some(name.clone()))
         .child(top)
         .child(bottom)
@@ -351,7 +351,6 @@ fn tagger_initials(s: &State, tagger: &str) -> String {
     }
     tagger.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default()
 }
-
 
 // ---------------------------------------------------------------------------
 // Dialogs

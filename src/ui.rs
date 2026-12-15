@@ -153,8 +153,14 @@ pub fn list_header(key: &str) -> El {
 /// Same look as [`pages_list_option`] (selected = `muted` + hairline, hover = `hover`),
 /// with the core lists' 8pt inner padding. Put rows in [`list_body`].
 pub fn list_row(key: impl Into<String>, label: impl Into<String>, selected: bool, k: &rune_kit::Kit) -> El {
+    list_option(key, label, selected, k).press_on_return()
+}
+
+/// [`list_row`] without Return activation, for lists where selecting is the whole action
+/// (Stashes, Tags): the arrow keys already select.
+pub fn list_option(key: impl Into<String>, label: impl Into<String>, selected: bool, k: &rune_kit::Kit) -> El {
     let e = rune::col().key(key.into()).label(label.into()).w_full().px(8.0).py(8.0).gap(2.0);
-    pages_list_option(e, k, selected).press_on_return()
+    pages_list_option(e, k, selected)
 }
 
 /// The scrolling body of a middle list: 8pt inset from the pane edges, 2pt between rows,

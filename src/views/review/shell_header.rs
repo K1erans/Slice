@@ -758,7 +758,8 @@ fn pill(l: &StackLayer, idx: usize, active: bool, progress: &LayerProgress, busy
                 .color(if active { m.fg } else { m.fg_muted })
                 .truncate()
                 .min_w(48.0)
-                .max_w(if active { 280.0 } else { 120.0 }),
+                // Posted or a comment count shares the active pill: give its title less room so three pills fit at 1440.
+                .max_w(if !active { 120.0 } else if posted || comments > 0 { 170.0 } else { 280.0 }),
         );
     if l.one_way {
         p = p.child(Badge::new("One-way").variant(BadgeVariant::Danger).icon(&ARROW_RIGHT).build(k));

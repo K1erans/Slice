@@ -669,7 +669,6 @@ fn contents(heads: &[(u8, String)], k: &Kit) -> El {
     c
 }
 
-
 fn empty_wiki(k: &Kit) -> El {
     let action = Button::new("Create the first page")
         .variant(ButtonVariant::Neutral)

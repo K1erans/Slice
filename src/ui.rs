@@ -79,6 +79,17 @@ pub fn unread_badge(n: usize) -> El {
         .child(text(n.to_string()).font(rune::tok::TextStyle::new(11.0, 600.0)).color(m.primary_fg))
 }
 
+/// Accent unread dot (6pt) for icon-only navigation, where [`unread_badge`] has no room.
+pub fn unread_dot() -> El {
+    rune::el().size(6.0, 6.0).radius(3.0).fill(colors().primary).a11y_hidden()
+}
+
+/// 3pt separator dot for meta lines.
+#[allow(dead_code, reason = "History, Stashes, Tags and AutoWiki switch to it when the lanes merge")]
+pub fn meta_dot() -> El {
+    rune::el().size(3.0, 3.0).radius(1.5).fill(colors().fg_faint)
+}
+
 /// A selectable row in a `listbox` (Stashes, Tags, Conflicts, pickers): keyboard
 /// focusable with the kit focus ring, and **selected reads differently from hover**:
 /// selected is `muted` with a `border_strong` hairline, hover is a plain `hover` fill.

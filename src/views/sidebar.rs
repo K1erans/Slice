@@ -116,14 +116,13 @@ fn destination(s: &State, route: Route, icons_only: bool, tabs: bool) -> El {
         .focus_selected(selected)
         .focus_ring(2.0, -2.0, m.fg)
         .child(
-            rune::icon(icon, if icons_only { 18.0 } else { 16.0 }).color(if selected || (icons_only && unread) {
-                accent
-            } else {
-                m.fg_muted
-            }),
+            rune::icon(icon, if icons_only { 18.0 } else { 16.0 }).color(if selected { accent } else { m.fg_muted }),
         );
     if icons_only {
         item = item.w(38.0).center();
+        if unread {
+            item = item.child(ui::unread_dot().pin(None, Some(6.0), Some(6.0), None));
+        }
     } else {
         item = item.px(if tabs { 6.0 } else { 10.0 }).child(
             text(label)
@@ -224,7 +223,9 @@ pub fn view(s: &State, (width, height): (f32, f32), k: &Kit, layer: &mut Vec<El>
             .window_drag()
             .child(ui::logo(18.0).mr(8.0))
             .child(repo.mr(12.0))
-            .children(repository.into_iter().chain(collaboration).map(items))
+            .children(repository.into_iter().map(items))
+            .child(row().w(1.0).h(18.0).mx(6.0).fill(m.border).a11y_hidden())
+            .children(collaboration.map(items))
             .child(rune::spacer())
             .child(appearance)
             .child(settings)
@@ -316,10 +317,10 @@ pub fn view(s: &State, (width, height): (f32, f32), k: &Kit, layer: &mut Vec<El>
             .gap(9.0)
             .center_y()
             .radius(size::RADIUS_LG)
-            .child(ui::icon(&icons::ELLIPSIS, if active { m.primary } else { m.fg_muted }))
+            .child(ui::icon(&icons::ELLIPSIS, if active { tint(m.primary, m.fg, 0.30) } else { m.fg_muted }))
             .child(
                 text("More tools")
-                    .font(ty::LABEL_MEDIUM)
+                    .font(if active { ty::LABEL_SEMIBOLD } else { ty::LABEL_MEDIUM })
                     .color(if active { m.fg } else { tint(m.fg_muted, m.fg, 0.43) }),
             )
             .child(rune::spacer())
@@ -327,7 +328,15 @@ pub fn view(s: &State, (width, height): (f32, f32), k: &Kit, layer: &mut Vec<El>
                 if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT },
                 m.fg_muted,
             ));
-        sections = sections.child(ui::pressable(more, k).on_press(|s: &mut State| s.sidebar_ui.more_open ^= true));
+        // Collapsed over an open tool, More tools is the visible active destination.
+        let more = ui::pressable(more, k);
+        let more = if active {
+            let fill = tint(m.surface, m.primary, 0.16);
+            more.fill(fill).hover_fill(fill)
+        } else {
+            more
+        };
+        sections = sections.child(more.on_press(|s: &mut State| s.sidebar_ui.more_open ^= true));
         if open {
             sections = sections.child(col().key("sidebar/tools").w_full().pl(16.0).children(tools.into_iter().map(items)));
         }
@@ -409,7 +418,7 @@ fn repo_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     .current(Some(&current))
     .trigger(trigger)
     .fill()
-    .menu_width(240.0)
+    .menu_width(300.0)
     .footer(crate::views::add_repo::picker_footer(k))
     .option_leading(move |o| {
         let i: usize = o.id.parse().ok()?;

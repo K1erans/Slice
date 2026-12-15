@@ -70,10 +70,10 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.route == Route::AutoMerge {
         return bar
             .child(text("Auto-merge").font(ty::H2).color(m.fg))
+            .children(demo_label(s, nav))
             .child(row().w(1.0).h(18.0).fill(m.border_strong))
             .child(text(s.local.demo().unwrap_or(s).repo().full_name()).font(ty::LABEL_MEDIUM).color(m.fg_muted).shrink().truncate().min_w(0.0))
             .child(rune::spacer())
-            .child(text("Demo").font(ty::META).color(m.fg_muted))
             .child(crate::views::pull_requests::auto_merge::button(s, k));
     }
     let title = match s.route {
@@ -93,8 +93,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         bar = bar.child(lead);
     } else {
         bar = bar.child(text(title).font(ty::H2).color(m.fg))
-            .children((!s.is_local() && (!nav || s.settings.layout!=Layout::Sidebar)
-                && !matches!(s.route,Route::PullRequests(_))).then(||text("Demo").font(ty::META).color(m.fg_muted)))
+            .children(demo_label(s, nav).filter(|_| !matches!(s.route, Route::PullRequests(_))))
             .child(row().w(1.0).h(18.0).fill(m.border_strong))
             .child(branch_switcher(s, k, layer).min_w(0.0).shrink());
     }
@@ -191,8 +190,7 @@ fn branch_switcher(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 crate::views::branch::start_new_branch(s, tx);
             })
             .build(k)
-            .key("toolbar/branches/new")
-            .w_full(),
+            .key("toolbar/branches/new"),
     );
 
     Combobox::new(BRANCH_PICKER, &s.toolbar_ui.branch_picker, &options, |s: &mut State| &mut s.toolbar_ui.branch_picker)
@@ -449,4 +447,11 @@ pub fn scene_toast(s: &mut State) {
     let until = f64::MAX;
     s.toasts.push(Toast { id: 900, message: "Pushed 1 commit to origin".into(), is_error: false, until });
     s.toasts.push(Toast { id: 901, message: "Pull first: origin has 2 new commits".into(), is_error: true, until });
+}
+
+/// "Demo" after the page title, when the repository is a demo and the sidebar's picker
+/// subtitle that already says so is hidden.
+fn demo_label(s: &State, nav: bool) -> Option<El> {
+    (!s.is_local() && (!nav || s.settings.layout != Layout::Sidebar))
+        .then(|| text("Demo").font(ty::META).color(colors().fg_muted))
 }

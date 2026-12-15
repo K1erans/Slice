@@ -80,3 +80,34 @@ fn the_fit_check_reports_what_crosses_the_edge() {
     // Rendered at 960 wide, everything on the right edge crosses an edge 40 points in.
     assert!(!overflow(scene, layout, (WINDOW.0 - 40.0, WINDOW.1)).is_empty());
 }
+
+/// Every scene fits a 960×600 window in each layout. The `prs-live-*` scenes are checked
+/// above; this covers the rest, on every core at once, and lists every scene that crosses an
+/// edge.
+#[test]
+fn every_scene_fits_the_smallest_window_in_every_layout() {
+    let cases: Vec<_> = crate::app::SCENES
+        .iter()
+        .filter(|(name, _)| !name.starts_with("prs-live-"))
+        .flat_map(|scene| crate::state::Layout::ALL.map(|layout| (scene, layout)))
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let workers: Vec<_> = cases
+            .chunks(cases.len().div_ceil(threads))
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .filter_map(|((name, scene), layout)| {
+                            let past = overflow(*scene, *layout, WINDOW);
+                            (!past.is_empty()).then(|| format!("{name} in {layout:?}: {past:#?}"))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+    });
+    assert!(failures.is_empty(), "past the window edge at 960×600:\n{}", failures.join("\n"));
+}

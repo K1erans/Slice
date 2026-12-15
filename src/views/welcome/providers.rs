@@ -185,7 +185,7 @@ fn connection(s: &State, k: &Kit, p: Provider) -> El {
                 .child(
                     detail.child(
                         text(message)
-                            .font(ty::COUNT)
+                            .font(ty::META)
                             .color(m.fg_muted)
                             .grow(1.0)
                             .min_w(0.0)

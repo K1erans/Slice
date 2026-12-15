@@ -315,7 +315,7 @@ fn file_header(s: &State, merge: &MergeInProgress, fi: usize, f: &ConflictFile, 
     let open = f.hunks.iter().filter(|h| h.resolution.is_none()).count();
     let action = if open == 0 {
         Button::new("Reset")
-            .variant(ButtonVariant::Ghost)
+            .variant(ButtonVariant::Outline)
             .icon(&icons::ROTATE_CCW)
             .on_press(move |s: &mut State| reset_file(s, fi))
             .build(k)
@@ -323,7 +323,7 @@ fn file_header(s: &State, merge: &MergeInProgress, fi: usize, f: &ConflictFile, 
     } else {
         // Says exactly what it does: our side for every block still open.
         Button::new(if open == 1 { "Use ours for the last one".to_owned() } else { format!("Use ours for the {open} left") })
-            .variant(ButtonVariant::Ghost)
+            .variant(ButtonVariant::Outline)
             .on_press(move |s: &mut State, tx: &mut Tx| mark_resolved(s, fi, tx))
             .build(k)
             .key("conflicts/mark-resolved")
@@ -432,13 +432,18 @@ fn code_lines(key: &str, body: &str, color: impl Fn(&str) -> rune::Color) -> El 
     let mut lines = col().w_full().py(4.0);
     for (i, l) in body.lines().enumerate() {
         let l = l.replace('\t', "    ");
+        // The indent is its own unwrapped run, so a continuation hangs under the code.
+        let rest = l.trim_start();
+        let indent = &l[..l.len() - rest.len()];
+        let c = color(&l);
         lines = lines.child(
             row()
                 .key(format!("{key}/l{i}"))
                 .w_full()
                 .min_h(22.0)
                 .px(12.0)
-                .child(text(l.clone()).font(ty::MONO).color(color(&l)).wrap().w_full()),
+                .children((!indent.is_empty()).then(|| text(indent.to_owned()).font(ty::MONO).color(c).nowrap()))
+                .child(text(rest.to_owned()).font(ty::MONO).color(c).wrap().grow(1.0).min_w(0.0)),
         );
     }
     lines

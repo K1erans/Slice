@@ -49,16 +49,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
 fn list(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let m = colors();
     let mut content = col().key("changes/list-content").grow(1.0).min_w(0.0).h_full().min_h(0.0).child(list_header(s, k));
-    if s.changes.is_empty() {
-        content = content.child(ui::empty_state(
-            "changes/files-empty",
-            ui::EmptyKind::List,
-            &icons::CIRCLE_CHECK,
-            "Working tree clean",
-            "",
-            None,
-        ));
-    } else {
+    // An empty list stays blank under its header; the detail holds the one empty state.
+    if !s.changes.is_empty() {
         let mut files = ui::list_body("changes/files", "Changed files");
         if s.is_local() && s.local.separate {
             for staged in [true, false] {

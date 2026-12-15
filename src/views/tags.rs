@@ -85,14 +85,9 @@ fn list_header(s: &State, k: &Kit) -> El {
         1 => "1 tag".to_owned(),
         n => format!("{n} tags"),
     };
-    row()
-        .key("tags/header")
-        .w_full()
-        .h(size::PANE_HEADER_H)
+    ui::list_header("tags/header")
         .pl(16.0)
         .pr(8.0)
-        .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], m.border)
         .child(text(label).font(ty::LABEL_MEDIUM).color(m.fg).grow(1.0))
         .child(
             IconButton::new(&icons::PLUS)
@@ -107,14 +102,7 @@ fn list_header(s: &State, k: &Kit) -> El {
 
 fn tag_list(s: &State, sel: Option<usize>, k: &Kit) -> El {
     let rows: Vec<El> = s.tags.iter().enumerate().map(|(i, t)| tag_row(s, i, t, Some(i) == sel, k)).collect();
-    ui::pages_listbox("tags/list", "Tags")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .padding(8.0)
-        .gap(2.0)
-        .scroll(ScrollSpec::default())
-        .children(rows)
+    ui::list_body("tags/list", "Tags").children(rows)
 }
 
 /// Two-line row: tag icon + name (+ "Not pushed") / short sha · age.
@@ -147,17 +135,10 @@ fn tag_row(s: &State, i: usize, t: &Tag, selected: bool, k: &Kit) -> El {
         .child(spacer())
         .child(text(t.age.clone()).font(ty::META).color(m.fg_muted));
     let name = t.name.clone();
-    let row_el = col()
-        .key(format!("tags/tag/{i}"))
-        .label(t.name.clone())
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .gap(2.0)
+    ui::list_row(format!("tags/tag/{i}"), t.name.clone(), selected, k)
         .on_press(move |s: &mut State| s.tags_ui.selected = Some(name.clone()))
         .child(top)
-        .child(bottom);
-    ui::pages_list_option(row_el, k, selected)
+        .child(bottom)
 }
 
 // ---------------------------------------------------------------------------

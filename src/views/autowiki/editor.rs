@@ -138,7 +138,7 @@ pub fn view(s: &State, e: &Editor, k: &Kit) -> El {
                 .shrink()
                 .min_w(0.0)
                 .child(ui::eyebrow(if e.page.is_some() { "Edit page" } else { "AutoWiki" }))
-                .child(text(heading).font(ty::TITLE).color(m.fg).truncate()),
+                .child(text(heading).font(ty::TITLE).color(m.fg).wrap()),
         )
         .child(tabs);
 

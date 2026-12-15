@@ -78,26 +78,12 @@ fn list_header(s: &State) -> El {
         1 => "1 stash".to_owned(),
         n => format!("{n} stashes"),
     };
-    row()
-        .key("stashes/header")
-        .w_full()
-        .h(size::PANE_HEADER_H)
-        .px(16.0)
-        .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], colors().border)
-        .child(text(label).font(ty::LABEL_MEDIUM).color(colors().fg))
+    ui::list_header("stashes/header").child(text(label).font(ty::LABEL_MEDIUM).color(colors().fg))
 }
 
 fn stash_list(s: &State, sel: Option<usize>, k: &Kit) -> El {
     let rows: Vec<El> = s.stashes.iter().enumerate().map(|(i, st)| stash_row(st, Some(i) == sel, k)).collect();
-    ui::pages_listbox("stashes/list", "Stashes")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .padding(8.0)
-        .gap(2.0)
-        .scroll(ScrollSpec::default())
-        .children(rows)
+    ui::list_body("stashes/list", "Stashes").children(rows)
 }
 
 /// Two-line row: message / `stash@{n}` · branch · age.
@@ -113,17 +99,10 @@ fn stash_row(st: &Stash, selected: bool, k: &Kit) -> El {
         .child(text(st.branch.clone()).font(ty::META).color(m.fg_muted).truncate().shrink().min_w(0.0))
         .child(spacer())
         .child(text(st.age.clone()).font(ty::META).color(m.fg_muted).nowrap());
-    let row_el = col()
-        .key(format!("stashes/stash/{index}"))
-        .label(stash_title(st).to_owned())
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .gap(2.0)
+    ui::list_row(format!("stashes/stash/{index}"), stash_title(st), selected, k)
         .on_press(move |s: &mut State| s.stashes_ui.selected = Some(index))
         .child(text(stash_title(st).to_owned()).font(ty::LABEL_MEDIUM).color(m.fg).truncate().w_full())
-        .child(bottom);
-    ui::pages_list_option(row_el, k, selected)
+        .child(bottom)
 }
 
 // ---------------------------------------------------------------------------
@@ -233,6 +212,7 @@ fn actions(st: &Stash, k: &Kit) -> El {
         )
         .child(
             Button::new("Apply")
+                .icon(&icons::COPY)
                 .help("Apply this stash to Changes and keep it")
                 .on_press(move |s: &mut State, tx: &mut Tx| request(s, index, false, tx))
                 .build(k)

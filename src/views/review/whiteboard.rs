@@ -299,7 +299,7 @@ fn attention(s: &State, w: &Whiteboard, k: &Kit) -> Option<El> {
                     .push("Not what you planned. ", m.fg, Some(500.0))
                     .push("You planned: ", m.fg_muted, None)
                     .push(planned, m.fg, None)
-                    .push(" · It does: ", m.fg_muted, None)
+                    .push(" It does: ", m.fg_muted, None)
                     .push(&dv.built, m.fg, None)
                     .build(ty::LABEL)
                     .w_full(),
@@ -312,7 +312,7 @@ fn attention(s: &State, w: &Whiteboard, k: &Kit) -> Option<El> {
             dot(true),
             Rich::new()
                 .push("Weakest point. ", m.fg, Some(500.0))
-                .push(&w.weakest_point, m.fg, None)
+                .push(&w.weakest_point, m.fg_muted, None)
                 .build(ty::LABEL)
                 .w_full(),
         ));
@@ -326,23 +326,24 @@ fn attention(s: &State, w: &Whiteboard, k: &Kit) -> Option<El> {
                 .label(format!("Open decision: {}", d.area))
                 .radius(size::RADIUS_SM)
                 .border_sides([0.0, 0.0, 1.0, 0.0], m.border_strong)
-                .child(text(d.area.clone()).font(ty::LABEL_MEDIUM).color(m.fg))
+                .child(text(d.area.clone()).font(ty::LABEL_MEDIUM).color(m.fg).nowrap())
                 .on_press(move |s: &mut State| s.review_ui.whiteboard.open_decision = Some(i)),
             k,
         );
-        let body = row()
+        // As the Briefing's list: the choice on its own line, flush with the bullet text.
+        let body = col()
             .w_full()
-            .items_start()
-            .gap(4.0)
-            .child(link)
+            .gap(2.0)
             .child(
-                Rich::new()
-                    .push("was nobody’s explicit call: ", m.fg_muted, None)
-                    .push(&d.choice, m.fg_muted, None)
-                    .build(ty::LABEL)
-                    .grow(1.0)
-                    .shrink(),
-            );
+                row()
+                    .w_full()
+                    .gap(4.0)
+                    .items_start()
+                    .flex_wrap()
+                    .child(link)
+                    .child(text("was nobody’s explicit call:").font(SMALL).color(m.fg_muted)),
+            )
+            .child(md(&d.choice, SMALL, m.fg_muted).w_full());
         list = list.child(item(dot(true), body));
     }
     for (trigger, outcome) in &w.failures {
@@ -641,7 +642,6 @@ pub fn column_footer(s: &State, k: &Kit) -> Option<El> {
             .px(INSET)
             .gap(12.0)
             .center_y()
-            .fill(m.pane)
             .border_sides([1.0, 0.0, 0.0, 0.0], m.border)
             .child(
                 // One block of two lines: the question in full, then as much of
@@ -754,10 +754,12 @@ mod tests {
     fn view(s: &State, _cx: &mut Cx<State>) -> El {
         let k = crate::theme::kit();
         let mut layer = Vec::new();
-        let mut c = col().key("t").w_full().h_full().scroll(rune::ScrollSpec::default());
+        // As in the app: the column scrolls, the Defend-it bar stays below it.
+        let mut body = col().key("t").w_full().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec::default());
         if let Some(p) = column(s, &k) {
-            c = c.child(p);
+            body = body.child(p);
         }
+        let mut c = col().w_full().h_full().child(body);
         if let Some(d) = column_footer(s, &k) {
             c = c.child(d);
         }

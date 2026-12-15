@@ -181,7 +181,7 @@ pub fn pill(p: Provenance, k: &Kit) -> El {
         Provenance::Stated => BadgeVariant::Success,
         Provenance::Inferred => BadgeVariant::Neutral,
         Provenance::Default => BadgeVariant::Warning,
-        Provenance::Guess => BadgeVariant::Danger,
+        Provenance::Guess => BadgeVariant::Warning,
     };
     let b = Badge::new(p.label()).variant(variant);
     let b = if variant == BadgeVariant::Neutral { b.high_contrast() } else { b };

@@ -441,7 +441,7 @@ fn danger_block(door: &Door, k: &Kit) -> El {
     if !door.blast_radius.is_empty() {
         c = c.child(row_of(
             "Blast radius",
-            row().child(Badge::new(door.blast_radius.clone()).variant(BadgeVariant::Danger).build(k)),
+            row().child(super::chapters::blast_badge(&door.blast_radius, false, k)),
         ));
     }
     if !door.ramifications.is_empty() {

@@ -91,6 +91,9 @@ pub(super) fn toolbar(s: &State, k: &Kit) -> El {
     if super::shows_diff(s, live.filter) {
         bar = bar.child(crate::views::toolbar::diff_toggle(s, k));
     }
+    if let Some(stale) = &s.github.stale {
+        bar = bar.child(text(stale.clone()).font(ty::META).color(m.fg_muted).key("prs/stale"));
+    }
     bar.child(
         Button::new("Refresh")
             .icon(&icons::REFRESH_CW)
@@ -194,18 +197,30 @@ pub(super) fn pr_actions(s: &State, p: &PullRequest, k: &Kit) -> El {
                 .build(k)
                 .key("prs/close"),
         )
-        .child(
-            Button::new("Merge PR")
-                .icon(&icons::GIT_MERGE)
-                .disabled(p.state != PrState::Open || method.is_none() || s.github.busy())
-                .on_press(move |s: &mut State| {
-                    if let Some(m) = method {
-                        open(s, Dialog::Merge(n, m))
-                    }
-                })
-                .build(k)
-                .key("prs/merge"),
-        )
+        .child(merge_button(s, p, method, k))
+}
+
+/// Merge follows GitHub's verdict for live PRs: teal only when ready, otherwise disabled with
+/// the reason as its tooltip (an unstable PR stays enabled).
+fn merge_button(s: &State, p: &PullRequest, method: Option<Method>, k: &Kit) -> El {
+    use super::readiness::Merge;
+    let n = p.number;
+    let gate = super::readiness::gate(p);
+    let blocked = gate.as_ref().is_some_and(|g| g.merge == Merge::Disabled);
+    let disabled = p.state != PrState::Open || method.is_none() || s.github.busy() || blocked;
+    let mut button = Button::new("Merge PR")
+        .icon(&icons::GIT_MERGE)
+        .disabled(disabled)
+        .on_press(move |s: &mut State| {
+            if let Some(m) = method {
+                open(s, Dialog::Merge(n, m))
+            }
+        });
+    if let Some(g) = gate.as_ref().filter(|_| blocked) {
+        button = button.help(g.text.clone());
+    }
+    let primary = !disabled && gate.is_some_and(|g| g.merge == Merge::Primary);
+    ui::primary_when_actionable(button, primary, k).key("prs/merge")
 }
 
 pub(super) fn error(message: &str) -> El {
@@ -347,6 +362,10 @@ pub(super) fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .description(format!("{context}\nThe branch will be kept."))
             }
         }
+        Dialog::CheckOut(n, files) => {
+            let Some(d) = super::open::dialog(s, n, files) else { return };
+            d
+        }
     };
     if let Some(message) = &g.error {
         d = d.child(error(message));
@@ -367,6 +386,9 @@ fn confirm(s: &mut State, dialog: Dialog, tx: &mut Tx) {
         workspace::connect(s, tx);
         return;
     }
+    if let Dialog::CheckOut(n, _) = dialog {
+        return workspace::check_out(s, n, true, tx);
+    }
     let (number, action) = match dialog {
         Dialog::Push => (0, Action::Push),
         Dialog::Create => (
@@ -379,7 +401,7 @@ fn confirm(s: &mut State, dialog: Dialog, tx: &mut Tx) {
         ),
         Dialog::Close(n) => (n, Action::Close),
         Dialog::Merge(n, m) => (n, Action::Merge(m)),
-        Dialog::AutoMerge | Dialog::Review(_) | Dialog::Connect | Dialog::ConnectForCreate => unreachable!(),
+        Dialog::AutoMerge | Dialog::Review(_) | Dialog::Connect | Dialog::ConnectForCreate | Dialog::CheckOut(..) => unreachable!(),
     };
     if s.github.live.is_some() {
         workspace::send(s, number, action, tx);

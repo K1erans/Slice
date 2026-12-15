@@ -4,16 +4,25 @@ pub(crate) mod auto_merge;
 mod controls;
 mod file_list;
 pub mod guided;
+mod open;
 mod pending;
 mod progress;
+mod threads;
 mod tools;
 mod workspace;
+pub mod readiness;
 
 use crate::github::{self, Action};
 pub use controls::{ask_push, connect_button, connect_for_create};
+pub use threads::{scene_live_threads, scene_live_threads_unresolved};
 pub use workspace::{Workspace, filter};
+pub use pending::{scene_live_outdated_note, scene_live_suggestion};
+pub(crate) use progress::flush;
+pub use open::{scene_checkout_warning, scene_merged, scene_open_row};
 #[cfg(test)]
 pub(crate) use workspace::send;
+#[cfg(test)]
+pub(crate) use workspace::REFRESH_SECS;
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Kit, RadioGroup, RadioItem, TextArea, TextInput};
@@ -37,7 +46,7 @@ fn host_place(host: &crate::remote::Host, path: &std::path::Path) -> String {
 }
 
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    workspace::poll(s, now, tx) | tools::poll(s, now, tx) | auto_merge::poll(s, tx)
+    workspace::poll(s, now, tx) | workspace::tick(s, now, tx) | tools::poll(s, now, tx) | auto_merge::poll(s, tx) | progress::poll(s, now, tx)
 }
 
 /// Detail tab.
@@ -104,8 +113,11 @@ pub struct PullRequestsUi {
     pub line_draft: Option<LineDraft>,
     pub line_text: TextEdit,
     /// Reply drafts by review thread id.
-    #[allow(dead_code)] // Lane B (review threads) reads it; lane C persists it.
     pub(super) replies: std::collections::BTreeMap<String, TextEdit>,
+    /// Resolved and outdated threads opened in place, by thread id.
+    expanded: std::collections::BTreeSet<String>,
+    /// The thread whose reply is being posted.
+    replying: Option<String>,
 }
 
 /// A range of one file of a PR, being commented on.
@@ -124,7 +136,6 @@ pub struct LineDraft {
 /// PRs listed under `filter`.
 /// Whether write controls show for `p`: always in the demo; on GitHub only while it is
 /// open or a draft (closed and merged PRs open read-only).
-#[allow(dead_code)] // Lanes adopt it; D makes the existing controls honor it.
 pub(super) fn writable(s: &State, p: &PullRequest) -> bool {
     s.github.live.is_none() || matches!(p.state, PrState::Open | PrState::Draft)
 }
@@ -230,6 +241,7 @@ fn can_review(s: &State, p: &PullRequest) -> bool {
     (p.review_requested || s.github.live.is_some() || !s.prs_ui.notes(p.number).is_empty())
         && !p.mine
         && matches!(p.state, PrState::Open | PrState::Draft)
+        && writable(s, p)
 }
 
 fn can_submit(s: &State, p: &PullRequest) -> bool {
@@ -341,13 +353,11 @@ fn read_line(s: &State) -> Option<github::Inline> {
         return None;
     }
     let mut body = s.prs_ui.line_text.text.trim().to_owned();
-    if let Some(edit) = &s.prs_ui.suggestion
-        && s.github.live.is_none()
-    {
+    if let Some(edit) = &s.prs_ui.suggestion {
         if !body.is_empty() {
             body.push_str("\n\n");
         }
-        body.push_str(&format!("```suggestion\n{}\n```", edit.text));
+        body.push_str(&pending::suggestion_block(&edit.text));
     }
     if body.is_empty() {
         return None;
@@ -567,17 +577,20 @@ fn list_pane(s: &State, filter: PrFilter, list: &[&PullRequest], selected: Optio
         .width(None)
         .clear_button()
         .on_edit(|s: &mut State| &mut s.github.search)
+        .on_submit(open::submit)
         .build(k)
         .key("prs/search")
         .grow(1.0);
     let query = s.github.search.text.trim().to_lowercase();
     let body = if s.is_local() && s.github.live.is_none() {
         ui::empty_state("prs/list-empty", ui::EmptyKind::List, &icons::INBOX, "GitHub disconnected", "", None)
-    } else if list.is_empty() {
+    } else if list.is_empty() && !open::offers(s, list) {
         list_empty(filter)
     } else {
         let mut rows = ui::list_body("prs/rows", "Pull requests");
-        let mut found = false;
+        let offer = open::search_row(s, list, k);
+        let mut found = offer.is_some();
+        rows = rows.children(offer);
         for p in list {
             if !query.is_empty() && !format!("#{} {} @{}", p.number, p.title, p.author).to_lowercase().contains(&query) {
                 continue;
@@ -613,7 +626,7 @@ fn list_pane(s: &State, filter: PrFilter, list: &[&PullRequest], selected: Optio
                 .mx(12.0)
                 .mb(8.0)
         }))
-        .child(controls::branch_actions(s, k))
+        .children(open::branch_writable(s).then(|| controls::branch_actions(s, k)))
 }
 
 fn state_icon(state: PrState) -> El {
@@ -633,7 +646,7 @@ fn checks_glyph(checks: ChecksState, size: f32) -> El {
         ChecksState::Passing => (&icons::CIRCLE_CHECK, m.success, "Checks passing"),
         ChecksState::Failing => (&icons::CIRCLE_X, m.danger, "Checks failing"),
         ChecksState::Pending => (&icons::CIRCLE_DOT, m.warning, "Checks pending"),
-        ChecksState::Unavailable => (&icons::CIRCLE_HELP, m.fg_faint, "Checks unavailable"),
+        ChecksState::Unavailable => (&icons::CIRCLE_HELP, m.fg_faint, "No checks reported"),
     };
     rune::icon(icon, size).color(color).label(help).help(help)
 }
@@ -656,7 +669,7 @@ fn pr_row(s: &State, p: &PullRequest, selected: bool, k: &Kit) -> El {
         )
         .child(spacer())
         .children(auto_merge::indicator(s, p))
-        .children((!live).then(|| checks_glyph(p.checks, 12.0)))
+        .child(checks_glyph(p.checks, 12.0).key(format!("prs/row/{number}/checks")))
         .children((!live || p.additions + p.deletions > 0).then(|| super::diff::stats(p.additions, p.deletions)));
     // Unread: a heavier title plus the unread dot.
     let title = row()
@@ -778,6 +791,7 @@ fn detail(s: &State, p: &PullRequest, k: &Kit) -> El {
                         .then(|| controls::pr_actions(s, p, k)),
                 ),
         )
+        .children(readiness::strip(s, p, k))
         .child(
             col()
                 .key(format!(
@@ -880,11 +894,11 @@ fn header(s: &State, p: &PullRequest, k: &Kit) -> El {
         .child(mono(&p.head))
         .child(text("into").font(ty::LABEL).color(m.fg_muted))
         .child(mono(&p.base))
-        .children(s.github.live.is_none().then(|| checks_glyph(p.checks, 14.0)))
+        .child(checks_glyph(p.checks, 14.0).key("prs/checks"))
         .children(s.github.live.is_some().then(|| super::diff::stats(p.additions, p.deletions)));
 
     let actions = if s.github.live.is_some() {
-        el()
+        open::actions(s, p, narrow, k)
     } else {
         row()
             .key("prs/actions")
@@ -972,7 +986,13 @@ fn conversation(s: &State, p: &PullRequest, k: &Kit) -> El {
         .gap(16.0)
         .children((current_filter(s) == Some(PrFilter::Pending)).then(|| pending::preview(s, p, k)))
         .child(opened);
-    for (i, c) in p.comments.iter().enumerate() {
+    let flat: &[PrComment] = if s.github.live.is_some() {
+        feed = threads::feed(s, p, k, feed);
+        &[]
+    } else {
+        &p.comments
+    };
+    for (i, c) in flat.iter().enumerate() {
         feed = feed.child(entry(
             &format!("prs/{number}/comment/{i}"),
             &c.author_initials,
@@ -1042,7 +1062,7 @@ fn conversation(s: &State, p: &PullRequest, k: &Kit) -> El {
         .px(size::DETAIL_PX)
         .py(20.0)
         .child(feed)
-        .child(row().w_full().max_w(size::READING_W).child(composer))
+        .children(writable(s, p).then(|| row().w_full().max_w(size::READING_W).child(composer)))
 }
 
 /// One timeline entry: avatar, author, age, optional inline location, body (markdown).
@@ -1150,6 +1170,7 @@ fn file_diff(s: &State, number: u32, i: usize, f: &FileDiff, k: &Kit) -> El {
         commit: Rc::new(move |s: &mut State, c, tx: &mut Tx| pick_lines(s, number, &pick_path, c, tx)),
         composer: draft.map(|d| line_composer(s, d, k)),
     };
+    let comments = progress::pr(s, number).is_none_or(|p| writable(s, p)).then_some(comments);
     col()
         .key(format!("prs/{number}/file/{i}/card"))
         .w_full()
@@ -1162,7 +1183,7 @@ fn file_diff(s: &State, number: u32, i: usize, f: &FileDiff, k: &Kit) -> El {
             &format!("prs/{number}/file/{i}"),
             f,
             s.diff_mode,
-            Some(comments),
+            comments,
             k,
         ))
 }
@@ -1207,7 +1228,7 @@ fn line_composer(s: &State, d: &LineDraft, k: &Kit) -> El {
                         .min_w(0.0),
                 ),
         )
-        .children(s.github.live.is_none().then(|| tools::inline_tools(s, d, k)))
+        .children(tools::inline_tools(s, d, k))
         .child(
             TextArea::new(&s.prs_ui.line_text)
                 .placeholder("Leave a comment")
@@ -1220,6 +1241,7 @@ fn line_composer(s: &State, d: &LineDraft, k: &Kit) -> El {
                 .build(k)
                 .key("prs/line-composer/input"),
         )
+        .children(tools::preview(s))
         .child(
             row()
                 .w_full()

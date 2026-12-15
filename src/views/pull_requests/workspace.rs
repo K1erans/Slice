@@ -21,7 +21,24 @@ pub struct Workspace {
     drafts: std::collections::HashMap<u32, PullRequestsUi>,
     job: Option<JoinHandle<Result<Reply>>>,
     pub progress: Option<&'static str>,
+    /// The per-check list under the readiness strip is open.
+    pub checks_open: bool,
+    /// "Last updated <age>" after a failed auto-refresh, until one succeeds.
+    pub stale: Option<String>,
+    /// The auto-refresh read in flight, with the `runs` it started under.
+    tick: Option<(u64, JoinHandle<Result<Fresh>>)>,
+    next_tick: Option<f64>,
+    /// Clock time of the last successful read of the list.
+    loaded_at: f64,
+    /// Jobs started so far; a tick that sees a job start after it discards its read.
+    runs: u64,
 }
+
+/// Seconds between automatic re-reads while the Pull requests page shows.
+pub const REFRESH_SECS: f64 = 60.0;
+
+/// An auto-refresh read: the open PRs and the selected PR's detail with its head sha.
+type Fresh = (Vec<PullRequest>, Option<(PullRequest, String)>);
 
 pub const SENDING: &str = "Sending to GitHub…";
 
@@ -33,6 +50,7 @@ pub struct Live {
     pub sha: Option<String>,
     demo: PullRequestsUi,
     saved_pending: BTreeSet<u32>,
+    pub(super) thread_filter: super::threads::Filter,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,12 +63,20 @@ pub enum Dialog {
     Close(u32),
     Merge(u32, Method),
     Push,
+    /// Check out PR `n` over this many changed files.
+    CheckOut(u32, usize),
 }
 
 enum Reply {
     Inbox(Repo, Vec<PullRequest>, BTreeSet<u32>),
     Detail(PullRequest, String),
     Sent(Option<u32>, Sent),
+    /// A PR fetched by number, maybe absent from the list.
+    Opened(PullRequest, String),
+    /// Check out of PR `n` waits for confirmation over this many changed files.
+    Dirty(u32, usize),
+    /// Checked out this branch; the checkout's branch and commit now.
+    CheckedOut(String, String, String),
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +110,7 @@ impl Workspace {
             return;
         }
         self.error = None;
+        self.runs += 1;
         self.progress = Some(label);
         self.job = Some(std::thread::spawn(work));
         tx.wake_at(tx.clock() + 0.05);
@@ -123,6 +150,7 @@ pub fn disconnect(s: &mut State) {
     if s.github.busy() {
         return;
     }
+    super::progress::flush(s);
     if let Some(live) = s.github.live.take() {
         s.prs_ui = live.demo;
     }
@@ -137,6 +165,7 @@ pub fn select(s: &mut State, n: Option<u32>, tx: &mut Tx) {
     if s.github.busy() {
         return;
     }
+    super::progress::flush(s);
     let Some(live) = &mut s.github.live else { return };
     if n != live.selected {
         if let Some(old) = live.selected {
@@ -239,6 +268,13 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         .join()
         .unwrap_or_else(|_| Err("GitHub worker stopped. Refresh to check the result.".into()));
     s.github.progress = None;
+    let result = match result {
+        Ok(Reply::Opened(pr, sha)) => {
+            opened(s, &pr);
+            Ok(Reply::Detail(pr, sha))
+        }
+        other => other,
+    };
     match result {
         Err(e) => s.github.error = Some(e),
         Ok(Reply::Inbox(repo, prs, saved_pending)) => {
@@ -248,6 +284,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 return true;
             }
             s.github.dialog = None;
+            s.github.refreshed(now);
             if s.github.live.is_none() {
                 s.github.search.clear();
             }
@@ -261,7 +298,9 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     (std::mem::take(&mut s.prs_ui), filter, None)
                 }
             };
+            let thread_filter = super::threads::Filter::load(&repo);
             s.github.live = Some(Live {
+                thread_filter,
                 repo,
                 prs,
                 filter,
@@ -281,28 +320,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             select(s, n, tx);
         }
-        Ok(Reply::Detail(pr, sha)) => {
-            if let Some(l) = &mut s.github.live
-                && l.selected == Some(pr.number)
-                && let Some(row) = l.prs.iter_mut().find(|p| p.number == pr.number)
-            {
-                // Line positions and progress belong to one revision only.
-                if s.prs_ui.revision.as_ref().is_some_and(|old| old != &sha) {
-                    s.prs_ui.step = 0;
-                    s.prs_ui.focus_file = None;
-                    s.prs_ui.review_kind = ReviewKind::Comment;
-                    if s.prs_ui.line_draft.take().is_some() {
-                        s.github.error = Some("This patch changed. Select the lines again to attach your draft.".into());
-                    }
-                }
-                if let Err(e) = super::progress::restore(&mut s.prs_ui, &l.repo, &pr) {
-                    s.github.error = Some(format!("Could not restore review. {e}"));
-                }
-                s.prs_ui.revision = Some(sha.clone());
-                *row = pr;
-                l.sha = Some(sha);
-            }
-        }
+        Ok(Reply::Detail(pr, sha)) => apply_detail(s, pr, sha),
         Ok(Reply::Sent(created, what)) => {
             s.github.dialog = None;
             let msg = match what {
@@ -330,7 +348,10 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 Sent::Push => "Branch pushed",
                 Sent::Resolve => "Thread resolved",
                 Sent::Reopen => "Thread reopened",
-                Sent::Reply => "Reply posted",
+                Sent::Reply => {
+                    super::threads::replied(&mut s.prs_ui);
+                    "Reply posted"
+                }
             };
             s.toast(msg, false, tx);
             let Some(live) = &mut s.github.live else { return true };
@@ -347,8 +368,204 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             // A refresh failure must never invite a second write.
             connect(s, tx);
         }
+        Ok(Reply::Opened(..)) => unreachable!(),
+        Ok(Reply::Dirty(n, files)) => s.github.dialog = Some(Dialog::CheckOut(n, files)),
+        Ok(Reply::CheckedOut(branch, current, commit)) => {
+            s.toast(format!("Checked out {branch}"), false, tx);
+            if let Some(l) = &mut s.github.live {
+                l.repo.branch = current;
+                l.repo.commit = commit;
+            }
+        }
     }
     true
+}
+
+impl Workspace {
+    /// An auto-refresh read is in flight. It never counts as [`Workspace::busy`].
+    #[cfg(test)]
+    pub fn refreshing(&self) -> bool {
+        self.tick.is_some()
+    }
+
+    /// The list was just read: the data is fresh and the next tick is a full interval away.
+    fn refreshed(&mut self, now: f64) {
+        self.stale = None;
+        self.loaded_at = now;
+        self.next_tick = Some(now + REFRESH_SECS);
+    }
+}
+
+/// Auto-refresh: while the connected Pull requests page shows, re-read the open PRs and the
+/// selected PR every [`REFRESH_SECS`] on a worker thread, without the busy state. A tick that
+/// finds a job running skips; a read overtaken by a user's job is dropped.
+pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let showing = matches!(s.route, crate::state::Route::PullRequests(_));
+    let g = &mut s.github;
+    if !showing || g.live.is_none() {
+        g.next_tick = None;
+        return false;
+    }
+    if let Some((_, job)) = &g.tick {
+        if !job.is_finished() {
+            tx.wake_at(now + 0.05);
+            return false;
+        }
+        let (runs, job) = g.tick.take().unwrap();
+        let result = job.join().unwrap_or_else(|_| Err("GitHub worker stopped.".into()));
+        if runs != g.runs {
+            return false;
+        }
+        match result {
+            Ok((prs, detail)) => merge(s, prs, detail, now),
+            Err(_) => s.github.stale = Some(format!("Last updated {}", age(now - s.github.loaded_at))),
+        }
+        return true;
+    }
+    let due = *g.next_tick.get_or_insert((g.loaded_at + REFRESH_SECS).max(now));
+    if now < due {
+        tx.wake_at(due);
+        return false;
+    }
+    g.next_tick = Some(now + REFRESH_SECS);
+    tx.wake_at(now + REFRESH_SECS);
+    if g.busy() {
+        return false;
+    }
+    let live = g.live.as_ref().unwrap();
+    let (repo, selected) = (live.repo.clone(), live.selected);
+    g.tick = Some((
+        g.runs,
+        std::thread::spawn(move || {
+            let prs = repo.list()?;
+            let detail = selected.map(|n| repo.detail(n)).transpose()?;
+            Ok((prs, detail))
+        }),
+    ));
+    tx.wake_at(now + 0.05);
+    false
+}
+
+/// Replace the open-PR rows keyed by number, keeping the selected PR when it left the list,
+/// then show the selected PR's detail the way a reload does.
+fn merge(s: &mut State, mut prs: Vec<PullRequest>, detail: Option<(PullRequest, String)>, now: f64) {
+    s.github.refreshed(now);
+    let Some(live) = &mut s.github.live else { return };
+    if let Some(n) = live.selected
+        && !prs.iter().any(|p| p.number == n)
+        && let Some(old) = live.prs.iter().find(|p| p.number == n)
+    {
+        prs.push(old.clone());
+    }
+    live.prs = prs;
+    if let Some((pr, sha)) = detail {
+        apply_detail(s, pr, sha);
+    }
+}
+
+/// "just now", "5 min ago", "2 h ago".
+fn age(secs: f64) -> String {
+    let min = (secs / 60.0).floor() as u64;
+    match min {
+        0 => "just now".into(),
+        1..60 => format!("{min} min ago"),
+        _ => format!("{} h ago", min / 60),
+    }
+}
+
+/// Shows a freshly read PR if it is still selected. A new head resets what belongs to the
+/// old revision and reconciles the saved review.
+fn apply_detail(s: &mut State, pr: PullRequest, sha: String) {
+    if let Some(l) = &mut s.github.live
+        && l.selected == Some(pr.number)
+        && let Some(row) = l.prs.iter_mut().find(|p| p.number == pr.number)
+    {
+        // Line positions and progress belong to one revision only.
+        if s.prs_ui.revision.as_ref().is_some_and(|old| old != &sha) {
+            s.prs_ui.step = 0;
+            s.prs_ui.focus_file = None;
+            s.prs_ui.review_kind = ReviewKind::Comment;
+            if s.prs_ui.line_draft.take().is_some() {
+                s.github.error = Some("This patch changed. Select the lines again to attach your draft.".into());
+            }
+        }
+        if let Err(e) = super::progress::restore(&mut s.prs_ui, &l.repo, &pr) {
+            s.github.error = Some(e);
+        }
+        s.prs_ui.revision = Some(sha.clone());
+        *row = pr;
+        l.sha = Some(sha);
+    }
+}
+
+/// Open PR `n` by number: select it when listed, otherwise fetch it in any state.
+pub fn open(s: &mut State, n: u32, tx: &mut Tx) {
+    if s.github.busy() {
+        return;
+    }
+    let Some(live) = &s.github.live else { return };
+    if live.prs.iter().any(|p| p.number == n) {
+        s.github.search.clear();
+        return select(s, Some(n), tx);
+    }
+    let repo = live.repo.clone();
+    s.github.start("Loading pull request…", tx, move || {
+        let (pr, sha) = repo.detail(n)?;
+        Ok(Reply::Opened(pr, sha))
+    });
+}
+
+/// Lists `pr`, fetched by number, and selects it, keeping drafts as `select` does.
+fn opened(s: &mut State, pr: &PullRequest) {
+    super::progress::flush(s);
+    let Some(live) = &mut s.github.live else { return };
+    if !live.prs.iter().any(|p| p.number == pr.number) {
+        live.prs.push(pr.clone());
+    }
+    let old = live.selected.replace(pr.number);
+    live.sha = None;
+    if old != Some(pr.number) {
+        if let Some(old) = old {
+            s.github.drafts.insert(old, std::mem::take(&mut s.prs_ui));
+        }
+        s.prs_ui = s.github.drafts.remove(&pr.number).unwrap_or_else(|| PullRequestsUi {
+            review_kind: ReviewKind::Comment,
+            ..Default::default()
+        });
+    }
+    s.github.search.clear();
+}
+
+/// Check out PR `n`'s branch where the repository's Git runs. Uncommitted changes ask
+/// first unless `confirmed`; Git carries them or refuses. Never stashes, resets or forces.
+pub fn check_out(s: &mut State, n: u32, confirmed: bool, tx: &mut Tx) {
+    if s.github.busy() {
+        return;
+    }
+    let Some(live) = &s.github.live else { return };
+    let Some(p) = live.prs.iter().find(|p| p.number == n) else { return };
+    let head = slice_core::inbox::PrHead {
+        number: n,
+        branch: p.head_ref.clone(),
+        fork: p.fork,
+        sha: live.sha.clone().unwrap_or_default(),
+    };
+    let location = live.repo.location.clone();
+    s.github.dialog = None;
+    s.github.start("Checking out…", tx, move || {
+        let backend = location.backend();
+        backend.connect()?;
+        let path = location.path();
+        if !confirmed {
+            let files = backend.dirty(path)?;
+            if files > 0 {
+                return Ok(Reply::Dirty(n, files));
+            }
+        }
+        let branch = backend.check_out_pr(path, &head)?;
+        let now = backend.checkout(path)?;
+        Ok(Reply::CheckedOut(branch, now.branch, now.head))
+    });
 }
 
 /// A connected workspace for headless scenes: `acme/slice` as `you`, `prs` listed and
@@ -380,6 +597,7 @@ pub fn scene_live(s: &mut State, prs: Vec<PullRequest>, selected: u32) {
             sha: Some("abc123".into()),
             demo,
             saved_pending: BTreeSet::new(),
+            thread_filter: Default::default(),
         }),
         ..Default::default()
     };

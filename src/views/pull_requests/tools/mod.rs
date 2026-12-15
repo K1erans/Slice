@@ -289,24 +289,50 @@ pub(super) fn scene(s: &mut State, method: Method) {
     }
 }
 
-pub(super) fn inline_tools(s: &State, d: &LineDraft, k: &Kit) -> El {
-    let original = super::progress::pr(s, d.number)
-        .and_then(|p| p.files.iter().find(|f| f.path == d.file))
-        .map(|file| explore::excerpt(file, d))
-        .unwrap_or_default();
+/// The patch lines `d` covers on its side.
+pub(super) fn excerpt(file: &FileDiff, d: &LineDraft) -> String {
+    explore::excerpt(file, d)
+}
+
+/// Whether every line of `d` is on the new side of the patch (added or context lines).
+fn on_new_side(file: &FileDiff, d: &LineDraft) -> bool {
+    let lines: std::collections::BTreeSet<u32> = crate::views::diff::model::parsed(file)
+        .hunks
+        .iter()
+        .flat_map(|h| &h.lines)
+        .filter_map(|l| l.new)
+        .collect();
+    d.side == crate::guide::Side::Additions && (d.start..=d.end).all(|n| lines.contains(&n))
+}
+
+/// Ask AI and Suggest edit under picked lines. A connected PR offers Suggest edit only, on
+/// new-side lines of a PR you can write to.
+pub(super) fn inline_tools(s: &State, d: &LineDraft, k: &Kit) -> Option<El> {
+    let live = s.github.live.is_some();
+    let p = super::progress::pr(s, d.number);
+    let file = p.and_then(|p| p.files.iter().find(|f| f.path == d.file));
+    let suggests = if live {
+        p.is_some_and(|p| super::writable(s, p)) && file.is_some_and(|f| on_new_side(f, d))
+    } else {
+        d.side == crate::guide::Side::Additions
+    };
+    if live && !suggests {
+        return None;
+    }
+    let original = file.map(|file| explore::excerpt(file, d)).unwrap_or_default();
     let edit = s.prs_ui.suggestion.as_ref();
     let initial = original.clone();
     let mut group = col().w_full().gap(6.0).child(
         actions()
-            .child(
+            .children((!live).then(|| {
                 Button::new("Ask AI")
                     .icon(&icons::SPARKLES)
                     .variant(ButtonVariant::Ghost)
                     .on_press(ask)
                     .build(k)
-                    .key("prs/line-composer/ask"),
-            )
-            .children((d.side == crate::guide::Side::Additions).then(|| {
+                    .key("prs/line-composer/ask")
+            }))
+            .children(suggests.then(|| {
                 Button::new(if edit.is_some() { "Remove suggestion" } else { "Suggest edit" })
                     .icon(&icons::PENCIL)
                     .variant(ButtonVariant::Ghost)
@@ -338,5 +364,22 @@ pub(super) fn inline_tools(s: &State, d: &LineDraft, k: &Kit) -> El {
             )
             .children(edit.text.is_empty().then(|| hint("This suggestion deletes the selected lines.")));
     }
-    group
+    Some(group)
+}
+
+/// What a suggested edit will post, as the pending review shows it.
+pub(super) fn preview(s: &State) -> Option<El> {
+    s.prs_ui.suggestion.as_ref()?;
+    let line = super::read_line(s)?;
+    Some(
+        col()
+            .key("prs/line-composer/preview")
+            .w_full()
+            .gap(6.0)
+            .padding(10.0)
+            .radius(size::RADIUS_MD)
+            .fill(colors().muted)
+            .child(ui::eyebrow("Preview"))
+            .child(super::pending::body(&line.body)),
+    )
 }

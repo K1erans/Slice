@@ -116,29 +116,53 @@ fn note_card(note: &progress::Note, action: El) -> El {
                 .color(m.warning)
                 .wrap()
         }))
-        .child(
-            if let Some((comment, code)) = c.body.strip_suffix("\n```").and_then(|s| s.rsplit_once("```suggestion\n")) {
-                col()
-                    .w_full()
-                    .gap(6.0)
-                    .children(
-                        (!comment.trim().is_empty())
-                            .then(|| text(comment.trim().to_owned()).font(ty::LABEL).color(m.fg).wrap().selectable(true)),
-                    )
-                    .child(
-                        text(if code.is_empty() {
-                            "Delete selected lines"
-                        } else {
-                            "Suggested replacement"
-                        })
-                        .font(ty::META)
-                        .color(m.fg_muted),
-                    )
-                    .children((!code.is_empty()).then(|| text(code.to_owned()).font(ty::MONO).color(m.success).wrap().selectable(true)))
-            } else {
-                text(c.body.clone()).font(ty::LABEL).color(m.fg).wrap().selectable(true)
-            },
-        )
+        .children((note.outdated && !note.excerpt.is_empty()).then(|| {
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(text("Written on").font(ty::META).color(m.fg_muted))
+                .child(text(note.excerpt.clone()).font(ty::MONO).color(m.fg_muted).wrap().selectable(true))
+        }))
+        .child(body(&c.body))
+}
+
+/// A GitHub suggestion replacing the selected lines with `code`; empty deletes them.
+pub(super) fn suggestion_block(code: &str) -> String {
+    if code.is_empty() {
+        "```suggestion\n```".into()
+    } else {
+        format!("```suggestion\n{code}\n```")
+    }
+}
+
+/// A note's text, with a suggested edit shown as its replacement or as a deletion.
+pub(super) fn body(body: &str) -> El {
+    let m = colors();
+    let suggestion = body.rsplit_once("```suggestion\n").and_then(|(comment, rest)| {
+        let code = rest.strip_suffix("```")?;
+        Some((comment, code.strip_suffix('\n').unwrap_or(code)))
+    });
+    if let Some((comment, code)) = suggestion {
+        col()
+            .w_full()
+            .gap(6.0)
+            .children(
+                (!comment.trim().is_empty())
+                    .then(|| text(comment.trim().to_owned()).font(ty::LABEL).color(m.fg).wrap().selectable(true)),
+            )
+            .child(
+                text(if code.is_empty() {
+                    "Delete selected lines"
+                } else {
+                    "Suggested replacement"
+                })
+                .font(ty::META)
+                .color(m.fg_muted),
+            )
+            .children((!code.is_empty()).then(|| text(code.to_owned()).font(ty::MONO).color(m.success).wrap().selectable(true)))
+    } else {
+        text(body.to_owned()).font(ty::LABEL).color(m.fg).wrap().selectable(true)
+    }
 }
 
 /// Keep private notes distinct from the public conversation.
@@ -253,4 +277,38 @@ pub(super) fn dialog(s: &State, n: u32, k: &Kit, layer: &mut Vec<El>) {
             k,
             layer,
         );
+}
+
+/// Connected PR #1482's files with line 30 of `client.ts` picked and a suggested edit open.
+pub fn scene_live_suggestion(s: &mut State) {
+    super::scene_live_list(s);
+    s.prs_ui.tab = super::PrTab::Files;
+    s.prs_ui.line_draft = Some(super::LineDraft {
+        number: 1482,
+        file: crate::mock_guide::CLIENT.into(),
+        side: crate::guide::Side::Additions,
+        start: 30,
+        end: 30,
+    });
+    s.prs_ui.line_text = rune::TextEdit::new("Two refunds of one payment need their own keys.");
+    s.prs_ui.suggestion = Some(rune::TextEdit::new("    const idempotencyKey = `refund:${paymentId}:${refundId}`;"));
+}
+
+/// Connected Pending reviews: a queued note on `client.ts` that a new push made outdated,
+/// with the lines it was written on.
+pub fn scene_live_outdated_note(s: &mut State) {
+    super::scene_live_list(s);
+    let p = progress::pr(s, 1482).unwrap();
+    let file = p.files.iter().find(|f| f.path == crate::mock_guide::CLIENT).unwrap();
+    let line = crate::github::Inline {
+        body: "Two refunds of one payment share this key.".into(),
+        path: file.path.clone(),
+        left: false,
+        start: 29,
+        end: 30,
+    };
+    let mut note = progress::Note::new(line, file);
+    note.outdated = true;
+    s.prs_ui.records.entry(1482).or_default().notes.push(note);
+    s.github.live.as_mut().unwrap().filter = PrFilter::Pending;
 }

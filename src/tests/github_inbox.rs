@@ -5,7 +5,7 @@
 //! in the fixture directory (`@SHA@` becomes the head sha: `abc`, or `def` once a file
 //! `changed` exists). A mutation appends `GRAPHQL <field>` to `graphql-log` and its body to
 //! `graphql-bodies`, and answers `gql/<field>.json` or `{"data":{}}`. A file `reject` makes
-//! every write fail. Lanes add tests in the submodules below with [`pair!`].
+//! every write fail. A GET answers `rest/<endpoint, `/?=` as `_`>.json` when it exists. Lanes add tests in the submodules below with [`pair!`].
 use super::*;
 use crate::github;
 use crate::views::pull_requests::{LineDraft, PrTab, ReviewKind};
@@ -222,6 +222,8 @@ if test "$method" != GET; then
     esac
     exit
 fi
+rest="rest/$(echo "$endpoint" | tr '/?=' '___').json"
+if test -f "$rest"; then sed "s/@SHA@/$sha/g" "$rest"; exit; fi
 pr='{"number":42,"user":{"login":"sam"},"title":"Example","state":"open","requested_reviewers":[{"login":"tester"}],"head":{"ref":"feature","sha":"'$sha'"},"base":{"ref":"main"},"changed_files":1}'
 case "$endpoint" in
   user) echo '{"login":"tester"}' ;;
@@ -425,13 +427,18 @@ fn exercise(opened: Opened) {
     rt.click("prs/conversation");
     settle(&mut rt);
     fs::write("reject", "").unwrap();
-    rt.update(|s, _| s.prs_ui.comment.replace_text("comment with @file"));
+    rt.update(|s, tx| {
+        s.prs_ui.comment.replace_text("comment with @file");
+        tx.scroll_into_view("prs/comment-button");
+    });
     settle(&mut rt);
     rt.click("prs/comment-button");
     settle(&mut rt);
     assert_eq!(rt.state.github.error.as_deref(), Some("Permission denied"));
     assert_eq!(rt.state.prs_ui.comment.text, "comment with @file");
     fs::remove_file("reject").unwrap();
+    rt.update(|_, tx| tx.scroll_into_view("prs/comment-button"));
+    settle(&mut rt);
     rt.click("prs/comment-button");
     settle(&mut rt);
     assert_eq!(request(), "POST repos/test/project/issues/42/comments");

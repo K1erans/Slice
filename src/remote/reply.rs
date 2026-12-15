@@ -26,6 +26,11 @@ pub fn check(request: &Request, response: Response) -> Option<Response> {
         (Q::Prepare { .. }, A::Prepare(r)) => A::Prepare(valid(r, |p| p.is_absolute())?),
         (Q::Checkout { .. }, A::Checkout(r)) => A::Checkout(valid(r, checkout)?),
         (Q::Push { .. }, A::Push(r)) => A::Push(valid(r, |_| true)?),
+        (Q::Dirty { .. }, A::Dirty(r)) => A::Dirty(valid(r, |_| true)?),
+        // The branch name is shown in a toast: one short line.
+        (Q::CheckOutPr { .. }, A::CheckOutPr(r)) => A::CheckOutPr(valid(r, |b| {
+            !b.is_empty() && b.len() <= 255 && !b.chars().any(char::is_control)
+        })?),
         (Q::Harness { .. }, A::Harness(r)) => A::Harness(valid(r, harness)?),
         // A link Slice may open in the browser, or a code it may show: nothing else crosses.
         (Q::SignIn { .. }, A::Prompt(p)) if p.valid() => A::Prompt(p),

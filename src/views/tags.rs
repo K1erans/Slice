@@ -1,6 +1,6 @@
 //! Tags (Route::Tags): tags in the middle list (name, short sha, age, "not pushed"),
 //! the selected tag's commit, message, tagger and pushed state in the detail pane.
-use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text};
+use rune::{El, ScrollSpec, TextEdit, Tx, col, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Dialog, Divider, Field, IconButton, IconButtonVariant, Kit, Select, Spinner,
     TextArea, TextInput,
@@ -219,9 +219,9 @@ fn header(s: &State, t: &Tag) -> El {
         .center_y()
         .child(ui::avatar(&initials, 20.0, true))
         .child(text(if t.tagger.is_empty() { "Lightweight tag".into() } else { format!("Tagged by {}", t.tagger) }).font(ty::LABEL_MEDIUM).color(m.fg))
-        .child(dot())
+        .child(ui::meta_dot())
         .child(text(t.age.clone()).font(ty::LABEL).color(m.fg_muted))
-        .child(dot())
+        .child(ui::meta_dot())
         .child(state);
     col()
         .w_full()
@@ -352,10 +352,6 @@ fn tagger_initials(s: &State, tagger: &str) -> String {
     tagger.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default()
 }
 
-/// 3pt separator dot for meta lines.
-fn dot() -> El {
-    el().size(3.0, 3.0).radius(1.5).fill(colors().fg_faint)
-}
 
 // ---------------------------------------------------------------------------
 // Dialogs

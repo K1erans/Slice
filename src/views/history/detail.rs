@@ -5,7 +5,7 @@
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Collapsible, ControlSize, CopyButton, Kit};
 
-use super::{ask_revert, dot, revert, undo};
+use super::{ask_revert, revert, undo};
 use crate::icons;
 use crate::state::*;
 use crate::theme::{colors, size, ty};
@@ -117,10 +117,10 @@ fn strip(s: &State, c: &Commit, k: &Kit) -> El {
         .flex_wrap()
         .child(ui::avatar(&c.author_initials, 20.0, true))
         .child(text(c.author.clone()).font(ty::LABEL_MEDIUM).color(m.fg))
-        .child(dot())
+        .child(ui::meta_dot())
         .child(text(c.age.clone()).font(ty::LABEL).color(m.fg_muted));
     if unpushed {
-        meta = meta.child(dot()).child(ui::unpushed_label());
+        meta = meta.child(ui::meta_dot()).child(ui::unpushed_label());
     }
     for tag in &c.tags {
         meta = meta.child(
@@ -143,7 +143,7 @@ fn strip(s: &State, c: &Commit, k: &Kit) -> El {
                 .build(k)
                 .key("history/copy-sha-icon"),
         );
-    meta = meta.child(dot()).child(sha).child(spacer()).child(actions(c, can_undo, k));
+    meta = meta.child(ui::meta_dot()).child(sha).child(spacer()).child(actions(c, can_undo, k));
 
     let mut strip = col()
         .key(format!("history/detail/{}", c.sha))

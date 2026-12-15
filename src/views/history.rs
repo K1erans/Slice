@@ -439,11 +439,6 @@ fn mock_sha(seed: &str, salt: usize) -> String {
     out
 }
 
-/// 3pt separator dot for meta lines.
-fn dot() -> El {
-    rune::el().size(3.0, 3.0).radius(1.5).fill(colors().fg_faint)
-}
-
 // ---------------------------------------------------------------------------
 // Headless scenes (registered in `app::SCENES`)
 

@@ -85,7 +85,6 @@ pub fn unread_dot() -> El {
 }
 
 /// 3pt separator dot for meta lines.
-#[allow(dead_code, reason = "History, Stashes, Tags and AutoWiki switch to it when the lanes merge")]
 pub fn meta_dot() -> El {
     rune::el().size(3.0, 3.0).radius(1.5).fill(colors().fg_faint)
 }

@@ -1,6 +1,6 @@
 //! Stashes (Route::Stashes): `stash@{n}` rows in the middle list, the selected
 //! stash's message, branch, age and file diffs in the detail pane.
-use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Dialog, Divider, Kit};
 
 use crate::icons;
@@ -182,9 +182,9 @@ fn header(st: &Stash) -> El {
         .center_y()
         .child(rune::icon(&icons::GIT_BRANCH, 14.0).color(m.fg_muted))
         .child(text(st.branch.clone()).font(ty::MONO).color(m.fg).truncate().shrink().min_w(0.0))
-        .child(dot())
+        .child(ui::meta_dot())
         .child(text(st.age.clone()).font(ty::LABEL).color(m.fg_muted))
-        .child(dot())
+        .child(ui::meta_dot())
         .child(text(preview_label(st)).font(ty::LABEL).color(m.fg_muted));
     col()
         .w_full()
@@ -315,10 +315,6 @@ fn request(s: &mut State, index: usize, pop_it: bool, tx: &mut Tx) {
     }
 }
 
-/// 3pt separator dot for meta lines.
-fn dot() -> El {
-    el().size(3.0, 3.0).radius(1.5).fill(colors().fg_faint)
-}
 
 // ---------------------------------------------------------------------------
 // Actions (mock)

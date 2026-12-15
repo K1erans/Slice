@@ -17,7 +17,7 @@ mod editor;
 mod history;
 pub mod markup;
 
-use rune::{El, Key, KeyEvent, ScrollSpec, Span, TextEdit, Tx, col, el, row, spacer, text};
+use rune::{El, Key, KeyEvent, ScrollSpec, Span, TextEdit, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, TextInput};
 
 pub use editor::{Editor, Tab};
@@ -564,9 +564,9 @@ fn read(s: &State, p: &AutoWikiPage, k: &Kit) -> El {
         .flex_wrap()
         .child(ui::avatar(&rev.author_initials, 20.0, true))
         .child(text(format!("Last edited by {}", rev.author)).font(ty::LABEL_MEDIUM).color(m.fg))
-        .child(dot())
+        .child(ui::meta_dot())
         .child(text(rev.age.clone()).font(ty::LABEL).color(m.fg_muted))
-        .child(dot())
+        .child(ui::meta_dot())
         .child({
             let label = format!("{n} revision{}", if n == 1 { "" } else { "s" });
             let underline = vec![Span::new(0, label.len()).underline(m.fg_faint)];
@@ -669,10 +669,6 @@ fn contents(heads: &[(u8, String)], k: &Kit) -> El {
     c
 }
 
-/// 3pt separator dot for meta lines.
-fn dot() -> El {
-    el().size(3.0, 3.0).radius(1.5).fill(colors().fg_faint)
-}
 
 fn empty_wiki(k: &Kit) -> El {
     let action = Button::new("Create the first page")

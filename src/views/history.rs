@@ -441,7 +441,7 @@ fn mock_sha(seed: &str, salt: usize) -> String {
 
 /// 3pt separator dot for meta lines.
 fn dot() -> El {
-    rune::el().size(4.0, 4.0).radius(2.0).fill(colors().fg_faint)
+    rune::el().size(3.0, 3.0).radius(1.5).fill(colors().fg_faint)
 }
 
 // ---------------------------------------------------------------------------

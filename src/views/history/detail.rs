@@ -75,12 +75,13 @@ fn files_pane(c: &Commit, k: &Kit) -> El {
         .child(spacer())
         .child(diff::stats(adds, dels));
     let rows = c.files.iter().map(|f| {
-        let (dir, name) = f.path.rsplit_once('/').map_or(("", f.path.as_str()), |(d, n)| (d, n));
+        let (dir, name) = f.path.rsplit_once('/').unwrap_or(("Repository root", f.path.as_str()));
         let id = section_id(c, f);
-        let mut names = col().grow(1.0).min_w(0.0).child(text(name.to_owned()).font(ty::LABEL_MEDIUM).color(m.fg).truncate());
-        if !dir.is_empty() {
-            names = names.child(text(dir.to_owned()).font(ty::META).color(m.fg_muted).truncate_head());
-        }
+        let names = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .child(text(name.to_owned()).font(ty::LABEL_MEDIUM).color(m.fg).truncate())
+            .child(text(dir.to_owned()).font(ty::META).color(m.fg_muted).truncate_head());
         ui::list_row(format!("history/files/{id}"), f.path.clone(), false, k)
             .child(row().w_full().gap(8.0).center_y().child(names).child(diff::stats(f.additions(), f.deletions())))
             .on_press(move |s: &mut State, tx: &mut Tx| {

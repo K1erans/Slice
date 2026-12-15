@@ -217,7 +217,7 @@ pub(super) fn quiz_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let mut footer = row().w_full().gap(8.0).center_y();
     if sc.answered > 0 {
         footer = footer.child(
-            text(format!("{} right so far", sc.correct)).key("review/wb/quiz/score").font(ty::META_MONO).color(m.fg_faint),
+            text(format!("{} right so far", sc.correct)).key("review/wb/quiz/score").font(ty::META).color(m.fg_faint),
         );
     }
     footer = footer.child(spacer());

@@ -270,7 +270,7 @@ fn decision(
     busy: bool,
     k: &Kit,
 ) -> El {
-    let mut group = RadioGroup::new().label("Decision").disabled(busy);
+    let mut group = RadioGroup::new().disabled(busy);
     for (a, description) in ACTIONS {
         let blocked = own && a != ReviewAction::Comment;
         let follow_up = standing.map(|st| follow_up_description(a, st));
@@ -291,7 +291,12 @@ fn decision(
             .on_select(move |s: &mut State| set_action(s, a));
         group = group.item(item);
     }
-    group.build(k).key("review/submit/actions")
+    // Headed like "Summary" below, not with the kit's smaller group label.
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(text("Decision").font(ty::LABEL_MEDIUM).color(colors().fg))
+        .child(group.build(k).label("Decision").key("review/submit/actions"))
 }
 
 pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {

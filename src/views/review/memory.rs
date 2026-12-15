@@ -175,7 +175,7 @@ fn entry_row(e: &CarryEntry, k: &Kit) -> El {
         line_ref(format!("review/carry/{id}/at"), e)
     } else {
         let at = if e.on_lines() { format!("{}:{}", e.file, e.line) } else { place_label(e) };
-        text(at).font(ty::META_MONO).color(m.fg_muted).truncate().shrink().min_w(0.0).key("at")
+        text(at).font(if e.on_lines() { ty::META_MONO } else { ty::META }).color(m.fg_muted).truncate().shrink().min_w(0.0).key("at")
     });
     let mut content = col().w_full().gap(8.0).child(tags).child(kinds::inline(&e.text, ty::LABEL, m.fg));
     // The old lines only matter when they changed: shown struck through.
@@ -272,7 +272,7 @@ fn decided(r: &Review, open: bool, k: &Kit) -> Option<El> {
                             .gap(8.0)
                             .items_center()
                             .child(severity_badge(e.severity, k))
-                            .child(text(place_label(e)).font(ty::META_MONO).color(m.fg_muted).truncate().shrink().min_w(0.0))
+                            .child(text(place_label(e)).font(if e.on_lines() { ty::META_MONO } else { ty::META }).color(m.fg_muted).truncate().shrink().min_w(0.0))
                             .child(spacer())
                             .child(text(done).font(ty::META).color(m.fg_muted)),
                     )
@@ -310,7 +310,7 @@ pub fn column(s: &State, k: &Kit) -> Option<El> {
                 .items_center()
                 .child(ui::icon(&icons::HISTORY, m.fg_muted))
                 .child(text(heading(r)).font(ty::LABEL_MEDIUM).color(m.fg))
-                .child(if r.round_at.is_empty() || unsent_only { rune::el() } else { text(format!("({})", r.round_at)).font(ty::LABEL).color(m.fg_muted) })
+                .child(if r.round_at.is_empty() || unsent_only { rune::el() } else { text(r.round_at.clone()).font(ty::META).color(m.fg_muted) })
                 .child(spacer())
                 .child(if pending.is_empty() { rune::el() } else { ui::count(pending.len()) }),
         )

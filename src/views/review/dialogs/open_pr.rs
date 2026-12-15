@@ -221,7 +221,7 @@ pub fn recent_prs(s: &State, k: &Kit, form: LinkForm) -> El {
         LinkForm::Page => "review/recent",
         LinkForm::Dialog => "review/open-pr/recent",
     };
-    let mut list = col().key(key).w_full().gap(0.0).focus_group().child(row().px(8.0).pb(8.0).child(ui::eyebrow("Recent pull requests")));
+    let mut list = col().key(key).w_full().gap(0.0).focus_group().child(row().pb(8.0).child(ui::eyebrow("Recent pull requests")));
     let mut any = false;
     for p in s
         .pull_requests

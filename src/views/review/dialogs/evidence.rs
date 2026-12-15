@@ -187,7 +187,8 @@ pub(super) fn column(s: &State, k: &Kit) -> Option<El> {
         .key("review/evidence")
         .w_full()
         .gap(12.0)
-        .padding(16.0)
+        .px(24.0)
+        .py(16.0)
         .child(
             row()
                 .w_full()
@@ -196,7 +197,7 @@ pub(super) fn column(s: &State, k: &Kit) -> Option<El> {
                 .child(ui::icon(&IMAGE, m.fg_muted))
                 .child(text("From the PR description").font(ty::LABEL_MEDIUM).color(m.fg))
                 .child(rune::spacer())
-                .child(text(meta).font(ty::META_MONO).color(m.fg_muted)),
+                .child(text(meta).font(ty::META).color(m.fg_muted)),
         );
     let mut inner = col().key("review/evidence/panel").w_full().gap(12.0);
     if !ev.text.is_empty() {

@@ -942,7 +942,7 @@ fn work_head(s: &State, r: &Review, g: &Guide, stop: Stop, act: usize, k: &Kit) 
             let n = g.sections.len();
             head.child(title(&icons::LIST_CHECKS, m.fg_muted, "The plan"))
                 .child(spacer().key("spacer"))
-                .child(text(format!("{}/{n} reviewed", r.reviewed_count())).font(ty::META_MONO).color(m.fg_muted).key("count"))
+                .child(text(format!("{}/{n} reviewed", r.reviewed_count())).font(ty::META).color(m.fg_muted).key("count"))
         }
         Stop::Card(ci) if acts_of(g, ci) > 1 => act_strip(s, r, g, ci, act, k, head),
         Stop::Card(ci) if door_of(g, ci) == Some(DoorKind::TwoWay) => {
@@ -977,7 +977,7 @@ fn work_head(s: &State, r: &Review, g: &Guide, stop: Stop, act: usize, k: &Kit) 
             };
             head.child(title(icon, m.fg_muted, &label))
                 .child(spacer().key("spacer"))
-                .child(text(if files == 1 { "1 file".to_owned() } else { format!("{files} files") }).font(ty::META_MONO).color(m.fg_muted).key("count"))
+                .child(text(if files == 1 { "1 file".to_owned() } else { format!("{files} files") }).font(ty::META).color(m.fg_muted).key("count"))
         }
     }
 }
@@ -1010,7 +1010,7 @@ fn act_strip(s: &State, r: &Review, g: &Guide, ci: usize, act: usize, k: &Kit, h
                 .key("label"),
         );
         if let Some(meta) = act_meta(s, g, ci, a).filter(|_| !work_w(s, Stop::Card(ci)).is_some_and(|w| w < 580.0)) {
-            inner = inner.child(text(meta).font(ty::META_MONO).color(m.fg_faint).nowrap().key("meta"));
+            inner = inner.child(text(meta).font(ty::META).color(m.fg_faint).nowrap().key("meta"));
         }
         let t = row()
             .key(format!("review/act/{a}"))

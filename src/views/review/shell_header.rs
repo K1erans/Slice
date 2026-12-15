@@ -159,11 +159,14 @@ pub fn header(s: &State, k: &Kit, minimal: bool) -> El {
     bar = bar.child(spacer());
     if let Some(p) = pr {
         use crate::views::pull_requests::{PrTab, guided};
-        bar = bar.child(guided::tabs(s, p, PrTab::Guided, compact, false, k)).child(divider());
+        bar = bar.child(guided::tabs(s, p, PrTab::Guided, compact, false, k));
     }
 
     if minimal {
         return bar;
+    }
+    if pr.is_some() {
+        bar = bar.child(divider());
     }
 
     let ready = review.is_some_and(|r| r.status == ReviewStatus::Ready && r.guide.is_some());
@@ -667,7 +670,7 @@ pub fn stack_bar(s: &State, r: &Review, k: &Kit) -> Option<El> {
         let progress = layer_progress(s, r, l);
         bar = bar
             .h(COMPACT_STACK_H)
-            .child(text(format!("{} of {}", active + 1, stack.len())).font(ty::META_MONO).color(m.fg_muted).nowrap().key("review/stack/position"))
+            .child(text(format!("{} of {}", active + 1, stack.len())).font(ty::META).color(m.fg_muted).nowrap().key("review/stack/position"))
             .child(
                 row()
                     .key("review/stack/strip")
@@ -755,7 +758,7 @@ fn pill(l: &StackLayer, idx: usize, active: bool, progress: &LayerProgress, busy
                 .color(if active { m.fg } else { m.fg_muted })
                 .truncate()
                 .min_w(48.0)
-                .max_w(if active { 280.0 } else { 180.0 }),
+                .max_w(if active { 280.0 } else { 120.0 }),
         );
     if l.one_way {
         p = p.child(Badge::new("One-way").variant(BadgeVariant::Danger).icon(&ARROW_RIGHT).build(k));

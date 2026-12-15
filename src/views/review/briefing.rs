@@ -40,11 +40,11 @@ pub fn left(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
         .gap(8.0)
         .items_center()
         .flex_wrap()
-        .child(text(plural(n, "chapter", "chapters")).font(ty::META_MONO).color(m.fg_muted))
-        .child(text("·").font(ty::META_MONO).color(m.fg_faint))
-        .child(text(plural(r.files.len(), "file", "files")).font(ty::META_MONO).color(m.fg_muted))
-        .child(text("·").font(ty::META_MONO).color(m.fg_faint))
-        .child(text(source).font(ty::META_MONO).color(m.fg_muted))
+        .child(text(plural(n, "chapter", "chapters")).font(ty::META).color(m.fg_muted))
+        .child(text("·").font(ty::META).color(m.fg_faint))
+        .child(text(plural(r.files.len(), "file", "files")).font(ty::META).color(m.fg_muted))
+        .child(text("·").font(ty::META).color(m.fg_faint))
+        .child(text(source).font(ty::META).color(m.fg_muted))
         .child(g.plan.as_ref().map_or_else(el, |p| whiteboard::plan_tag(p, false, k).key("review/brief/plan")));
 
     let mut c = col()
@@ -268,7 +268,7 @@ fn look_here_first(s: &State, r: &Review, g: &Guide, k: &Kit) -> Option<El> {
             .key("review/brief/look")
             .w_full()
             .padding(12.0)
-            .child(row().w_full().center_y().child(label("Look here first")).child(spacer()).child(text("from the whiteboard").font(ty::META_MONO).color(m.fg_faint)))
+            .child(row().w_full().center_y().child(label("Look here first")).child(spacer()).child(text("from the whiteboard").font(ty::META).color(m.fg_faint)))
             .child(list)
             .child(foot),
     ))
@@ -350,7 +350,7 @@ pub fn plan(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
                         .child(text("Defend it").font(PLAN_TITLE).color(m.fg))
                         .child(text(format!("{} on {on}.", plural(sc.total, "question", "questions"))).font(SMALL).color(m.fg_muted).wrap()),
                 )
-                .child(row().h(20.0).center_y().child(text(format!("{}/{}", sc.answered, sc.total)).font(ty::META_MONO).color(m.fg_muted)))
+                .child(row().h(20.0).center_y().child(text(format!("{}/{}", sc.answered, sc.total)).font(ty::META).color(m.fg_muted)))
                 .on_press(|s: &mut State| whiteboard::open_quiz(s)),
             k,
         );
@@ -376,7 +376,7 @@ fn group_head(title: &str, hint: &str) -> El {
         .border_sides([1.0, 0.0, 1.0, 0.0], m.border)
         .child(ui::eyebrow(title))
         .child(spacer())
-        .child(text(hint.to_owned()).font(ty::META_MONO).color(m.fg_faint))
+        .child(text(hint.to_owned()).font(ty::META).color(m.fg_faint))
 }
 
 fn stats(a: usize, d: usize) -> El {
@@ -456,7 +456,7 @@ fn last_review_row(r: &Review, k: &Kit) -> Option<El> {
                     .h(20.0)
                     .gap(8.0)
                     .center_y()
-                    .child(text(format!("{settled}/{total} settled")).font(ty::META_MONO).color(m.fg_muted))
+                    .child(text(format!("{settled}/{total} settled")).font(ty::META).color(m.fg_muted))
                     .child(rune::icon(&icons::CHEVRON_RIGHT, 13.0).color(m.fg_muted)),
             )
             .on_press(|s: &mut State| frame::show_tab(s, LeftTab::LastReview)),
@@ -497,7 +497,7 @@ fn chapter_row(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El {
         meta.push(role.replace('`', ""));
     }
     meta.push(plural(sec.diffs.len(), "file", "files"));
-    tags = tags.child(text(meta.join(" · ")).font(ty::META_MONO).color(m.fg_muted)).child(stats(a, d));
+    tags = tags.child(text(meta.join(" · ")).font(ty::META).color(m.fg_muted)).child(stats(a, d));
 
     let title = text(sec.title.clone()).font(PLAN_TITLE).color(if reviewed { m.fg_muted } else { m.fg }).wrap();
     let mut body = col().grow(1.0).min_w(0.0).gap(6.0).child(title).child(tags);

@@ -260,7 +260,7 @@ fn picker_list(r: &Review, g: &Guide, stop: Stop, k: &Kit) -> El {
             .center_y()
             .child(crate::ui::eyebrow("Guide"))
             .child(spacer())
-            .child(text(format!("{}/{n} reviewed", r.reviewed_count())).font(ty::META_MONO).color(m.fg_muted)),
+            .child(text(format!("{}/{n} reviewed", r.reviewed_count())).font(ty::META).color(m.fg_muted)),
     );
 
     // The Briefing.
@@ -276,7 +276,7 @@ fn picker_list(r: &Review, g: &Guide, stop: Stop, k: &Kit) -> El {
         "review/picker/briefing".into(),
         rune::icon(&icons::BOOK_OPEN, 14.0).color(m.fg_muted),
         "Briefing".into(),
-        text(meta.join(" · ")).font(ty::META_MONO).color(m.fg_muted),
+        text(meta.join(" · ")).font(ty::META).color(m.fg_muted),
         stop == Stop::Briefing,
         false,
         |s: &mut State| go(s, Stop::Briefing, 0),
@@ -292,10 +292,10 @@ fn picker_list(r: &Review, g: &Guide, stop: Stop, k: &Kit) -> El {
             trail = trail.child(rune::icon(&icons::CHECK, 13.0).color(m.success).label("Reviewed"));
         }
         if door_of(g, ci) == Some(DoorKind::OneWay) {
-            trail = trail.child(Badge::new("1-way").variant(BadgeVariant::Danger).icon(&kinds::ARROW_RIGHT).build(k));
+            trail = trail.child(Badge::new("One-way").variant(BadgeVariant::Danger).icon(&kinds::ARROW_RIGHT).build(k));
         }
         trail = trail.child(
-            text(if files == 1 { "1 file".to_owned() } else { format!("{files} files") }).font(ty::META_MONO).color(m.fg_muted),
+            text(if files == 1 { "1 file".to_owned() } else { format!("{files} files") }).font(ty::META).color(m.fg_muted),
         );
         let lead = if chapter {
             text(format!("{:02}", ci + 1)).font(ty::META_MONO).color(m.fg_muted)
@@ -325,7 +325,7 @@ fn picker_list(r: &Review, g: &Guide, stop: Stop, k: &Kit) -> El {
             "review/picker/defend".into(),
             rune::icon(&atoms::SWORDS, 14.0).color(m.fg_muted),
             "Defend it".into(),
-            text(meta).font(ty::META_MONO).color(m.fg_muted),
+            text(meta).font(ty::META).color(m.fg_muted),
             false,
             false,
             |s: &mut State| {

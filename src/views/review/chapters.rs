@@ -735,7 +735,7 @@ pub fn chapter_left(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El 
                 .on_press(move |s: &mut State| toggle_in(&mut s.review_ui.chapters.sketch_open, ci))
                 .child(ui::icon(if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, m.fg_muted))
                 .child(text("Shape").font(ty::LABEL_MEDIUM).color(m.fg_muted))
-                .child(text(sk.label.clone()).font(ty::META_MONO).color(m.fg_muted)),
+                .child(text(sk.label.clone()).font(ty::META).color(m.fg_muted)),
             k,
         ));
         if open {

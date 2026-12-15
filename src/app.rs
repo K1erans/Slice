@@ -202,6 +202,8 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("add-repo-local-error", views::add_repo::scene_local_error),
     ("add-repo-create", views::add_repo::scene_create),
     ("add-repo-cloning", views::add_repo::scene_cloning),
+    ("add-repo-local", views::add_repo::scene_local),
+    ("add-repo-remote", views::add_repo::scene_remote),
     // --- AutoWiki (views/autowiki.rs) ---
     ("autowiki", |s| s.route = Route::AutoWiki),
     ("autowiki-edit", views::autowiki::scene_edit),

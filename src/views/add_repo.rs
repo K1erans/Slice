@@ -497,7 +497,13 @@ pub fn overlays(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .pb(16.0)
                 .gap(16.0)
                 .children(tabs)
-                .children(s.local.error.as_ref().map(|e| text(e.clone()).font(ty::META).color(m.danger).w_full().wrap()))
+                // The Local tab shows its error on the path field.
+                .children(
+                    s.local.error
+                        .as_ref()
+                        .filter(|_| ui.tab != AddTab::Local)
+                        .map(|e| text(e.clone()).font(ty::META).color(m.danger).w_full().wrap()),
+                )
                 .child(body.grow(1.0).shrink().min_h(0.0)),
         )
         .footer(footer)
@@ -633,7 +639,7 @@ fn local_tab(s: &State, k: &Kit) -> El {
     let m = colors();
     let ui = &s.add_repo_ui;
     let path = ui.local_path.text.trim().trim_end_matches('/').to_owned();
-    let error: Option<String> = None;
+    let error: Option<String> = s.local.error.clone();
     let field = Field::new()
         .label("Local path")
         .control(
@@ -641,7 +647,8 @@ fn local_tab(s: &State, k: &Kit) -> El {
                 .label("Local path")
                 .placeholder("~/Code/my-project")
                 .leading_icon(&icons::FOLDER_OPEN)
-                .text_style(ty::MONO)
+                .text_style(ty::LABEL_MONO)
+                .height(size::ROW_H)
                 .width(None)
                 .invalid(error.is_some())
                 .on_edit(|s: &mut State| &mut s.add_repo_ui.local_path)
@@ -702,7 +709,8 @@ fn create_tab(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .label("Location")
                 .placeholder("~/Code")
                 .leading_icon(&icons::FOLDER)
-                .text_style(ty::MONO)
+                .text_style(ty::LABEL_MONO)
+                .height(size::ROW_H)
                 .width(None)
                 .on_edit(|s: &mut State| &mut s.add_repo_ui.location)
                 .build(k)
@@ -850,6 +858,14 @@ pub fn scene_clone(s: &mut State) {
     scene_open(s, AddTab::Clone);
     s.add_repo_ui.url = TextEdit::new("https://github.com/acme/mobile-app");
     s.add_repo_ui.sample = Some(s.add_repo_ui.url.text.clone());
+}
+
+pub fn scene_local(s: &mut State) {
+    scene_open(s, AddTab::Local);
+}
+
+pub fn scene_remote(s: &mut State) {
+    scene_open(s, AddTab::Remote);
 }
 
 pub fn scene_local_error(s: &mut State) {

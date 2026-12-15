@@ -87,6 +87,13 @@ fn connection(s: &State, k: &Kit, provider: Provider) -> El {
         Provider::Claude => ("claude", "Claude Code", "Use your Claude Code account."),
     };
     let key = format!("settings/account/{slug}");
+    let logo = Some(welcome::provider_logo(provider, 18.0));
+    // A remote repository's harnesses are its host's; GitHub stays this computer's.
+    if let (Some((host, _)), Some(harness)) = (s.local.remote(), provider.harness()) {
+        let label = s.accounts.host_status(host, harness).label(host);
+        let controls = welcome::host_controls(s, k, &key, provider, harness);
+        return super::setting_row_ext(&key, title, None, Some(&label), controls, logo);
+    }
     let status = s.accounts.status(provider);
     let mut controls = row().gap(8.0).center_y();
     let helper = match status {
@@ -132,12 +139,5 @@ fn connection(s: &State, k: &Kit, provider: Provider) -> El {
                 .key(format!("{key}/disconnect")),
         );
     }
-    super::setting_row_ext(
-        &key,
-        title,
-        None,
-        Some(helper),
-        controls,
-        Some(welcome::provider_logo(provider, 18.0)),
-    )
+    super::setting_row_ext(&key, title, None, Some(helper), controls, logo)
 }

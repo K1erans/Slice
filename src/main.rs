@@ -14,6 +14,7 @@ mod mock;
 mod mock_context;
 mod mock_guide;
 mod mock_autowiki;
+mod remote;
 mod state;
 mod theme;
 mod ui;
@@ -82,6 +83,16 @@ fn chrome() -> Chrome {
 const APP_ID: &str = "slice";
 
 fn main() {
+    // Slice's server mode: Slice on another computer runs `slice --slice-server-stdio` over
+    // ssh to use this one as a repository host. No GUI starts.
+    if std::env::args_os().skip(1).eq(["--slice-server-stdio"]) {
+        use slice_core::{harness::Tools, protocol::serve_stdio};
+        if let Err(e) = serve_stdio(Tools::system()) {
+            eprintln!("slice: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     #[cfg(any(target_os = "macos", all(test, unix)))]
     if updates::start() { return; }
     rune::set_app_id(APP_ID);

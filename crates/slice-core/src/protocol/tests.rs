@@ -1,0 +1,565 @@
+use super::*;
+use crate::fixture::Repo;
+use crate::harness::tests::{CODEX_SHAPED, GITHUB_SHAPED, Scripts};
+use std::fs;
+use std::io::{PipeReader, PipeWriter};
+use std::path::Path;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+/// A `serve` running on pipes, with the client's ends.
+struct Session {
+    input: Option<PipeWriter>,
+    output: PipeReader,
+    server: JoinHandle<io::Result<()>>,
+}
+
+impl Session {
+    fn start() -> Session {
+        Session::with(Tools::system())
+    }
+
+    fn with(tools: Tools) -> Session {
+        let (input_r, input) = io::pipe().unwrap();
+        let (output, output_w) = io::pipe().unwrap();
+        let server = std::thread::spawn(move || serve(input_r, output_w, "build-id", tools));
+        Session {
+            input: Some(input),
+            output,
+            server,
+        }
+    }
+
+    fn hello() -> Session {
+        Session::hello_with(Tools::system())
+    }
+
+    fn hello_with(tools: Tools) -> Session {
+        let mut s = Session::with(tools);
+        s.send(1, &Request::Hello { version: VERSION });
+        assert!(matches!(s.next(), (1, Response::Hello { .. })));
+        s
+    }
+
+    fn send(&mut self, id: u64, request: &Request) {
+        let bytes = encode(id, request).unwrap();
+        write_frame(self.input.as_mut().unwrap(), &bytes).unwrap();
+    }
+
+    fn raw(&mut self, bytes: &[u8]) {
+        write_frame(self.input.as_mut().unwrap(), bytes).unwrap();
+    }
+
+    fn next(&mut self) -> (u64, Response) {
+        let envelope = receive::<Response>(&mut self.output).unwrap().unwrap();
+        (envelope.id, envelope.body)
+    }
+
+    fn call(&mut self, id: u64, request: &Request) -> Response {
+        self.send(id, request);
+        let (got, response) = self.next();
+        assert_eq!(got, id);
+        response
+    }
+
+    /// Closes the input and returns what `serve` returned.
+    fn close(mut self) -> io::Result<()> {
+        drop(self.input.take());
+        self.server.join().unwrap()
+    }
+}
+
+fn snapshot(s: &mut Session, id: u64, root: &Path) -> Snapshot {
+    match s.call(
+        id,
+        &Request::Snapshot {
+            path: root.to_owned(),
+        },
+    ) {
+        Response::Snapshot(Ok(snapshot)) => snapshot,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn hook(repo: &Repo, script: &str) {
+    let path = repo.root.join(".git/hooks/pre-commit");
+    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn frames_round_trip() {
+    let mut buf = Vec::new();
+    write_frame(&mut buf, b"{}").unwrap();
+    write_frame(&mut buf, b"").unwrap();
+    assert_eq!(&buf[..4], &[0, 0, 0, 2]);
+    let mut r = &buf[..];
+    assert_eq!(read_frame(&mut r).unwrap().unwrap(), b"{}");
+    assert_eq!(read_frame(&mut r).unwrap().unwrap(), b"");
+    assert!(read_frame(&mut r).unwrap().is_none());
+
+    let mut buf = Vec::new();
+    let request = Request::Stats {
+        root: "/srv/a b".into(),
+        shas: vec!["ab".into()],
+    };
+    write_frame(&mut buf, &encode(7, &request).unwrap()).unwrap();
+    let envelope = receive::<Request>(&mut &buf[..]).unwrap().unwrap();
+    assert_eq!(envelope.id, 7);
+    assert!(
+        matches!(envelope.body, Request::Stats { root, shas } if root == Path::new("/srv/a b") && shas == ["ab"])
+    );
+}
+
+#[test]
+fn oversized_frames_are_refused_both_ways() {
+    let big = vec![b' '; MAX_FRAME + 1];
+    assert!(write_frame(&mut Vec::new(), &big).is_err());
+    let err = encode(1, &"x".repeat(MAX_FRAME)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    let header = ((MAX_FRAME + 1) as u32).to_be_bytes();
+    let err = read_frame(&mut &header[..]).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+    let mut s = Session::hello();
+    s.input.as_mut().unwrap().write_all(&header).unwrap();
+    let start = Instant::now();
+    wait_for("serve to close", || s.server.is_finished());
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(s.close().unwrap_err().kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn an_answer_too_large_for_a_frame_goes_out_as_an_error() {
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let huge = Response::Apply(Err("x".repeat(MAX_FRAME)));
+    reply(&output, 9, &huge).unwrap();
+    let bytes = output.lock().unwrap().clone();
+    let envelope = receive::<Response>(&mut &bytes[..]).unwrap().unwrap();
+    assert_eq!(envelope.id, 9);
+    assert!(
+        matches!(&envelope.body, Response::Error(e) if e == "The answer is larger than Slice can receive.")
+    );
+}
+
+#[test]
+fn hello_reports_version_build_and_platform() {
+    let mut s = Session::start();
+    match s.call(4, &Request::Hello { version: VERSION }) {
+        Response::Hello {
+            version,
+            build,
+            os,
+            arch,
+        } => {
+            assert_eq!(version, VERSION);
+            assert_eq!(build, "build-id");
+            assert_eq!(
+                (os.as_str(), arch.as_str()),
+                (std::env::consts::OS, std::env::consts::ARCH)
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    s.close().unwrap();
+}
+
+#[test]
+fn the_first_request_must_be_hello() {
+    let mut s = Session::start();
+    let response = s.call(1, &Request::Snapshot { path: "/".into() });
+    assert!(matches!(response, Response::Error(_)));
+    assert!(s.close().is_err());
+}
+
+#[test]
+fn an_unknown_request_gets_an_error_and_the_connection_stays() {
+    let mut s = Session::hello();
+    s.raw(br#"{"id":2,"body":{"Run":{"command":"touch PWNED"}}}"#);
+    assert!(matches!(s.next(), (2, Response::Error(_))));
+    s.raw(br#"{"id":3,"body":{"Snapshot":{"path":7}}}"#);
+    assert!(matches!(s.next(), (3, Response::Error(_))));
+    assert!(matches!(
+        s.call(4, &Request::Hello { version: VERSION }),
+        Response::Hello { .. }
+    ));
+    s.close().unwrap();
+}
+
+#[test]
+fn a_garbled_envelope_closes_the_connection() {
+    let mut s = Session::hello();
+    s.raw(b"not json at all");
+    wait_for("serve to close", || s.server.is_finished());
+    assert_eq!(s.close().unwrap_err().kind(), io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn snapshot_apply_patch_and_stats_run_on_the_repository() {
+    let repo = Repo::new();
+    fs::write(repo.root.join("$(touch PWNED); x"), "hello\n").unwrap();
+    let mut s = Session::hello();
+    let snap = snapshot(&mut s, 2, &repo.root);
+    assert_eq!(snap.changes.len(), 1);
+    let stage = Request::Apply {
+        target: snap.target.clone(),
+        action: Action::Stage(vec!["$(touch PWNED); x".into()]),
+    };
+    assert!(matches!(s.call(3, &stage), Response::Apply(Ok(()))));
+
+    // The old target is stale now: the write is refused exactly as it is locally.
+    let again = Request::Apply {
+        target: snap.target,
+        action: Action::Commit("first".into()),
+    };
+    let Response::Apply(Err(stale)) = s.call(4, &again) else {
+        panic!()
+    };
+    assert_eq!(
+        stale,
+        "The repository changed outside Slice. Review the refreshed changes and try again."
+    );
+
+    let snap = snapshot(&mut s, 5, &repo.root);
+    let commit = Request::Apply {
+        target: snap.target,
+        action: Action::Commit("first".into()),
+    };
+    assert!(matches!(s.call(6, &commit), Response::Apply(Ok(()))));
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    let Response::Patch(Ok(files)) = s.call(
+        7,
+        &Request::Patch {
+            root: repo.root.clone(),
+            sha: head.clone(),
+        },
+    ) else {
+        panic!()
+    };
+    assert_eq!(files.len(), 1);
+    let Response::Stats(Ok(stats)) = s.call(
+        8,
+        &Request::Stats {
+            root: repo.root.clone(),
+            shas: vec![head.clone()],
+        },
+    ) else {
+        panic!()
+    };
+    assert_eq!(stats[&head][0].path, "$(touch PWNED); x");
+    s.close().unwrap();
+    assert!(!repo.root.join("PWNED").exists());
+    assert!(!Path::new("PWNED").exists());
+}
+
+#[test]
+fn requests_on_one_connection_run_at_once() {
+    let repo = Repo::new();
+    fs::write(repo.root.join("a"), "a\n").unwrap();
+    repo.git(&["add", "a"]);
+    repo.git(&["commit", "-m", "base"]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    let gate = repo.root.join(".git/gate");
+    hook(
+        &repo,
+        &format!("while [ ! -e '{}' ]; do sleep 0.05; done", gate.display()),
+    );
+    fs::write(repo.root.join("b"), "b\n").unwrap();
+    repo.git(&["add", "b"]);
+
+    let mut s = Session::hello();
+    let snap = snapshot(&mut s, 2, &repo.root);
+    s.send(
+        3,
+        &Request::Apply {
+            target: snap.target,
+            action: Action::Commit("blocked".into()),
+        },
+    );
+    s.send(
+        4,
+        &Request::Stats {
+            root: repo.root.clone(),
+            shas: vec![head],
+        },
+    );
+    // Stats answers while the commit waits in its hook.
+    assert!(matches!(s.next(), (4, Response::Stats(Ok(_)))));
+    fs::write(&gate, "").unwrap();
+    assert!(matches!(s.next(), (3, Response::Apply(Ok(())))));
+    s.close().unwrap();
+}
+
+#[test]
+fn closing_the_input_stops_running_git() {
+    let repo = Repo::new();
+    fs::write(repo.root.join("a"), "a\n").unwrap();
+    repo.git(&["add", "a"]);
+    let pid_file = repo.root.join(".git/hook-pid");
+    hook(
+        &repo,
+        &format!("echo $$ > '{}'; exec sleep 60", pid_file.display()),
+    );
+
+    let mut s = Session::hello();
+    let snap = snapshot(&mut s, 2, &repo.root);
+    s.send(
+        3,
+        &Request::Apply {
+            target: snap.target,
+            action: Action::Commit("never".into()),
+        },
+    );
+    wait_for("the hook to start", || {
+        fs::read_to_string(&pid_file).is_ok_and(|p| p.ends_with('\n'))
+    });
+    let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+
+    let start = Instant::now();
+    s.close().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(10));
+    let alive = || {
+        let mut kill = std::process::Command::new("kill");
+        kill.args(["-0", &pid]).stderr(std::process::Stdio::null());
+        kill.status().unwrap().success()
+    };
+    wait_for("the hook to die", || !alive());
+    assert_eq!(repo.git(&["rev-list", "--all"]), "");
+}
+
+#[test]
+fn only_eof_between_frames_is_clean() {
+    let mut frame = Vec::new();
+    write_frame(&mut frame, b"hello").unwrap();
+    assert_eq!(read_frame(&mut &frame[..0]).unwrap(), None);
+    for end in 1..frame.len() {
+        let err = read_frame(&mut &frame[..end]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "{end} bytes");
+    }
+}
+
+#[test]
+fn a_banner_before_the_marker_is_skipped() {
+    let mut stream = b"Welcome to devbox\n\x00not yet".to_vec();
+    stream.extend_from_slice(MARKER);
+    write_frame(&mut stream, b"{}").unwrap();
+    let mut r = &stream[..];
+    skip_to_marker(&mut r).unwrap();
+    assert_eq!(read_frame(&mut r).unwrap().unwrap(), b"{}");
+}
+
+#[test]
+fn output_without_the_marker_is_refused_within_the_limit() {
+    let banner = vec![b'x'; MARKER_WITHIN + MARKER.len() + 10];
+    let err = skip_to_marker(&mut &banner[..]).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    let err = skip_to_marker(&mut &b"short banner"[..]).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+}
+
+/// Whether any process in group `pid` is still alive.
+fn group_alive(pid: &str) -> bool {
+    let mut kill = std::process::Command::new("kill");
+    kill.args(["-0", "--", &format!("-{pid}")])
+        .stderr(std::process::Stdio::null());
+    kill.status().unwrap().success()
+}
+
+/// A Codex fixture whose sign-in prints a code, records its process group and then waits.
+fn waiting_sign_in(scripts: &Scripts) {
+    scripts.script(
+        "codex",
+        r#"echo $$ > "$HOME/pid.tmp"; mv "$HOME/pid.tmp" "$HOME/pid"
+        sleep 60 &
+        echo 'Enter code: ABCD-12345'
+        wait"#,
+    );
+}
+
+fn sign_in_pid(scripts: &Scripts) -> String {
+    let pid = scripts.dir.join("pid");
+    wait_for("the sign-in to start", || pid.exists());
+    fs::read_to_string(pid).unwrap().trim().to_owned()
+}
+
+#[test]
+fn harness_status_runs_the_fixture_tools() {
+    let scripts = Scripts::new();
+    scripts.script("codex", "echo Logged in using ChatGPT >&2");
+    let mut s = Session::hello_with(scripts.tools());
+    let codex = s.call(
+        2,
+        &Request::Harness {
+            harness: Harness::Codex,
+        },
+    );
+    assert!(matches!(codex, Response::Harness(Ok(HarnessStatus::SignedIn(l))) if l == "ChatGPT"));
+    let claude = s.call(
+        3,
+        &Request::Harness {
+            harness: Harness::Claude,
+        },
+    );
+    assert!(matches!(
+        claude,
+        Response::Harness(Ok(HarnessStatus::NotInstalled))
+    ));
+    s.close().unwrap();
+}
+
+#[test]
+fn answer_leaves_harness_requests_to_serve() {
+    for request in [
+        Request::Harness {
+            harness: Harness::Codex,
+        },
+        Request::SignIn {
+            harness: Harness::Codex,
+        },
+        Request::Cancel { id: 1 },
+    ] {
+        assert!(matches!(answer(request), Response::Error(_)));
+    }
+}
+
+#[test]
+fn sign_in_relays_links_and_codes_then_its_result() {
+    for (output, first, second) in [
+        (
+            GITHUB_SHAPED,
+            Prompt::Code("ABCD-1234".into()),
+            Prompt::Url("https://github.com/login/device".into()),
+        ),
+        (
+            CODEX_SHAPED,
+            Prompt::Url("https://auth.openai.com/codex/device".into()),
+            Prompt::Code("ABCD-12345".into()),
+        ),
+    ] {
+        let scripts = Scripts::new();
+        scripts.script(
+            "codex",
+            &format!("echo 'Open http://evil.example/device'\n{output}\necho Done"),
+        );
+        let mut s = Session::hello_with(scripts.tools());
+        s.send(
+            5,
+            &Request::SignIn {
+                harness: Harness::Codex,
+            },
+        );
+        assert!(matches!(s.next(), (5, Response::Prompt(p)) if p == first));
+        assert!(matches!(s.next(), (5, Response::Prompt(p)) if p == second));
+        let (id, last) = s.next();
+        assert_eq!(id, 5);
+        assert!(matches!(last, Response::SignIn(Ok(()))), "{last:?}");
+        s.close().unwrap();
+    }
+}
+
+#[test]
+fn a_sign_in_that_prints_only_plain_http_relays_nothing() {
+    let scripts = Scripts::new();
+    scripts.script("codex", "echo 'Open http://example.org/device'; exit 1");
+    let mut s = Session::hello_with(scripts.tools());
+    let reply = s.call(
+        2,
+        &Request::SignIn {
+            harness: Harness::Codex,
+        },
+    );
+    assert!(matches!(reply, Response::SignIn(Err(e)) if e.contains("codex login --device-auth")));
+    s.close().unwrap();
+}
+
+#[test]
+fn claude_code_sign_in_answers_with_the_terminal_command() {
+    let mut s = Session::hello_with(Scripts::new().tools());
+    let reply = s.call(
+        2,
+        &Request::SignIn {
+            harness: Harness::Claude,
+        },
+    );
+    assert!(matches!(reply, Response::SignIn(Err(e)) if e.contains("claude auth login")));
+    s.close().unwrap();
+}
+
+#[test]
+fn cancel_stops_the_sign_in_and_its_process_group() {
+    let scripts = Scripts::new();
+    waiting_sign_in(&scripts);
+    let mut s = Session::hello_with(scripts.tools());
+    s.send(
+        7,
+        &Request::SignIn {
+            harness: Harness::Codex,
+        },
+    );
+    assert!(matches!(s.next(), (7, Response::Prompt(Prompt::Code(_)))));
+    let pid = sign_in_pid(&scripts);
+    assert!(group_alive(&pid));
+
+    // Another sign-in waits its turn, and cancelling an unknown id changes nothing.
+    let busy = s.call(
+        8,
+        &Request::SignIn {
+            harness: Harness::Codex,
+        },
+    );
+    assert!(matches!(busy, Response::SignIn(Err(_))));
+    assert!(matches!(
+        s.call(9, &Request::Cancel { id: 99 }),
+        Response::Cancelled
+    ));
+    assert!(group_alive(&pid));
+
+    s.send(10, &Request::Cancel { id: 7 });
+    let mut replies = [s.next(), s.next()];
+    replies.sort_by_key(|(id, _)| *id);
+    assert!(matches!(&replies[0], (7, Response::SignIn(Err(e))) if e == "Sign-in cancelled."));
+    assert!(matches!(replies[1], (10, Response::Cancelled)));
+    wait_for("the sign-in's group to die", || !group_alive(&pid));
+
+    // The slot is free again.
+    scripts.script("codex", "echo Done");
+    let again = s.call(
+        11,
+        &Request::SignIn {
+            harness: Harness::Codex,
+        },
+    );
+    assert!(matches!(again, Response::SignIn(Ok(()))));
+    s.close().unwrap();
+}
+
+#[test]
+fn closing_the_connection_stops_a_running_sign_in() {
+    let scripts = Scripts::new();
+    waiting_sign_in(&scripts);
+    let mut s = Session::hello_with(scripts.tools());
+    s.send(
+        2,
+        &Request::SignIn {
+            harness: Harness::Codex,
+        },
+    );
+    assert!(matches!(s.next(), (2, Response::Prompt(_))));
+    let pid = sign_in_pid(&scripts);
+    let start = Instant::now();
+    s.close().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5));
+    wait_for("the sign-in's group to die", || !group_alive(&pid));
+}

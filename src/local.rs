@@ -1,84 +1,22 @@
 //! A real checkout has exactly one outstanding job. Git owns the index and refs.
 //! Only complete snapshots replace the repository state shown in the window.
-pub mod actions;
-mod command;
 #[cfg(test)]
-pub mod fixture;
-pub mod read;
+mod actions_tests;
+mod backend;
+#[cfg(test)]
+mod remote_tests;
 #[cfg(test)]
 pub(crate) mod tests;
-mod worktree;
 
+use crate::remote::Host;
 use crate::state::*;
-pub use command::{git, run};
+pub use backend::{Backend, Location};
 use rune::{El, Tx};
+#[cfg(test)]
+pub use slice_core::{fixture, read};
+pub use slice_core::{Action, Entry, Result, Snapshot, Target, actions, worktree};
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
-
-pub type Result<T> = std::result::Result<T, String>;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Target {
-    pub root: PathBuf,
-    pub branch: String,
-    pub head: String,
-    pub remote: Option<String>,
-    pub upstream: Option<String>,
-    pub stamp: String,
-    pub detached: bool,
-}
-#[derive(Clone, Debug)]
-pub struct Entry {
-    pub path: String,
-    pub status: FileStatus,
-    pub staged: Option<FileDiff>,
-    pub unstaged: Option<FileDiff>,
-    pub original: Option<String>,
-    pub conflict: bool,
-}
-#[derive(Clone, Debug)]
-pub struct Snapshot {
-    pub target: Target,
-    pub branches: Vec<Branch>,
-    pub current: usize,
-    pub changes: Vec<Entry>,
-    pub commits: Vec<Commit>,
-    pub tags: Vec<Tag>,
-    pub stashes: Vec<Stash>,
-    pub merge: Option<MergeInProgress>,
-    pub name: String,
-    pub email: String,
-}
-#[derive(Clone, Debug)]
-pub enum Action {
-    Stage(Vec<String>),
-    Unstage(Vec<String>),
-    Discard(String),
-    Ignore(String),
-    Commit(String),
-    Identity(String, String),
-    Fetch,
-    Push,
-    Pull,
-    Publish,
-    Create(String),
-    Switch(String),
-    Rename(String, String),
-    Delete(String),
-    Merge(String),
-    Undo(String),
-    Revert(String),
-    Stash,
-    Apply(usize),
-    Pop(usize),
-    Drop(usize),
-    Tag(String, String, String),
-    PushTag(String),
-    DeleteTag(String),
-    Resolve(ConflictFile),
-    Continue,
-    Abort,
-}
 
 use crate::{ui, views};
 use rune_kit::Kit;
@@ -94,16 +32,18 @@ pub struct Workspace {
     pub confirmation: Option<(Action, String)>,
     pub opening: bool,
     pub error: Option<String>,
-    pub paths: HashMap<usize, PathBuf>,
+    pub paths: HashMap<usize, Location>,
+    /// Where `target` lives; set with it when a repository opens.
+    location: Option<Location>,
     job: Option<JoinHandle<Reply>>,
     demo: Option<Box<State>>,
-    drafts: HashMap<PathBuf, Drafts>,
+    drafts: HashMap<Location, Drafts>,
     patch: Option<(String, Result<()>)>,
     startup: Option<PathBuf>,
     /// Per-commit file stats for History cards, by SHA, for the checkout at `stats_root`.
     /// A commit's files never change, so refreshes keep them and read only new commits.
     stats: HashMap<String, Vec<FileStat>>,
-    stats_root: Option<PathBuf>,
+    stats_root: Option<Location>,
     /// The batch being read: checkout, requested SHAs, worker. Separate from `job` so it
     /// never makes the workspace busy or blocks a Git operation.
     stats_job: Option<StatsJob>,
@@ -111,7 +51,7 @@ pub struct Workspace {
     stats_failed: bool,
 }
 
-type StatsJob = (PathBuf, Vec<String>, JoinHandle<Result<HashMap<String, Vec<FileStat>>>>);
+type StatsJob = (Location, Vec<String>, JoinHandle<Result<HashMap<String, Vec<FileStat>>>>);
 
 /// Commits whose stats one worker run reads.
 const STATS_BATCH: usize = 100;
@@ -124,7 +64,7 @@ struct Drafts {
 }
 
 enum Reply {
-    Open(Result<Snapshot>),
+    Open(Result<(Location, Snapshot)>),
     Refresh(Result<Snapshot>, Option<(Action, Result<()>)>),
     Patch(String, Result<Vec<FileDiff>>),
 }
@@ -141,6 +81,24 @@ impl Workspace {
             .map(|(_, status)| status)
     }
 
+    pub fn location(&self) -> Option<&Location> {
+        self.location.as_ref()
+    }
+
+    /// The open repository's host and path, when it is a remote repository.
+    pub fn remote(&self) -> Option<(&Host, &Path)> {
+        match self.location.as_ref()? {
+            Location::Remote { host, path } => Some((host, path)),
+            Location::Local(_) => None,
+        }
+    }
+
+    /// Puts a view test in the state an open would leave, without reading a repository.
+    #[cfg(test)]
+    pub fn set_location(&mut self, location: Option<Location>) {
+        self.location = location;
+    }
+
     pub fn busy(&self) -> bool {
         self.job.is_some()
     }
@@ -152,15 +110,16 @@ impl Workspace {
     }
 
     pub fn init(repos: &mut Vec<Repo>) -> Self {
+        // Every app test builds its State here, so its Git never reads the developer's config.
+        #[cfg(test)]
+        fixture::isolate_git();
         let mut this = Self::default();
         if let Some(dir) = crate::theme::store::config_dir() {
             this.separate =
                 std::fs::read_to_string(dir.join("staging")).is_ok_and(|v| v.trim() == "separate");
-            if let Ok(bytes) = std::fs::read(dir.join("repositories.json"))
-                && let Ok(paths) = serde_json::from_slice::<Vec<PathBuf>>(&bytes)
-            {
-                for root in paths {
-                    this.register(repos, &root);
+            if let Ok(bytes) = std::fs::read(dir.join("repositories.json")) {
+                for location in backend::parse_repositories(&bytes) {
+                    this.register(repos, &location);
                 }
             }
             this.startup = std::env::var_os("SLICE_OPEN_REPO").map(PathBuf::from);
@@ -168,21 +127,26 @@ impl Workspace {
         this
     }
 
-    fn register(&mut self, repos: &mut Vec<Repo>, path: &Path) -> usize {
-        if let Some((&i, _)) = self.paths.iter().find(|(_, p)| **p == path) {
+    fn register(&mut self, repos: &mut Vec<Repo>, location: &Location) -> usize {
+        if let Some((&i, _)) = self.paths.iter().find(|(_, l)| *l == location) {
             return i;
         }
         let i = repos.len();
+        let (owner, host) = match location {
+            Location::Local(_) => ("Local repository", "local"),
+            Location::Remote { host, .. } => ("Remote repository", host.as_str()),
+        };
         repos.push(Repo {
-            name: path
+            name: location
+                .path()
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned(),
-            owner: "Local repository".into(),
-            host: "local".into(),
+            owner: owner.into(),
+            host: host.into(),
         });
-        self.paths.insert(i, path.to_owned());
+        self.paths.insert(i, location.clone());
         i
     }
 
@@ -195,6 +159,10 @@ impl Workspace {
                 if separate { "separate" } else { "checkboxes" },
             );
         }
+    }
+
+    fn knows(&self, location: &Location) -> bool {
+        self.paths.values().any(|l| l == location)
     }
 
     fn start(
@@ -225,28 +193,53 @@ fn ready(s: &mut State, tx: &mut Tx) -> bool {
 }
 
 pub fn open(s: &mut State, source: Open, tx: &mut Tx) {
+    let known = matches!(&source, Open::Existing(path) if s.local.knows(&Location::Local(path.clone())));
+    start_open(s, tx, move || load(Location::Local(source.prepare()?), known));
+}
+
+/// Opens `source` on `host`. Clone and Create run there (the host validates the URL, refuses an
+/// existing destination and makes the first commit), then the new folder loads like any other.
+pub fn open_remote(s: &mut State, host: Host, source: Open, tx: &mut Tx) {
+    let Open::Existing(path) = source else {
+        let on_host = Location::Remote { host, path: PathBuf::new() };
+        return start_open(s, tx, move || {
+            let backend = on_host.backend();
+            backend.connect()?;
+            load(on_host.at(backend.prepare(source)?), false)
+        });
+    };
+    let location = Location::Remote { host, path };
+    let known = s.local.knows(&location);
+    start_open(s, tx, move || load(location, known));
+}
+
+fn start_open(s: &mut State, tx: &mut Tx, job: impl FnOnce() -> Result<(Location, Snapshot)> + Send + 'static) {
     if !ready(s, tx) {
         return;
     }
-    let expected = match &source {
-        Open::Existing(path) if s.local.paths.values().any(|p| p == path) => Some(path.clone()),
-        _ => None,
-    };
     s.local.opening = true;
-    s.local.start("Opening repository…", tx, move || {
-        Reply::Open(source.prepare().and_then(|path| match expected {
-            Some(root) => reload(&root),
-            None => read::snapshot(&path),
-        }))
-    });
+    s.local.start("Opening repository…", tx, move || Reply::Open(job()));
+}
+
+/// Read the repository at `location`, which becomes its toplevel. A remembered location
+/// must still be one (see [`reload`]).
+fn load(location: Location, known: bool) -> Result<(Location, Snapshot)> {
+    let backend = location.backend();
+    backend.connect()?;
+    let snapshot = if known {
+        reload(&backend, location.path())?
+    } else {
+        backend.snapshot(location.path())?
+    };
+    Ok((location.at(snapshot.target.root.clone()), snapshot))
 }
 
 pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
     if i >= s.repos.len() || !ready(s, tx) {
         return;
     }
-    if let Some(path) = s.local.paths.get(&i) {
-        open(s, Open::Existing(path.clone()), tx);
+    if let Some(location) = s.local.paths.get(&i).cloned() {
+        start_open(s, tx, move || load(location, true));
     } else {
         save_draft(s);
         if let Some(demo) = s.local.demo.take() {
@@ -265,6 +258,7 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             s.settings = settings;
             s.repos = repos;
             local.target = None;
+            local.location = None;
             local.entries.clear();
             local.error = None;
             s.local = local;
@@ -280,9 +274,9 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
 }
 
 fn save_draft(s: &mut State) {
-    if let Some(t) = &s.local.target {
+    if let Some(location) = s.local.location.clone() {
         s.local.drafts.insert(
-            t.root.clone(),
+            location,
             Drafts {
                 summary: s.changes_ui.summary.text.clone(),
                 description: s.changes_ui.description.text.clone(),
@@ -293,7 +287,7 @@ fn save_draft(s: &mut State) {
     }
 }
 
-fn activate(s: &mut State, root: &Path) {
+fn activate(s: &mut State, location: Location) {
     save_draft(s);
     let mut local = std::mem::take(&mut s.local);
     let mut fresh = State::new();
@@ -302,26 +296,28 @@ fn activate(s: &mut State, root: &Path) {
     fresh.diff_mode = s.diff_mode;
     fresh.sidebar_visible = s.sidebar_visible;
     fresh.repos = s.repos.clone();
-    fresh.active_repo = local.register(&mut fresh.repos, root);
+    fresh.active_repo = local.register(&mut fresh.repos, &location);
     fresh.pull_requests.clear();
     fresh.autowiki.clear();
     fresh.last_fetched = "".into();
-    fresh.github.path = rune::TextEdit::new(root.to_string_lossy());
-    if let Some(draft) = local.drafts.remove(root) {
+    // The Connected inbox runs Git and gh on this machine, so only a local checkout gets a path.
+    if let Location::Local(root) = &location {
+        fresh.github.path = rune::TextEdit::new(root.to_string_lossy());
+    }
+    if let Some(draft) = local.drafts.remove(&location) {
         fresh.changes_ui.summary = rune::TextEdit::new(&draft.summary);
         fresh.changes_ui.description = rune::TextEdit::new(&draft.description);
         fresh.autowiki = draft.wiki;
         fresh.autowiki_ui = draft.wiki_ui;
     }
     if let Some(dir) = crate::theme::store::config_dir() {
-        let paths: Vec<_> = (0..fresh.repos.len())
-            .filter_map(|i| local.paths.get(&i))
-            .collect();
-        if let Ok(data) = serde_json::to_vec(&paths) {
+        let paths = (0..fresh.repos.len()).filter_map(|i| local.paths.get(&i));
+        if let Ok(data) = backend::repositories_json(paths) {
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(dir.join("repositories.json"), data);
         }
     }
+    local.location = Some(location);
     let mut previous = std::mem::replace(s, fresh);
     if local.demo.is_none() {
         previous.add_repo_ui = Default::default();
@@ -345,9 +341,9 @@ fn replace(s: &mut State, snap: Snapshot) {
     s.branches = snap.branches;
     s.current_branch = snap.current;
     s.commits = snap.commits;
-    if s.local.stats_root.as_deref() != s.local.target.as_ref().map(|t| t.root.as_path()) {
+    if s.local.stats_root != s.local.location {
         s.local.stats.clear();
-        s.local.stats_root = s.local.target.as_ref().map(|t| t.root.clone());
+        s.local.stats_root = s.local.location.clone();
     }
     s.local.stats_failed = false;
     fill_stats(s);
@@ -421,8 +417,8 @@ fn replace(s: &mut State, snap: Snapshot) {
 
 // Git normally walks up to the next checkout if a nested .git disappears.
 // Never retarget an already opened workspace by discovery.
-fn reload(root: &Path) -> Result<Snapshot> {
-    let snapshot = read::snapshot(root)?;
+fn reload(backend: &Backend, root: &Path) -> Result<Snapshot> {
+    let snapshot = backend.snapshot(root)?;
     if snapshot.target.root != root {
         return Err("Repository moved or removed. Open its new location to continue.".into());
     }
@@ -433,9 +429,11 @@ pub fn refresh(s: &mut State, tx: &mut Tx) {
     if !ready(s, tx) {
         return;
     }
-    if let Some(t) = s.local.target.clone() {
+    if let Some(location) = s.local.location.clone() {
+        crate::accounts::recheck_host(s, tx);
         s.local.start("Refreshing…", tx, move || {
-            Reply::Refresh(reload(&t.root), None)
+            let backend = location.backend();
+            Reply::Refresh(backend.connect().and_then(|()| reload(&backend, location.path())), None)
         });
     }
 }
@@ -444,7 +442,7 @@ pub fn dispatch(s: &mut State, action: Action, tx: &mut Tx) {
     if !ready(s, tx) {
         return;
     }
-    let Some(t) = s.local.target.clone() else {
+    let (Some(t), Some(location)) = (s.local.target.clone(), s.local.location.clone()) else {
         return;
     };
     if s.merge.is_some()
@@ -464,8 +462,9 @@ pub fn dispatch(s: &mut State, action: Action, tx: &mut Tx) {
         _ => "Updating…",
     };
     s.local.start(label, tx, move || {
-        let result = worktree::apply(&t, &action);
-        Reply::Refresh(reload(&t.root), Some((action, result)))
+        let backend = location.backend();
+        let result = backend.apply(&t, &action);
+        Reply::Refresh(reload(&backend, location.path()), Some((action, result)))
     });
 }
 
@@ -566,7 +565,7 @@ fn poll_stats(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if s.route != Route::History || !s.is_local() || s.local.stats_failed {
         return false;
     }
-    let Some(root) = s.local.stats_root.clone() else { return false };
+    let Some(location) = s.local.stats_root.clone() else { return false };
     let shas: Vec<String> = s
         .history()
         .into_iter()
@@ -578,8 +577,9 @@ fn poll_stats(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if shas.is_empty() {
         return false;
     }
-    let (path, ids) = (root.clone(), shas.clone());
-    s.local.stats_job = Some((root, shas, std::thread::spawn(move || read::stats(&path, &ids))));
+    let (backend, ids) = (location.backend(), shas.clone());
+    let path = location.path().to_owned();
+    s.local.stats_job = Some((location, shas, std::thread::spawn(move || backend.stats(&path, &ids))));
     tx.wake_at(now + 0.05);
     false
 }
@@ -599,8 +599,8 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.local.opening = false;
         let mut errors = Vec::new();
         match reply {
-            Ok(Reply::Open(Ok(snapshot))) => {
-                activate(s, &snapshot.target.root);
+            Ok(Reply::Open(Ok((location, snapshot)))) => {
+                activate(s, location);
                 replace(s, snapshot);
             }
             Ok(Reply::Open(Err(err))) => errors.push(err),
@@ -625,6 +625,8 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     }
                 }
                 match snapshot {
+                    // A lost connection fails the action and the refresh alike: say it once.
+                    Err(e) if errors.contains(&e) => {}
                     Err(e) => errors.push(format!("Refresh failed. {e}")),
                     Ok(snapshot) => replace(s, snapshot),
                 }
@@ -663,6 +665,7 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if s.route == Route::History
         && let Some(t) = s.local.target.as_ref()
+        && let Some(location) = s.local.location.clone()
         && let Some(sha) = views::history::open_sha(s)
         && sha != t.head
         && s.local.patch_status(&sha).is_none()
@@ -671,7 +674,7 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     {
         let path = t.root.clone();
         s.local.start("Loading commit…", tx, move || {
-            Reply::Patch(sha.clone(), read::patch(&path, &sha))
+            Reply::Patch(sha.clone(), location.backend().patch(&path, &sha))
         });
         return true;
     }

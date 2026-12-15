@@ -684,7 +684,7 @@ fn half(key: &str, l: Option<&LineView>, old_side: bool, syn: Option<&FileSyntax
 #[cfg(test)]
 mod tests {
     use super::model::*;
-    use crate::state::FileDiff;
+    use crate::state::{FileDiff, FileDiffExt};
 
     fn three_hunks() -> FileDiff {
         // Gaps: 4 lines on top, 30 between, then a 25-line tail.

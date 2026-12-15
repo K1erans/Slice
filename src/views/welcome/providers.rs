@@ -1,5 +1,5 @@
 //! Optional coding tools. A connection never advances past this step on its own.
-use super::{back_button, hint, provider_logo, sign_in_button};
+use super::{back_button, hint, host_controls, provider_logo, sign_in_button};
 use crate::accounts::{self, Provider, Status, Step};
 use crate::state::State;
 use crate::theme::{self, colors, size, ty};
@@ -142,19 +142,25 @@ fn connection(s: &State, k: &Kit, p: Provider) -> El {
     } else {
         ("welcome/claude", 30.0)
     };
-    let status = s.accounts.status(p);
     let mut detail = row().w_full().gap(6.0).center_y();
-    let message = match status {
-        Status::Disconnected if s.accounts.installed(p) => format!("{title} CLI detected"),
-        Status::Disconnected => format!("Install the {title} CLI to sign in."),
-        Status::Checking => "Checking sign-in…".into(),
-        Status::Unavailable(reason) => reason.clone(),
-        Status::Connected(label) => {
-            detail = detail.child(rune::icon(&icons::CIRCLE_CHECK, 14.0).color(m.success));
-            match p {
-                Provider::Codex => "Connected via ChatGPT".into(),
-                _ if label.starts_with("Claude Code") => format!("Connected via {label}"),
-                _ => format!("Connected as {label}"),
+    // A remote repository's harnesses are its host's.
+    let host = s.local.remote().map(|(host, _)| host).zip(p.harness());
+    let status = s.accounts.status(p);
+    let message = if let Some((host, harness)) = host {
+        s.accounts.host_status(host, harness).label(host)
+    } else {
+        match status {
+            Status::Disconnected if s.accounts.installed(p) => format!("{title} CLI detected"),
+            Status::Disconnected => format!("Install the {title} CLI to sign in."),
+            Status::Checking => "Checking sign-in…".into(),
+            Status::Unavailable(reason) => reason.clone(),
+            Status::Connected(label) => {
+                detail = detail.child(rune::icon(&icons::CIRCLE_CHECK, 14.0).color(m.success));
+                match p {
+                    Provider::Codex => "Connected via ChatGPT".into(),
+                    _ if label.starts_with("Claude Code") => format!("Connected via {label}"),
+                    _ => format!("Connected as {label}"),
+                }
             }
         }
     };
@@ -189,6 +195,9 @@ fn connection(s: &State, k: &Kit, p: Provider) -> El {
         );
     if p == Provider::Claude {
         line = line.border_sides([1., 0., 0., 0.], m.border);
+    }
+    if let Some((_, harness)) = host {
+        return line.child(host_controls(s, k, key, p, harness));
     }
     if matches!(status, Status::Disconnected | Status::Unavailable(_)) {
         line = line.child(sign_in_button(p).build(k).key(key));

@@ -5,17 +5,29 @@ edition = "2024"
 description = "A git desktop client"
 license = "MIT"
 
+[workspace]
+members = ["crates/slice-core", "crates/slice-server"]
+default-members = [".", "crates/slice-core"]
+
 [dependencies]
+slice-core = { path = "crates/slice-core" }
 blake3 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rune = { git = "https://github.com/anomalyco/rune", rev = "140be42cbb9ae3aa843d7301fd3a12ea32cbaf43" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "140be42cbb9ae3aa843d7301fd3a12ea32cbaf43", features = ["markdown"] }
 
+[features]
+# Builds the Slice servers from target/server/<platform>/slice-server (linux-x86_64,
+# linux-aarch64, macos-aarch64) into `slice`, so it can install them on repository hosts. Only
+# the Mac release build turns it on.
+embedded-server = []
+
 [target.'cfg(target_os = "macos")'.dependencies]
 tempfile = "3"
 
 [dev-dependencies]
+slice-core = { path = "crates/slice-core", features = ["fixture"] }
 tempfile = "3"
 
 # Rune is pre-release and pinned to one `dev` rev. Cargo does not inherit

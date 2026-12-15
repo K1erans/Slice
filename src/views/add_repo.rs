@@ -1,13 +1,16 @@
 //! Add repository dialog: Clone (URL or your repos), Open a local folder,
-//! Create a new repository. Opened from the repo picker and the Welcome page.
+//! Create a new repository, Open a remote repository over SSH. Opened from the
+//! repo picker and the Welcome page.
 //!
 //! Typed destinations use the system Git client. Sample rows are available
 //! only inside the demo and never make a network request.
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, Dialog, Field, Kit, Progress, SegmentedControl, Select, SelectAppearance, TextInput,
+    Button, ButtonVariant, Checkbox, Dialog, Field, Kit, Progress, SegmentedControl, Select, SelectAppearance,
+    TextInput,
 };
+use std::path::PathBuf;
 
 use crate::icons;
 use crate::local::{self, Open, expand};
@@ -15,22 +18,27 @@ use crate::state::*;
 use crate::theme::{self, colors, size, ty};
 use crate::ui;
 
+mod remote;
+
 /// Which tab of the dialog is showing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AddTab {
     #[default]
     Clone,
     Local,
+    /// A repository on a repository host, over SSH. Next to Open local: both open a checkout.
+    Remote,
     Create,
 }
 
 impl AddTab {
-    const ALL: [AddTab; 3] = [AddTab::Clone, AddTab::Local, AddTab::Create];
+    const ALL: [AddTab; 4] = [AddTab::Clone, AddTab::Local, AddTab::Remote, AddTab::Create];
     fn label(self) -> &'static str {
         match self {
             AddTab::Clone => "Clone",
             AddTab::Local => "Open local",
             AddTab::Create => "Create",
+            AddTab::Remote => "Open remote",
         }
     }
     fn index(self) -> usize {
@@ -75,6 +83,14 @@ pub struct AddRepoUi {
     pub license: String,
     pub gitignore_open: bool,
     pub license_open: bool,
+    // Open remote (Clone and Create there share the URL, name, description and templates above)
+    pub host: TextEdit,
+    pub remote: remote::RemoteMode,
+    pub remote_path: TextEdit,
+    /// The folder on the host that Clone and Create put the new repository in.
+    pub remote_dir: TextEdit,
+    /// Submitted once: empty fields now say what they need.
+    remote_checked: bool,
     pub busy: Option<Busy>,
 }
 
@@ -189,6 +205,38 @@ fn join(dir: &str, name: &str) -> String {
     format!("{}/{}", dir.trim().trim_end_matches('/'), name)
 }
 
+/// Whether `name` can be a single new folder.
+fn valid_name(name: &str) -> bool {
+    !matches!(name, "" | "." | ".." | ".git") && !name.contains(['/', '\\', '\0'])
+}
+
+/// A typed clone URL as Git gets it: `owner/repo` is shorthand for GitHub.
+fn clone_url(text: &str) -> String {
+    let url = text.trim();
+    if !url.contains(':') && !url.starts_with(['/', '.', '~']) && url.matches('/').count() == 1 {
+        format!("https://github.com/{url}")
+    } else {
+        url.to_owned()
+    }
+}
+
+/// The Create form's new repository in `dir`, or why its name can't be a folder.
+fn create_source(s: &State, dir: PathBuf) -> Result<Open, &'static str> {
+    let ui = &s.add_repo_ui;
+    let name = create_name(ui);
+    if !valid_name(&name) {
+        return Err("Choose a single folder name.");
+    }
+    let readme = ui.readme.then(|| format!("# {name}\n\n{}\n", ui.description.text.trim()));
+    Ok(Open::Create {
+        dest: dir.join(name),
+        branch: s.settings.default_branch.clone(),
+        readme,
+        ignore: ui.gitignore.clone(),
+        license: ui.license.clone(),
+    })
+}
+
 fn create_name(ui: &AddRepoUi) -> String {
     ui.name.text.split_whitespace().collect::<Vec<_>>().join("-")
 }
@@ -202,10 +250,10 @@ fn demo_clone(s: &State) -> bool {
 fn primary(s: &State) -> (String, bool) {
     let ui = &s.add_repo_ui;
     if s.local.opening || ui.busy.is_some() {
-        let l = match ui.tab {
-            AddTab::Clone => "Cloning…",
-            AddTab::Local => "Opening…",
-            AddTab::Create => "Creating…",
+        let l = match (ui.tab, ui.remote) {
+            (AddTab::Clone, _) | (AddTab::Remote, remote::RemoteMode::Clone) => "Cloning…",
+            (AddTab::Create, _) | (AddTab::Remote, remote::RemoteMode::Create) => "Creating…",
+            (AddTab::Local | AddTab::Remote, _) => "Opening…",
         };
         return (l.into(), false);
     }
@@ -213,6 +261,7 @@ fn primary(s: &State) -> (String, bool) {
         AddTab::Clone => (if demo_clone(s) { "Clone demo" } else { "Clone" }.into(), parse_url(&ui.url.text).is_some()),
         AddTab::Local => ("Add repository".into(), !ui.local_path.text.trim().is_empty()),
         AddTab::Create => ("Create repository".into(), !create_name(ui).is_empty() && !ui.location.text.trim().is_empty()),
+        AddTab::Remote => remote::primary(ui),
     }
 }
 
@@ -224,6 +273,7 @@ fn focus_tab(tab: AddTab, tx: &mut Tx) {
         AddTab::Clone => "add-repo/url",
         AddTab::Local => "add-repo/path",
         AddTab::Create => "add-repo/name",
+        AddTab::Remote => "add-repo/host",
     };
     tx.focus(key, false);
 }
@@ -244,7 +294,7 @@ fn cancel_busy(s: &mut State, tx: &mut Tx) {
     let Some(b) = s.add_repo_ui.busy.take() else { return };
     let what = match b.tab {
         AddTab::Clone => "Clone",
-        AddTab::Local => "Opening",
+        AddTab::Local | AddTab::Remote => "Opening",
         AddTab::Create => "Creating",
     };
     s.toast(format!("{what} of {} cancelled", b.repo.full_name()), false, tx);
@@ -267,28 +317,16 @@ pub fn submit(s: &mut State, tx: &mut Tx) {
     }
     let ui = &s.add_repo_ui;
     let tab = ui.tab;
-    let valid_name = |name: &str| !matches!(name, "" | "." | ".." | ".git") && !name.contains(['/', '\\', '\0']);
     let (repo, path) = match ui.tab {
         AddTab::Local => return local::open(s, Open::Existing(expand(&ui.local_path.text)), tx),
-        AddTab::Create => {
-            let name = create_name(ui);
-            if !valid_name(&name) {
-                s.local.error = Some("Choose a single folder name.".into());
+        AddTab::Remote => return remote::submit_remote(s, tx),
+        AddTab::Create => match create_source(s, expand(&ui.location.text)) {
+            Ok(source) => return local::open(s, source, tx),
+            Err(e) => {
+                s.local.error = Some(e.into());
                 return;
             }
-            let readme = ui.readme.then(|| format!("# {name}\n\n{}\n", ui.description.text.trim()));
-            return local::open(
-                s,
-                Open::Create {
-                    dest: expand(&ui.location.text).join(name),
-                    branch: s.settings.default_branch.clone(),
-                    readme,
-                    ignore: ui.gitignore.clone(),
-                    license: ui.license.clone(),
-                },
-                tx,
-            );
-        }
+        },
         AddTab::Clone => {
             let (owner, name) = parse_url(&ui.url.text).expect("valid url");
             if !valid_name(&name) || s.settings.clone_dir.trim().is_empty() {
@@ -296,10 +334,8 @@ pub fn submit(s: &mut State, tx: &mut Tx) {
                 return;
             }
             if !demo_clone(s) {
-                let mut url = ui.url.text.trim().to_owned();
-                if !url.contains(':') && !url.starts_with(['/', '.', '~']) && url.matches('/').count() == 1 {
-                    url = format!("https://github.com/{url}");
-                } else if url.starts_with("~/") {
+                let mut url = clone_url(&ui.url.text);
+                if url.starts_with("~/") {
                     url = expand(&url).display().to_string();
                 }
                 let dest = expand(&s.settings.clone_dir).join(name);
@@ -327,7 +363,7 @@ fn finish(s: &mut State, b: Busy, tx: &mut Tx) {
     s.add_repo_ui.open = false;
     let verb = match b.tab {
         AddTab::Clone => "Cloned",
-        AddTab::Local => "Added",
+        AddTab::Local | AddTab::Remote => "Added",
         AddTab::Create => "Created",
     };
     let on = if b.tab == AddTab::Create { format!(" on {}", s.settings.default_branch) } else { String::new() };
@@ -362,12 +398,19 @@ pub fn overlays(s: &State, k: &Kit, layer: &mut Vec<El>) {
     });
 
     let body = if s.local.opening {
+        let (title, stage) = if ui.tab == AddTab::Remote {
+            remote::opening(ui)
+        } else {
+            (primary(s).0, None)
+        };
         col()
+            .key("add-repo/opening")
             .w_full()
             .center()
             .gap(12.0)
             .child(Progress::new(None).build(k))
-            .child(text(primary(s).0).font(ty::LABEL_MEDIUM).color(m.fg))
+            .child(text(title).font(ty::LABEL_MEDIUM).color(m.fg))
+            .children(stage.map(|t| text(t).font(ty::META).color(m.fg_muted)))
     } else if let Some(b) = &ui.busy {
         progress(b, k)
     } else {
@@ -375,6 +418,7 @@ pub fn overlays(s: &State, k: &Kit, layer: &mut Vec<El>) {
             AddTab::Clone => clone_tab(s, k),
             AddTab::Local => local_tab(s, k),
             AddTab::Create => create_tab(s, k, layer),
+            AddTab::Remote => remote::remote_tab(s, k, layer),
         }
     };
 
@@ -383,6 +427,7 @@ pub fn overlays(s: &State, k: &Kit, layer: &mut Vec<El>) {
         (Some(b), _) => Some(b.path.clone()),
         (None, AddTab::Clone) => parse_url(&ui.url.text).map(|(_, n)| join(&s.settings.clone_dir, &n)),
         (None, AddTab::Local) => None,
+        (None, AddTab::Remote) => remote::preview(ui),
         (None, AddTab::Create) => {
             let n = create_name(ui);
             (!n.is_empty()).then(|| join(&ui.location.text, &n))
@@ -609,7 +654,7 @@ fn local_tab(s: &State, k: &Kit) -> El {
 
     let mut recent = ui::pages_listbox("add-repo/recent", "Recent folders").w_full().gap(2.0);
     for i in 0..s.repos.len() {
-        let Some(root) = s.local.paths.get(&i) else { continue };
+        let Some(crate::local::Location::Local(root)) = s.local.paths.get(&i) else { continue };
         let p = root.to_string_lossy().into_owned();
         let selected = path == p;
         let row_el = row()
@@ -650,32 +695,6 @@ fn local_tab(s: &State, k: &Kit) -> El {
 
 fn create_tab(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let ui = &s.add_repo_ui;
-    let name = Field::new()
-        .label("Name")
-        .control(
-            TextInput::new(&ui.name)
-                .label("Name")
-                .placeholder("my-project")
-                .width(None)
-                .on_edit(|s: &mut State| &mut s.add_repo_ui.name)
-                .on_submit(submit)
-                .build(k)
-                .key("add-repo/name"),
-        )
-        .suffix(format!("Starts on {}, your default branch (Settings → Git).", s.settings.default_branch))
-        .build(k);
-    let description = Field::new()
-        .label("Description")
-        .control(
-            TextInput::new(&ui.description)
-                .label("Description")
-                .placeholder("Optional")
-                .width(None)
-                .on_edit(|s: &mut State| &mut s.add_repo_ui.description)
-                .build(k)
-                .key("add-repo/description"),
-        )
-        .build(k);
     let location = Field::new()
         .label("Location")
         .control(
@@ -688,6 +707,40 @@ fn create_tab(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .on_edit(|s: &mut State| &mut s.add_repo_ui.location)
                 .build(k)
                 .key("add-repo/location"),
+        )
+        .build(k);
+    create_form(s, k, layer, None, location).key("add-repo/create")
+}
+
+/// The Create form around `location`: name (with `name_error`), description, README and templates.
+fn create_form(s: &State, k: &Kit, layer: &mut Vec<El>, name_error: Option<&str>, location: El) -> El {
+    let ui = &s.add_repo_ui;
+    let name = Field::new()
+        .label("Name")
+        .control(
+            TextInput::new(&ui.name)
+                .label("Name")
+                .placeholder("my-project")
+                .width(None)
+                .invalid(name_error.is_some())
+                .on_edit(|s: &mut State| &mut s.add_repo_ui.name)
+                .on_submit(submit)
+                .build(k)
+                .key("add-repo/name"),
+        )
+        .error_opt(name_error.map(str::to_owned))
+        .suffix(format!("Starts on {}, your default branch (Settings → Git).", s.settings.default_branch))
+        .build(k);
+    let description = Field::new()
+        .label("Description")
+        .control(
+            TextInput::new(&ui.description)
+                .label("Description")
+                .placeholder("Optional")
+                .width(None)
+                .on_edit(|s: &mut State| &mut s.add_repo_ui.description)
+                .build(k)
+                .key("add-repo/description"),
         )
         .build(k);
     let readme = Checkbox::new(ui.readme)
@@ -738,7 +791,7 @@ fn create_tab(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .build(k, layer),
         )
         .build(k);
-    col().key("add-repo/create").w_full().gap(16.0).child(name).child(description).child(location).child(readme).child(
+    col().w_full().gap(16.0).child(name).child(description).child(location).child(readme).child(
         row()
             .w_full()
             .gap(12.0)
@@ -761,7 +814,7 @@ fn progress(b: &Busy, k: &Kit) -> El {
                 _ => "Checking out files…".to_owned(),
             },
         ),
-        AddTab::Local => (format!("Opening {}", b.repo.name), "Reading the repository…".to_owned()),
+        AddTab::Local | AddTab::Remote => (format!("Opening {}", b.repo.name), "Reading the repository…".to_owned()),
         AddTab::Create => (
             format!("Creating {}", b.repo.name),
             if pct < 50 { "Initializing the repository…".to_owned() } else { "Writing the first commit…".to_owned() },
@@ -832,13 +885,13 @@ mod tests {
 
     use super::*;
 
-    fn app() -> Runtime<State> {
+    pub(super) fn app() -> Runtime<State> {
         let mut rt = App::new(crate::spec()).headless_runtime((1440.0, 900.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt
     }
 
-    fn run(rt: &mut Runtime<State>, secs: f64) {
+    pub(super) fn run(rt: &mut Runtime<State>, secs: f64) {
         for _ in 0..(secs * 60.0).ceil() as usize {
             rt.frame(1.0 / 60.0);
         }

@@ -29,7 +29,12 @@ Both sign-in steps are optional. Keep the GitHub, ChatGPT, Codex and Claude
 marks alongside their labels. Codex uses **Sign in with ChatGPT**.
 Connecting a coding tool keeps the Providers step open so users can connect
 the other tool and select their preferred provider. Choose individual models
-outside onboarding.
+outside onboarding. A harness runs on the repository's host: this computer for
+a local repository, the repository host for a remote one. Any AI feature that
+reads code follows this rule and never copies the repository's files to this
+computer. For a remote repository, **Settings → Account** and the Providers
+step show the host's Codex and Claude Code status, for example **On devbox**.
+GitHub stays this computer's connection.
 The repository picker offers remembered local paths and GitHub repositories
 for a connected GitHub account. **Try the demo workspace** opens sample data.
 Example clones in the demo run offline. To use a real checkout, choose
@@ -38,6 +43,12 @@ also type a clone URL or create a new repository in an unused folder. Creation
 can add a README, a short ignore template and an SPDX identifier in LICENSE.
 Slice makes the initial commit when Git has a configured identity. Otherwise
 it leaves the files staged. Recent local paths appear in the picker on restart.
+To work in a checkout on another computer, choose **Open a remote repository**
+and enter a host from your SSH configuration. Below **Host**, the **Open
+remote** tab offers **Open · Clone · Create** as a segmented control. **Open**
+takes the checkout's absolute path on the host. **Clone** takes a repository URL
+and a folder on the host. **Create** mirrors the local Create tab with a
+location on the host. See [Remote repositories](REMOTE.md).
 Set `SLICE_OPEN_REPO` to start in a particular checkout.
 
 **Local repository** uses the installed Git client, including configured hooks

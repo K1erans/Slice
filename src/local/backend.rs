@@ -1,0 +1,287 @@
+//! The one seam between the app and the Git layer. A local repository runs it in
+//! process; a remote one runs it in its host's Slice server.
+use super::{Action, Result, Snapshot, Target};
+use crate::remote::{Client, Host};
+use crate::state::{FileDiff, FileStat};
+use serde::{Deserialize, Serialize};
+use slice_core::harness::{Harness, HarnessStatus, Prompt};
+use slice_core::inbox::Checkout;
+use slice_core::protocol::{self, Request, Response};
+use slice_core::worktree::Open;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+#[derive(Clone)]
+pub enum Backend {
+    Local,
+    Remote(Arc<Client>),
+}
+
+impl Backend {
+    /// (Re)connect when needed. Open, select and Refresh call it in the job thread before
+    /// `snapshot`; the reload after an action doesn't, so a lost connection shows as an error.
+    pub fn connect(&self) -> Result<()> {
+        match self {
+            Self::Local => Ok(()),
+            Self::Remote(c) => c.connect(),
+        }
+    }
+
+    /// Runs `request` on the repository's machine: in process, or in its host's Slice server.
+    fn call(&self, request: Request) -> Result<Response> {
+        match self {
+            Self::Local => Ok(protocol::answer(request)),
+            Self::Remote(c) => c.request(request),
+        }
+    }
+
+    pub fn snapshot(&self, path: &Path) -> Result<Snapshot> {
+        match self.call(Request::Snapshot {
+            path: path.to_owned(),
+        })? {
+            Response::Snapshot(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    pub fn apply(&self, target: &Target, action: &Action) -> Result<()> {
+        match self.call(Request::Apply {
+            target: target.clone(),
+            action: action.clone(),
+        })? {
+            Response::Apply(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    pub fn patch(&self, root: &Path, sha: &str) -> Result<Vec<FileDiff>> {
+        match self.call(Request::Patch {
+            root: root.to_owned(),
+            sha: sha.to_owned(),
+        })? {
+            Response::Patch(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    pub fn branch_patch(&self, target: &Target, base: &str) -> Result<Vec<FileDiff>> {
+        match self.call(Request::BranchPatch {
+            target: target.clone(),
+            base: base.to_owned(),
+        })? {
+            Response::BranchPatch(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    pub fn stats(&self, root: &Path, shas: &[String]) -> Result<HashMap<String, Vec<FileStat>>> {
+        match self.call(Request::Stats {
+            root: root.to_owned(),
+            shas: shas.to_vec(),
+        })? {
+            Response::Stats(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+}
+
+impl Backend {
+    /// Clones or creates a repository on the repository's machine; returns its folder there.
+    pub fn prepare(&self, open: Open) -> Result<PathBuf> {
+        match self.call(Request::Prepare { open })? {
+            Response::Prepare(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    /// The connected inbox's Git reads, on the repository's machine.
+    pub fn checkout(&self, path: &Path) -> Result<Checkout> {
+        match self.call(Request::Checkout {
+            path: path.to_owned(),
+        })? {
+            Response::Checkout(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    /// Pushes from the repository's machine with its Git credentials, after a fresh re-check.
+    pub fn push(&self, expected: &Checkout) -> Result<()> {
+        match self.call(Request::Push {
+            expected: expected.clone(),
+        })? {
+            Response::Push(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    /// A harness's status on a repository host. This computer's harnesses are the accounts
+    /// module's, so a local repository never asks here.
+    pub fn harness(&self, harness: Harness) -> Result<HarnessStatus> {
+        match self.call(Request::Harness { harness })? {
+            Response::Harness(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    /// Signs in to a harness on a repository host, handing each link or code to `prompt`.
+    pub fn sign_in(
+        &self,
+        harness: Harness,
+        cancel: &AtomicBool,
+        mut prompt: impl FnMut(Prompt),
+    ) -> Result<()> {
+        let Self::Remote(c) = self else {
+            return Err("Sign in on this computer from Settings → Account.".into());
+        };
+        let reply = c.stream(Request::SignIn { harness }, cancel, |interim| {
+            if let Response::Prompt(p) = interim {
+                prompt(p);
+            }
+        })?;
+        match reply {
+            Response::SignIn(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+}
+
+/// A reply to another request: `answer` never gives one, and `Client::request` ends the
+/// connection to a host that does.
+const UNEXPECTED: &str = "Slice got an answer to a different request.";
+
+/// Where a repository lives: its identity in the sidebar, drafts and caches.
+/// The path is the checkout's toplevel on the machine that holds it. In
+/// `repositories.json` a string is a local path (the original format), an object
+/// `{"host", "path"}` a remote one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Location {
+    Local(PathBuf),
+    Remote { host: Host, path: PathBuf },
+}
+
+impl Location {
+    pub fn backend(&self) -> Backend {
+        match self {
+            Self::Local(_) => Backend::Local,
+            Self::Remote { host, .. } => Backend::Remote(Client::get(host)),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Local(path) | Self::Remote { path, .. } => path,
+        }
+    }
+
+    /// The same machine, another path.
+    pub fn at(&self, path: PathBuf) -> Location {
+        match self {
+            Self::Local(_) => Self::Local(path),
+            Self::Remote { host, .. } => Self::Remote {
+                host: host.clone(),
+                path,
+            },
+        }
+    }
+}
+
+/// The remembered repositories, in order. An entry that doesn't parse, or a remote one
+/// whose path isn't absolute, is skipped so the rest still load.
+pub fn parse_repositories(bytes: &[u8]) -> Vec<Location> {
+    let Ok(entries) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) else {
+        return Vec::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .filter(|location| match location {
+            Location::Local(_) => true,
+            Location::Remote { path, .. } => path.is_absolute(),
+        })
+        .collect()
+}
+
+pub fn repositories_json<'a>(
+    locations: impl IntoIterator<Item = &'a Location>,
+) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&locations.into_iter().collect::<Vec<_>>())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remote(host: &str, path: &str) -> Location {
+        Location::Remote {
+            host: Host::parse(host).unwrap(),
+            path: path.into(),
+        }
+    }
+
+    #[test]
+    fn string_only_file_still_loads() {
+        let found = parse_repositories(br#"["/home/me/one", "/home/me/two"]"#);
+        assert_eq!(
+            found,
+            [
+                Location::Local("/home/me/one".into()),
+                Location::Local("/home/me/two".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn objects_load_as_remote_and_round_trip() {
+        let found =
+            parse_repositories(br#"["/home/me/one", {"host": "user@devbox", "path": "/srv/app"}]"#);
+        let expected = [
+            Location::Local("/home/me/one".into()),
+            remote("user@devbox", "/srv/app"),
+        ];
+        assert_eq!(found, expected);
+        let written = repositories_json(&expected).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&written).unwrap(),
+            serde_json::json!(["/home/me/one", {"host": "user@devbox", "path": "/srv/app"}])
+        );
+        assert_eq!(parse_repositories(&written), expected);
+    }
+
+    #[test]
+    fn invalid_entries_are_skipped() {
+        let found = parse_repositories(
+            br#"[
+                {"host": "-oProxyCommand=x", "path": "/srv/a"},
+                "/home/me/one",
+                {"host": "devbox", "path": "relative/b"},
+                {"host": "devbox"},
+                42,
+                {"host": "devbox", "path": "/srv/c"}
+            ]"#,
+        );
+        assert_eq!(
+            found,
+            [
+                Location::Local("/home/me/one".into()),
+                remote("devbox", "/srv/c")
+            ]
+        );
+        assert!(parse_repositories(b"not json").is_empty());
+    }
+
+    #[test]
+    fn location_keeps_its_machine() {
+        let there = remote("devbox", "/srv/app/sub");
+        assert_eq!(there.at("/srv/app".into()), remote("devbox", "/srv/app"));
+        assert_eq!(there.path(), Path::new("/srv/app/sub"));
+        assert!(matches!(
+            Location::Local("/a".into()).backend(),
+            Backend::Local
+        ));
+        let devbox = Client::get(&Host::parse("devbox").unwrap());
+        assert!(matches!(there.backend(), Backend::Remote(c) if Arc::ptr_eq(&c, &devbox)));
+    }
+}

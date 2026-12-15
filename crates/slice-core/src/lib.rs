@@ -1,0 +1,15 @@
+//! Slice's Git layer: reads a checkout into a snapshot and applies actions to it.
+//! It has no UI, so the same code runs in the app and in `slice-server` on another host.
+pub mod actions;
+mod command;
+#[cfg(any(test, feature = "fixture"))]
+pub mod fixture;
+pub mod harness;
+pub mod inbox;
+pub mod protocol;
+pub mod read;
+mod types;
+pub mod worktree;
+
+pub use command::{git, run};
+pub use types::*;

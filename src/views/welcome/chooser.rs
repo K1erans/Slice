@@ -1,4 +1,4 @@
-//! Only registered checkout paths appear in the local list. The demo stays
+//! Only registered checkout locations appear in the recent list. The demo stays
 //! separate even when the underlying workspace also holds sample repositories.
 
 use rune::{Color, El, Icon, ScrollSpec, Tx, col, row, text};
@@ -7,6 +7,7 @@ use rune_kit::{Button, ButtonVariant, Kit};
 use super::{back_button, card, hint, waiting};
 use crate::accounts::{self, Provider, Repositories, Status};
 use crate::icons;
+use crate::local::Location;
 use crate::state::State;
 use crate::theme::{colors, size, ty};
 use crate::ui;
@@ -33,6 +34,12 @@ pub(super) fn view(s: &State, k: &Kit) -> El {
             &icons::FOLDER_PLUS,
             "Create a repository",
             AddTab::Create,
+        ),
+        (
+            "welcome/add-remote",
+            &icons::LINK,
+            "Open a remote repository",
+            AddTab::Remote,
         ),
     ] {
         tools = tools.child(
@@ -73,21 +80,27 @@ pub(super) fn view(s: &State, k: &Kit) -> El {
     if !s.local.paths.is_empty() {
         let mut list = col().key("welcome/repos").w_full().role("list");
         for (i, repo) in s.repos.iter().enumerate() {
-            if let Some(path) = s.local.paths.get(&i) {
+            if let Some(location) = s.local.paths.get(&i) {
+                let meta = match location {
+                    Location::Local(path) => path.to_string_lossy().into_owned(),
+                    Location::Remote { host, path } => {
+                        format!("Remote repository · {}:{}", host.as_str(), path.display())
+                    }
+                };
                 list = list.child(
                     pick_row(
                         k,
                         &format!("welcome/repo/{i}"),
                         &icons::FOLDER_GIT_2,
                         &repo.name,
-                        Some(&path.to_string_lossy()),
+                        Some(&meta),
                     )
                     .on_press(move |s: &mut State, tx: &mut Tx| crate::local::select(s, i, tx)),
                 );
             }
         }
         chooser = chooser.child(section(
-            "Local repositories",
+            "Recent repositories",
             list,
             s.local.paths.len(),
             44.0,

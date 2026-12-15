@@ -8,9 +8,10 @@ pub(crate) use chooser::github as github_repositories;
 mod tests;
 
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Callout, ControlSize, CopyButton, Kit, Spinner};
+use rune_kit::{Badge, Button, ButtonVariant, Callout, ControlSize, CopyButton, Kit, Spinner};
+use slice_core::harness::{Harness, HarnessStatus};
 
-use crate::accounts::{self, Flow, Provider, Status, Step};
+use crate::accounts::{self, Flow, HostStatus, Provider, Status, Step};
 use crate::icons;
 use crate::state::{Route, State};
 use crate::theme::{self, colors, size, ty};
@@ -215,14 +216,82 @@ pub(super) fn provider_logo(p: Provider, size: f32) -> El {
 }
 
 pub(super) fn sign_in_button(provider: Provider) -> Button {
-    let button = Button::new(provider.button())
-        .variant(ButtonVariant::Neutral)
-        .on_press(move |s: &mut State, tx: &mut Tx| accounts::connect(s, provider, tx));
+    provider_button(provider)
+        .on_press(move |s: &mut State, tx: &mut Tx| accounts::connect(s, provider, tx))
+}
+
+fn provider_button(provider: Provider) -> Button {
+    let button = Button::new(provider.button()).variant(ButtonVariant::Neutral);
     if provider == Provider::Codex {
         button.leading(rune::icon(&icons::CHATGPT, 20.0).color(colors().fg))
     } else {
         button
     }
+}
+
+/// A host row's controls: the Preferred badge for the preferred harness, and Sign in when the
+/// harness is signed out on the host. Disconnect and Set as preferred act on this computer's
+/// connections, so host rows don't offer them.
+pub(super) fn host_controls(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    provider: Provider,
+    harness: Harness,
+) -> El {
+    let mut controls = row().gap(8.0).center_y();
+    if s.accounts.preferred == Some(provider) {
+        controls = controls.child(
+            Badge::new("Preferred")
+                .build(k)
+                .key(format!("{key}/preferred")),
+        );
+    }
+    let host = s.local.remote().map(|(host, _)| host);
+    let status = host.map(|host| s.accounts.host_status(host, harness));
+    if status == Some(&HostStatus::Checked(Ok(HarnessStatus::SignedOut))) {
+        controls = controls.child(
+            provider_button(provider)
+                .on_press(move |s: &mut State, tx: &mut Tx| accounts::sign_in_host(s, harness, tx))
+                .build(k)
+                .key(format!("{key}/host-sign-in")),
+        );
+    }
+    controls
+}
+
+/// A one-time code, large enough to read across a room.
+fn code_box(code: &str) -> El {
+    let m = colors();
+    row()
+        .key("welcome/code")
+        .w_full()
+        .h(60.0)
+        .radius(size::RADIUS_MD)
+        .fill(m.bg)
+        .border(1.0, m.border_strong)
+        .center()
+        .child(
+            text(code.to_owned())
+                .font(
+                    rune::tok::TextStyle::new(26.0, 500.0)
+                        .lh(34.0)
+                        .family(rune::tok::Family::Mono)
+                        .tracking(3.0),
+                )
+                .color(m.fg)
+                .selectable(true),
+        )
+}
+
+fn copy_code(s: &State, k: &Kit, code: &str) -> El {
+    CopyButton::new(code.to_owned())
+        .show_label(true)
+        .label("Copy code")
+        .copied_label("Copied")
+        .bind(&s.accounts.copy, |s: &mut State| &mut s.accounts.copy)
+        .build(k)
+        .key("welcome/copy-code")
 }
 
 fn back_button(k: &Kit) -> El {
@@ -303,16 +372,9 @@ pub(super) fn pending(s: &State, k: &Kit) -> Option<El> {
         Flow::Device(code) => card("welcome/device-code")
             .child(waiting(k, "Waiting for GitHub…".into()))
             .child(hint("Enter this code at github.com/login/device and approve GitHub CLI. Slice will continue automatically."))
-            .child(row().key("welcome/code").w_full().h(60.0).radius(size::RADIUS_MD)
-                .fill(m.bg).border(1.0, m.border_strong).center()
-                .child(text(code.clone())
-                    .font(rune::tok::TextStyle::new(26.0, 500.0).lh(34.0).family(rune::tok::Family::Mono).tracking(3.0))
-                    .color(m.fg)))
+            .child(code_box(code))
             .child(actions
-                .child(CopyButton::new(code.clone()).show_label(true)
-                    .label("Copy code").copied_label("Copied")
-                    .bind(&s.accounts.copy, |s: &mut State| &mut s.accounts.copy)
-                    .build(k).key("welcome/copy-code"))
+                .child(copy_code(s, k, code))
                 .child(Button::new("Open GitHub").variant(ButtonVariant::Contrast)
                     .icon(&icons::EXTERNAL_LINK).on_press(accounts::open_device)
                     .build(&action_kit).key("welcome/open-device"))),
@@ -325,6 +387,47 @@ pub(super) fn pending(s: &State, k: &Kit) -> Option<El> {
                     .variant(ButtonVariant::Contrast).icon(&icons::REFRESH_CW)
                     .on_press(move |s: &mut State, tx: &mut Tx| accounts::connect(s, provider, tx))
                     .build(&action_kit).key("welcome/retry")))
+        }
+        Flow::HostSignIn { host, harness, url, code } => {
+            let (host, name) = (host.as_str(), harness.name());
+            let url = url.as_deref();
+            let mut card = card("welcome/host-sign-in")
+                .child(waiting(k, format!("Waiting for {name} on {host}…")))
+                .child(hint(format!(
+                    "Open the link on this computer and enter the code to sign in to {name} on {host}. Slice will continue automatically."
+                )));
+            if let Some(url) = url {
+                card = card.child(text(url.to_owned()).font(ty::MONO).color(m.fg).wrap().w_full()
+                    .selectable(true).key("welcome/host-url"));
+            }
+            let mut actions = actions;
+            if let Some(code) = code {
+                card = card.child(code_box(code));
+                actions = actions.child(copy_code(s, k, code));
+            }
+            if url.is_some() {
+                actions = actions.child(Button::new("Open link").variant(ButtonVariant::Contrast)
+                    .icon(&icons::EXTERNAL_LINK).on_press(accounts::open_host_link)
+                    .build(&action_kit).key("welcome/host-open"));
+            }
+            card.child(actions)
+        }
+        Flow::HostTerminal { host, harness, reason } => {
+            let (host, name) = (host.as_str(), harness.name());
+            card("welcome/host-terminal")
+                .children(reason.as_ref().map(|reason| {
+                    Callout::warning().title(format!("{name} sign-in on {host} didn't finish"))
+                        .description(reason.clone()).build(k).key("welcome/failed-callout")
+                }))
+                .child(text(format!("Run `{}` on {host} in a terminal, then refresh.", harness.terminal_command()))
+                    .font(ty::LABEL).color(m.fg).wrap().w_full().selectable(true).key("welcome/host-command"))
+                .child(actions.child(Button::new("Refresh").variant(ButtonVariant::Contrast)
+                    .icon(&icons::REFRESH_CW)
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        accounts::cancel(s, tx);
+                        accounts::recheck_host(s, tx);
+                    })
+                    .build(&action_kit).key("welcome/host-recheck")))
         }
     };
     Some(panel)

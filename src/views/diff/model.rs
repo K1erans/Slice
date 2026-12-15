@@ -199,9 +199,11 @@ pub fn gaps(hunks: &[Hunk], head_len: u32) -> Vec<Gap> {
 
 fn base_lines(hunks: &[Hunk], gaps: &[Gap], head: &[String]) -> Vec<String> {
     let mut out = Vec::new();
+    // A gap never reaches past the end of `head`, whatever the hunk headers claim.
     let take = |g: &Gap, out: &mut Vec<String>| {
-        for n in g.new..g.new + g.len {
-            out.push(head.get(n as usize - 1).cloned().unwrap_or_default());
+        let end = (g.new as usize).saturating_add(g.len as usize).min(head.len() + 1);
+        for n in g.new as usize..end {
+            out.push(n.checked_sub(1).and_then(|i| head.get(i)).cloned().unwrap_or_default());
         }
     };
     for (h, g) in hunks.iter().zip(gaps) {

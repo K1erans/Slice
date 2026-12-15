@@ -26,7 +26,10 @@ pub fn connect_for_create(s: &mut State) {
     if s.local.busy() || s.github.busy() || s.github.live.is_some() {
         return;
     }
-    s.github.path = TextEdit::new(target.root.to_string_lossy());
+    // A remote repository connects itself; only a local one fills the folder field.
+    if s.local.remote().is_none() {
+        s.github.path = TextEdit::new(target.root.to_string_lossy());
+    }
     s.navigate(crate::state::Route::PullRequests(crate::state::PrFilter::All));
     open(s, Dialog::ConnectForCreate);
 }
@@ -49,7 +52,7 @@ pub fn connect_button(s: &State, k: &Kit) -> El {
         .icon(&icons::LINK)
         .disabled(s.op.is_some() || s.local.busy())
         .on_press(|s: &mut State| {
-            if s.github.path.text.is_empty() {
+            if s.github.path.text.is_empty() && s.local.remote().is_none() {
                 s.github.path = TextEdit::new(std::env::current_dir().unwrap_or_default().to_string_lossy().as_ref());
             }
             open(s, Dialog::Connect);
@@ -67,7 +70,7 @@ pub(super) fn toolbar(s: &State, k: &Kit) -> El {
         .min_w(0.0)
         .child(text(format!("GitHub  /  {}", repo.name)).font(ty::H2).color(m.fg).truncate())
         .child(
-            text(format!("@{}  ·  {}", repo.login, repo.path.display()))
+            text(format!("@{}  ·  {}", repo.login, super::place(&repo.location)))
                 .font(ty::META)
                 .color(m.fg_muted)
                 .truncate(),
@@ -92,7 +95,7 @@ pub(super) fn toolbar(s: &State, k: &Kit) -> El {
         Button::new("Refresh")
             .icon(&icons::REFRESH_CW)
             .disabled(s.github.busy())
-            .on_press(|s: &mut State, tx: &mut Tx| s.github.connect(tx))
+            .on_press(workspace::connect)
             .build(k)
             .key("prs/refresh"),
     )
@@ -241,6 +244,22 @@ pub(super) fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let mut d = match dialog {
         Dialog::AutoMerge => return super::auto_merge::dialog(s, k, layer),
         Dialog::Review(n) => return super::pending::dialog(s, n, k, layer),
+        Dialog::Connect | Dialog::ConnectForCreate if let Some((host, path)) = s.local.remote() => {
+            let place = text(super::host_place(host, path))
+                .font(ty::LABEL_MONO)
+                .color(colors().fg)
+                .w_full()
+                .wrap()
+                .selectable(true)
+                .key("prs/checkout");
+            ui::confirm_dialog("prs/confirm", connect_title(dialog), "Connect", ui::ConfirmTone::Primary)
+                .description(format!(
+                    "Git runs on {} with its Git credentials. GitHub uses your GitHub CLI login on this computer. Reviews, comments and changes here are live.",
+                    host.as_str()
+                ))
+                .width(510.0)
+                .child(place)
+        }
         Dialog::Connect | Dialog::ConnectForCreate => {
             let path = TextInput::new(&g.path)
                 .label("Local repository folder")
@@ -249,13 +268,12 @@ pub(super) fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .on_edit(|s: &mut State| &mut s.github.path)
                 .on_submit(|s: &mut State, tx: &mut Tx| {
                     if !s.github.path.text.trim().is_empty() {
-                        s.github.connect(tx)
+                        workspace::connect(s, tx)
                     }
                 })
                 .build(k)
                 .key("prs/folder");
-            let title = if dialog == Dialog::ConnectForCreate { "Connect GitHub to create a PR" } else { "Connect GitHub" };
-            ui::confirm_dialog("prs/confirm", title, "Connect", ui::ConfirmTone::Primary)
+            ui::confirm_dialog("prs/confirm", connect_title(dialog), "Connect", ui::ConfirmTone::Primary)
                 .description("Choose a trusted local checkout with a github.com origin. Slice uses Git and your GitHub CLI login (gh auth login). Reviews, comments and changes here are live.")
                 .width(510.0).enabled(!g.path.text.trim().is_empty()).child(Field::new().label("Local repository folder").control(path).build(k))
         }
@@ -337,12 +355,16 @@ pub(super) fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .build(cancel, k, layer);
 }
 
+fn connect_title(dialog: Dialog) -> &'static str {
+    if dialog == Dialog::ConnectForCreate { "Connect GitHub to create a PR" } else { "Connect GitHub" }
+}
+
 fn confirm(s: &mut State, dialog: Dialog, tx: &mut Tx) {
     if s.github.busy() || s.github.dialog != Some(dialog) {
         return;
     }
     if matches!(dialog, Dialog::Connect | Dialog::ConnectForCreate) {
-        s.github.connect(tx);
+        workspace::connect(s, tx);
         return;
     }
     let (number, action) = match dialog {

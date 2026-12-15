@@ -3,19 +3,22 @@
 
 mod cli;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 
+use crate::local::Backend;
+use crate::remote::{Client, Host};
 use crate::state::{Route, SettingsTab, State};
 use crate::views::add_repo::{self, AddTab};
 use rune::Tx;
 use rune_kit::{CopyButtonState, SelectState};
 use serde::{Deserialize, Serialize};
+use slice_core::harness::{Harness, HarnessStatus, Prompt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -44,6 +47,15 @@ impl Provider {
         }
     }
 
+    /// The harness this provider signs in to; GitHub is none.
+    pub fn harness(self) -> Option<Harness> {
+        match self {
+            Self::GitHub => None,
+            Self::Codex => Some(Harness::Codex),
+            Self::Claude => Some(Harness::Claude),
+        }
+    }
+
     pub fn button(self) -> &'static str {
         match self {
             Self::GitHub => "Sign in with GitHub",
@@ -69,7 +81,44 @@ pub enum Flow {
     Device(String),
     Confirm(Provider, String),
     Failed(Provider, String),
+    /// A harness sign-in running on a repository host, with the latest link and code it printed.
+    HostSignIn {
+        host: Host,
+        harness: Harness,
+        url: Option<String>,
+        code: Option<String>,
+    },
+    /// A host sign-in Slice can't run, or one that failed with `reason`: the person runs the
+    /// harness's own command on the host.
+    HostTerminal {
+        host: Host,
+        harness: Harness,
+        reason: Option<String>,
+    },
 }
+
+/// A harness on a repository host, as last checked this session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostStatus {
+    Checking,
+    Checked(Result<HarnessStatus, String>),
+}
+
+impl HostStatus {
+    /// What a host row says: "On devbox · ChatGPT", "On devbox · Signed out", the reason a
+    /// check failed.
+    pub fn label(&self, host: &Host) -> String {
+        let status = match self {
+            Self::Checking => "Checking…",
+            Self::Checked(Ok(HarnessStatus::NotInstalled)) => "Not installed",
+            Self::Checked(Ok(HarnessStatus::SignedOut)) => "Signed out",
+            Self::Checked(Ok(HarnessStatus::SignedIn(label))) | Self::Checked(Err(label)) => label,
+        };
+        format!("On {} · {status}", host.as_str())
+    }
+}
+
+const HARNESSES: [Harness; 2] = [Harness::Codex, Harness::Claude];
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub enum Repositories {
@@ -111,17 +160,21 @@ pub struct Accounts {
     // Remember an identity even when its CLI is temporarily unavailable.
     remembered: BTreeMap<Provider, String>,
     statuses: BTreeMap<Provider, Status>,
+    /// Harnesses on repository hosts, checked once per host per session and on Refresh.
+    hosts: HashMap<Host, HashMap<Harness, HostStatus>>,
     path: Option<PathBuf>,
     tools: cli::Tools,
     jobs: Vec<Job>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Task {
     Verify(Provider),
     Connect(Provider),
     Repos,
     Browser,
+    HostCheck(Host),
+    HostSignIn(Host, Harness),
 }
 
 enum Reply {
@@ -130,12 +183,15 @@ enum Reply {
     SignedIn(String),
     Repos(cli::Listing),
     Opened,
+    Host(Vec<(Harness, Result<HarnessStatus, String>)>),
+    HostSignedIn,
 }
 
 struct Job {
     task: Task,
     cancel: Arc<AtomicBool>,
-    codes: mpsc::Receiver<String>,
+    /// Links and codes a sign-in printed: GitHub's device code, a host harness's prompts.
+    prompts: mpsc::Receiver<Prompt>,
     worker: Option<thread::JoinHandle<Result<Reply, String>>>,
 }
 
@@ -234,6 +290,14 @@ impl Accounts {
         self.statuses.get(&p).unwrap_or(&Status::Disconnected)
     }
 
+    /// `harness` on `host`; Checking until its first check answers.
+    pub fn host_status(&self, host: &Host, harness: Harness) -> &HostStatus {
+        self.hosts
+            .get(host)
+            .and_then(|statuses| statuses.get(&harness))
+            .unwrap_or(&HostStatus::Checking)
+    }
+
     pub fn connected(&self, p: Provider) -> Option<&str> {
         match self.status(p) {
             Status::Connected(label) => Some(label),
@@ -279,19 +343,19 @@ impl Accounts {
     fn start(
         &mut self,
         task: Task,
-        run: impl FnOnce(&cli::Tools, &AtomicBool, mpsc::Sender<String>) -> Result<Reply, String>
+        run: impl FnOnce(&cli::Tools, &AtomicBool, mpsc::Sender<Prompt>) -> Result<Reply, String>
         + Send
         + 'static,
     ) {
         let tools = self.tools.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
-        let (send, codes) = mpsc::channel();
+        let (send, prompts) = mpsc::channel();
         let worker = thread::spawn(move || run(&tools, &flag, send));
         self.jobs.push(Job {
             task,
             cancel,
-            codes,
+            prompts,
             worker: Some(worker),
         });
     }
@@ -306,7 +370,10 @@ impl Accounts {
 
     fn end_attempt(&mut self) {
         for job in &self.jobs {
-            if matches!(job.task, Task::Connect(_) | Task::Browser) {
+            if matches!(
+                job.task,
+                Task::Connect(_) | Task::Browser | Task::HostSignIn(..)
+            ) {
                 job.cancel();
             }
         }
@@ -342,6 +409,22 @@ impl Accounts {
         self.save(true);
     }
 
+    /// Asks `host`'s Slice server for each harness's status, replacing any check in flight.
+    fn check_host(&mut self, host: Host) {
+        self.stop(Task::HostCheck(host.clone()));
+        self.hosts.insert(
+            host.clone(),
+            HARNESSES.map(|h| (h, HostStatus::Checking)).into(),
+        );
+        let backend = Backend::Remote(Client::get(&host));
+        self.start(Task::HostCheck(host), move |_, _, _| {
+            backend.connect()?;
+            Ok(Reply::Host(
+                HARNESSES.map(|h| (h, backend.harness(h))).into(),
+            ))
+        });
+    }
+
     fn list_repos(&mut self) {
         let Some(login) = self.connected(Provider::GitHub).map(str::to_owned) else {
             return;
@@ -358,7 +441,7 @@ pub fn connect(s: &mut State, p: Provider, tx: &mut Tx) {
     let a = &mut s.accounts;
     a.end_attempt();
     a.begin_recheck(p);
-    a.start(Task::Connect(p), move |tools, cancel, codes| {
+    a.start(Task::Connect(p), move |tools, cancel, prompts| {
         if let Some(id) = tools.status(p, cancel)? {
             return Ok(Reply::Existing(id));
         }
@@ -366,7 +449,7 @@ pub fn connect(s: &mut State, p: Provider, tx: &mut Tx) {
             return Err("Sign-in cancelled.".into());
         }
         tools.login(p, cancel, |code| {
-            let _ = codes.send(code);
+            let _ = prompts.send(Prompt::Code(code));
         })?;
         let id = tools
             .status(p, cancel)?
@@ -412,6 +495,64 @@ pub fn open_device(s: &mut State, tx: &mut Tx) {
     }
 }
 
+/// Checks the open repository's host again. Refresh calls it.
+pub fn recheck_host(s: &mut State, tx: &mut Tx) {
+    if let Some(host) = s.local.remote().map(|(host, _)| host.clone()) {
+        s.accounts.check_host(host);
+        tx.wake_at(tx.clock() + 0.03);
+    }
+}
+
+/// Signs in to `harness` on the open repository's host. A harness with no sign-in that
+/// works without the host's browser gets its terminal command instead.
+pub fn sign_in_host(s: &mut State, harness: Harness, tx: &mut Tx) {
+    let Some(host) = s.local.remote().map(|(host, _)| host.clone()) else {
+        return;
+    };
+    let a = &mut s.accounts;
+    a.end_attempt();
+    if harness.device_sign_in().is_none() {
+        a.flow = Flow::HostTerminal {
+            host,
+            harness,
+            reason: None,
+        };
+        return;
+    }
+    a.flow = Flow::HostSignIn {
+        host: host.clone(),
+        harness,
+        url: None,
+        code: None,
+    };
+    let backend = Backend::Remote(Client::get(&host));
+    a.start(
+        Task::HostSignIn(host, harness),
+        move |_, cancel, prompts| {
+            backend.connect()?;
+            backend.sign_in(harness, cancel, |prompt| {
+                let _ = prompts.send(prompt);
+            })?;
+            Ok(Reply::HostSignedIn)
+        },
+    );
+    tx.wake_at(tx.clock() + 0.03);
+}
+
+/// Opens a host sign-in's link in this computer's browser. The transport's reply check let
+/// through only an https link.
+pub fn open_host_link(s: &mut State, tx: &mut Tx) {
+    if let Flow::HostSignIn { url: Some(url), .. } = &s.accounts.flow
+        && tx.open_url(url).is_err()
+    {
+        s.toast(
+            "Slice couldn’t open the link. Copy it into your browser.",
+            true,
+            tx,
+        );
+    }
+}
+
 pub fn navigate(s: &mut State, step: Step) {
     let a = &mut s.accounts;
     if s.local.opening || s.add_repo_ui.open || a.flow != Flow::Idle || a.step == step {
@@ -450,6 +591,7 @@ pub fn sign_out(s: &mut State, tx: &mut Tx) {
     }
     a.remembered.clear();
     a.statuses.clear();
+    a.hosts.clear();
     a.preferred = None;
     a.show(Step::GitHub);
     a.repos = Repositories::Idle;
@@ -497,7 +639,15 @@ pub fn clone_repo(s: &mut State, full: &str, tx: &mut Tx) {
 }
 
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let unchecked = s
+        .local
+        .remote()
+        .filter(|(host, _)| !s.accounts.hosts.contains_key(*host))
+        .map(|(host, _)| host.clone());
     let a = &mut s.accounts;
+    if let Some(host) = unchecked {
+        a.check_host(host);
+    }
     let welcome = s.route == Route::Welcome;
     let mut changed = a.copy.poll(now);
     let mut browser_error = None;
@@ -508,17 +658,38 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 
     for i in (0..a.jobs.len()).rev() {
         let job = &a.jobs[i];
-        if !job.cancelled()
-            && let Ok(code) = job.codes.try_recv()
+        while !job.cancelled()
+            && let Ok(prompt) = job.prompts.try_recv()
         {
-            a.flow = Flow::Device(code);
             changed = true;
+            match (&job.task, prompt, &mut a.flow) {
+                (Task::Connect(_), Prompt::Code(code), flow) => *flow = Flow::Device(code),
+                (Task::HostSignIn(..), Prompt::Url(new), Flow::HostSignIn { url, .. }) => {
+                    *url = Some(new)
+                }
+                (Task::HostSignIn(..), Prompt::Code(new), Flow::HostSignIn { code, .. }) => {
+                    *code = Some(new)
+                }
+                _ => {}
+            }
         }
         if !job.worker.as_ref().unwrap().is_finished() {
             continue;
         }
         let mut job = a.jobs.swap_remove(i);
         if job.cancelled() {
+            // A host sign-in can finish just as it is cancelled: show the account it signed
+            // in, unless Sign out has since forgotten every host.
+            if let Task::HostSignIn(host, _) = &job.task
+                && a.hosts.contains_key(host)
+                && matches!(
+                    job.worker.take().unwrap().join(),
+                    Ok(Ok(Reply::HostSignedIn))
+                )
+            {
+                a.check_host(host.clone());
+                changed = true;
+            }
             continue;
         }
         let reply = job
@@ -528,7 +699,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             .join()
             .unwrap_or_else(|_| Err("The sign-in tool stopped unexpectedly.".into()));
         changed = true;
-        match (job.task, reply) {
+        match (job.task.clone(), reply) {
             (Task::Verify(p), Ok(Reply::Verified(status))) => {
                 a.statuses.insert(p, status);
             }
@@ -560,6 +731,34 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             (Task::Repos, Err(e)) => a.repos = Repositories::Failed(e),
             (Task::Browser, Err(e)) => browser_error = Some(e),
             (Task::Browser, Ok(Reply::Opened)) => {}
+            (Task::HostCheck(host), Ok(Reply::Host(statuses))) => {
+                a.hosts.insert(
+                    host,
+                    statuses
+                        .into_iter()
+                        .map(|(h, status)| (h, HostStatus::Checked(status)))
+                        .collect(),
+                );
+            }
+            (Task::HostCheck(host), Err(e)) => {
+                a.hosts.insert(
+                    host,
+                    HARNESSES
+                        .map(|h| (h, HostStatus::Checked(Err(e.clone()))))
+                        .into(),
+                );
+            }
+            (Task::HostSignIn(host, _), Ok(Reply::HostSignedIn)) => {
+                a.end_attempt();
+                a.check_host(host);
+            }
+            (Task::HostSignIn(host, harness), Err(e)) => {
+                a.flow = Flow::HostTerminal {
+                    host,
+                    harness,
+                    reason: Some(e),
+                };
+            }
             _ => unreachable!("job response must match its task"),
         }
     }

@@ -371,7 +371,7 @@ fn picker_clone_and_create_only_write_into_new_destinations() {
     assert_ne!(rt.state.local.target.as_ref().unwrap().root, r.root);
     click(&mut rt, "sidebar/repo");
     click(&mut rt, "add-repo/from-picker");
-    click(&mut rt, "segments/#0/segment2");
+    click(&mut rt, "segments/#0/segment3");
     rt.state.add_repo_ui.name = rune::TextEdit::new("new-project");
     settle(&mut rt);
     click(&mut rt, "add-repo/submit");
@@ -641,4 +641,76 @@ fn commit_stats_count_lines_per_file_and_follow_renames() {
     assert_eq!(stats[&first], vec![stat("a.txt", 2, 0)]);
     assert_eq!(stats[&second], vec![stat("b.txt", 1, 0), stat("logo.bin", 0, 0)]);
     assert!(read::stats(&r.root, &["not-a-sha".into()]).is_err());
+}
+
+#[test]
+fn a_remote_location_registers_as_a_remote_repository_on_its_host() {
+    let mut local = Workspace::default();
+    let mut repos = Vec::new();
+    let there = Location::Remote { host: Host::parse("user@devbox").unwrap(), path: "/srv/app".into() };
+    assert_eq!(local.register(&mut repos, &Location::Local("/home/me/app".into())), 0);
+    assert_eq!(local.register(&mut repos, &there), 1);
+    assert_eq!(local.register(&mut repos, &there), 1);
+    assert_eq!((repos[1].name.as_str(), repos[1].owner.as_str(), repos[1].host.as_str()), ("app", "Remote repository", "user@devbox"));
+    assert_eq!((repos[0].owner.as_str(), repos[0].host.as_str()), ("Local repository", "local"));
+}
+
+#[test]
+fn opening_a_remote_repository_reports_the_connection_error() {
+    let mut rt = App::new(crate::spec()).headless_runtime((1360., 820.), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.update(|s, tx| open_remote(s, Host::parse("devbox").unwrap(), Open::Existing("/srv/app".into()), tx));
+    settle(&mut rt);
+    assert!(rt.state.local.error.is_some());
+    assert!(!rt.state.is_local());
+}
+
+/// A release `slice` built with `--all-targets` has the `fixture` feature too, so only a test
+/// that asks for it may hide the user's Git config. Runs in a fresh process, where nothing
+/// has asked yet.
+#[test]
+fn git_reads_the_users_config_until_a_test_isolates_it() {
+    if let Some(home) = std::env::var_os("SLICE_ISOLATION_PROBE") {
+        let home = PathBuf::from(home);
+        let probe = || slice_core::git(&home, &["config", "--global", "slice.probe"]);
+        assert_eq!(probe().as_deref(), Ok("from the user's config\n"));
+        fixture::isolate_git();
+        assert!(probe().is_err(), "isolated Git reads no global config");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join(".gitconfig"), "[slice]\n\tprobe = from the user's config\n").unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "local::tests::git_reads_the_users_config_until_a_test_isolates_it", "--test-threads=1"])
+        .env("SLICE_ISOLATION_PROBE", home.path())
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && report.contains("1 passed"), "{report}{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A write after the server died fails, and so does the refresh after it, with the same
+/// sentence: it is said once.
+#[test]
+fn a_lost_connection_is_reported_once_after_a_failed_write() {
+    use crate::remote::Client;
+    use crate::remote::test_sshd::{FakeSsh, kill_servers, server_binary, servers};
+    let repo = Repo::new();
+    fs::write(repo.root.join("a.txt"), "a\n").unwrap();
+    let ssh = FakeSsh::new();
+    let host = Host::parse("fake-lost-once").unwrap();
+    Client::register(&host, ssh.transport(servers(server_binary())));
+    let mut rt = App::new(crate::spec()).headless_runtime((1360., 820.), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt.update(|s, tx| open_remote(s, host.clone(), Open::Existing(repo.root.clone()), tx));
+    settle(&mut rt);
+    assert!(rt.state.is_local() && rt.state.local.error.is_none(), "{:?}", rt.state.local.error);
+    kill_servers(&ssh.home());
+    rt.update(|s, tx| dispatch(s, Action::Stage(vec!["a.txt".into()]), tx));
+    settle(&mut rt);
+    assert_eq!(rt.state.local.error.as_deref(), Some("Lost connection to fake-lost-once."));
+    assert!(rt.state.is_local(), "the last snapshot stays");
 }

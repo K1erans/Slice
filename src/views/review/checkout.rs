@@ -91,9 +91,11 @@ pub(super) fn start(s: &mut State, source: ReviewTarget, tx: &mut Tx) {
                     "Current branch".into(),
                     Patches::Failed("There are no commits on this branch yet.".into()),
                 )
-            } else if let Some((name, reference)) = comparison(s, &snapshot) {
+            } else if let Some((name, reference)) = comparison(s, &snapshot)
+                && let Some(backend) = s.local.location().map(local::Location::backend)
+            {
                 let target = snapshot.clone();
-                let job = thread::spawn(move || local::read::branch_patch(&target, &reference));
+                let job = thread::spawn(move || backend.branch_patch(&target, &reference));
                 tx.wake_at(tx.clock() + 0.05);
                 (format!("Compared with {name}"), Patches::Reading(job))
             } else {

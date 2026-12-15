@@ -5,6 +5,7 @@ use std::{collections::BTreeSet, thread::JoinHandle};
 
 use super::{PrTab, PullRequestsUi, ReviewKind};
 use crate::github::{Action, Method, Repo, Result};
+use crate::local::Location;
 use crate::state::{PrFilter, PullRequest, State};
 
 #[derive(Default)]
@@ -85,15 +86,12 @@ impl Workspace {
         tx.wake_at(tx.clock() + 0.05);
     }
 
-    pub fn connect(&mut self, tx: &mut Tx) {
-        let path = self
-            .live
-            .as_ref()
-            .map(|l| l.repo.path.clone())
-            .unwrap_or_else(|| self.path.text.trim().into());
+    /// Refresh reconnects the connected checkout; otherwise `location` is the one to connect.
+    fn connect(&mut self, location: Location, tx: &mut Tx) {
+        let location = self.live.as_ref().map_or(location, |l| l.repo.location.clone());
         let expected = self.live.as_ref().map(|l| (l.repo.name.clone(), l.repo.login.clone()));
         self.start("Loading pull requests…", tx, move || {
-            let (repo, prs) = Repo::connect(path)?;
+            let (repo, prs) = Repo::connect(location)?;
             if let Some((name, login)) = expected
                 && (name != repo.name || login != repo.login)
             {
@@ -103,6 +101,19 @@ impl Workspace {
             Ok(Reply::Inbox(repo, prs, pending))
         });
     }
+}
+
+/// Load the inbox: the open remote repository, whose Git runs on its host so there is no
+/// folder here to choose, or the local folder in the Connect dialog.
+pub fn connect(s: &mut State, tx: &mut Tx) {
+    let location = s.local.remote().map_or_else(
+        || Location::Local(s.github.path.text.trim().into()),
+        |(host, path)| Location::Remote {
+            host: host.clone(),
+            path: path.to_owned(),
+        },
+    );
+    s.github.connect(location, tx);
 }
 
 pub fn disconnect(s: &mut State) {
@@ -325,7 +336,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 live.filter = PrFilter::All;
             }
             // A refresh failure must never invite a second write.
-            s.github.connect(tx);
+            connect(s, tx);
         }
     }
     true

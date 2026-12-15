@@ -1,9 +1,10 @@
 //! GitHub.com pull requests. Called on worker threads only. Authentication stays
-//! with gh and Git. Every request names the repository explicitly.
+//! with gh and Git. Every request names the repository explicitly. Git runs on the
+//! repository's machine through its backend; `gh` always runs on this computer.
 use std::io::Write;
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::local::Location;
 use crate::state::{ChecksState, FileDiff, PrComment, PrState, PullRequest};
 use serde_json::{Value, json};
 
@@ -11,7 +12,8 @@ pub type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Debug)]
 pub struct Repo {
-    pub path: PathBuf,
+    /// The checkout's toplevel on the machine that holds it.
+    pub location: Location,
     pub name: String,
     pub login: String,
     pub branch: String,
@@ -114,12 +116,6 @@ fn run(mut cmd: Command, input: Option<Value>) -> Result<String> {
     String::from_utf8(out.stdout).map_err(|e| e.to_string())
 }
 
-fn git(path: &Path, args: &[&str]) -> Result<String> {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(path).args(args);
-    run(cmd, None).map(|s| s.trim_end().to_owned())
-}
-
 fn api(method: &str, endpoint: &str, body: Option<Value>, pages: bool) -> Result<Value> {
     let mut cmd = Command::new("gh");
     cmd.args(["api", "--hostname", "github.com", "--method", method, endpoint]);
@@ -178,14 +174,16 @@ fn number(v: &Value) -> Result<u32> {
 fn login() -> Result<String> {
     required(&get("user")?, "login")
 }
-pub fn initials(name: &str) -> String {
-    name.chars().take(2).collect::<String>().to_uppercase()
-}
+pub use slice_core::initials;
 
 impl Repo {
-    pub fn connect(path: PathBuf) -> Result<(Self, Vec<PullRequest>)> {
-        let path = path.canonicalize().map_err(|e| format!("Check the repository folder. {e}"))?;
-        let name = slug(&git(&path, &["remote", "get-url", "origin"])?)?;
+    /// Reads the checkout on its own machine, which also canonicalizes its path there.
+    /// A host whose connection was lost is reconnected first.
+    pub fn connect(location: Location) -> Result<(Self, Vec<PullRequest>)> {
+        let backend = location.backend();
+        backend.connect()?;
+        let checkout = backend.checkout(location.path())?;
+        let name = slug(&checkout.origin)?;
         let login = login()?;
         let info = get(&format!("repos/{name}"))?;
         if !required(&info, "full_name")?.eq_ignore_ascii_case(&name) {
@@ -202,14 +200,12 @@ impl Repo {
                 info[key] != false
             })
             .collect();
-        let branch = git(&path, &["branch", "--show-current"])?;
-        let commit = git(&path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default();
         let repo = Self {
-            path,
+            location: location.at(checkout.path),
             name,
             login,
-            branch,
-            commit,
+            branch: checkout.branch,
+            commit: checkout.head,
             base: required(&info, "default_branch")?,
             methods,
         };
@@ -284,29 +280,23 @@ impl Repo {
             return Err("GitHub account changed. Refresh first.".into());
         }
         if matches!(action, Action::Push | Action::Create { .. }) {
+            let backend = self.location.backend();
+            backend.connect()?;
+            let checkout = backend.checkout(self.location.path())?;
             if self.branch.is_empty()
                 || self.commit.is_empty()
-                || git(&self.path, &["branch", "--show-current"])? != self.branch
-                || git(&self.path, &["rev-parse", "--verify", "HEAD"])? != self.commit
-                || !slug(&git(&self.path, &["remote", "get-url", "origin"])?)?.eq_ignore_ascii_case(&self.name)
+                || checkout.branch != self.branch
+                || checkout.head != self.commit
+                || !slug(&checkout.origin)?.eq_ignore_ascii_case(&self.name)
             {
                 return Err("The checkout changed. Refresh before continuing.".into());
             }
             if matches!(action, Action::Push) {
-                let url = git(&self.path, &["remote", "get-url", "--push", "--all", "origin"])?;
-                if !slug(&url)?.eq_ignore_ascii_case(&self.name) {
+                if !slug(&checkout.push)?.eq_ignore_ascii_case(&self.name) {
                     return Err("The push destination differs from the connected repository.".into());
                 }
-                git(
-                    &self.path,
-                    &[
-                        "push",
-                        "--no-force",
-                        "--no-follow-tags",
-                        &url,
-                        &format!("{}:refs/heads/{}", self.commit, self.branch),
-                    ],
-                )?;
+                // The repository's machine re-reads every field and pushes with its own Git.
+                backend.push(&checkout)?;
                 return Ok(None);
             }
             let head = encode(&self.branch);

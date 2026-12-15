@@ -86,6 +86,34 @@ pub enum DiffMode {
 // ---------------------------------------------------------------------------
 // Domain (mock)
 
+pub use slice_core::{
+    Branch, Commit, ConflictFile, ConflictHunk, FileDiff, FileStat, FileStatus, MergeInProgress,
+    Resolution, Stash, Tag,
+};
+
+/// Whole-file context for a diff. It needs the diff view's model, so it lives in the app
+/// rather than next to [`FileDiff`] in the Git layer.
+pub trait FileDiffExt: Sized {
+    /// The same diff with its whole file known: `around` is the unchanged code before
+    /// the first hunk, between each pair of hunks, and after the last (`hunks + 1`
+    /// pieces, each a run of whole lines, `""` for none). The hunks' own lines are
+    /// woven in, so the file always agrees with the diff.
+    fn around(self, around: &[&str]) -> Self;
+    /// The whole file before the change, when [`FileDiff::head`] is known.
+    fn base(&self) -> Option<String>;
+}
+
+impl FileDiffExt for FileDiff {
+    fn around(mut self, around: &[&str]) -> Self {
+        self.head = Some(crate::views::diff::model::assemble_head(&self.unified, around).into());
+        self
+    }
+
+    fn base(&self) -> Option<String> {
+        crate::views::diff::model::base_of(self)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Repo {
     pub owner: String,
@@ -103,139 +131,12 @@ impl Repo {
 }
 
 #[derive(Clone, Debug)]
-pub struct Branch {
-    pub name: String,
-    /// Commits ahead of / behind its upstream.
-    pub ahead: usize,
-    pub behind: usize,
-    /// Has an upstream on origin.
-    pub published: bool,
-    pub last_commit_summary: String,
-    pub last_commit_age: String,
-    pub author: String,
-    /// Number of an open PR from this branch, if any.
-    pub pull_request: Option<u32>,
-}
-
-/// Mock data does not produce every status yet; the views handle all of them.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileStatus {
-    Added,
-    Modified,
-    Deleted,
-    Renamed,
-}
-
-/// One file's change as unified diff text (hunks only, starting at `@@`).
-/// Render with `rune_kit::diff` (see `views/diff.rs`).
-#[derive(Clone, Debug)]
-pub struct FileDiff {
-    /// Blob for this side of a GitHub file change, when supplied.
-    pub blob: Option<String>,
-    pub path: String,
-    pub unified: String,
-    /// The whole file after the change, when known: lets a diff expand the unchanged
-    /// lines around its hunks (the text before the change is derived from it and the
-    /// hunks, see `views::diff::model`).
-    pub head: Option<std::sync::Arc<str>>,
-}
-
-impl FileDiff {
-    pub fn new(path: &str, unified: &str) -> Self {
-        Self {
-            blob: None,
-            path: path.into(),
-            unified: unified.into(),
-            head: None,
-        }
-    }
-
-    /// The same diff with its whole file known: `around` is the unchanged code before
-    /// the first hunk, between each pair of hunks, and after the last (`hunks + 1`
-    /// pieces, each a run of whole lines, `""` for none). The hunks' own lines are
-    /// woven in, so the file always agrees with the diff.
-    pub fn around(mut self, around: &[&str]) -> Self {
-        self.head = Some(crate::views::diff::model::assemble_head(&self.unified, around).into());
-        self
-    }
-
-    /// The whole file before the change, when [`Self::head`] is known.
-    pub fn base(&self) -> Option<String> {
-        crate::views::diff::model::base_of(self)
-    }
-    pub fn additions(&self) -> usize {
-        self.unified.lines().filter(|l| l.starts_with('+') && (self.unified.starts_with("@@") || !l.starts_with("+++"))).count()
-    }
-    pub fn deletions(&self) -> usize {
-        self.unified.lines().filter(|l| l.starts_with('-') && (self.unified.starts_with("@@") || !l.starts_with("---"))).count()
-    }
-}
-
-#[derive(Clone, Debug)]
 pub struct ChangedFile {
     pub path: String,
     pub status: FileStatus,
     /// Included in the next commit (checkbox).
     pub included: bool,
     pub diff: FileDiff,
-}
-
-#[derive(Clone, Debug)]
-pub struct Commit {
-    pub sha: String,
-    pub summary: String,
-    pub description: String,
-    pub author: String,
-    pub author_initials: String,
-    pub age: String,
-    /// Not yet pushed to origin.
-    pub unpushed: bool,
-    pub tags: Vec<String>,
-    pub files: Vec<FileDiff>,
-    /// Per-file line counts read without the patch (local repositories load patches only
-    /// for the open commit). `None` until read; the demo derives them from `files`.
-    pub stats: Option<Vec<FileStat>>,
-}
-
-impl Commit {
-    pub fn short_sha(&self) -> &str {
-        &self.sha[..7.min(self.sha.len())]
-    }
-
-    /// The changed files with their line counts, or `None` while they are still being read.
-    pub fn file_stats(&self) -> Option<std::borrow::Cow<'_, [FileStat]>> {
-        if let Some(stats) = &self.stats {
-            return Some(std::borrow::Cow::Borrowed(stats));
-        }
-        (!self.files.is_empty()).then(|| {
-            std::borrow::Cow::Owned(
-                self.files.iter().map(|f| FileStat { path: f.path.clone(), additions: f.additions(), deletions: f.deletions() }).collect(),
-            )
-        })
-    }
-
-    /// The pull request a merge or squash commit names: "Merge pull request #12 …" or "… (#12)".
-    pub fn pull_request(&self) -> Option<u32> {
-        let s = &self.summary;
-        let digits = |t: &str| {
-            let n: String = t.chars().take_while(char::is_ascii_digit).collect();
-            n.parse().ok()
-        };
-        if let Some(rest) = s.strip_prefix("Merge pull request #") {
-            return digits(rest);
-        }
-        let open = s.strip_suffix(')')?.rfind("(#")?;
-        digits(&s[open + 2..])
-    }
-}
-
-/// One file of a commit with its added and deleted line counts (binary files count 0).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileStat {
-    pub path: String,
-    pub additions: usize,
-    pub deletions: usize,
 }
 
 /// Mock data does not produce every state yet; the views handle all of them.
@@ -295,28 +196,6 @@ pub struct Account {
     pub host: String,
 }
 
-#[derive(Clone, Debug)]
-pub struct Stash {
-    /// `stash@{0}` is newest.
-    pub index: usize,
-    pub message: String,
-    pub branch: String,
-    pub age: String,
-    pub files: Vec<FileDiff>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Tag {
-    pub name: String,
-    pub sha: String,
-    /// Annotated tag message ("" for lightweight).
-    pub message: String,
-    pub tagger: String,
-    pub age: String,
-    /// Exists on origin.
-    pub pushed: bool,
-}
-
 /// One saved version of an AutoWiki page: its title and Markdown body at that point.
 #[derive(Clone, Debug)]
 pub struct AutoWikiRevision {
@@ -355,47 +234,6 @@ impl AutoWikiPage {
     }
 }
 
-/// How a conflicted file was resolved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Resolution {
-    Ours,
-    Theirs,
-    Both,
-    /// Edited by hand.
-    Manual,
-}
-
-/// One conflict block inside a file.
-#[derive(Clone, Debug)]
-pub struct ConflictHunk {
-    /// Line in the merged file where the block starts.
-    pub line: u32,
-    pub ours: String,
-    pub theirs: String,
-    pub resolution: Option<Resolution>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ConflictFile {
-    pub path: String,
-    pub hunks: Vec<ConflictHunk>,
-}
-
-impl ConflictFile {
-    pub fn resolved(&self) -> bool {
-        self.hunks.iter().all(|h| h.resolution.is_some())
-    }
-}
-
-/// A merge (or pull) that stopped on conflicts.
-#[derive(Clone, Debug)]
-pub struct MergeInProgress {
-    /// Branch being merged in ("origin/main").
-    pub from: String,
-    /// Branch checked out.
-    pub into: String,
-    pub files: Vec<ConflictFile>,
-}
 
 /// User preferences (Settings page).
 #[derive(Clone, Debug)]

@@ -4,7 +4,7 @@
 
 use crate::guide::*;
 use crate::mock_context as ctx;
-use crate::state::FileDiff;
+use crate::state::{FileDiff, FileDiffExt};
 
 fn d(path: &str, body: &str) -> FileDiff {
     FileDiff::new(path, body)

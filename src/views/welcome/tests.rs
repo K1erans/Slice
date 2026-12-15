@@ -109,7 +109,7 @@ fn long_checkout_list_keeps_the_first_path_and_demo_reachable() {
             let name = format!("checkout-{index}");
             s.local
                 .paths
-                .insert(s.repos.len(), format!("/example/{name}").into());
+                .insert(s.repos.len(), crate::local::Location::Local(format!("/example/{name}").into()));
             s.repos.push(crate::state::Repo {
                 owner: "Local".into(),
                 name,

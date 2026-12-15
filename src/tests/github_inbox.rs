@@ -18,10 +18,30 @@ fn script(path: &Path, body: &str) {
 #[test]
 fn connected_pr_actions() {
     if env::var_os("SLICE_INBOX_FIXTURE").is_some() {
-        exercise();
+        local_create_stops_at_confirmation();
+        exercise(demo());
         return;
     }
-    let dir = env::temp_dir().join(format!("slice-pr-test-{}", std::process::id()));
+    in_fixture("connected_pr_actions", None);
+}
+
+/// The same suite with the checkout opened as a remote repository: Git runs in a real Slice
+/// server behind a fake `ssh` (it inherits the fixture `git` on PATH), `gh` on this side.
+#[test]
+fn connected_pr_actions_on_a_remote_repository() {
+    if let Some(server) = env::var_os("SLICE_INBOX_SERVER") {
+        let ssh = crate::remote::test_sshd::FakeSsh::new();
+        exercise(remote(&ssh, Path::new(&server)));
+        return;
+    }
+    let server = crate::remote::test_sshd::server_binary();
+    in_fixture("connected_pr_actions_on_a_remote_repository", Some(server));
+}
+
+/// Runs `test` again in a child process whose PATH starts with fixture `git` and `gh` scripts,
+/// inside a checkout that pushes to a temporary bare repository.
+fn in_fixture(test: &str, server: Option<&Path>) {
+    let dir = env::temp_dir().join(format!("slice-pr-test-{}-{test}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let git = |args: &[&str]| {
         assert!(
@@ -97,9 +117,13 @@ case "$endpoint" in
 esac
 "#,
     );
-    let result = Command::new(env::current_exe().unwrap())
+    let mut child = Command::new(env::current_exe().unwrap());
+    if let Some(server) = server {
+        child.env("SLICE_INBOX_SERVER", server);
+    }
+    let result = child
         .current_dir(&dir)
-        .args(["--exact", "tests::github_inbox::connected_pr_actions", "--nocapture"])
+        .args(["--exact", &format!("tests::github_inbox::{test}"), "--nocapture"])
         .env("SLICE_INBOX_FIXTURE", "1")
         .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
         .env("SLICE_CONFIG_DIR", &dir)
@@ -121,10 +145,55 @@ fn settle(rt: &mut Runtime<State>) {
     run(rt, 0.15);
 }
 
-fn exercise() {
-    local_create_stops_at_confirmation();
+/// Where the inbox connects from, and how its page looks once disconnected.
+struct Opened {
+    rt: Runtime<State>,
+    /// Checks the state `prs/disconnect` returns to.
+    back: fn(&Runtime<State>),
+}
+
+/// The demo, connecting the folder the dialog suggests: the fixture checkout.
+fn demo() -> Opened {
     let mut rt = app();
     rt.state.open_pull_request(1482);
+    Opened {
+        rt,
+        back: |rt| assert_eq!(rt.state.selected_pr, Some(1482)),
+    }
+}
+
+/// The fixture checkout opened as a remote repository through `ssh`.
+fn remote(ssh: &crate::remote::test_sshd::FakeSsh, server: &Path) -> Opened {
+    let host = crate::remote::Host::parse("inbox-host").unwrap();
+    let servers = crate::remote::test_sshd::servers(server);
+    crate::remote::Client::register(&host, ssh.transport(servers));
+    let root = env::current_dir().unwrap().canonicalize().unwrap();
+    let mut rt = app();
+    rt.update(|s, tx| crate::local::open_remote(s, host.clone(), crate::local::Open::Existing(root.clone()), tx));
+    crate::local::tests::settle(&mut rt);
+    assert_eq!(rt.state.local.error, None);
+    let location = crate::local::Location::Remote { host, path: root };
+    assert_eq!(rt.state.local.location(), Some(&location));
+    crate::local::tests::click(&mut rt, "sidebar/prs");
+    assert!(rt.find("prs/coming-later").is_none());
+    rt.click("prs/connect");
+    settle(&mut rt);
+    assert!(rt.find("prs/folder").is_none(), "a remote repository has no folder to choose");
+    assert!(guided_button::shows(&rt, &format!("inbox-host:{}", location.path().display())));
+    rt.click("prs/confirm/cancel");
+    settle(&mut rt);
+    Opened {
+        rt,
+        back: |rt| {
+            assert!(rt.state.is_local());
+            assert!(matches!(rt.state.local.location(), Some(crate::local::Location::Remote { .. })));
+            assert!(rt.state.github.path.text.is_empty(), "no local folder stands in for the host's");
+        },
+    }
+}
+
+fn exercise(opened: Opened) {
+    let Opened { mut rt, back } = opened;
     rt.state.prs_ui.comment.replace_text("demo draft");
     settle(&mut rt);
     rt.click("prs/connect");
@@ -292,7 +361,7 @@ fn exercise() {
     settle(&mut rt);
     assert!(rt.state.github.live.is_none());
     assert_eq!(rt.state.prs_ui.comment.text, "demo draft");
-    assert_eq!(rt.state.selected_pr, Some(1482));
+    back(&rt);
 }
 
 /// The child process supplies both GitHub CLI and origin fixtures.

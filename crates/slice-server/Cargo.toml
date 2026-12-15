@@ -1,0 +1,13 @@
+[package]
+name = "slice-server"
+version = "0.1.0"
+edition = "2024"
+description = "Runs Slice's Git layer for a remote repository"
+license = "MIT"
+
+[dependencies]
+slice-core = { path = "../slice-core" }
+
+[features]
+# Harness requests run only the fixture CLIs in $SLICE_HARNESS_FIXTURE: for Slice's tests.
+fixture = ["slice-core/fixture"]

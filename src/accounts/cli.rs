@@ -2,24 +2,30 @@
 //! identity labels, one-time GitHub codes and repository names cross into Slice.
 use super::Provider;
 use serde_json::Value;
-#[cfg(test)]
-use std::path::PathBuf;
+use slice_core::harness::{self, CHECK, HarnessStatus, SIGN_IN};
 use std::{sync::atomic::AtomicBool, time::Duration};
 
 mod process;
 
-#[derive(Clone, Default)]
-pub struct Tools {
-    #[cfg(test)]
-    fixture: Option<PathBuf>,
+/// This computer's provider CLIs. Codex and Claude Code run through the core's harness rules;
+/// GitHub stays here because it is a connection of this computer only.
+#[derive(Clone)]
+pub struct Tools(harness::Tools);
+
+impl Default for Tools {
+    fn default() -> Self {
+        // Tests fail closed: under test the app never looks up this computer's tools.
+        #[cfg(test)]
+        return Self(harness::Tools::fixture(std::path::Path::new(
+            "/nonexistent/slice-test-tools",
+        )));
+        #[cfg(not(test))]
+        Self(harness::Tools::system())
+    }
 }
 
-const CHECK: Duration = Duration::from_secs(20);
-const SIGN_IN: Duration = Duration::from_secs(15 * 60);
 const GITHUB_ERROR: &str =
     "Cannot verify GitHub. Check your connection and run gh auth status, then try again.";
-const CLAUDE_ERROR: &str =
-    "Cannot verify Claude Code. Run claude auth status in a terminal, then try again.";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Listing {
@@ -34,9 +40,7 @@ impl Tools {
 
     #[cfg(test)]
     pub fn fixture(dir: &std::path::Path) -> Self {
-        Self {
-            fixture: Some(dir.to_owned()),
-        }
+        Self(harness::Tools::fixture(dir))
     }
 
     /// Only an explicit signed-out response permits starting a new login.
@@ -45,78 +49,30 @@ impl Tools {
         provider: Provider,
         cancel: &AtomicBool,
     ) -> Result<Option<String>, String> {
-        let args: &[&str] = match provider {
-            Provider::GitHub => &["api", "--hostname", "github.com", "user"],
-            Provider::Codex => &["login", "status"],
-            Provider::Claude => &["auth", "status"],
+        let Some(harness) = provider.harness() else {
+            return self.github(cancel);
         };
-        let cmd = self.provider(provider)?;
-        let output = process::run(cmd, args, CHECK, cancel, |_| {})?;
-        let success = output.status.success();
-        match provider {
-            Provider::GitHub => {
-                if output.status.code() == Some(4) {
-                    return Ok(None);
-                }
-                if success
-                    && let Ok(value) = serde_json::from_slice::<Value>(&output.stdout)
-                    && let Some(login) = value["login"].as_str().filter(|s| valid_owner(s))
-                {
-                    return Ok(Some(login.to_owned()));
-                }
-                Err(GITHUB_ERROR.into())
-            }
-            Provider::Codex => {
-                // Codex writes its mode to stderr and does not identify the ChatGPT user.
-                let message = String::from_utf8_lossy(&output.stderr);
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let mut lines = message
-                    .lines()
-                    .chain(stdout.lines())
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty() && !line.starts_with("WARNING:"));
-                match (lines.next(), lines.next(), output.status.code()) {
-                    (Some("Logged in using ChatGPT" | "Logged in with ChatGPT"), None, Some(0)) => {
-                        return Ok(Some("ChatGPT".into()));
-                    }
-                    (Some("Not logged in"), None, Some(1)) => return Ok(None),
-                    _ => {}
-                }
-                Err(if success {
-                    "Codex uses a different sign-in method. Connect ChatGPT in Codex first. Your current login is unchanged."
-                } else {
-                    "Cannot verify Codex. Run codex login status in a terminal, then try again."
-                }.into())
-            }
-            Provider::Claude => {
-                let value: Value =
-                    serde_json::from_slice(&output.stdout).map_err(|_| CLAUDE_ERROR)?;
-                match (value["loggedIn"].as_bool(), output.status.code()) {
-                    (Some(false), Some(1))
-                        if value["authMethod"].is_null() || value["authMethod"] == "none" =>
-                    {
-                        Ok(None)
-                    }
-                    (Some(true), Some(0)) => {
-                        let method = match value["authMethod"].as_str() {
-                            Some("claude.ai" | "oauth_token") => "Claude Code",
-                            Some("api_key") => "Claude Code (API key)",
-                            Some("third_party") => "Claude Code (third party)",
-                            _ => return Err(CLAUDE_ERROR.into()),
-                        };
-                        if value["email"].is_null() {
-                            return Ok(Some(method.into()));
-                        }
-                        let email = value["email"]
-                            .as_str()
-                            .filter(|s| valid_email(s))
-                            .ok_or(CLAUDE_ERROR)?;
-                        Ok(Some(email.to_owned()))
-                    }
-                    _ => Err(CLAUDE_ERROR.into()),
-                }
-            }
+        match self.0.status(harness, cancel)? {
+            HarnessStatus::NotInstalled => Err(process::missing(provider)),
+            HarnessStatus::SignedOut => Ok(None),
+            HarnessStatus::SignedIn(label) => Ok(Some(label)),
         }
+    }
+
+    fn github(&self, cancel: &AtomicBool) -> Result<Option<String>, String> {
+        let cmd = self.provider(Provider::GitHub)?;
+        let args = ["api", "--hostname", "github.com", "user"];
+        let output = harness::run(cmd, &args, self.0.timeout(CHECK), cancel, |_| {})?;
+        if output.status.code() == Some(4) {
+            return Ok(None);
+        }
+        if output.status.success()
+            && let Ok(value) = serde_json::from_slice::<Value>(&output.stdout)
+            && let Some(login) = value["login"].as_str().filter(|s| valid_owner(s))
+        {
+            return Ok(Some(login.to_owned()));
+        }
+        Err(GITHUB_ERROR.into())
     }
 
     pub fn login(
@@ -143,15 +99,21 @@ impl Tools {
             Provider::Claude => (&["auth", "login"], "claude auth login"),
         };
         let mut sent = false;
-        let output = process::run(self.provider(provider)?, args, SIGN_IN, cancel, |line| {
-            if provider == Provider::GitHub
-                && !sent
-                && let Some(value) = device_code(line)
-            {
-                sent = true;
-                code(value.to_owned());
-            }
-        })?;
+        let output = harness::run(
+            self.provider(provider)?,
+            args,
+            self.0.timeout(SIGN_IN),
+            cancel,
+            |line| {
+                if provider == Provider::GitHub
+                    && !sent
+                    && let Some(value) = device_code(line)
+                {
+                    sent = true;
+                    code(value.to_owned());
+                }
+            },
+        )?;
         if output.status.success() {
             return Ok(());
         }
@@ -168,7 +130,7 @@ impl Tools {
             "xdg-open"
         };
         let failed = "Open https://github.com/login/device in your browser.";
-        let cmd = self.command(opener).ok_or(failed)?;
+        let cmd = self.0.command(opener).ok_or(failed)?;
         process::open_browser(cmd).map_err(|_| failed.into())
     }
 
@@ -186,7 +148,7 @@ impl Tools {
         }";
         const FAILED: &str =
             "Cannot load repositories. Check your GitHub connection and try again.";
-        let result = process::run(
+        let result = harness::run(
             self.provider(Provider::GitHub)?,
             &[
                 "api",
@@ -198,7 +160,7 @@ impl Tools {
                 "--paginate",
                 "--slurp",
             ],
-            Duration::from_secs(60),
+            self.0.timeout(Duration::from_secs(60)),
             cancel,
             |_| {},
         )?;
@@ -236,26 +198,6 @@ impl Tools {
         }
         Ok(Listing::Names(names))
     }
-}
-
-// Display a plain email address only. An OAuth URL can also contain an @.
-fn valid_email(s: &str) -> bool {
-    let Some((user, domain)) = s.split_once('@') else {
-        return false;
-    };
-    s.len() <= 254
-        && !user.is_empty()
-        && user.len() <= 64
-        && user.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | 0x27 | b'%')
-        })
-        && domain.split('.').all(|part| {
-            !part.is_empty()
-                && part.len() <= 63
-                && !part.starts_with('-')
-                && !part.ends_with('-')
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
 }
 
 fn valid_owner(s: &str) -> bool {

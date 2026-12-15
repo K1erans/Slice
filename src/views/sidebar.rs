@@ -4,6 +4,7 @@ use rune_kit::{Combobox, ComboboxEvent, ComboboxOption, ComboboxState, ControlSi
 
 use crate::app::keys;
 use crate::icons;
+use crate::local::Location;
 use crate::state::*;
 use crate::theme::{colors, size, tint, ty};
 use crate::ui;
@@ -378,7 +379,11 @@ fn repo_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     .shrink()
                     .min_w(0.0)
                     .child(text(repo.name.clone()).font(ty::LABEL_SEMIBOLD).color(m.fg).truncate())
-                    .children((!tabs).then(|| text(if s.is_local() { repo.owner.clone() } else { format!("Demo · {}",repo.owner) }).font(ty::META).color(m.fg_muted).truncate())),
+                    .children((!tabs).then(|| text(match s.local.location() {
+                        Some(Location::Remote { host, .. }) => format!("{} · {}", repo.owner, host.as_str()),
+                        _ if s.is_local() => repo.owner.clone(),
+                        _ => format!("Demo · {}",repo.owner),
+                    }).font(ty::META).color(m.fg_muted).truncate())),
             )
             .child(ui::icon(&icons::CHEVRONS_UP_DOWN, m.fg_muted));
     }
@@ -386,7 +391,11 @@ fn repo_picker(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .repos
         .iter()
         .enumerate()
-        .map(|(i, r)| ComboboxOption::new(i.to_string(), s.local.paths.get(&i).map(|p|p.display().to_string()).unwrap_or_else(||format!("Demo · {}",r.full_name()))))
+        .map(|(i, r)| ComboboxOption::new(i.to_string(), match s.local.paths.get(&i) {
+            Some(Location::Local(path)) => path.display().to_string(),
+            Some(Location::Remote { host, .. }) => format!("{} · Remote repository · {}", r.name, host.as_str()),
+            None => format!("Demo · {}",r.full_name()),
+        }))
         .collect();
     let initials: Vec<String> = s.repos.iter().map(Repo::initial).collect();
     let current = s.active_repo.to_string();

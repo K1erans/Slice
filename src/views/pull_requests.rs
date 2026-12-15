@@ -21,6 +21,19 @@ use crate::state::*;
 use crate::theme::{colors, size, ty};
 use crate::ui;
 
+/// A checkout as people name it: its folder here, `<host>:<path>` on a repository host.
+fn place(location: &crate::local::Location) -> String {
+    match location {
+        crate::local::Location::Local(path) => path.display().to_string(),
+        crate::local::Location::Remote { host, path } => host_place(host, path),
+    }
+}
+
+/// `<host>:<path>`, a checkout on a repository host.
+fn host_place(host: &crate::remote::Host, path: &std::path::Path) -> String {
+    format!("{}:{}", host.as_str(), path.display())
+}
+
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     workspace::poll(s, now, tx) | tools::poll(s, now, tx) | auto_merge::poll(s, tx)
 }
@@ -1417,4 +1430,84 @@ pub fn scene_ask(s: &mut State) {
 
 pub fn scene_commits(s: &mut State) {
     tools::scene(s, tools::Method::Commits);
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+    use crate::local::Location;
+    use crate::local::tests::settle;
+    use crate::remote::Host;
+    use rune::{App, Env, Runtime};
+
+    /// The workspace as it stands once a remote repository opened: registered at the active
+    /// index, with a target and no inbox path (`local::activate`).
+    fn remote_open() -> Runtime<State> {
+        let mut rt = App::new(crate::spec()).headless_runtime((960.0, 600.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        rt.update(|s, _| {
+            let i = s.repos.len();
+            s.repos.push(Repo { name: "app".into(), owner: "Remote repository".into(), host: "devbox".into() });
+            let location = Location::Remote { host: Host::parse("devbox").unwrap(), path: "/srv/app".into() };
+            s.local.paths.insert(i, location.clone());
+            s.local.set_location(Some(location));
+            s.active_repo = i;
+            s.local.target = Some(crate::local::Target {
+                root: "/srv/app".into(),
+                branch: "topic".into(),
+                head: "0123456789abcdef".into(),
+                remote: Some("origin".into()),
+                upstream: Some("origin/topic".into()),
+                stamp: String::new(),
+                detached: false,
+            });
+            s.github.path = TextEdit::default();
+            s.navigate(Route::PullRequests(PrFilter::All));
+        });
+        settle(&mut rt);
+        rt
+    }
+
+    /// The Connect dialog is open for the remote repository and nothing has started.
+    fn asks_to_connect_the_host_checkout(rt: &Runtime<State>) {
+        let g = &rt.state.github;
+        assert!(g.live.is_none() && !g.busy(), "nothing connects before confirming");
+        assert!(matches!(g.dialog, Some(workspace::Dialog::Connect | workspace::Dialog::ConnectForCreate)));
+        assert!(rt.find("prs/folder").is_none(), "no local folder field");
+        assert!(g.path.text.is_empty(), "no local folder stands in for the remote path");
+        let texts: Vec<_> = rt.elements().iter().filter(|e| !e.exiting).filter_map(|e| e.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "devbox:/srv/app"), "the dialog names the host checkout");
+        assert!(texts.iter().any(|t| t.contains("Git runs on devbox")), "{texts:?}");
+    }
+
+    #[test]
+    fn a_remote_repository_connects_the_open_checkout() {
+        let mut rt = remote_open();
+        for key in ["prs/coming-later", "prs/connect-later", "prs/create-later"] {
+            assert!(rt.find(key).is_none(), "{key} is gone");
+        }
+        for key in ["prs/disconnected", "prs/connect", "prs/create"] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        rt.click("prs/connect");
+        settle(&mut rt);
+        asks_to_connect_the_host_checkout(&rt);
+        assert!(rt.state.github.dialog == Some(workspace::Dialog::Connect));
+        rt.click("prs/confirm/cancel");
+        settle(&mut rt);
+        rt.click("prs/create");
+        settle(&mut rt);
+        asks_to_connect_the_host_checkout(&rt);
+        assert!(rt.state.github.dialog == Some(workspace::Dialog::ConnectForCreate));
+        rt.click("prs/confirm/cancel");
+        settle(&mut rt);
+        // The branch overview's Create PR opens the same dialog.
+        rt.update(|s, _| {
+            let i = s.current_branch;
+            crate::views::branch::open_create_pr(s, i);
+        });
+        settle(&mut rt);
+        asks_to_connect_the_host_checkout(&rt);
+        assert_eq!(rt.state.route, Route::PullRequests(PrFilter::All));
+    }
 }

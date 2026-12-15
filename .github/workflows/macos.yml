@@ -12,8 +12,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  server:
+    name: Build the Slice server for Linux hosts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select stable Rust
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+      # Zig links both musl targets and compiles blake3's C code without Docker.
+      - name: Install cargo-zigbuild
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --disable-pip-version-check cargo-zigbuild==0.19.8 ziglang==0.13.0
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - name: Build static Slice servers
+        run: |
+          for arch in x86_64 aarch64; do
+            cargo zigbuild --locked --release -p slice-server --target "$arch-unknown-linux-musl"
+            install -D -m 755 "target/$arch-unknown-linux-musl/release/slice-server" "target/server/linux-$arch/slice-server"
+          done
+      - name: Upload Slice servers
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: slice-server-linux
+          path: target/server/
+          if-no-files-found: error
+          overwrite: true
+
   build:
     name: Build and verify Apple Silicon app
+    needs: server
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -38,14 +73,27 @@ jobs:
             ~/.cargo/git/db
             target/release
           key: macos-15-arm64-v1-${{ hashFiles('Cargo.lock') }}
+      - name: Download Slice servers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: slice-server-linux
+          path: target/server
+      # Native on this Apple silicon runner: the server for macOS repository hosts.
+      - name: Build the Slice server for macOS hosts
+        run: |
+          cargo build --release --locked -p slice-server
+          mkdir -p target/server/macos-aarch64
+          install -m 755 target/release/slice-server target/server/macos-aarch64/slice-server
+      # embedded-server builds the Linux and macOS servers into `slice` itself, so the
+      # bundle keeps the four files the updater accepts (src/updates/install.rs).
       - name: Build Slice
-        run: cargo build --release --locked
+        run: cargo build --release --locked --features embedded-server
       - name: Package and sign
         run: bash scripts/macos/package.sh
       - name: Exercise the updater on disposable app bundles
         env:
           SLICE_TEST_PACKAGE: ${{ github.workspace }}/target/mac-package
-        run: "cargo test --locked --release updates::"
+        run: "cargo test --locked --release --features embedded-server updates::"
       - name: Upload Slice
         id: artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

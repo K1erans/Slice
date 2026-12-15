@@ -3263,7 +3263,24 @@ dependencies = [
  "rune-kit",
  "serde",
  "serde_json",
+ "slice-core",
  "tempfile",
+]
+
+[[package]]
+name = "slice-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "slice-server"
+version = "0.1.0"
+dependencies = [
+ "slice-core",
 ]
 
 [[package]]

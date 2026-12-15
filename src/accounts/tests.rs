@@ -566,3 +566,495 @@ fn temporarily_unavailable_preference_can_be_changed_explicitly() {
         Some(Provider::Codex)
     );
 }
+
+// Harness per host: the open repository's host's Codex and Claude Code, in Settings → Account
+// and the Providers step. These set the host's state directly; `host_server` runs it for real.
+
+fn shows(rt: &Runtime<State>, text: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|e| !e.exiting && e.text.as_deref() == Some(text))
+}
+
+/// Settings → Account in the demo, with a remote repository on `host` open and, unless
+/// `statuses` is None, the host already checked.
+fn on_host(dir: &TempDir, host: &str, statuses: Option<[HostStatus; 2]>) -> (Runtime<State>, Host) {
+    let host = Host::parse(host).unwrap();
+    let mut rt = isolated(dir);
+    click(&mut rt, "welcome/local-only");
+    click(&mut rt, "welcome/continue");
+    click(&mut rt, "welcome/demo");
+    click(&mut rt, "sidebar/settings");
+    rt.update(|s, _| {
+        s.local.set_location(Some(crate::local::Location::Remote {
+            host: host.clone(),
+            path: "/srv/app".into(),
+        }));
+        if let Some([codex, claude]) = statuses {
+            s.accounts.hosts.insert(
+                host.clone(),
+                HashMap::from([(Harness::Codex, codex), (Harness::Claude, claude)]),
+            );
+        }
+    });
+    settle(&mut rt);
+    (rt, host)
+}
+
+fn checked(status: HarnessStatus) -> HostStatus {
+    HostStatus::Checked(Ok(status))
+}
+
+#[test]
+fn host_rows_show_the_hosts_harnesses_and_keep_github_on_this_computer() {
+    let dir = TempDir::new().unwrap();
+    let (mut rt, host) = on_host(
+        &dir,
+        "devbox",
+        Some([
+            checked(HarnessStatus::SignedIn("ChatGPT".into())),
+            checked(HarnessStatus::SignedOut),
+        ]),
+    );
+    rt.update(|s, _| s.accounts.preferred = Some(Provider::Codex));
+    settle(&mut rt);
+    assert!(shows(&rt, "On devbox · ChatGPT"));
+    assert!(shows(&rt, "On devbox · Signed out"));
+    assert!(rt.find("settings/account/codex/preferred").is_some());
+    assert!(rt.find("settings/account/claude/host-sign-in").is_some());
+    for gone in [
+        "settings/account/codex/host-sign-in",
+        "settings/account/codex/disconnect",
+        "settings/account/codex/prefer",
+        "settings/account/codex/connect",
+        "settings/account/claude/connect",
+        "settings/account/claude/preferred",
+    ] {
+        assert!(rt.find(gone).is_none(), "{gone}");
+    }
+    assert!(rt.find("settings/account/github/connect").is_some());
+    assert!(
+        rt.state.accounts.jobs.is_empty(),
+        "a checked host isn't checked again"
+    );
+
+    for (status, label) in [
+        (
+            checked(HarnessStatus::NotInstalled),
+            "On devbox · Not installed",
+        ),
+        (HostStatus::Checking, "On devbox · Checking…"),
+        (
+            HostStatus::Checked(Err("Lost connection to devbox.".into())),
+            "On devbox · Lost connection to devbox.",
+        ),
+    ] {
+        rt.update(|s, _| {
+            s.accounts
+                .hosts
+                .get_mut(&host)
+                .unwrap()
+                .insert(Harness::Claude, status);
+        });
+        settle(&mut rt);
+        assert!(shows(&rt, label), "{label}");
+        assert!(rt.find("settings/account/claude/host-sign-in").is_none());
+    }
+
+    rt.update(|s, _| {
+        s.route = Route::Welcome;
+        s.accounts.show(Step::Providers);
+        s.accounts
+            .hosts
+            .get_mut(&host)
+            .unwrap()
+            .insert(Harness::Claude, checked(HarnessStatus::SignedOut));
+    });
+    settle(&mut rt);
+    assert!(shows(&rt, "On devbox · ChatGPT"));
+    assert!(shows(&rt, "On devbox · Signed out"));
+    assert!(rt.find("welcome/claude/host-sign-in").is_some());
+    assert!(rt.find("welcome/chatgpt/host-sign-in").is_none());
+    assert!(rt.find("welcome/chatgpt/disconnect").is_none());
+    assert!(rt.find("welcome/chatgpt").is_none());
+}
+
+#[test]
+fn claude_code_on_a_host_shows_the_terminal_command_and_runs_nothing() {
+    let dir = TempDir::new().unwrap();
+    let (mut rt, host) = on_host(
+        &dir,
+        "devbox",
+        Some([
+            checked(HarnessStatus::SignedOut),
+            checked(HarnessStatus::SignedOut),
+        ]),
+    );
+    click(&mut rt, "settings/account/claude/host-sign-in");
+    assert_eq!(
+        rt.state.accounts.flow,
+        Flow::HostTerminal {
+            host,
+            harness: Harness::Claude,
+            reason: None
+        }
+    );
+    assert!(rt.state.accounts.jobs.is_empty());
+    assert!(shows(
+        &rt,
+        "Run `claude auth login` on devbox in a terminal, then refresh."
+    ));
+    click(&mut rt, "welcome/cancel");
+    assert_eq!(rt.state.accounts.flow, Flow::Idle);
+    assert!(rt.find("settings/account/claude/host-sign-in").is_some());
+}
+
+#[test]
+fn a_host_sign_in_shows_its_link_and_code_and_opens_the_link() {
+    let dir = TempDir::new().unwrap();
+    let (mut rt, host) = on_host(
+        &dir,
+        "devbox",
+        Some([
+            checked(HarnessStatus::SignedOut),
+            checked(HarnessStatus::SignedOut),
+        ]),
+    );
+    let url = "https://auth.openai.com/codex/device";
+    rt.update(|s, _| {
+        s.accounts.flow = Flow::HostSignIn {
+            host: host.clone(),
+            harness: Harness::Codex,
+            url: None,
+            code: None,
+        }
+    });
+    settle(&mut rt);
+    assert!(rt.find("welcome/host-sign-in").is_some());
+    assert!(rt.find("welcome/host-open").is_none());
+    assert!(rt.find("welcome/copy-code").is_none());
+    rt.update(|s, _| {
+        s.accounts.flow = Flow::HostSignIn {
+            host: host.clone(),
+            harness: Harness::Codex,
+            url: Some(url.into()),
+            code: Some("ABCD-12345".into()),
+        }
+    });
+    settle(&mut rt);
+    assert!(shows(&rt, url));
+    assert!(shows(&rt, "ABCD-12345"));
+    assert!(rt.find("welcome/copy-code").is_some());
+    click(&mut rt, "welcome/host-open");
+    // The transport's reply check refuses any link but https (src/remote/reply.rs).
+    assert_eq!(rt.take_url_requests(), [url]);
+    click(&mut rt, "welcome/cancel");
+    assert_eq!(rt.state.accounts.flow, Flow::Idle);
+}
+
+#[test]
+fn a_failed_host_sign_in_names_the_reason_and_the_terminal_command() {
+    let dir = TempDir::new().unwrap();
+    let (mut rt, host) = on_host(
+        &dir,
+        "h1-unreachable",
+        Some([
+            checked(HarnessStatus::SignedOut),
+            checked(HarnessStatus::SignedOut),
+        ]),
+    );
+    click(&mut rt, "settings/account/codex/host-sign-in");
+    let Flow::HostTerminal {
+        host: failed,
+        harness: Harness::Codex,
+        reason: Some(reason),
+    } = &rt.state.accounts.flow
+    else {
+        panic!("{:?}", rt.state.accounts.flow);
+    };
+    assert_eq!(failed, &host);
+    assert!(shows(&rt, reason), "{reason}");
+    assert!(shows(
+        &rt,
+        "Run `codex login --device-auth` on h1-unreachable in a terminal, then refresh."
+    ));
+    click(&mut rt, "welcome/host-recheck");
+    assert_eq!(rt.state.accounts.flow, Flow::Idle);
+    assert!(matches!(
+        rt.state.accounts.host_status(&host, Harness::Codex),
+        HostStatus::Checked(Err(_))
+    ));
+}
+
+#[test]
+fn a_host_sign_in_that_finishes_as_it_is_cancelled_checks_the_host_again() {
+    let dir = TempDir::new().unwrap();
+    let (mut rt, host) = on_host(
+        &dir,
+        "h1-unreachable",
+        Some([
+            checked(HarnessStatus::SignedOut),
+            checked(HarnessStatus::SignedOut),
+        ]),
+    );
+    rt.update(|s, tx| {
+        s.accounts
+            .start(Task::HostSignIn(host.clone(), Harness::Codex), |_, _, _| {
+                Ok(Reply::HostSignedIn)
+            });
+        s.accounts.end_attempt();
+        tx.wake_at(tx.clock() + 0.03);
+    });
+    settle(&mut rt);
+    assert_ne!(
+        rt.state.accounts.host_status(&host, Harness::Codex),
+        &checked(HarnessStatus::SignedOut)
+    );
+}
+
+#[test]
+fn an_open_host_is_checked_once_then_again_on_refresh() {
+    let dir = TempDir::new().unwrap();
+    let (mut rt, host) = on_host(&dir, "h1-unchecked", None);
+    let HostStatus::Checked(Err(reason)) =
+        rt.state.accounts.host_status(&host, Harness::Codex).clone()
+    else {
+        panic!("{:?}", rt.state.accounts.host_status(&host, Harness::Codex));
+    };
+    assert!(shows(&rt, &format!("On h1-unchecked · {reason}")));
+    for _ in 0..10 {
+        rt.frame(0.1);
+    }
+    assert!(
+        rt.state.accounts.jobs.is_empty(),
+        "checked once per session"
+    );
+    rt.update(recheck_host);
+    assert_eq!(
+        rt.state.accounts.host_status(&host, Harness::Claude),
+        &HostStatus::Checking
+    );
+    settle(&mut rt);
+    assert!(matches!(
+        rt.state.accounts.host_status(&host, Harness::Claude),
+        HostStatus::Checked(Err(_))
+    ));
+    // A local repository has no host to check.
+    rt.update(|s, tx| {
+        s.local
+            .set_location(Some(crate::local::Location::Local("/srv/app".into())));
+        recheck_host(s, tx);
+    });
+    assert!(rt.state.accounts.jobs.is_empty());
+    settle(&mut rt);
+    assert!(rt.find("settings/account/codex/connect").is_some());
+}
+
+/// Frames until `done` holds, failing after 20 seconds.
+pub(crate) fn until(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
+    let start = Instant::now();
+    while !done(&rt.state) {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "{what}: {:?}",
+            rt.state.accounts.flow
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        rt.frame(0.05);
+    }
+    rt.frame(0.05);
+}
+
+/// Over FakeSsh and the real Slice server with fixture CLIs (`SLICE_HARNESS_FIXTURE`).
+#[cfg(unix)]
+mod host_server {
+    use super::*;
+    use crate::remote::test_sshd::{FakeSsh, server_binary, servers};
+    use std::path::Path;
+
+    struct Rig {
+        rt: Runtime<State>,
+        host: Host,
+        fixture: TempDir,
+        _accounts: TempDir,
+        _ssh: FakeSsh,
+    }
+
+    /// Opens Settings → Account with a remote repository on `name`, whose Slice server finds
+    /// the CLIs `tools` writes into the fixture folder.
+    fn rig(name: &str, tools: impl FnOnce(&TempDir)) -> Rig {
+        let fixture = TempDir::new().unwrap();
+        tools(&fixture);
+        let ssh = FakeSsh::login(&format!(
+            "export SLICE_HARNESS_FIXTURE='{}'; ",
+            fixture.path().display()
+        ));
+        let host = Host::parse(name).unwrap();
+        Client::register(&host, ssh.transport(servers(server_binary())));
+        let accounts = TempDir::new().unwrap();
+        let (mut rt, host) = on_host(&accounts, name, None);
+        until(&mut rt, "the host's status", |s| {
+            s.accounts.host_status(&host, Harness::Codex) != &HostStatus::Checking
+        });
+        Rig {
+            rt,
+            host,
+            fixture,
+            _accounts: accounts,
+            _ssh: ssh,
+        }
+    }
+
+    /// Codex signed out until its device sign-in, which prints `url` and a code, records its
+    /// pid, then waits for the test to approve.
+    fn codex(dir: &TempDir, url: &str) {
+        let at = dir.path().display();
+        tool(
+            dir,
+            "codex",
+            &format!(
+                r#"
+case "$1 ${{2:-}}" in
+"login status")
+    if [ -f {at}/signed-in ]; then echo 'Logged in using ChatGPT' >&2; exit 0; fi
+    echo 'Not logged in' >&2; exit 1;;
+"login --device-auth")
+    echo $$ > {at}/pid
+    echo 'Open {url}'
+    echo ' Enter code: ABCD-12345'
+    while ! [ -f {at}/approve ]; do sleep 0.05; done
+    touch {at}/signed-in;;
+*) exit 2;;
+esac
+"#
+            ),
+        );
+    }
+
+    /// Claude Code signed out; records it if a sign-in ever runs.
+    fn claude(dir: &TempDir) {
+        let at = dir.path().display();
+        tool(
+            dir,
+            "claude",
+            &format!(
+                r#"
+if [ "$2" = login ]; then touch {at}/claude-ran; fi
+echo '{{"loggedIn":false}}'
+exit 1
+"#
+            ),
+        );
+    }
+
+    #[test]
+    fn host_server_status_shows_the_hosts_sign_in() {
+        let mut r = rig("h1-status", |dir| {
+            tool(dir, "codex", "echo 'Logged in using ChatGPT' >&2");
+            claude(dir);
+        });
+        assert_eq!(
+            r.rt.state.accounts.host_status(&r.host, Harness::Codex),
+            &checked(HarnessStatus::SignedIn("ChatGPT".into()))
+        );
+        r.rt.frame(0.05);
+        assert!(shows(&r.rt, "On h1-status · ChatGPT"));
+        assert!(shows(&r.rt, "On h1-status · Signed out"));
+    }
+
+    #[test]
+    fn host_server_sign_in_relays_link_and_code_then_rechecks() {
+        let url = "https://auth.openai.com/codex/device";
+        let mut r = rig("h1-signin", |dir| {
+            codex(dir, url);
+            claude(dir);
+        });
+        // A running sign-in keeps its job, so don't wait for the jobs to finish.
+        r.rt.click("settings/account/codex/host-sign-in");
+        until(&mut r.rt, "the link and code", |s| {
+            matches!(
+                &s.accounts.flow,
+                Flow::HostSignIn {
+                    url: Some(_),
+                    code: Some(_),
+                    ..
+                }
+            )
+        });
+        assert!(shows(&r.rt, url));
+        assert!(shows(&r.rt, "ABCD-12345"));
+        r.rt.click("welcome/host-open");
+        r.rt.frame(0.05);
+        assert_eq!(r.rt.take_url_requests(), [url]);
+        std::fs::write(r.fixture.path().join("approve"), "").unwrap();
+        let host = r.host.clone();
+        until(&mut r.rt, "the re-check after signing in", |s| {
+            s.accounts.flow == Flow::Idle
+                && s.accounts.host_status(&host, Harness::Codex)
+                    == &checked(HarnessStatus::SignedIn("ChatGPT".into()))
+        });
+        assert!(shows(&r.rt, "On h1-signin · ChatGPT"));
+    }
+
+    #[test]
+    fn host_server_non_https_link_is_never_offered() {
+        let mut r = rig("h1-http", |dir| {
+            codex(dir, "http://auth.example/device");
+            claude(dir);
+        });
+        // A running sign-in keeps its job, so don't wait for the jobs to finish.
+        r.rt.click("settings/account/codex/host-sign-in");
+        until(&mut r.rt, "the code", |s| {
+            matches!(&s.accounts.flow, Flow::HostSignIn { code: Some(_), .. })
+        });
+        assert!(matches!(
+            &r.rt.state.accounts.flow,
+            Flow::HostSignIn { url: None, .. }
+        ));
+        assert!(r.rt.find("welcome/host-open").is_none());
+        assert!(r.rt.take_url_requests().is_empty());
+        r.rt.click("welcome/cancel");
+    }
+
+    #[test]
+    fn host_server_claude_code_shows_the_terminal_command() {
+        let mut r = rig("h1-claude", |dir| {
+            codex(dir, "https://auth.openai.com/codex/device");
+            claude(dir);
+        });
+        click(&mut r.rt, "settings/account/claude/host-sign-in");
+        assert!(shows(
+            &r.rt,
+            "Run `claude auth login` on h1-claude in a terminal, then refresh."
+        ));
+        assert!(!r.fixture.path().join("claude-ran").exists());
+    }
+
+    #[test]
+    fn host_server_cancel_stops_the_sign_in() {
+        let mut r = rig("h1-cancel", |dir| {
+            codex(dir, "https://auth.openai.com/codex/device");
+            claude(dir);
+        });
+        // A running sign-in keeps its job, so don't wait for the jobs to finish.
+        r.rt.click("settings/account/codex/host-sign-in");
+        until(&mut r.rt, "the code", |s| {
+            matches!(&s.accounts.flow, Flow::HostSignIn { code: Some(_), .. })
+        });
+        let pid = std::fs::read_to_string(r.fixture.path().join("pid")).unwrap();
+        let process = Path::new("/proc").join(pid.trim());
+        assert!(process.exists());
+        r.rt.click("welcome/cancel");
+        r.rt.frame(0.05);
+        assert_eq!(r.rt.state.accounts.flow, Flow::Idle);
+        let start = Instant::now();
+        while process.exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the sign-in still runs"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!r.fixture.path().join("signed-in").exists());
+    }
+}

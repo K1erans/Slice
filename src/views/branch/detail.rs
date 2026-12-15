@@ -121,16 +121,21 @@ fn title(s: &State, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
         .center_y()
         .child(ui::icon(&icons::GIT_BRANCH, m.fg_muted))
         .child(name);
-    if ui.renaming {
-        head = head.child(text("Enter to rename · Esc to cancel").font(ty::META).color(m.fg_faint));
+    // While renaming, the input takes the free width and the hint sits in the status line's slot.
+    if !ui.renaming {
+        head = head.child(spacer());
     }
-    head = head.child(spacer());
     if !s.is_local() || !(b.name.starts_with(REMOTE_PREFIX)
         || i == s.current_branch && s.local.target.as_ref().is_some_and(|t| t.detached)) {
         head = head.child(more_menu(s, i, k, layer));
     }
 
-    col().key("branch/head").w_full().gap(6.0).child(head).child(status_line(s, i))
+    let under = if ui.renaming {
+        text("Enter to rename · Esc to cancel").key("branch/rename-hint").pl(24.0).font(ty::META).color(m.fg_muted)
+    } else {
+        status_line(s, i)
+    };
+    col().key("branch/head").w_full().gap(6.0).child(head).child(under)
 }
 
 fn status_line(s: &State, i: usize) -> El {
@@ -260,8 +265,8 @@ fn label(s: &State, a: Next) -> String {
 fn icon_for(a: Next) -> &'static rune::Icon {
     match a {
         Next::Commit => &icons::GIT_COMMIT_HORIZONTAL,
-        Next::Push(_) => &icons::ARROW_UP,
-        Next::Pull(_) => &icons::ARROW_DOWN,
+        Next::Push(_) => &icons::CLOUD_UPLOAD,
+        Next::Pull(_) => &icons::CLOUD_DOWNLOAD,
         Next::Publish => &icons::CLOUD_UPLOAD,
         Next::CreatePr | Next::ViewPr(_) => &icons::GIT_PULL_REQUEST,
         Next::Switch => &icons::GIT_BRANCH,
@@ -302,7 +307,7 @@ fn next_action(s: &State, i: usize, k: &Kit) -> El {
         r = r.child(
             Button::new("Review branch")
                 .icon(&icons::BOOK_OPEN)
-                .variant(ButtonVariant::Ghost)
+                .variant(if use_accent { ButtonVariant::Neutral } else { ButtonVariant::Ghost })
                 .disabled(s.local.busy() || s.local.target.as_ref().is_some_and(|t| t.head.is_empty()))
                 .help("Review committed changes on the current branch")
                 .on_press(|s: &mut State, tx: &mut rune::Tx| {
@@ -489,8 +494,10 @@ fn demo_details(s: &State, i: usize, list: DescriptionList) -> DescriptionList {
         };
         format!("from main, {age}")
     };
-    list.item_mono("Upstream", upstream)
-        .item("Tracking", tracking)
+    // A tracking line names a ref, so it reads in mono like Upstream; the plain sentence stays sans.
+    let list = list.item_mono("Upstream", upstream);
+    let list = if b.published { list.item_mono("Tracking", tracking) } else { list.item("Tracking", tracking) };
+    list
         .item("Created", created)
         .item("Author", b.author.clone())
 }

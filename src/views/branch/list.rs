@@ -107,7 +107,15 @@ pub(super) fn view(s: &State, index: usize, k: &Kit) -> El {
         );
     }
     if !found {
-        rows = rows.child(text("No matching branches").font(ty::LABEL).color(m.fg_muted).padding(12.0));
+        // The shared empty state grows to fill the pane, so it sits outside the scrolling rows.
+        return pane.child(ui::empty_state(
+            "branch/list-empty",
+            ui::EmptyKind::List,
+            &icons::SEARCH,
+            "No matching branches",
+            "",
+            None,
+        ));
     }
     pane.child(rows)
 }

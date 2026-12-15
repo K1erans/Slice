@@ -244,11 +244,9 @@ fn is_waiting(a: Next) -> bool {
 fn meta_line(parts: Vec<El>) -> El {
     let m = colors();
     let mut r = row().gap(6.0).center_y().min_w(0.0);
+    // Each separator travels with the part after it, so a wrap never leaves "·" at a line end.
     for (n, p) in parts.into_iter().enumerate() {
-        if n > 0 {
-            r = r.child(text("·").font(ty::META).color(m.fg_faint));
-        }
-        r = r.child(p);
+        r = r.child(if n > 0 { row().gap(6.0).center_y().child(text("·").font(ty::META).color(m.fg_faint)).child(p) } else { p });
     }
     r
 }

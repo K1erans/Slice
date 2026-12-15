@@ -162,6 +162,10 @@ surfaces with bright teal (`#21C4BE`) and dark lettering. Slice Light uses pale
 blue surfaces and deep teal (`#006870`) with white lettering. Tint the active
 destination with the primary colour. Use sunset gold for warnings and coral
 for errors and deletions. Keep additions green.
+`theme::build_kit` pins every rune-kit tone a page shows to these roles, so no
+kit-derived colour reaches the screen. Neutral buttons sit on `raised`. Checked
+checkboxes use ink like switches, and an off switch keeps a `border_strong` track.
+Callouts, badges, field errors and progress take the gold, coral and green roles.
 The exact interface and syntax palettes live in `src/theme.rs`.
 
 Radii 4 / 6 / 8. Fonts "Geist" / "Geist Mono" (bundled; `Family::Sans` / `Family::Mono`).
@@ -169,6 +173,8 @@ Radii 4 / 6 / 8. Fonts "Geist" / "Geist Mono" (bundled; `Family::Sans` / `Family
 Type scale (`theme::ty`): TITLE 20/28 600 · ROW_TITLE 15/22 600 · BODY 14/22
 (fg_muted) · LABEL 13/20 (LABEL_MEDIUM 500 when active) · COUNT 12/17 tnum ·
 EYEBROW 11/16 500 UPPERCASE · META 11/16 fg_muted · MONO 12/22 (SHAs, paths, code).
+Use mono only for refs and code: SHAs, paths, line refs, chapter and PR numbers.
+Set meta words and counts in sans.
 
 ### App icon
 
@@ -199,7 +205,9 @@ rsvg-convert -s <(echo '#apricot { display: none !important } #blue-hour { displ
   split). Overlays take `.build(&k, layer)` and push into the `layer` vec your
   `view` receives (mounted at the root by `rune_kit::root`).
 - **Slice atoms** in `src/ui.rs`: `icon(&icons::X, color)`, `eyebrow`, `count`,
-  `avatar`, `unread_badge`.
+  `avatar`, `unread_badge`, `unread_dot`, `meta_dot` (the one 3pt separator in
+  meta lines). Middle lists use `list_header`, `list_body` and `list_row` (or
+  `list_option` without Return activation), so rows line up on every page.
 - **Icons**: `src/icons.rs` (Lucide line icons as `rune::Icon` statics, e.g.
   `icons::GIT_BRANCH`). Rune-kit also has `rune_kit::glyphs::*`.
 - Use `ui::primary_when_actionable` or `theme::primary_kit` for the next action.
@@ -215,6 +223,9 @@ rsvg-convert -s <(echo '#apricot { display: none !important } #blue-hour { displ
   Collaboration keeps Pull requests and Auto-merge visible. All, Requests,
   Mine and Pending filter the PR list above search. The sidebar count shows
   review requests and uses the accent when a request is unread.
+  The icon rail and icon-only tabs mark unread with a small accent dot, so only the
+  open page's icon is tinted. Collapsed More tools takes the active tint while one
+  of its pages is open.
 - The icon rail and top tabs keep their individual destinations. The connected
   inbox and the hidden-sidebar layout show collaboration filters across the top.
 - The repository picker (Ctrl+T) supports filtering and adding repositories.

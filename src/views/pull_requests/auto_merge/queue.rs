@@ -1,7 +1,7 @@
 //! Read-only overview. Only the separate rules dialog can enable the demo policy.
 use super::*;
 use crate::state::{PrFilter, Route};
-use crate::theme::tint;
+use rune_kit::{Badge, BadgeVariant};
 use crate::views::pull_requests as prs;
 
 #[derive(Default)]
@@ -238,14 +238,14 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let rules = policy(s).map_or(&default, |p| &p.rules);
     let enabled = active_rules(s).is_some();
     let entries: Vec<_> = candidates(s).map(|p| entry(s, p, rules)).collect();
-    let (mode, color, hint) = if s.is_local() {
-        ("Preview", m.fg_muted, "Sample pull requests only. Rules here never merge changes. Demo PR opens the demo workspace.")
+    let (mode, variant, hint) = if s.is_local() {
+        ("Preview", BadgeVariant::Neutral, "Sample pull requests only. Rules here never merge changes. Demo PR opens the demo workspace.")
     } else if enabled {
-        ("On", m.success, "Eligible pull requests merge automatically in this demo.")
+        ("On", BadgeVariant::Success, "Eligible pull requests merge automatically in this demo.")
     } else {
         (
             "Off",
-            m.fg_muted,
+            BadgeVariant::Neutral,
             "Preview the repository rules. Expand a pull request to see every check.",
         )
     };
@@ -259,15 +259,8 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .w_full()
                 .gap(10.0)
                 .center_y()
-                .child(text("Merge queue").font(ty::H1).color(m.fg))
-                .child(
-                    row()
-                        .px(8.0)
-                        .py(2.0)
-                        .radius(10.0)
-                        .fill(tint(m.bg, color, 0.12))
-                        .child(text(mode).font(ty::LABEL_MEDIUM).color(color)),
-                ),
+                .child(text("Merge queue").font(ty::TITLE).color(m.fg))
+                .child(Badge::new(mode).variant(variant).build(k)),
         )
         .child(text(hint).font(ty::LABEL).color(m.fg_muted).wrap());
     let nav = row()

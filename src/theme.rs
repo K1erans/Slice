@@ -136,11 +136,16 @@ fn build_kit(m: &Colors) -> Kit {
     bm.large.height = 32.0;
     bm.extra_large.height = 36.0;
     k.metrics.button = Some(bm);
+    // Checked and mixed checkboxes are ink too: an fg box with a bg mark.
+    k.metrics.checkbox = Some(rune_kit::CheckboxColors { fill: m.fg, border: m.fg, mark: m.bg });
     let p = &mut k.c;
     // Only the next action uses a filled primary button. Switches, radios
     // and other "on" controls use ink: a light track/ring with a dark knob/dot.
     p.bg_accent = m.fg;
     p.knob_on = m.bg;
+    // Off: a border-strong track with a light knob in every theme.
+    p.layer_04 = m.border_strong;
+    p.knob = if luminance(m.bg) > luminance(m.fg) { m.raised } else { m.fg };
     // Dim the page under dialogs so a primary button behind one doesn't compete.
     p.scrim = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.55 };
     p.page = m.bg;
@@ -165,6 +170,24 @@ fn build_kit(m: &Colors) -> Kit {
     p.surface_base = m.surface;
     p.surface_raised = m.raised;
     p.surface_float = m.raised;
+    // rune-kit derives these from tinted lifts of bg; pin them so no control shows an
+    // off-palette hue. Neutral buttons sit on `raised`, a step above cards and panes,
+    // and keep their kit ring so they still read on a raised dialog.
+    p.bg_button_neutral = m.raised;
+    p.surface_disabled = m.surface;
+    p.border_disabled = m.border;
+    // Status roles: Slice's gold, coral and green, tinted over its own surface.
+    let state = |tone: Color| rune_kit::StateColors {
+        bg: tint(m.surface, tone, 0.12),
+        fg: tone,
+        border: tint(m.surface, tone, 0.35),
+        icon: tone,
+    };
+    p.success = state(m.success);
+    p.warning = state(m.warning);
+    p.danger = state(m.danger);
+    // rune-kit fills Progress bars and toast countdowns with border_active.
+    p.border_active = m.fg_faint;
     k
 }
 
@@ -801,6 +824,27 @@ mod tests {
         apply(&light);
         assert_eq!(generation(), g, "same theme: nothing rebuilt");
         apply(&presets()[0].palette);
+    }
+
+    #[test]
+    fn the_kit_draws_controls_and_status_from_the_palette() {
+        for p in [slice_dark(), slice_light()] {
+            let m = p.ui;
+            let k = build_kit(&m);
+            assert_eq!(k.c.bg_button_neutral, m.raised);
+            assert_eq!(k.c.surface_disabled, m.surface);
+            assert_eq!(k.c.border_disabled, m.border);
+            let cb = k.metrics.checkbox.expect("checkbox colours pinned");
+            assert_eq!((cb.fill, cb.border, cb.mark), (m.fg, m.fg, m.bg));
+            assert_eq!(k.c.layer_04, m.border_strong);
+            assert_eq!(k.c.knob, if p.is_light() { m.raised } else { m.fg });
+            for (role, tone) in [(&k.c.success, m.success), (&k.c.warning, m.warning), (&k.c.danger, m.danger)] {
+                assert_eq!((role.fg, role.icon), (tone, tone));
+                assert_eq!(role.bg, tint(m.surface, tone, 0.12));
+                assert_eq!(role.border, tint(m.surface, tone, 0.35));
+            }
+            assert_eq!(k.c.border_active, m.fg_faint);
+        }
     }
 
     #[test]

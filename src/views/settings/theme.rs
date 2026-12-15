@@ -11,7 +11,7 @@
 use rune::{Color, El, TextEdit, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Callout, ColorPicker, Hsv, Kit, SegmentedControl, TextInput};
 
-use super::group;
+use super::{group, setting_block};
 use crate::icons;
 use crate::state::*;
 use crate::theme::{self, RoleGroup, Theme, colors, size, store, ty};
@@ -279,7 +279,7 @@ fn card(t: &Theme, selected: bool, k: &Kit) -> El {
         .radius(size::RADIUS_LG)
         .fill(if selected { m.muted } else { m.surface })
         .hover_fill(if selected { m.muted } else { m.hover })
-        .border(1.0, if selected { m.border_strong } else { m.border })
+        .border(1.0, if selected { m.primary } else { m.border })
         .focusable(true)
         .focus_selected(selected)
         .focus_ring(2.0, 0.0, k.c.border_focus)
@@ -372,13 +372,7 @@ pub(super) fn editor(s: &State, k: &Kit) -> Option<El> {
     }
     colours = colours.child(tabs).child(body);
 
-    let preview = col()
-        .key("settings/appearance/live-preview")
-        .w_full()
-        .padding(16.0)
-        .gap(8.0)
-        .child(ui::eyebrow("Preview"))
-        .child(live_preview(&t.palette));
+    let preview = setting_block("settings/appearance/live-preview", "Preview", None, None, live_preview(&t.palette));
 
     Some(group(&format!("settings/appearance/custom/{}", t.id), &format!("Edit {}", t.name), vec![header, colours, preview]))
 }

@@ -4,7 +4,7 @@
 use rune::{El, Tx, col, row};
 use rune_kit::{Badge, Button, ButtonVariant, Kit};
 
-use super::{group, page_title, setting_row};
+use super::{group, page_title, panel, setting_row};
 use crate::accounts::{self, Provider, Status};
 use crate::state::{PrFilter, Route, State};
 use crate::ui;
@@ -13,7 +13,7 @@ use crate::views::{add_repo, welcome};
 pub(super) fn view(s: &State, k: &Kit) -> El {
     let page = col()
         .w_full()
-        .gap(22.0)
+        .gap(28.0)
         .child(page_title(
             "Account",
             "Slice uses the accounts in your installed tools. Signing in never sends your code.",
@@ -63,7 +63,7 @@ pub(super) fn view(s: &State, k: &Kit) -> El {
             .collect(),
     ))
     .child(group("settings/workspace", "Workspace", workspace))
-    .child(setting_row(
+    .child(panel(vec![setting_row(
         "settings/account/session",
         "Sign out of Slice",
         None,
@@ -73,7 +73,7 @@ pub(super) fn view(s: &State, k: &Kit) -> El {
             .on_press(accounts::sign_out)
             .build(k)
             .key("settings/account/sign-out"),
-    ))
+    )]))
 }
 
 fn connection(s: &State, k: &Kit, provider: Provider) -> El {

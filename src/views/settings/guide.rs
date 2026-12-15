@@ -111,7 +111,7 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         );
 
     // Kit radios (arrow keys, focus, disabled state) in place of hand-rolled cards.
-    let mut cards = RadioGroup::new().label("Where test files go").surface(RadioSurface::Layer1).disabled(true);
+    let mut cards = RadioGroup::new().surface(RadioSurface::Layer1).disabled(true);
     for &(mode, slug, title, desc) in TESTS {
         cards = cards.item(
             RadioItem::new(format!("{title}  ·  --tests {slug}"), g.tests == mode)

@@ -13,7 +13,7 @@ mod guide;
 mod theme;
 
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, row, text};
-use rune_kit::{Badge, Button, ButtonVariant, Keybind, Kit, NumberField, NumberFieldState, Switch};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Keybind, Kit, NumberField, NumberFieldState, Switch};
 
 use crate::app::keys;
 use crate::icons;
@@ -189,6 +189,7 @@ fn header(navigation: bool, k: &Kit) -> El {
         .pr(20.0)
         .center_y()
         .justify_between()
+        .fill(m.pane)
         .border_sides([0.0, 0.0, 1.0, 0.0], m.border)
         .window_drag()
         .child(
@@ -196,7 +197,7 @@ fn header(navigation: bool, k: &Kit) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(ui::icon(&icons::SETTINGS, m.fg_muted))
-                .child(text("Settings").font(ty::ROW_TITLE).color(m.fg)),
+                .child(text("Settings").font(ty::H2).color(m.fg)),
         )
         .child(
             Button::new("Done")
@@ -271,12 +272,17 @@ fn page_title(title: &str, description: &str) -> El {
 
 /// An eyebrow heading and a bordered group of rows.
 fn group(key: &str, heading: &str, rows: Vec<El>) -> El {
+    col().key(key.to_owned()).w_full().gap(8.0).child(ui::eyebrow(heading)).child(panel(rows))
+}
+
+/// The bordered card of a [`group`], for rows that sit in a card without a heading.
+fn panel(rows: Vec<El>) -> El {
     let m = colors();
     let mut body = col().w_full().radius(size::RADIUS_LG).fill(m.surface).border(1.0, m.border);
     for (i, r) in rows.into_iter().enumerate() {
         body = body.child(if i == 0 { r } else { r.border_sides([1.0, 0.0, 0.0, 0.0], m.border) });
     }
-    col().key(key.to_owned()).w_full().gap(8.0).child(ui::eyebrow(heading)).child(body)
+    body
 }
 
 /// One setting: label (+ optional CLI flag) and helper text on the left, control on the right.
@@ -292,7 +298,7 @@ fn setting_row_later(k: &Kit, key: &str, label: &str, flag: Option<&str>, helper
 
 /// The "Coming later" badge for settings that aren't wired yet.
 fn later_badge(k: &Kit) -> El {
-    Badge::new("Coming later").build(k)
+    Badge::new("Coming later").variant(BadgeVariant::Subtle).build(k)
 }
 
 fn setting_row_ext(key: &str, label: &str, flag: Option<&str>, helper: Option<&str>, control: El, badge: Option<El>) -> El {

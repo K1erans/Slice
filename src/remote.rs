@@ -421,6 +421,8 @@ impl Client {
             Why::Mismatch => format!(
                 "The Slice app on {host} is a different version of Slice. Install this version of Slice there, or put a macOS Slice server in {manual}."
             ),
+            // Login-script output, not the app: the same advice as for any server.
+            Why::Flood | Why::Garbled => self.failed(why),
             _ => format!(
                 "The Slice app on {host} didn't start as a Slice server, so it may be too old. Update Slice there, or put a macOS Slice server in {manual}."
             ),

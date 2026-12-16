@@ -217,24 +217,39 @@ fn refs(root: &Path, env: &[(String, String)]) -> BTreeMap<String, String> {
 }
 
 /// What Git itself says the checkout is, without going through Slice.
+/// Git's stdout in `work` without only its final newline, so a URL's own trailing tab or line
+/// break stays to be refused. `g` trims all trailing whitespace and appends stderr.
+fn raw(root: &Path, args: &[&str], env: &[(String, String)]) -> (bool, String) {
+    let out = std::process::Command::new("git")
+        .current_dir(root.join("work"))
+        .args(args)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .expect("run git");
+    let text = String::from_utf8_lossy(&out.stdout);
+    (out.status.success(), text.strip_suffix('\n').unwrap_or(&text).to_string())
+}
+
 fn truth(root: &Path, env: &[(String, String)]) -> Option<Checkout> {
     let path = root.join("work").canonicalize().ok()?;
-    let (ok, origin) = g(root, "work", &["remote", "get-url", "origin"], env);
+    let (ok, origin) = raw(root, &["remote", "get-url", "origin"], env);
     if !ok {
         return None;
     }
-    let (okp, push) = g(root, "work", &["remote", "get-url", "--push", "--all", "origin"], env);
+    let (okp, push) = raw(root, &["remote", "get-url", "--push", "--all", "origin"], env);
     // An origin or push URL with a line break, two push URLs included, names no one
     // destination, so Slice refuses to read the checkout at all.
-    if origin.trim_end().contains(char::is_control) || okp && push.trim_end().contains(char::is_control) {
+    if origin.contains(char::is_control) || okp && push.contains(char::is_control) {
         return None;
     }
     let (_, branch) = g(root, "work", &["branch", "--show-current"], env);
     let (okh, head) = g(root, "work", &["rev-parse", "--verify", "HEAD"], env);
     Some(Checkout {
         path,
-        origin: origin.trim_end().to_string(),
-        push: if okp { push.trim_end().to_string() } else { String::new() },
+        origin,
+        push: if okp { push } else { String::new() },
         branch: branch.trim_end().to_string(),
         head: if okh { head.trim_end().to_string() } else { String::new() },
     })

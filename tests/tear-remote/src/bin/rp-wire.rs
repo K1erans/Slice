@@ -1335,6 +1335,8 @@ fn run(s: &mut Sess, a: Act, ctx: &HostCtx) -> Result<(), Failure> {
                 stream.truncate(p);
             }
             let start = stream.len();
+            // As `announce` writes it: a newline, then the marker.
+            stream.push(b'\n');
             stream.extend_from_slice(MARKER);
             stream.extend(frame(b"{}"));
             let mut r = &stream[..];

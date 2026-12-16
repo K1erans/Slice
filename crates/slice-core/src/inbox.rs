@@ -25,6 +25,17 @@ fn trimmed(path: &Path, args: &[&str]) -> Result<String> {
     git(path, args).map(|s| s.trim_end().to_owned())
 }
 
+/// Git's output without its final newline, so a URL's own trailing tab or line break stays
+/// for the control-character check to find.
+fn url(path: &Path, args: &[&str]) -> Result<String> {
+    git(path, args).map(|mut s| {
+        if s.ends_with('\n') {
+            s.pop();
+        }
+        s
+    })
+}
+
 /// Every value is one line of text, so it crosses to Slice and compares exactly.
 pub fn read(path: &Path) -> Result<Checkout> {
     let path = path
@@ -37,12 +48,12 @@ pub fn read(path: &Path) -> Result<Checkout> {
         );
     }
     const CONTROL: &str = "The origin remote's URL has a line break or other control character. Fix it in Git, then refresh.";
-    let origin = trimmed(&path, &["remote", "get-url", "origin"])?;
+    let origin = url(&path, &["remote", "get-url", "origin"])?;
     if origin.contains(char::is_control) {
         return Err(CONTROL.into());
     }
     // The push confirmation names one destination, as `worktree::push_destination` requires.
-    let push = trimmed(&path, &["remote", "get-url", "--push", "--all", "origin"])
+    let push = url(&path, &["remote", "get-url", "--push", "--all", "origin"])
         .unwrap_or_default();
     if push.lines().count() > 1 {
         return Err(
@@ -483,11 +494,16 @@ mod tests {
         );
 
         local.git(&["config", "--unset-all", "remote.origin.pushurl"]);
-        local.git(&["config", "remote.origin.url", "/srv/one.git\nsecond"]);
-        assert_eq!(
-            read(&local.root).unwrap_err(),
-            "The origin remote's URL has a line break or other control character. Fix it in Git, then refresh."
-        );
+        let control = "The origin remote's URL has a line break or other control character. Fix it in Git, then refresh.";
+        for odd in ["/srv/one.git\nsecond", "/srv/one.git\t", "/srv/one.git\n"] {
+            local.git(&["config", "remote.origin.url", odd]);
+            assert_eq!(read(&local.root).unwrap_err(), control, "{odd:?}");
+        }
+        local.git(&["config", "remote.origin.url", "/srv/one.git"]);
+        for odd in ["/srv/one.git\t", "/srv/one.git\n"] {
+            local.git(&["config", "remote.origin.pushurl", odd]);
+            assert_eq!(read(&local.root).unwrap_err(), control, "{odd:?}");
+        }
     }
 
     #[test]

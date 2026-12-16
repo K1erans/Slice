@@ -524,3 +524,131 @@ fn conversion_settings_participate_in_the_review_stamp() {
         previous = current;
     }
 }
+
+#[test]
+fn preview_budgets_count_json_escapes() {
+    for text in ["plain", "\"\\\n\r\t\x08\x0c", "\x00\x01\x1f\x7f", "\u{fc}\u{65e5}\u{1f600}\u{85}"] {
+        let encoded = serde_json::to_string(text).unwrap();
+        assert_eq!(patches::json_len(text) + 2, encoded.len(), "{text:?}");
+    }
+    let all: String = (0..=0x7f_u8).map(char::from).collect();
+    assert_eq!(patches::json_len(&all) + 2, serde_json::to_string(&all).unwrap().len());
+}
+
+/// Control bytes take six bytes each in JSON. Every budgeted category filled with them must
+/// still fit one Slice server frame, or a remote repository shows nothing.
+#[test]
+fn control_byte_changes_in_every_category_fit_one_frame() {
+    use crate::protocol::{MAX_FRAME, Response};
+    // About 42 KB raw and 250 KB in JSON, so even a modified file's patch fits the per-file
+    // preview limit, and twelve of them overrun each category's budget.
+    let body = |n: u8| -> Vec<u8> {
+        (0..42).flat_map(|_| [vec![n; 999], b"\n".to_vec()].concat()).collect()
+    };
+    let repo = Repo::new();
+    let write = |name: String, n: u8| fs::write(repo.root.join(name), body(n)).unwrap();
+    for j in 0..12 {
+        write(format!("c{j}"), 1);
+    }
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "tip"]);
+    for i in 0..3 {
+        for j in 0..12 {
+            write(format!("s{i}-{j}"), 2);
+        }
+        repo.git(&["stash", "push", "-u"]);
+    }
+    for j in 0..12 {
+        write(format!("c{j}"), 3);
+    }
+    repo.git(&["add", "."]);
+    for j in 0..12 {
+        write(format!("c{j}"), 4);
+        write(format!("u{j}"), 5);
+    }
+    let state = snapshot(&repo.root).unwrap();
+    let shown = |files: Vec<&crate::FileDiff>| {
+        let text: Vec<_> = files.iter().filter(|f| f.unified.starts_with("@@")).collect();
+        assert!(!text.is_empty(), "every category previews something");
+        files.iter().map(|f| patches::json_len(&f.unified)).sum::<usize>()
+    };
+    let changes = |prefix: char, staged: bool| {
+        (state.changes.iter())
+            .filter(|e| e.path.starts_with(prefix))
+            .filter_map(|e| if staged { e.staged.as_ref() } else { e.unstaged.as_ref() })
+            .collect::<Vec<_>>()
+    };
+    for files in [
+        changes('u', false),
+        changes('c', true),
+        changes('c', false),
+        state.commits[0].files.iter().collect(),
+        state.stashes.iter().flat_map(|s| &s.files).collect(),
+    ] {
+        assert!(shown(files) <= patches::TOTAL_BYTES);
+    }
+    let frame = serde_json::to_vec(&Response::Snapshot(Ok(state))).unwrap();
+    assert!(frame.len() < MAX_FRAME - 4 * 1024 * 1024, "{}", frame.len());
+}
+
+#[test]
+fn conflict_previews_share_a_budget() {
+    let repo = Repo::new();
+    let names = ["a", "b", "c", "d"];
+    let side = |n: u8| -> Vec<u8> {
+        (0..100).flat_map(|_| [vec![n; 999], b"\n".to_vec()].concat()).collect()
+    };
+    for name in names {
+        fs::write(repo.root.join(name), "base\n").unwrap();
+    }
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+    repo.git(&["switch", "-c", "topic"]);
+    for name in names {
+        fs::write(repo.root.join(name), side(1)).unwrap();
+    }
+    repo.git(&["commit", "-am", "theirs"]);
+    repo.git(&["switch", "main"]);
+    for name in names {
+        fs::write(repo.root.join(name), side(2)).unwrap();
+    }
+    repo.git(&["commit", "-am", "ours"]);
+    assert!(!run(&repo.root, &["merge", "topic"], None).unwrap().status.success());
+    let files = snapshot(&repo.root).unwrap().merge.unwrap().files;
+    assert_eq!(files.len(), 4);
+    assert!(!files[0].hunks.is_empty());
+    assert!(files.iter().any(|f| f.hunks.is_empty()));
+    let size: usize = (files.iter().flat_map(|f| &f.hunks))
+        .map(|h| patches::json_len(&h.ours) + patches::json_len(&h.theirs))
+        .sum();
+    assert!(size <= patches::TOTAL_BYTES);
+}
+
+#[test]
+fn renamed_path_with_a_line_break_stays_one_line_of_preview() {
+    let repo = Repo::new();
+    let old = "hunk\n@@ -3000000000,1 +1 @@\nx\r\x01";
+    fs::write(repo.root.join(old), "same\n").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+    repo.git(&["mv", "--", old, "new"]);
+    let expected = "Renamed from hunk\\n@@ -3000000000,1 +1 @@\\nx\\r\\u{1}";
+    let state = snapshot(&repo.root).unwrap();
+    assert_eq!(state.changes[0].staged.as_ref().unwrap().unified, expected);
+    repo.git(&["commit", "-m", "rename"]);
+    let files = patch(&repo.root, &repo.git(&["rev-parse", "HEAD"])).unwrap();
+    assert_eq!(files[0].unified, expected);
+    assert!(!files[0].unified.contains('\n'));
+}
+
+#[test]
+fn branch_patch_base_is_never_an_option() {
+    let repo = Repo::new();
+    repo.git(&["commit", "--allow-empty", "-m", "base"]);
+    let target = target(&repo.root).unwrap();
+    for base in ["--output=written", "-", "--stat"] {
+        assert!(branch_patch(&target, base).is_err(), "{base}");
+    }
+    assert!(!repo.root.join("written").exists());
+    assert!(branch_patch(&target, "main").unwrap().is_empty());
+}

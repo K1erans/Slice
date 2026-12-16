@@ -118,11 +118,24 @@ impl Drop for Counted {
     }
 }
 
+/// Kills process group `group` with SIGKILL. A direct call, so it works on a host without a
+/// `kill` program and never prints anything; a group that has already ended is no error.
 fn kill_group(group: u32) {
     #[cfg(unix)]
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{group}")])
-        .status();
+    {
+        unsafe extern "C" {
+            fn killpg(group: i32, signal: i32) -> i32;
+        }
+        // Never 0 or negative, which would signal this process's own group or every process.
+        if let Ok(group) = i32::try_from(group)
+            && group > 1
+        {
+            // SAFETY: killpg takes plain integers and only sends a signal.
+            unsafe {
+                killpg(group, 9);
+            }
+        }
+    }
 }
 
 fn drain(stream: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Result<Vec<u8>>> {
@@ -249,5 +262,50 @@ pub(super) fn failure(result: &Output) -> String {
         )
     } else {
         msg.chars().take(500).collect()
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// Runs this test alone in a child test process with `path` as PATH and returns its stderr.
+    fn in_child(test: &str, path: &str) -> String {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env("PATH", path)
+            .env("SLICE_KILL_GROUP_CHILD", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{stderr}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        stderr
+    }
+
+    #[test]
+    fn a_process_group_is_killed_quietly_without_a_kill_program() {
+        let test = "command::tests::a_process_group_is_killed_quietly_without_a_kill_program";
+        if std::env::var_os("SLICE_KILL_GROUP_CHILD").is_none() {
+            let path = std::env::var("PATH").unwrap_or_default();
+            for path in ["/nonexistent", path.as_str()] {
+                let stderr = in_child(test, path);
+                assert!(!stderr.contains("kill"), "{stderr}");
+            }
+            return;
+        }
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exec /bin/sleep 60"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        kill_group(child.id());
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        assert!(start.elapsed() < Duration::from_secs(10));
+        // The group is gone now: killing it again is no error and says nothing.
+        kill_group(child.id());
     }
 }

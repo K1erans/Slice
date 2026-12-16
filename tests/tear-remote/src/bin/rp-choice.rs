@@ -10,7 +10,6 @@
 //! from the documented behavior, not from the client's code.
 //!
 //! Env: RP_LONG=1 also runs the scenarios that wait out the 60 s Hello timer.
-//!      RP_TOLERATE_WINDOW=1 does not count a rejected "old window" app left running as a leak.
 #![allow(dead_code, unused_imports)]
 
 #[path = "../../../../src"]
@@ -378,7 +377,7 @@ enum InstKind {
     OtherVersion,
     /// Dies after the marker.
     Crash,
-    /// Bytes nobody can run.
+    /// Bytes nobody can run: the shell can't exec them, before any marker.
     Junk,
 }
 
@@ -728,7 +727,11 @@ enum Outcome {
     NoServerLinux(&'static str),
     NoServerMac,
     Mismatch,
+    /// The server started, then stopped before it answered: reinstalling the same bytes
+    /// wouldn't help.
     Failed,
+    /// The server couldn't run even after one reinstall.
+    Quit,
     Unsafe,
 }
 
@@ -736,7 +739,10 @@ enum RunResult {
     Ok,
     Mismatch,
     Missing,
+    /// Stopped after its marker.
     Crash,
+    /// Couldn't run, before any marker: replaced once.
+    Quit,
     Unsafe,
 }
 
@@ -828,7 +834,8 @@ fn plan(rig: &Rig) -> Plan {
         match inst {
             InstKind::Real if real_server().2 == id => RunResult::Ok,
             InstKind::Real | InstKind::OtherBuild | InstKind::OtherVersion => RunResult::Mismatch,
-            InstKind::Crash | InstKind::Junk => RunResult::Crash,
+            InstKind::Crash => RunResult::Crash,
+            InstKind::Junk => RunResult::Quit,
             InstKind::Missing => unreachable!(),
         }
     };
@@ -872,11 +879,9 @@ fn plan(rig: &Rig) -> Plan {
         finish!(Outcome::Ssh(err));
     }
     // Uploaded: the folder holds the manual file's own bytes.
-    let after = if installed == InstKind::Real { RunResult::Ok } else { RunResult::Crash };
-    match ran(after) {
-        Some(Outcome::Ok(_)) => finish!(Outcome::UploadedOk),
-        Some(other) => finish!(other),
-        None => finish!(Outcome::Mismatch),
+    match installed {
+        InstKind::Real => finish!(Outcome::UploadedOk),
+        _ => finish!(Outcome::Quit),
     }
 }
 
@@ -1225,9 +1230,20 @@ fn connect(rig: &mut Rig) -> Result<Report, Failure> {
         (Outcome::NoServerLinux(arch), Err(e)) => {
             message_ok(e, &["no Slice server for Linux", arch, "Put a Linux build"])?
         }
-        (Outcome::NoServerMac, Err(e)) => message_ok(e, &["runs macOS", &host])?,
+        // The app's own reason, when it has one.
+        (Outcome::NoServerMac, Err(e)) => {
+            let reason = match rig.app {
+                AppKind::Absent => "runs macOS. Install Slice there",
+                AppKind::WrongVersion => "is a different version of Slice",
+                _ => "didn't start as a Slice server",
+            };
+            message_ok(e, &[reason, &host, "macOS Slice server"])?
+        }
         (Outcome::Mismatch, Err(e)) => message_ok(e, &["doesn't match this version"])?,
-        (Outcome::Failed, Err(e)) => message_ok(e, &["couldn't connect to", &host])?,
+        (Outcome::Failed, Err(e)) => message_ok(e, &["stopped before it answered.", &host])?,
+        (Outcome::Quit, Err(e)) => {
+            message_ok(e, &["stopped before it answered, even after reinstalling it", &host])?
+        }
         (Outcome::Unsafe, Err(e)) => message_ok(e, &["belongs to another user"])?,
     }
     report.outcome = format!("{:?}", plan.outcome);
@@ -1297,16 +1313,11 @@ fn connect(rig: &mut Rig) -> Result<Report, Failure> {
         }
     }
 
-    // No process the client gave up on is left running, and no ssh either.
-    let tolerate = std::env::var_os("RP_TOLERATE_WINDOW").is_some();
+    // No process the client gave up on is left running, and no ssh either: not even an old
+    // app that opened a window and never read its input.
     let expect_live = usize::from(result.is_ok());
     let settled = wait_until(Duration::from_secs(4), || {
-        let servers = rig.servers();
-        let counted = servers
-            .iter()
-            .filter(|(_, tag)| !(tolerate && matches!(rig.app, AppKind::Window | AppKind::JunkSleep | AppKind::BigJunk) && tag.starts_with("app-")))
-            .count();
-        counted == expect_live && rig.sshes().len() == expect_live
+        rig.servers().len() == expect_live && rig.sshes().len() == expect_live
     });
     if !settled {
         let servers = rig.servers();

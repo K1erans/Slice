@@ -99,7 +99,17 @@ const TARGETS: &[&[u8]] = &[
     b"b c",
 ];
 const BASES: &[&str] = &[
-    "main", "topic", "HEAD", "HEAD~1", "-", "@{u}", "", "two", "side",
+    "--output=PWNED-marker",
+    "--stat",
+    "main",
+    "topic",
+    "HEAD",
+    "HEAD~1",
+    "-",
+    "@{u}",
+    "",
+    "two",
+    "side",
 ];
 
 const BODIES: usize = 17;
@@ -140,6 +150,7 @@ enum Act {
     Flood { kind: u8, stage: u8 },
     Land { name: u8, body: u8 },
     Raw { name: u8, body: u8 },
+    Pile,
     Renamed { from: u8, to: u8, body: u8 },
     Remove { name: u8 },
     Move { from: u8, to: u8, git: u8 },
@@ -743,6 +754,14 @@ impl Twin {
                 })?;
                 self.perform(Act::Move { from, to, git: 1 })?;
             }
+            Act::Pile => {
+                // Plain text only: three stashes and a fresh set of files, each within the preview limits.
+                for _ in 0..3 {
+                    self.perform(Act::Flood { kind: 1, stage: 0 })?;
+                    self.perform(Act::Stash)?;
+                }
+                self.perform(Act::Flood { kind: 1, stage: 0 })?;
+            }
             Act::Raw { name, body: i } => {
                 let data = body(i);
                 let rel = OsStr::from_bytes(RAW[name as usize % RAW.len()]);
@@ -1028,7 +1047,10 @@ impl Twin {
                 )),
                 3 => {
                     if let Some(s) = &sides[side] {
-                        for base in BASES {
+                        for base in BASES.iter().filter(|b| {
+                            !b.starts_with("--output")
+                                || std::env::var_os("RP_SKIP_OUTPUT").is_none()
+                        }) {
                             r.push((
                                 "BranchPatch",
                                 Request::BranchPatch {
@@ -1194,6 +1216,7 @@ impl Test for Parity {
             pick_gen("Tag", &[("name", br), ("msg", 7), ("pick", 15)], 1),
             pick_gen("DeleteTag", &[("pick", 15)], 1),
             pick_gen("Merge", &[("pick", 15)], 1),
+            Choice::exact(Act::Pile),
             Choice::exact(Act::Undo),
             pick_gen("Revert", &[("pick", 15)], 1),
             pick_gen("Discard", &[("pick", 15)], 2),

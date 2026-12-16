@@ -9,7 +9,7 @@ use std::path::Path;
 use std::{sync::atomic::AtomicBool, time::Duration};
 
 mod process;
-pub use process::{FAILED, run, spawn};
+pub use process::{FAILED, run, run_opening_browser, spawn};
 
 /// How long a status check may take.
 pub const CHECK: Duration = Duration::from_secs(20);
@@ -221,7 +221,7 @@ impl Tools {
         // A control sequence can change how every later line looks, so after one nothing
         // more is relayed.
         let mut plain = true;
-        let output = run(cmd, args, SIGN_IN, cancel, |line| {
+        let output = run(cmd, args, self.sign_in_timeout(), cancel, |line| {
             plain &= shown(line).is_some();
             if plain
                 && let Some(p) = classify(line)
@@ -237,6 +237,16 @@ impl Tools {
         Err(format!(
             "{name} sign-in did not finish. Try again or run {command} in a terminal."
         ))
+    }
+
+    /// [`SIGN_IN`], or 30 seconds with a fixture: long enough for a test to answer or cancel
+    /// the prompt, short enough that a test of a hung sign-in ends.
+    pub fn sign_in_timeout(&self) -> Duration {
+        #[cfg(any(test, feature = "fixture"))]
+        if self.fixture.is_some() {
+            return SIGN_IN.min(Duration::from_secs(30));
+        }
+        SIGN_IN
     }
 
     /// `timeout`, or one second with a fixture, so a test of a hung tool stays quick.

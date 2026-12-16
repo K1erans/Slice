@@ -193,13 +193,38 @@ pub fn spawn(cmd: &mut Command) -> Result<std::process::Child> {
 }
 
 /// Runs a harness or account CLI with `args`: stdin closed, each stdout and stderr line to
-/// `on_line` as it arrives, and the whole process group killed on cancel or timeout.
+/// `on_line` as it arrives, and the whole process group killed when it ends, by itself or on
+/// cancel or timeout.
 pub fn run(
+    cmd: Command,
+    args: &[&str],
+    timeout: Duration,
+    cancel: &AtomicBool,
+    on_line: impl FnMut(&str),
+) -> Result<Output> {
+    run_group(cmd, args, timeout, cancel, on_line, true)
+}
+
+/// [`run`] for a sign-in that may open the user's browser: a browser it started can be in the
+/// CLI's process group, so after the CLI exits by itself its group is left alone. Cancel and
+/// timeout still kill the whole group.
+pub fn run_opening_browser(
+    cmd: Command,
+    args: &[&str],
+    timeout: Duration,
+    cancel: &AtomicBool,
+    on_line: impl FnMut(&str),
+) -> Result<Output> {
+    run_group(cmd, args, timeout, cancel, on_line, false)
+}
+
+fn run_group(
     mut cmd: Command,
     args: &[&str],
     timeout: Duration,
     cancel: &AtomicBool,
     mut on_line: impl FnMut(&str),
+    kill_after_exit: bool,
 ) -> Result<Output> {
     let aborted = || -> Result<()> {
         if cancel.load(Ordering::Acquire) {
@@ -258,18 +283,22 @@ pub fn run(
             std::thread::sleep(Duration::from_millis(15));
         }
     })();
-    if outcome.is_err() && matches!(child.try_wait(), Ok(None)) {
-        // The child leads its own group. A wrapper can be waiting on its
-        // actual login process, so stopping the wrapper alone is insufficient.
-        unsafe extern "C" {
-            fn killpg(group: i32, signal: i32) -> i32;
-        }
-        // SAFETY: the live, unreaped child's group is positive and ours.
+    // The child leads its own group. A wrapper can be waiting on its actual login process, and
+    // a CLI that exits can leave background children behind, so the whole group goes after
+    // every run, except a browser sign-in that ended by itself (see `run_opening_browser`).
+    // A child in a new session of its own (`setsid`) is out of reach.
+    unsafe extern "C" {
+        fn killpg(group: i32, signal: i32) -> i32;
+    }
+    // SAFETY: the group is the child's: positive and ours. After a normal exit the leader is
+    // reaped. Its number stays reserved while any of its group still runs, and is otherwise
+    // reused only once process ids wrap around.
+    if kill_after_exit || outcome.is_err() {
         unsafe {
             killpg(child.id() as i32, 9);
         }
-        let _ = child.kill();
-        let _ = child.wait();
     }
+    let _ = child.kill();
+    let _ = child.wait();
     outcome
 }

@@ -237,29 +237,38 @@ fn remote_scripts_hold_no_quotes_and_only_a_checked_build_id() {
         "sh -c 'echo; echo SLICE-PROBE-1; uname -sm'"
     );
     let run = command(Script::Run(&id));
-    assert!(
-        run.contains("s=\"$HOME/.local/share/slice\"; b=\"$s/server\"")
-            && run.contains(id.as_str()),
-        "{run}"
-    );
+    assert!(run.contains(id.as_str()), "{run}");
     assert!(
         id.as_str()
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     );
     // Another account that can rename a folder above `slice` could swap the server between
-    // the checks and `exec`. Both scripts enter the build folder first, check it, and then
-    // only use paths relative to it, so they act on the folder they checked.
+    // the checks and running it. Both scripts go down from `~/.local/share` one folder at a
+    // time, each checked by name before anything is made in it or it is entered, and checked
+    // again inside, and then only use names relative to the folder they checked.
     let install = command(Script::Install(&id));
+    let down = format!("for p in slice server {}; do ", id.as_str());
     for script in [&run, &install] {
-        assert!(script.contains("cd \"$d\""), "{script}");
-        let after = &script[script.find("cd \"$d\"").unwrap()..];
-        assert!(
-            !after.contains("\"$f\"") && !after.contains("$d/"),
-            "{script}"
-        );
+        let entered = "cd \"$HOME/.local/share\" ||";
+        let after = &script[script.find(entered).unwrap() + entered.len()..];
+        assert!(!after.contains("$HOME"), "{script}");
+        assert!(after.contains(&down), "{script}");
     }
-    assert!(run.ends_with("exec ./slice-server --stdio'"), "{run}");
+    assert!(
+        run.contains(&format!("{down}safe \"$p\"; cd \"$p\" || exit 7; safe .; done; safe ./slice-server;")),
+        "{run}"
+    );
+    assert!(
+        install.contains("then safe \"$p\"; [ -d \"$p\" ] || exit 8; else mkdir \"$p\" || exit 7; fi; cd \"$p\" || exit 7; safe .; done;"),
+        "{install}"
+    );
+    // Nothing is created before the folders above it are checked.
+    assert_eq!(install.matches("mkdir").count(), 2, "{install}");
+    assert!(
+        run.ends_with("(exec ./slice-server --stdio) || exit $?'"),
+        "{run}"
+    );
     // The Slice app: each folder checked by name, entered, checked again; then a relative exec.
     let app = command(Script::RunApp);
     assert!(app.contains("cd \"$HOME/Applications\""), "{app}");
@@ -270,10 +279,17 @@ fn remote_scripts_hold_no_quotes_and_only_a_checked_build_id() {
         after.contains("for p in Slice.app Contents MacOS; do safe \"$p\"; cd \"$p\" || exit 3; safe .; done; safe ./slice;"),
         "{app}"
     );
-    assert!(app.ends_with("exec ./slice --slice-server-stdio'"), "{app}");
+    assert!(
+        app.contains("| ./slice --slice-server-stdio 3<&- & a=$!;"),
+        "{app}"
+    );
     // A symlink is refused on its own: macOS shows a link's mode as `lrwxr-xr-x`.
     for script in [&run, &install, &app] {
         assert!(script.contains("[ ! -L \"$1\" ]"), "{script}");
+        assert!(
+            script.starts_with("sh -c 'case \"$HOME\" in /*) ;; *) exit "),
+            "{script}"
+        );
     }
 }
 
@@ -502,32 +518,76 @@ fn a_server_folder_others_can_write_is_refused() {
     );
 }
 
-#[test]
-fn a_damaged_install_is_replaced_once() {
-    let ssh = FakeSsh::new();
-    let client = Client::register(
-        &host("fake-damaged"),
-        ssh.transport(servers(server_binary())),
-    );
-    // `cat` echoes the Hello request back, which is no reply at all.
-    let dir = installed(&ssh.home(), &build());
-    fs::create_dir_all(&dir).unwrap();
-    for d in [dir.parent().unwrap(), &dir] {
+/// Puts `text` with `mode` where `build` is installed, as an install that was later damaged.
+fn damage(home: &Path, build: &BuildId, text: &str, mode: u32) {
+    let file = installed(home, build).join("slice-server");
+    place(&file, text);
+    fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+    for d in file.ancestors().skip(1).take(3) {
         fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    // It does print the marker, so the echo is read as a reply.
-    fs::write(
-        dir.join("slice-server"),
-        "#!/bin/sh\nprintf '\\000SLICE-SERVER-1\\000'\nexec cat\n",
-    )
-    .unwrap();
-    fs::set_permissions(dir.join("slice-server"), fs::Permissions::from_mode(0o700)).unwrap();
-    client.connect().unwrap();
-    let commands = ssh.commands();
-    assert_eq!(commands.len(), 4, "{commands:#?}");
-    assert_eq!(commands[2], command(Script::Install(&build())));
-    let repo = repo();
-    assert_eq!(api(&client).snapshot(&repo.root).unwrap().changes.len(), 0);
+}
+
+#[test]
+fn a_damaged_install_is_replaced_once() {
+    // A server that is killed as it starts ends with its signal's status, one that quits
+    // says nothing, and one the shell can't run ends with 126: each before its marker.
+    for (name, damaged, mode) in [
+        ("fake-damaged-killed", "#!/bin/sh\nkill -TERM $$\n", 0o700),
+        ("fake-damaged-quits", "#!/bin/sh\nexit 0\n", 0o700),
+        ("fake-damaged-noexec", "#!/bin/sh\nexit 0\n", 0o600),
+    ] {
+        let ssh = FakeSsh::new();
+        let client = Client::register(&host(name), ssh.transport(servers(server_binary())));
+        damage(&ssh.home(), &build(), damaged, mode);
+        client.connect().unwrap();
+        let commands = ssh.commands();
+        assert_eq!(commands.len(), 4, "{name}: {commands:#?}");
+        assert_eq!(commands[2], command(Script::Install(&build())), "{name}");
+        let repo = repo();
+        assert_eq!(api(&client).snapshot(&repo.root).unwrap().changes.len(), 0);
+    }
+}
+
+#[test]
+fn a_server_that_crashes_as_it_starts_is_reinstalled_once_and_then_named() {
+    let ssh = FakeSsh::new();
+    let crashing = ssh.home().join("crashing");
+    fs::write(&crashing, "#!/bin/sh\nkill -TERM $$\n").unwrap();
+    let client = Client::register(&host("fake-crashing"), ssh.transport(servers(&crashing)));
+    let err = client.connect().unwrap_err();
+    assert!(
+        err.starts_with(
+            "The Slice server on fake-crashing stopped before it answered, even after reinstalling it."
+        ),
+        "{err}"
+    );
+    let installs = ssh
+        .commands()
+        .iter()
+        .filter(|c| c.contains("umask 077"))
+        .count();
+    assert_eq!(installs, 1, "{:#?}", ssh.commands());
+    // One that starts and then stops is never reinstalled: the same bytes would stop again.
+    let ssh = FakeSsh::new();
+    let client = Arc::new(Client::new(
+        host("fake-stops"),
+        ssh.transport(servers(server_binary())),
+    ));
+    damage(
+        &ssh.home(),
+        &build(),
+        "#!/bin/sh\nprintf '\\000SLICE-SERVER-1\\000'\necho broken >&2\nexit 1\n",
+        0o700,
+    );
+    assert_eq!(
+        client.connect().unwrap_err(),
+        "The Slice server on fake-stops stopped before it answered. It said: broken"
+    );
+    assert_eq!(
+        ssh.commands(),
+        [command(Script::Probe), command(Script::Run(&build()))]
+    );
 }
 
 #[test]
@@ -564,7 +624,7 @@ fn no_bundled_server_points_to_the_manual_install_folder() {
     assert_eq!(
         err,
         format!(
-            "This build of Slice has no Slice server for Linux on {}. Put a Linux build of the Slice server in ~/.config/slice/server/{dir}/slice-server, then try again.",
+            "This build of Slice has no Slice server for Linux on {}, which fake-unbundled runs. Put a Linux build of the Slice server in ~/.config/slice/server/{dir}/slice-server, then try again.",
             native().arch.name()
         )
     );
@@ -697,7 +757,7 @@ while True:
     if "Hello" in m["body"]:
         send(m["id"], {{"Hello": {{"version": {version}, "build": build, "os": "linux", "arch": "x86_64"}}}})
     else:
-        threading.Thread(target=handle, args=(m["id"], m["body"])).start()
+        threading.Thread(target=handle, args=(m["id"], m["body"]), daemon=True).start()
 "#
     )
 }
@@ -817,6 +877,25 @@ fn a_reply_with_absurd_line_counts_or_a_relative_root_ends_the_connection() {
     assert_eq!(
         api(&client).stats(Path::new("/srv"), &[]).unwrap_err(),
         "Lost connection to fake-huge-stats."
+    );
+
+    // History cards add up a commit's counts as well.
+    let (repo, mut snap) = real_snapshot();
+    snap.commits[0].stats = Some(vec![FileStat {
+        path: "x".into(),
+        additions: usize::MAX,
+        deletions: 1,
+    }]);
+    let dir = tempfile::tempdir().unwrap();
+    let ssh = FakeSsh::new();
+    let client = Arc::new(Client::new(
+        host("fake-huge-commit-stats"),
+        ssh.transport(replying(dir.path(), &Response::Snapshot(Ok(snap)))),
+    ));
+    client.connect().unwrap();
+    assert_eq!(
+        api(&client).snapshot(&repo.root).map(|_| ()).unwrap_err(),
+        "Lost connection to fake-huge-commit-stats."
     );
 
     let (repo, mut snap) = real_snapshot();
@@ -977,7 +1056,10 @@ m = json.loads(sys.stdin.buffer.read(struct.unpack(">I", sys.stdin.buffer.read(4
 b = json.dumps({{"id": m["id"], "body": {{"Hello": {{"version": {VERSION}, "build": build, "os": "linux", "arch": "x86_64"}}}}}}).encode()
 sys.stdout.buffer.write(b"\x00SLICE-SERVER-1\x00" + struct.pack(">I", len(b)) + b)
 sys.stdout.buffer.flush()
-time.sleep(1000)
+# Never reads again, but ends once its ssh stand-in is gone, so the test leaves nothing behind.
+parent = os.getppid()
+while os.getppid() == parent:
+    time.sleep(0.1)
 "#
         ),
     )
@@ -1293,7 +1375,7 @@ fn a_mac_with_another_version_of_slice_gets_an_upload_or_one_sentence() {
     ));
     assert_eq!(
         client.connect().unwrap_err(),
-        "fake-mac-bare runs macOS. Install Slice there, or put a macOS Slice server in ~/.config/slice/server/macos-aarch64/slice-server."
+        "The Slice app on fake-mac-bare is a different version of Slice. Install this version of Slice there, or put a macOS Slice server in ~/.config/slice/server/macos-aarch64/slice-server."
     );
     assert!(client.connection().is_none());
 }
@@ -1305,13 +1387,14 @@ fn a_slice_app_others_can_write_or_a_symlinked_one_never_runs() {
         let app = compatible_app(&ssh.home());
         spoil(&app);
         let client = Arc::new(Client::new(host(name), ssh.transport(Vec::new())));
-        assert!(
-            client
-                .connect()
-                .unwrap_err()
-                .starts_with(&format!("{name} runs macOS.")),
-            "{name}"
-        );
+        let err = client.connect().unwrap_err();
+        let missing = name == "fake-mac-missing";
+        let expected = if missing {
+            format!("{name} runs macOS. Install Slice there")
+        } else {
+            format!("Slice won't run the Slice app on {name}: ~/Applications/Slice.app")
+        };
+        assert!(err.starts_with(&expected), "{name}: {err}");
         assert!(!ssh.home().join("app-ran").exists(), "{name}");
     };
     let group_writable = |d: &Path| fs::set_permissions(d, fs::Permissions::from_mode(0o775));
@@ -1675,6 +1758,426 @@ fn a_harness_reply_with_an_empty_or_300_character_label_ends_the_connection() {
                 harness: Harness::Codex,
             },
             Response::Harness(Ok(HarnessStatus::SignedIn(label))),
+        );
+    }
+}
+
+/// Runs a remote command the way the fake ssh does, in a scratch folder, with `home` as
+/// HOME (or none) and `stdin` on its stdin, and returns its exit status.
+fn run_script(command: &str, home: Option<&Path>, stdin: &[u8]) -> Option<i32> {
+    use std::io::Write;
+    let cwd = tempfile::tempdir().unwrap();
+    let mut sh = std::process::Command::new("/bin/sh");
+    sh.args(["-c", command])
+        .current_dir(cwd.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match home {
+        Some(home) => sh.env("HOME", home),
+        None => sh.env_remove("HOME"),
+    };
+    let mut child = sh.spawn().unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    let stdin = stdin.to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = pipe.write_all(&stdin);
+    });
+    let status = child.wait().unwrap();
+    let _ = writer.join();
+    assert!(fs::read_dir(cwd.path()).unwrap().next().is_none(), "wrote in its folder");
+    status.code()
+}
+
+/// The names in `dir` that start with `.upload.`.
+fn uploads(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".upload."))
+        .collect()
+}
+
+#[test]
+fn the_upload_checksum_is_the_one_cksum_prints_on_the_host() {
+    for len in [0, 1, 255, 256, 70_000] {
+        let data: Vec<u8> = (0..len).map(|i| (i * 7 + i / 256) as u8).collect();
+        let mut cksum = std::process::Command::new("cksum")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut cksum.stdin.take().unwrap(), &data).unwrap();
+        let out = String::from_utf8(cksum.wait_with_output().unwrap().stdout).unwrap();
+        let (crc, n) = super::script::cksum(&data);
+        assert_eq!(out.split_whitespace().collect::<Vec<_>>(), [crc.to_string(), n.to_string()]);
+    }
+}
+
+#[test]
+fn an_upload_that_is_cut_off_or_altered_is_never_installed() {
+    let server = b"#!/bin/sh\necho a whole server\n".repeat(100);
+    let id = BuildId::of(&server);
+    let full = super::script::upload(&server);
+    let line = full.len() - server.len();
+    let mut altered = full.clone();
+    altered[line + 10] ^= 1;
+    let home = tempfile::tempdir().unwrap();
+    let dir = installed(home.path(), &id);
+    let install = command(Script::Install(&id));
+    for (what, stdin) in [
+        ("nothing", Vec::new()),
+        ("part of the line", full[..3].to_vec()),
+        ("the line alone", full[..line].to_vec()),
+        ("half", full[..line + server.len() / 2].to_vec()),
+        ("all but a byte", full[..full.len() - 1].to_vec()),
+        ("a byte more", [&full[..], b"x"].concat()),
+        ("a changed byte", altered),
+        ("no line", server.clone()),
+    ] {
+        assert_eq!(
+            run_script(&install, Some(home.path()), &stdin),
+            Some(super::script::CUT_OFF),
+            "{what}"
+        );
+        assert!(!dir.join("slice-server").exists(), "{what}");
+        assert_eq!(uploads(&dir), Vec::<String>::new(), "{what}");
+    }
+    assert_eq!(run_script(&install, Some(home.path()), &full), Some(0));
+    assert_eq!(fs::read(dir.join("slice-server")).unwrap(), server);
+    // A later upload that is cut off leaves the whole one in place.
+    assert_eq!(
+        run_script(&install, Some(home.path()), &full[..full.len() / 2]),
+        Some(super::script::CUT_OFF)
+    );
+    assert_eq!(fs::read(dir.join("slice-server")).unwrap(), server);
+}
+
+#[test]
+fn a_killed_upload_leaves_no_temporary_file() {
+    use std::io::Write;
+    use std::os::unix::process::CommandExt;
+    let server = vec![b'x'; 1 << 20];
+    let id = BuildId::of(&server);
+    let full = super::script::upload(&server);
+    let home = tempfile::tempdir().unwrap();
+    let dir = installed(home.path(), &id);
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", &command(Script::Install(&id))])
+        .env("HOME", home.path())
+        .stdin(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&full[..full.len() / 2]).unwrap();
+    let start = std::time::Instant::now();
+    while uploads(&dir).is_empty() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(uploads(&dir).len(), 1);
+    let group = format!("-{}", child.id());
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", "--", &group])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    child.wait().unwrap();
+    drop(stdin);
+    assert_eq!(uploads(&dir), Vec::<String>::new());
+    assert!(!dir.join("slice-server").exists());
+}
+
+#[test]
+fn a_symlinked_build_folder_or_an_unsafe_one_above_it_is_refused_before_anything_is_written() {
+    let server = b"#!/bin/sh\ntouch \"$HOME/RAN\"\n".to_vec();
+    let id = BuildId::of(&server);
+    let home = tempfile::tempdir().unwrap();
+    let parent = home.path().join(".local/share/slice/server");
+    fs::create_dir_all(&parent).unwrap();
+    for d in parent.ancestors().take(2) {
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // `server/<build id>` is a link to a folder of the user's own elsewhere.
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::set_permissions(elsewhere.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), parent.join(id.as_str())).unwrap();
+    let upload = super::script::upload(&server);
+    let install = command(Script::Install(&id));
+    assert_eq!(run_script(&install, Some(home.path()), &upload), Some(UNSAFE));
+    assert!(fs::read_dir(elsewhere.path()).unwrap().next().is_none());
+    place(&elsewhere.path().join("slice-server"), &String::from_utf8(server).unwrap());
+    let run = command(Script::Run(&id));
+    assert_eq!(run_script(&run, Some(home.path()), b""), Some(UNSAFE));
+    assert!(!home.path().join("RAN").exists());
+    // A `server` folder others can write is refused before the build folder is made in it.
+    fs::remove_file(parent.join(id.as_str())).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(run_script(&install, Some(home.path()), &upload), Some(UNSAFE));
+    assert!(!parent.join(id.as_str()).exists());
+    // A file where a folder belongs, and a folder that can't be written, have their own.
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(parent.join(id.as_str()), "a file").unwrap();
+    assert_eq!(
+        run_script(&install, Some(home.path()), &upload),
+        Some(super::script::IN_THE_WAY)
+    );
+    fs::remove_file(parent.join(id.as_str())).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+    assert_eq!(
+        run_script(&install, Some(home.path()), &upload),
+        Some(super::script::READ_ONLY)
+    );
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn a_home_that_isnt_a_full_path_is_refused_by_every_script() {
+    use super::script::NO_HOME;
+    let id = BuildId::of(b"server");
+    let upload = super::script::upload(b"server");
+    for home in [None, Some(Path::new("")), Some(Path::new("relative"))] {
+        let install = command(Script::Install(&id));
+        assert_eq!(run_script(&install, home, &upload), Some(NO_HOME), "{home:?}");
+        assert_eq!(run_script(&command(Script::Run(&id)), home, b""), Some(NO_HOME));
+        assert_eq!(run_script(&command(Script::RunApp), home, b""), Some(MISSING));
+    }
+    assert_eq!(
+        ssh::failure(&host("devbox"), Some(NO_HOME), ""),
+        "Slice can't find your home folder on devbox: HOME isn't set to a full path there."
+    );
+}
+
+/// Whether process `pid` is running (not gone, and not a zombie).
+fn running(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(')')
+            .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
+    })
+}
+
+#[test]
+fn a_slice_app_that_never_answers_is_stopped_once_the_client_gives_up() {
+    // As under sshd, killing ssh leaves the remote command running.
+    let ssh = FakeSsh::detached(r#"PATH=\"\$HOME/bin:\$PATH\"; "#);
+    place(
+        &ssh.home().join("bin/uname"),
+        "#!/bin/sh\necho Darwin arm64\n",
+    );
+    slice_app(
+        &ssh.home(),
+        "#!/bin/sh\necho $$ > \"$HOME/app.pid\"\nexec sleep 100\n",
+    );
+    let client = Arc::new(Client::new(
+        host("fake-mac-window"),
+        ssh.transport(bundled_for_mac()),
+    ));
+    client.connect().unwrap();
+    let pid: u32 = fs::read_to_string(ssh.home().join("app.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while running(pid) && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!running(pid), "the app the client gave up on still runs");
+}
+
+#[test]
+fn a_mac_slice_app_that_isnt_a_server_says_so() {
+    let ssh = mac();
+    slice_app(&ssh.home(), "#!/bin/sh\necho usage: slice\nexit 0\n");
+    let client = Arc::new(Client::new(
+        host("fake-mac-ancient"),
+        ssh.transport(Vec::new()),
+    ));
+    assert_eq!(
+        client.connect().unwrap_err(),
+        "The Slice app on fake-mac-ancient didn't start as a Slice server, so it may be too old. Update Slice there, or put a macOS Slice server in ~/.config/slice/server/macos-aarch64/slice-server."
+    );
+}
+
+#[test]
+fn a_helper_that_keeps_sshs_stderr_open_cant_stall_a_connect() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("ssh");
+    fs::write(
+        &script,
+        format!(
+            "case \"$*\" in *SLICE-PROBE-1*) printf '\\nSLICE-PROBE-1\\nLinux {}\\n'; sleep 8 >/dev/null </dev/null & exit 0;; esac\n\
+             sleep 8 >/dev/null </dev/null &\n\
+             echo 'ssh: connect to host fake-helper port 22: Connection refused' >&2\n\
+             exit 255\n",
+            native().arch.name()
+        ),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new(
+        host("fake-helper"),
+        Transport {
+            program: "/bin/sh".into(),
+            leading: vec![script.into()],
+            servers: servers(server_binary()),
+        },
+    ));
+    let start = std::time::Instant::now();
+    assert_eq!(
+        client.connect().unwrap_err(),
+        "fake-helper refused the connection. Check that its SSH server is running."
+    );
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+}
+
+#[test]
+fn a_connection_whose_ssh_ended_or_whose_output_closed_is_over_and_ssh_stops() {
+    use super::connection::Connection;
+    let dir = tempfile::tempdir().unwrap();
+    let start = |name: &str, text: &str| {
+        let script = dir.path().join(name);
+        fs::write(&script, text).unwrap();
+        let transport = Transport {
+            program: "/bin/sh".into(),
+            leading: vec![script.into()],
+            servers: Vec::new(),
+        };
+        Connection::start(&transport, &host(name), "x").unwrap()
+    };
+    let wait = |done: &dyn Fn() -> bool| {
+        let start = std::time::Instant::now();
+        while !done() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        done()
+    };
+    // ssh exits while something it started still holds its output open.
+    let exited = start("exited", "sleep 30 &\nprintf '\\000SLICE-SERVER-1\\000'\nexit 0\n");
+    assert!(wait(&|| !exited.alive()), "a connection whose ssh exited is alive");
+    // The server closes its output and lives on: ssh is stopped.
+    let pid = dir.path().join("pid");
+    let closed = start(
+        "closed",
+        &format!(
+            "echo $$ > '{}'\nprintf '\\000SLICE-SERVER-1\\000'\nexec >&-\nexec sleep 30\n",
+            pid.display()
+        ),
+    );
+    assert!(wait(&|| !closed.alive()));
+    let pid: u32 = fs::read_to_string(&pid).unwrap().trim().parse().unwrap();
+    assert!(wait(&|| !running(pid)), "ssh still runs after its output closed");
+}
+
+#[test]
+fn the_probe_reads_the_last_marker_however_much_comes_around_it() {
+    use super::script::probed;
+    assert_eq!(
+        probed("SLICE-PROBE-1\nDarwin arm64\nSLICE-PROBE-1\nLinux x86_64\n"),
+        Some("Linux x86_64\n")
+    );
+    // A banner holds a probe of its own; a logout script prints 9 KB after the real one.
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("ssh");
+    fs::write(
+        &script,
+        "head -c 200000 /dev/zero | tr '\\0' b\n\
+         printf '\\nSLICE-PROBE-1\\nDarwin arm64\\n'\n\
+         printf '\\nSLICE-PROBE-1\\nLinux aarch64\\n'\n\
+         head -c 9000 /dev/zero | tr '\\0' x\n",
+    )
+    .unwrap();
+    let client = Client::new(
+        host("fake-chatty"),
+        Transport {
+            program: "/bin/sh".into(),
+            leading: vec![script.into()],
+            servers: Vec::new(),
+        },
+    );
+    assert_eq!(
+        client.probe().unwrap(),
+        Platform {
+            os: servers::Os::Linux,
+            arch: Arch::Aarch64
+        }
+    );
+}
+
+#[test]
+fn output_before_the_server_that_hides_its_marker_gets_its_own_sentence_and_no_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    // More than the client looks through for the marker.
+    let flood = dir.path().join("flood");
+    fs::write(&flood, vec![b'x'; slice_core::protocol::MARKER_WITHIN + 100]).unwrap();
+    // A marker of the host's own, followed by text that isn't a reply.
+    let fake = dir.path().join("fake");
+    fs::write(&fake, [slice_core::protocol::MARKER, b"zzzzzzzz"].concat()).unwrap();
+    for (name, banner, said) in [
+        ("fake-flood", &flood, "printed too much text before the Slice server could start."),
+        ("fake-marker", &fake, "printed text before the Slice server started that Slice can't read past."),
+    ] {
+        let ssh = FakeSsh::login(&format!("cat '{}'; ", banner.display()));
+        let client = Arc::new(Client::new(
+            host(name),
+            ssh.transport(servers(server_binary())),
+        ));
+        let err = client.connect().unwrap_err();
+        assert_eq!(
+            err,
+            format!("{name} {said} Make the login scripts there, such as ~/.bashrc, print nothing when there's no terminal.")
+        );
+        assert_eq!(
+            ssh.commands(),
+            [command(Script::Probe), command(Script::Run(&build()))]
+        );
+    }
+}
+
+#[test]
+fn ssh_sentences_come_from_its_own_last_line_and_say_what_happened() {
+    let h = host("devbox");
+    let failure = |code, stderr: &str| ssh::failure(&h, Some(code), stderr);
+    // The host's banner comes before ssh's own line and can't pick the sentence.
+    let banner = "Host key verification failed.\nPermission denied (publickey).\n";
+    assert_eq!(
+        failure(255, &format!("{banner}Connection closed by 10.0.0.1 port 22\n")),
+        "Slice couldn't connect to devbox. ssh said: Connection closed by 10.0.0.1 port 22"
+    );
+    assert!(failure(255, &format!("{banner}me@devbox: Permission denied (publickey).\n")).contains("ssh-agent"));
+    assert_eq!(
+        failure(255, "Host key verification failed.\n"),
+        "Connect to devbox once in Terminal with `ssh devbox` to trust it, then try again."
+    );
+    let changed = "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+         @    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n\
+         @@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n\
+         IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!\n\
+         Offending ED25519 key in /home/me/.ssh/known_hosts:3\n\
+         Host key for devbox has changed and you have requested strict checking.\n\
+         Host key verification failed.\n";
+    assert_eq!(
+        failure(255, changed),
+        "The host key of devbox has changed since you last connected, which can mean someone is intercepting the connection. Check with whoever runs devbox before you change ~/.ssh/known_hosts."
+    );
+    use super::script::{CUT_OFF, IN_THE_WAY, READ_ONLY};
+    assert!(failure(NOT_WRITTEN, "").contains("free space"));
+    assert!(failure(CUT_OFF, "").contains("was cut off"));
+    assert!(failure(READ_ONLY, "").contains("can't write to ~/.local/share/slice"));
+    assert!(failure(IN_THE_WAY, "").contains("in the way"));
+    for code in [CUT_OFF, READ_ONLY, IN_THE_WAY] {
+        assert!(!failure(code, "").contains("free space"), "{code}");
+    }
+}
+
+#[test]
+fn a_host_too_long_for_ssh_is_refused_as_it_is_typed() {
+    assert_eq!(Host::parse(&"a".repeat(255)).unwrap().as_str().len(), 255);
+    for n in [256, 140_000] {
+        assert_eq!(
+            Host::parse(&"a".repeat(n)).unwrap_err(),
+            "A host can't be longer than 255 characters."
         );
     }
 }

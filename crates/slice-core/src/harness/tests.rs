@@ -443,3 +443,56 @@ fn a_coloured_device_link_is_still_a_link() {
         );
     }
 }
+
+#[test]
+fn a_cli_that_exits_leaves_no_background_children_behind() {
+    let scripts = Scripts::new();
+    let late = scripts.dir.join("late");
+    // A status check and a sign-in that each end normally after starting a helper.
+    scripts.script(
+        "codex",
+        r#"(sleep .3; touch "$HOME/late") &
+        if [ "$1" = login ] && [ "$2" = status ]; then
+            echo 'Logged in using ChatGPT' >&2
+        else
+            echo 'Enter code: ABCD-12345'
+        fi"#,
+    );
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        scripts.tools().status(Harness::Codex, &cancel).unwrap(),
+        HarnessStatus::SignedIn("ChatGPT".into())
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!late.exists(), "the status check's helper still ran");
+    scripts.tools().sign_in(Harness::Codex, &cancel, |_| {}).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!late.exists(), "the sign-in's helper still ran");
+}
+
+#[test]
+fn a_browser_sign_in_that_ends_by_itself_leaves_the_browser_it_opened() {
+    let scripts = Scripts::new();
+    let late = scripts.dir.join("late");
+    let late = late.to_str().unwrap();
+    let cancel = AtomicBool::new(false);
+    let opened = "(sleep .3; touch \"$0\") &";
+    let output = crate::harness::run_opening_browser(
+        std::process::Command::new("sh"),
+        &["-c", opened, late],
+        Duration::from_secs(5),
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
+    assert!(output.status.success());
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(Path::new(late).exists(), "the browser it opened was killed");
+}
+
+#[test]
+fn a_fixture_sign_in_has_a_short_limit_and_a_real_one_the_full_limit() {
+    let scripts = Scripts::new();
+    assert_eq!(scripts.tools().sign_in_timeout(), Duration::from_secs(30));
+    assert_eq!(Tools::system().sign_in_timeout(), SIGN_IN);
+}

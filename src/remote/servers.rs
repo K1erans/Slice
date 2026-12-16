@@ -254,9 +254,10 @@ pub fn choose(host: &Host, platform: Platform, tried: Tried, bundled: bool) -> R
         ))
     } else {
         Err(format!(
-            "This build of Slice has no Slice server for {} on {}. Put a {} build of the Slice server in {}, then try again.",
+            "This build of Slice has no Slice server for {} on {}, which {} runs. Put a {} build of the Slice server in {}, then try again.",
             platform.os.name(),
             platform.arch.name(),
+            host.as_str(),
             platform.os.name(),
             manual_text(platform)
         ))
@@ -264,7 +265,7 @@ pub fn choose(host: &Host, platform: Platform, tried: Tried, bundled: bool) -> R
 }
 
 /// The manual install path for messages, or the default one when there is no config dir.
-fn manual_text(platform: Platform) -> String {
+pub fn manual_text(platform: Platform) -> String {
     manual(platform).map_or_else(
         || format!("~/.config/slice/server/{}/slice-server", platform.dir()),
         |path| path.display().to_string(),

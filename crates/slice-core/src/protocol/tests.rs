@@ -155,6 +155,38 @@ fn an_answer_too_large_for_a_frame_goes_out_as_an_error() {
 }
 
 #[test]
+fn an_answer_that_cant_be_encoded_goes_out_as_an_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/srv/caf\xe9"));
+    reply(&output, 4, &Response::Prepare(Ok(odd))).unwrap();
+    let bytes = output.lock().unwrap().clone();
+    let envelope = receive::<Response>(&mut &bytes[..]).unwrap().unwrap();
+    assert_eq!(envelope.id, 4);
+    assert!(
+        matches!(&envelope.body, Response::Error(e) if e.starts_with("The Slice server couldn't send its answer.")),
+        "{:?}",
+        envelope.body
+    );
+}
+
+#[test]
+fn a_checkout_of_a_folder_whose_path_isnt_utf8_is_answered() {
+    use std::os::unix::ffi::OsStrExt;
+    let place = Repo::new();
+    let odd = place.root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+    fs::create_dir(&odd).unwrap();
+    crate::git(&odd, &["init", "-q", "-b", "main"]).unwrap();
+    crate::git(&odd, &["remote", "add", "origin", "/srv/one.git"]).unwrap();
+    let link = place.root.join("link");
+    std::os::unix::fs::symlink(&odd, &link).unwrap();
+    let mut s = Session::hello();
+    let reply = s.call(2, &Request::Checkout { path: link });
+    assert!(matches!(reply, Response::Checkout(Err(_))), "{reply:?}");
+    s.close().unwrap();
+}
+
+#[test]
 fn hello_reports_version_build_and_platform() {
     let mut s = Session::start();
     match s.call(4, &Request::Hello { version: VERSION }) {
@@ -383,6 +415,27 @@ fn only_eof_between_frames_is_clean() {
 fn a_banner_before_the_marker_is_skipped() {
     let mut stream = b"Welcome to devbox\n\x00not yet".to_vec();
     stream.extend_from_slice(MARKER);
+    write_frame(&mut stream, b"{}").unwrap();
+    let mut r = &stream[..];
+    skip_to_marker(&mut r).unwrap();
+    assert_eq!(read_frame(&mut r).unwrap().unwrap(), b"{}");
+}
+
+#[test]
+fn a_banner_that_ends_in_most_of_the_marker_cant_start_the_protocol_early() {
+    let mut stream = b"Welcome to devbox\n".to_vec();
+    stream.extend_from_slice(&MARKER[..MARKER.len() - 1]);
+    announce(&mut stream).unwrap();
+    write_frame(&mut stream, b"{}").unwrap();
+    let mut r = &stream[..];
+    skip_to_marker(&mut r).unwrap();
+    assert_eq!(read_frame(&mut r).unwrap().unwrap(), b"{}");
+}
+
+#[test]
+fn a_banner_of_exactly_the_limit_still_reaches_the_server() {
+    let mut stream = vec![b'x'; MARKER_WITHIN];
+    announce(&mut stream).unwrap();
     write_frame(&mut stream, b"{}").unwrap();
     let mut r = &stream[..];
     skip_to_marker(&mut r).unwrap();

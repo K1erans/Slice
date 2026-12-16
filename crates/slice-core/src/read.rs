@@ -17,11 +17,24 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
     let root = &state.target.root;
     patches::load_changes(root, &mut state.changes)?;
     if let Some(merge) = &mut state.merge {
+        // A file over the budget is resolved outside Slice, like one too large to parse.
+        let mut budget = patches::TOTAL_BYTES;
         merge.files = state
             .changes
             .iter()
             .filter(|e| e.conflict)
-            .map(|e| actions::conflict(root, &e.path))
+            .map(|e| {
+                let mut file = actions::conflict(root, &e.path);
+                let size: usize = (file.hunks.iter())
+                    .map(|h| 64 + patches::json_len(&h.ours) + patches::json_len(&h.theirs))
+                    .sum();
+                if size > budget {
+                    file.hunks.clear();
+                } else {
+                    budget -= size;
+                }
+                file
+            })
             .collect();
     }
     if !state.target.head.is_empty() {
@@ -284,6 +297,7 @@ fn stashes(root: &Path, stamp: &mut blake3::Hasher, preview: bool) -> Result<Vec
     let list = git(root, &["stash", "list", "-z", "--format=%H%x00%gs%x00%cr"])?;
     let mut fields = list.split_terminator('\0');
     let mut stashes = Vec::new();
+    let mut budget = patches::TOTAL_BYTES;
     while let Some(sha) = fields.next() {
         let subject = fields.next().ok_or("Missing stash message.")?;
         let age = fields.next().ok_or("Missing stash date.")?;
@@ -302,7 +316,7 @@ fn stashes(root: &Path, stamp: &mut blake3::Hasher, preview: bool) -> Result<Vec
             message: message.into(),
             age: age.into(),
             files: if preview && stashes.len() < 3 {
-                patches::stash(root, sha)?
+                patches::stash(root, sha, &mut budget)?
             } else {
                 Vec::new()
             },

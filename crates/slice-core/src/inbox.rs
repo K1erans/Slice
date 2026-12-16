@@ -25,14 +25,37 @@ fn trimmed(path: &Path, args: &[&str]) -> Result<String> {
     git(path, args).map(|s| s.trim_end().to_owned())
 }
 
+/// Every value is one line of text, so it crosses to Slice and compares exactly.
 pub fn read(path: &Path) -> Result<Checkout> {
     let path = path
         .canonicalize()
         .map_err(|e| format!("Check the repository folder. {e}"))?;
+    if path.to_str().is_none() {
+        return Err(
+            "The repository's folder path has characters Slice can't read. Rename the folder, then try again."
+                .into(),
+        );
+    }
+    const CONTROL: &str = "The origin remote's URL has a line break or other control character. Fix it in Git, then refresh.";
+    let origin = trimmed(&path, &["remote", "get-url", "origin"])?;
+    if origin.contains(char::is_control) {
+        return Err(CONTROL.into());
+    }
+    // The push confirmation names one destination, as `worktree::push_destination` requires.
+    let push = trimmed(&path, &["remote", "get-url", "--push", "--all", "origin"])
+        .unwrap_or_default();
+    if push.lines().count() > 1 {
+        return Err(
+            "The origin remote has more than one push URL. Use Git to review them, then refresh."
+                .into(),
+        );
+    }
+    if push.contains(char::is_control) {
+        return Err(CONTROL.into());
+    }
     Ok(Checkout {
-        origin: trimmed(&path, &["remote", "get-url", "origin"])?,
-        push: trimmed(&path, &["remote", "get-url", "--push", "--all", "origin"])
-            .unwrap_or_default(),
+        origin,
+        push,
         branch: trimmed(&path, &["branch", "--show-current"])?,
         head: trimmed(&path, &["rev-parse", "--verify", "HEAD"]).unwrap_or_default(),
         path,
@@ -56,6 +79,7 @@ pub fn push(expected: &Checkout) -> Result<()> {
             "push",
             "--no-force",
             "--no-follow-tags",
+            "--",
             &expected.push,
             &spec,
         ],
@@ -443,5 +467,59 @@ mod tests {
         assert!(check_out_pr(&pair.local.root, &zero).is_err());
         assert_eq!(pair.local.git(&["for-each-ref"]), before);
         assert_eq!(pair.current(), "main");
+    }
+
+    #[test]
+    fn a_checkout_with_two_push_urls_or_a_line_break_in_its_url_is_refused() {
+        let local = Repo::new();
+        local.git(&["remote", "add", "origin", "/srv/one.git"]);
+        assert_eq!(read(&local.root).unwrap().push, "/srv/one.git");
+
+        local.git(&["config", "--add", "remote.origin.pushurl", "/srv/one.git"]);
+        local.git(&["config", "--add", "remote.origin.pushurl", "/srv/two.git"]);
+        assert_eq!(
+            read(&local.root).unwrap_err(),
+            "The origin remote has more than one push URL. Use Git to review them, then refresh."
+        );
+
+        local.git(&["config", "--unset-all", "remote.origin.pushurl"]);
+        local.git(&["config", "remote.origin.url", "/srv/one.git\nsecond"]);
+        assert_eq!(
+            read(&local.root).unwrap_err(),
+            "The origin remote's URL has a line break or other control character. Fix it in Git, then refresh."
+        );
+    }
+
+    #[test]
+    fn a_checkout_whose_folder_path_isnt_utf8_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let place = Repo::new();
+        let odd = place.root.join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::create_dir(&odd).unwrap();
+        git(&odd, &["init", "-q", "-b", "main"]).unwrap();
+        git(&odd, &["remote", "add", "origin", "/srv/one.git"]).unwrap();
+        let link = place.root.join("link");
+        std::os::unix::fs::symlink(&odd, &link).unwrap();
+        assert_eq!(
+            read(&link).unwrap_err(),
+            "The repository's folder path has characters Slice can't read. Rename the folder, then try again."
+        );
+    }
+
+    #[test]
+    fn an_origin_that_looks_like_an_option_is_pushed_to_as_a_url() {
+        let local = Repo::new();
+        let pwned = local.root.join("PWNED");
+        let origin = format!("--receive-pack=touch {}", pwned.display());
+        local.git(&["remote", "add", "origin", "placeholder"]);
+        local.git(&["config", "remote.origin.url", &origin]);
+        local.git(&["commit", "--allow-empty", "-m", "first"]);
+        let checkout = read(&local.root).unwrap();
+        assert_eq!(checkout.push, origin);
+        // Read as options, the URL sets the receive-pack command and the refspec becomes an
+        // ssh destination; read as a URL, Git refuses a path that starts with a dash.
+        let error = push(&checkout).unwrap_err();
+        assert!(error.contains("strange pathname"), "{error}");
+        assert!(!pwned.exists());
     }
 }

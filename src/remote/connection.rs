@@ -13,7 +13,6 @@ use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// How often a wait that can be cancelled looks at its flag.
@@ -29,7 +28,7 @@ pub struct Connection {
     /// Frames for the writer thread, so no caller ever blocks on a full pipe.
     frames: Sender<Vec<u8>>,
     shared: Arc<Shared>,
-    stderr: Mutex<Option<JoinHandle<String>>>,
+    stderr: Mutex<Option<ssh::Tail>>,
 }
 
 /// What the reader thread and callers both touch.
@@ -42,6 +41,8 @@ struct Shared {
 struct State {
     waiting: HashMap<u64, Sender<Response>>,
     ended: Option<End>,
+    /// The server's marker came, so the server itself started.
+    marked: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,7 +51,26 @@ enum End {
     Closed,
     /// The server sent something that isn't a valid reply.
     Garbled,
+    /// No marker came within `MARKER_WITHIN`: the host printed too much before the server.
+    Flooded,
 }
+
+/// What a start that failed got from the host before it ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Got {
+    /// No marker: the server never started, quit first, or is still silent.
+    Nothing,
+    /// More than `MARKER_WITHIN` of output and no marker in it.
+    Flood,
+    /// The marker, and then no reply.
+    Marker,
+    /// The marker, then something that isn't a reply.
+    Garbled,
+}
+
+/// How long ssh may take to exit by itself once its output has ended, so its exit status
+/// survives, before it is stopped.
+const EXIT: Duration = Duration::from_secs(2);
 
 impl Shared {
     /// Ends the connection once: every waiting caller and every later one gets `lost`.
@@ -62,6 +82,24 @@ impl Shared {
 
     fn kill(&self) {
         let _ = lock(&self.child).kill();
+    }
+
+    /// ssh's exit status, giving it up to [`EXIT`] to exit by itself before it is stopped.
+    fn reap(&self) -> Option<i32> {
+        let start = Instant::now();
+        loop {
+            let mut child = lock(&self.child);
+            match child.try_wait() {
+                Ok(Some(status)) => return status.code(),
+                Ok(None) if start.elapsed() < EXIT => {}
+                _ => {
+                    let _ = child.kill();
+                    return child.wait().ok().and_then(|s| s.code());
+                }
+            }
+            drop(child);
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -92,14 +130,15 @@ impl Connection {
             let mut stdout = BufReader::new(stdout);
             // A login banner may come first; anything but the marker within the limit is garbled.
             match protocol::skip_to_marker(&mut stdout) {
-                Ok(()) => {}
+                Ok(()) => lock(&reader.state).marked = true,
                 Err(e) if e.kind() == ErrorKind::InvalidData => {
-                    reader.end(End::Garbled);
+                    reader.end(End::Flooded);
                     reader.kill();
                     return;
                 }
                 Err(_) => {
                     reader.end(End::Closed);
+                    reader.reap();
                     return;
                 }
             }
@@ -124,8 +163,10 @@ impl Connection {
                         reader.kill();
                         break;
                     }
+                    // A server that closes its output but keeps running holds ssh open.
                     Ok(None) | Err(_) => {
                         reader.end(End::Closed);
+                        reader.reap();
                         break;
                     }
                 }
@@ -140,8 +181,11 @@ impl Connection {
         }))
     }
 
+    /// Whether requests can still be answered: the connection hasn't ended and ssh is still
+    /// running. The reader may not have seen the end of a connection whose ssh just exited.
     pub fn alive(&self) -> bool {
         lock(&self.shared.state).ended.is_none()
+            && matches!(lock(&self.shared.child).try_wait(), Ok(None))
     }
 
     /// Sends `request` and waits up to `timeout` for its reply, the write included. A
@@ -225,30 +269,23 @@ impl Connection {
         self.shared.kill();
     }
 
-    /// After a failed start: the exit status of ssh, its stderr, and whether the server's
-    /// replies were garbled. Gives the process a moment to exit on its own, so the run
-    /// script's status survives.
-    pub fn finish(&self) -> (Option<i32>, String, bool) {
-        let start = Instant::now();
-        let code = loop {
-            let mut child = lock(&self.shared.child);
-            match child.try_wait() {
-                Ok(Some(status)) => break status.code(),
-                Ok(None) if start.elapsed() < Duration::from_secs(2) => {}
-                _ => {
-                    let _ = child.kill();
-                    break child.wait().ok().and_then(|s| s.code());
-                }
-            }
-            drop(child);
-            std::thread::sleep(Duration::from_millis(10));
-        };
+    /// After a failed start: the exit status of ssh, its stderr, and what came from the
+    /// host. Gives the process a moment to exit on its own, so the run script's status
+    /// survives, and stops reading stderr soon after, as a process ssh started may hold it.
+    pub fn finish(&self) -> (Option<i32>, String, Got) {
+        let code = self.shared.reap();
         let stderr = lock(&self.stderr)
             .take()
-            .and_then(|t| t.join().ok())
+            .map(|t| t.text(ssh::DRAIN))
             .unwrap_or_default();
-        let garbled = lock(&self.shared.state).ended == Some(End::Garbled);
-        (code, stderr, garbled)
+        let state = lock(&self.shared.state);
+        let got = match state.ended {
+            Some(End::Flooded) => Got::Flood,
+            Some(End::Garbled) => Got::Garbled,
+            _ if state.marked => Got::Marker,
+            _ => Got::Nothing,
+        };
+        (code, stderr, got)
     }
 }
 

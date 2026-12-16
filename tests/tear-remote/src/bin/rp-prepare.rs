@@ -432,8 +432,15 @@ impl Prepare {
         }
         let new = diff(before, after);
         // Relative destinations, `~` included, must be refused without touching anything.
+        // Beside an absolute Prepare in the same step, only writes under `cwd/`, where a
+        // relative path would land, count against it.
+        let stray = if preps.iter().all(|p| is_relative(p.dest_kind)) {
+            !new.is_empty()
+        } else {
+            new.iter().any(|k| k.trim_start_matches('-').starts_with("cwd/"))
+        };
         for (p, o) in preps.iter().zip(outs) {
-            if side.server.is_some() && is_relative(p.dest_kind) && (!matches!(o, Out::Err(_)) || !new.is_empty()) {
+            if side.server.is_some() && is_relative(p.dest_kind) && (!matches!(o, Out::Err(_)) || stray) {
                 return Err(Failure::assert(
                     "relative-refused",
                     format!(

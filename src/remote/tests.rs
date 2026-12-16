@@ -2002,6 +2002,20 @@ fn a_mac_slice_app_that_isnt_a_server_says_so() {
 }
 
 #[test]
+fn a_mac_whose_login_output_floods_the_app_names_the_login_scripts() {
+    let ssh = mac();
+    slice_app(
+        &ssh.home(),
+        "#!/bin/sh\nhead -c 70000 /dev/zero | tr '\\0' x\nexec sleep 5\n",
+    );
+    let client = Arc::new(Client::new(host("fake-mac-noisy"), ssh.transport(Vec::new())));
+    assert_eq!(
+        client.connect().unwrap_err(),
+        "fake-mac-noisy printed too much text before the Slice server could start. Make the login scripts there, such as ~/.bashrc, print nothing when there's no terminal."
+    );
+}
+
+#[test]
 fn a_helper_that_keeps_sshs_stderr_open_cant_stall_a_connect() {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("ssh");

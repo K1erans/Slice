@@ -553,6 +553,14 @@ mod tests {
     #[test]
     fn a_relative_or_tilde_destination_is_refused_and_makes_nothing() {
         let (place, url) = origin();
+        // These would land in the test's working directory. Never delete what's there.
+        let present = || -> Vec<&str> {
+            ["~", "slice-test-rel", "slice-test-rel1"]
+                .into_iter()
+                .filter(|path| fs::symlink_metadata(path).is_ok())
+                .collect()
+        };
+        assert_eq!(present(), Vec::<&str>::new(), "these must not exist before the test");
         let mut results = Vec::new();
         for dest in ["~/slice-test-tilde", "slice-test-rel/x", "slice-test-rel1"] {
             let opens = [
@@ -564,15 +572,7 @@ mod tests {
             ];
             results.extend(opens.map(|open| open.prepare()));
         }
-        // These would land in the test's working directory, so clean up before asserting.
-        let made: Vec<_> = ["~", "slice-test-rel", "slice-test-rel1"]
-            .into_iter()
-            .filter(|made| fs::symlink_metadata(made).is_ok())
-            .collect();
-        for made in &made {
-            let _ = fs::remove_dir_all(made);
-        }
-        assert_eq!(made, Vec::<&str>::new());
+        assert_eq!(present(), Vec::<&str>::new());
         for result in results {
             assert_eq!(
                 result.unwrap_err(),

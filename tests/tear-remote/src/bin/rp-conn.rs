@@ -233,7 +233,7 @@ impl Rig {
                     if !until(NOTICE, || !running(pid)) {
                         return fail(
                             "child-outlives-connection",
-                            format!("{how}: ssh child {pid} still runs after the connection ended"),
+                            format!("{how}: the ssh child still runs after the connection ended"),
                         );
                     }
                 }
@@ -362,7 +362,7 @@ impl Rig {
             if !until(NOTICE, || !exists(pid)) {
                 return fail(
                     "child-leaked-after-drop",
-                    format!("process {pid} (ssh stand-in or its helper) still exists after every Connection was dropped; state {:?}", proc_state(pid)),
+                    format!("a process (ssh stand-in or its helper) still exists after every Connection was dropped; state {:?}", proc_state(pid)),
                 );
             }
         }
@@ -684,7 +684,8 @@ impl Host for Conn {
                             return fail(
                                 "finish-bounded",
                                 format!(
-                                    "finish() took {took:?}: it joins the stderr thread, and a helper process holding stderr open kept it waiting (its own limit for the child is 2 s)"
+                                    "finish() took over 4 s ({}): it joins the stderr thread, and a helper process holding stderr open kept it waiting (its own limit for the child is 2 s)",
+                                    "the helper lives 7 s"
                                 ),
                             );
                         }

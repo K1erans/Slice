@@ -9,7 +9,9 @@ mod local;
 mod remote;
 
 use remote::Host;
-use remote::script::{BuildId, MISSING, NOT_WRITTEN, Script, UNSAFE, command};
+use remote::script::{
+    BuildId, CUT_OFF, IN_THE_WAY, MISSING, NOT_WRITTEN, READ_ONLY, Script, UNSAFE, command, upload,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -120,6 +122,9 @@ struct Sandbox {
     builds: [Build; 2],
     uid: u32,
     links: u32,
+    /// Builds whose installed file the model changed by hand since it was last installed:
+    /// running one may start it, and the client replaces it when it fails.
+    tampered: [bool; 2],
 }
 
 const HOMES: [&str; 6] = [
@@ -181,6 +186,7 @@ impl Sandbox {
             builds: [mk(1), mk(2)],
             uid,
             links: 0,
+            tampered: [false; 2],
         }
     }
 
@@ -263,8 +269,10 @@ impl Sandbox {
         }
     }
 
-    /// Starts an install, sends `bytes`, waits until the temp file holds them, then kills the
-    /// whole process group the way a dropped link kills sshd's session.
+    /// Starts an install, sends `bytes`, waits until the temp file holds what follows the
+    /// upload's line, then stops the whole process group with SIGTERM, as a shutdown would.
+    /// (A dropped link only closes stdin: that is `InstallCut`. Nothing can clean up after
+    /// SIGKILL.)
     fn killed_install(&self, b: u8, bytes: &[u8]) -> Out {
         use std::os::unix::process::CommandExt;
         let line = command(Script::Install(&self.builds[b as usize].id));
@@ -296,13 +304,13 @@ impl Sandbox {
                         .unwrap_or(0)
                 })
                 .unwrap_or(0);
-            if have as usize >= bytes.len() {
+            if have as usize >= bytes.len() - bytes.iter().position(|b| *b == b'\n').unwrap() - 1 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
         let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{pid}")])
+            .args(["-TERM", "--", &format!("-{pid}")])
             .status();
         let _ = child.wait();
         drop(stdin);
@@ -362,6 +370,7 @@ impl Sandbox {
                     return;
                 }
                 let bytes = fs::read(&p).unwrap();
+                self.tampered[build as usize] = true;
                 match how {
                     How::Half => fs::write(&p, &bytes[..bytes.len() / 2]).unwrap(),
                     How::Empty => fs::write(&p, b"").unwrap(),
@@ -390,6 +399,7 @@ impl Sandbox {
                 }
             }
             Act::Reset => {
+                self.tampered = [false; 2];
                 let l = self.home.join(".local");
                 if fs::symlink_metadata(&l).is_ok() {
                     fix_perms(&l);
@@ -495,34 +505,38 @@ fn unsafe_entry(p: &Path, uid: u32) -> bool {
 enum Expect {
     /// Installs: refuse with 4 and change nothing.
     Unsafe,
-    /// Installs: the folder can't be created or written.
-    Blocked,
+    /// Installs: a folder can't be created, entered or written (7).
+    ReadOnly,
+    /// Installs: something that isn't a folder is where one should be (8).
+    InTheWay,
     Ok,
 }
 
+/// Rule 7, going down from `~/.local/share`: each folder that exists is checked (and refused
+/// when unsafe) before anything is created in it or below it.
 fn expect_install(sb: &Sandbox, b: u8) -> Expect {
-    let (s, sv, d) = (sb.slice(), sb.server(), sb.dir(b));
-    let d_exists = fs::symlink_metadata(&d).is_ok();
-    if !d_exists {
-        // mkdir -p needs the deepest existing parent to be a writable folder
-        let parent = [&sv, &s]
-            .into_iter()
-            .find(|p| fs::symlink_metadata(p).is_ok());
-        if let Some(p) = parent {
-            let ok = is_dir_follow(p)
-                && fs::metadata(p).map(|m| m.mode() & 0o200 != 0).unwrap_or(false);
-            if !ok {
-                return Expect::Blocked;
+    // `~/.local/share` is the sandbox's own, made by `mkdir -p` when missing.
+    let mut writable = true;
+    for p in [sb.slice(), sb.server(), sb.dir(b)] {
+        match fs::symlink_metadata(&p) {
+            Ok(m) => {
+                if unsafe_entry(&p, sb.uid) {
+                    return Expect::Unsafe;
+                }
+                if !m.is_dir() {
+                    return Expect::InTheWay;
+                }
+                if m.mode() & 0o100 == 0 {
+                    return Expect::ReadOnly;
+                }
+                writable = m.mode() & 0o200 != 0;
             }
+            Err(_) if writable => return Expect::Ok,
+            Err(_) => return Expect::ReadOnly,
         }
     }
-    if unsafe_entry(&s, sb.uid) || unsafe_entry(&sv, sb.uid) || unsafe_entry(&d, sb.uid) {
-        return Expect::Unsafe;
-    }
-    if d_exists && fs::metadata(&d).map(|m| m.mode() & 0o200 == 0).unwrap_or(false) {
-        return Expect::Blocked;
-    }
-    Expect::Ok
+    // The build folder exists: the upload is written into it.
+    if writable { Expect::Ok } else { Expect::ReadOnly }
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -596,12 +610,13 @@ impl Sandbox {
             Act::InstallFull { build } => self.sh(
                 &command(Script::Install(&self.builds[build as usize].id)),
                 Some(home),
-                &self.builds[build as usize].good,
+                &upload(&self.builds[build as usize].good),
                 false,
                 false,
             ),
+            // The client's upload (its `cksum` line, then the server), cut short.
             Act::InstallCut { build, cut } => {
-                let g = &self.builds[build as usize].good;
+                let g = &upload(&self.builds[build as usize].good);
                 let n = match cut {
                     Cut::Zero => 0,
                     Cut::One => 1,
@@ -616,21 +631,27 @@ impl Sandbox {
                     false,
                 )
             }
-            Act::InstallWrong { build } => self.sh(
-                &command(Script::Install(&self.builds[build as usize].id)),
-                Some(home),
-                &self.builds[build as usize].wrong,
-                false,
-                false,
-            ),
+            // The good build's line, then bytes of the same length that aren't it.
+            Act::InstallWrong { build } => {
+                let b = &self.builds[build as usize];
+                let line = upload(&b.good)[..upload(&b.good).len() - b.good.len()].to_vec();
+                self.sh(
+                    &command(Script::Install(&b.id)),
+                    Some(home),
+                    &[line, b.wrong.clone()].concat(),
+                    false,
+                    false,
+                )
+            }
             Act::InstallKilled { build } => {
-                let g = &self.builds[build as usize].good;
-                self.killed_install(build, &g[..g.len() / 2])
+                let g = upload(&self.builds[build as usize].good);
+                let half = g.len() - self.builds[build as usize].good.len() / 2;
+                self.killed_install(build, &g[..half])
             }
             Act::InstallLimited { build } => self.sh(
                 &command(Script::Install(&self.builds[build as usize].id)),
                 Some(home),
-                &self.builds[build as usize].good,
+                &upload(&self.builds[build as usize].good),
                 true,
                 false,
             ),
@@ -639,7 +660,7 @@ impl Sandbox {
                 self.sh(
                     &command(Script::Install(&self.builds[0].id)),
                     if empty { Some("") } else { None },
-                    &self.builds[0].good,
+                    &upload(&self.builds[0].good),
                     false,
                     true,
                 )
@@ -725,6 +746,11 @@ impl TearHost for Scripts {
         let s1 = snapshot(&sb.home);
         let o1 = snapshot(&sb.outside);
         self.check(sb, &results, installs, &pre_install, &pre_run, &s0, &s1, &o0, &o1)?;
+        for r in &results {
+            if matches!(r.act, Act::InstallFull { .. }) && r.out.code == Some(0) {
+                sb.tampered[build_of(&r.act) as usize] = false;
+            }
+        }
         Ok(vec![(); n])
     }
 
@@ -820,10 +846,14 @@ impl Scripts {
                     let ran_wrong = out.contains("RAN-WRONG");
                     let started = out.contains("RAN-START");
                     let ended = out.contains(&format!("RAN-END-{}", sb.builds[b as usize].tag));
-                    if ran_wrong {
+                    // A file the model changed by hand after its install may start and fail:
+                    // its folder and file are still the user's alone, and the client replaces
+                    // a server that ends before its marker. Only an install must never leave one.
+                    let tampered = sb.tampered[b as usize];
+                    if ran_wrong && !tampered {
                         bad!("mismatch-not-run", format!("ran bytes that aren't the build: {who}"));
                     }
-                    if started && !ended {
+                    if started && !ended && !tampered {
                         bad!("mismatch-not-run", format!("ran a truncated build: {who}"));
                     }
                     if !installs && lone {
@@ -838,6 +868,7 @@ impl Scripts {
                                     bad!(unsafe_name(sb, b), format!("expected 4: {who}"));
                                 }
                             }
+                            RunExpect::Replace if tampered => {}
                             RunExpect::Replace => {
                                 if matches!(code, Some(c) if c != MISSING && c != UNSAFE) || code.is_none() {
                                     let name = if sb.exists_full(b) == Some(true) {
@@ -857,7 +888,7 @@ impl Scripts {
                         if s0 != s1 {
                             bad!("run-writes-nothing", format!("{who}: {:?}", diff(s0, s1)));
                         }
-                    } else if !matches!(code, Some(0) | Some(3) | Some(4)) {
+                    } else if !matches!(code, Some(0) | Some(3) | Some(4)) && !tampered {
                         bad!("run-status-mapped", who);
                     }
                 }
@@ -869,15 +900,16 @@ impl Scripts {
                             format!("without a usable HOME the install tried mkdir {logged:?}: {who}"),
                         );
                     }
-                    if code == Some(NOT_WRITTEN) {
-                        bad!("install-message-fits-cause", format!("HOME unset: exit 5 tells the user to check free space: {who}"));
+                    if code != Some(remote::script::NO_HOME) {
+                        bad!("install-message-fits-cause", format!("HOME unset or empty must be exit 9, which says so: {who}"));
                     }
                 }
                 Act::InstallKilled { .. } => {
                     let f = sb.bin(b);
                     let before = s0.get(&rel(sb, &f));
                     let after = s1.get(&rel(sb, &f));
-                    if before != after {
+                    // A whole install of the same build may run beside it.
+                    if lone && before != after {
                         bad!("killed-upload-installs-nothing", who);
                     }
                     let litter: Vec<_> = s1.keys().filter(|k| k.contains(".upload.") && !s0.contains_key(*k)).collect();
@@ -889,12 +921,12 @@ impl Scripts {
                     // an install
                     let e = pre_install[b as usize];
                     let full = matches!(r.act, Act::InstallFull { .. } | Act::InstallLimited { .. });
-                    if !matches!(code, Some(0) | Some(4) | Some(5)) {
+                    if !matches!(code, Some(0 | 4 | 5 | 6 | 7 | 8)) {
                         bad!("install-status-mapped", who);
                     }
-                    if !installs || lone {
+                    if lone {
                         match e {
-                            Expect::Unsafe if lone => {
+                            Expect::Unsafe => {
                                 if code != Some(UNSAFE) {
                                     bad!(unsafe_name(sb, b), format!("expected 4: {who}"));
                                 }
@@ -905,28 +937,39 @@ impl Scripts {
                                     );
                                 }
                             }
-                            Expect::Blocked if lone => {
-                                if code != Some(NOT_WRITTEN) {
-                                    bad!("blocked-5", who);
+                            // Each cause has its own status, so its own sentence: exit 5 says
+                            // to check the free space.
+                            Expect::ReadOnly => {
+                                if code != Some(READ_ONLY) {
+                                    bad!("install-message-fits-cause", format!("expected 7 (can't write): {who}"));
                                 }
-                                bad!(
-                                    "install-message-fits-cause",
-                                    format!("a folder that can't be created or written is exit 5, which tells the user to check free space: {who}"),
-                                );
                             }
-                            Expect::Ok if lone => {
-                                if matches!(r.act, Act::InstallLimited { .. }) {
+                            Expect::InTheWay => {
+                                if code != Some(IN_THE_WAY) {
+                                    bad!("install-message-fits-cause", format!("expected 8 (in the way): {who}"));
+                                }
+                            }
+                            Expect::Ok => match r.act {
+                                Act::InstallLimited { .. } => {
                                     if code != Some(NOT_WRITTEN) {
                                         bad!("limited-5", who);
                                     }
-                                    if s1.keys().any(|k| k.contains(".upload.")) {
-                                        bad!("no-stale-temp", who);
-                                    }
-                                } else if code != Some(0) {
-                                    bad!("install-ok", who);
                                 }
-                            }
-                            _ => {}
+                                Act::InstallFull { .. } => {
+                                    if code != Some(0) {
+                                        bad!("install-ok", who);
+                                    }
+                                }
+                                // Cut off or altered on the way: refused, with its own status.
+                                _ => {
+                                    if code != Some(CUT_OFF) {
+                                        bad!("installed-bytes-match-id", format!("expected 6 (cut off): {who}"));
+                                    }
+                                }
+                            },
+                        }
+                        if s1.keys().any(|k| k.contains(".upload.") && !s0.contains_key(k)) {
+                            bad!("no-stale-temp", format!("an install that ended left its temporary file: {who}"));
                         }
                     }
                     if code == Some(0) {

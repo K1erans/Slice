@@ -1196,7 +1196,7 @@ impl Session {
             self.reap(&live);
             return Err(fail(
                 "status-leaves-no-process",
-                format!("{kind:?} status left {live:?} running after its answer"),
+                format!("{kind:?} status left {} process(es) running after its answer", live.len()),
             ));
         }
         Ok(())
@@ -1380,7 +1380,7 @@ impl Session {
             self.reap(&live);
             return Err(fail(
                 "no-orphans",
-                format!("{kind:?} sign-in {id} ended but {live:?} still run"),
+                format!("{kind:?} sign-in {id} ended but {} process(es) still run", live.len()),
             ));
         }
         Ok(())
@@ -1473,7 +1473,7 @@ impl Session {
             self.reap(&live);
             return Err(fail(
                 "no-orphans",
-                format!("after stdin closed {live:?} still run"),
+                format!("after stdin closed {} process(es) still run", live.len()),
             ));
         }
         if !status.success() {

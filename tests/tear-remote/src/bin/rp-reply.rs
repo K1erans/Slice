@@ -133,7 +133,7 @@ fn request(kind: Kind, tag: &str) -> Request {
 /// How many refusable replies the model has for `kind`.
 fn bad_count(kind: Kind) -> usize {
     match kind {
-        Kind::Snapshot => 5,
+        Kind::Snapshot => 6,
         Kind::Patch | Kind::BranchPatch => 2,
         Kind::Stats => 2,
         Kind::Checkout => 3,
@@ -159,7 +159,15 @@ fn reply(kind: Kind, real: &Snapshot, bad: Option<usize>) -> Response {
                 1 => s.target.root = "relative/root".into(),
                 2 => s.current = s.branches.len(),
                 3 => s.commits[0].sha = "abc".into(),
-                _ => s.tags[0].sha = "zz".repeat(20),
+                4 => s.tags[0].sha = "zz".repeat(20),
+                // History adds a card's counts up, as it does for a Stats reply.
+                _ => {
+                    s.commits[0].stats = Some(vec![FileStat {
+                        path: "a".into(),
+                        additions: 1usize << 40,
+                        deletions: 0,
+                    }])
+                }
             }
             Response::Snapshot(Ok(s))
         }
@@ -340,6 +348,12 @@ struct Rig {
 
 fn lost_text(host: &str) -> String {
     format!("Lost connection to {host}.")
+}
+
+impl Call {
+    fn kind_name_for(&self, _: &Response) -> String {
+        format!("{:?}", self.kind)
+    }
 }
 
 impl Rig {
@@ -546,7 +560,8 @@ impl Rig {
         self.calls[call].expect = expect;
         let out = self.calls[call].outcome.clone();
         self.wait_outcome(&out, &tag)?;
-        if kills {
+        // A refused reply ends the connection; an accepted one (reported by check_calls) doesn't.
+        if kills && matches!(*lk(&out), Some(Err(_))) {
             self.dead[session] = true;
         }
         Ok(())
@@ -605,7 +620,7 @@ impl Rig {
                 (Some(Ok(r)), Expect::Lost) => {
                     return Err(Failure::assert(
                         "invalid-reply-accepted",
-                        format!("{tag}: a reply that must be refused was accepted: {}", short(&format!("{r:?}"))),
+                        format!("{tag}: a reply that must be refused was accepted ({})", self.calls[i].kind_name_for(&r)),
                     ));
                 }
                 (Some(other), expect) => {
@@ -734,6 +749,11 @@ exit 99
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
     bin
+}
+
+/// How many threads `pid` still has, its own included.
+fn threads(pid: u32) -> usize {
+    std::fs::read_dir(format!("/proc/{pid}/task")).map(|d| d.count()).unwrap_or(0)
 }
 
 static TRIAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -882,9 +902,12 @@ impl Host for Client_ {
                     let pid = rig.session_pid(s);
                     let before = rig.sessions();
                     kill9(pid);
-                    // Spin until ssh has exited, then connect at once.
+                    // Spin until ssh has exited, then connect at once. A killed process
+                    // with threads shows as a zombie while its other threads are still
+                    // exiting, and its parent can't reap it until they are gone, so wait
+                    // for those too.
                     let end = Instant::now() + NOTICE;
-                    while running(pid) && Instant::now() < end {
+                    while (running(pid) || threads(pid) > 1) && Instant::now() < end {
                         std::hint::spin_loop();
                     }
                     // Control: RP_SETTLE_MS gives the client's reader thread time to see ssh go.
@@ -915,7 +938,7 @@ impl Host for Client_ {
                             return Err(Failure::assert(
                                 "connect-ok-on-dead-connection",
                                 format!(
-                                    "connect() returned Ok(()) after ssh (pid {pid}) had already exited and started no new server; the next request returned {:?}",
+                                    "connect() returned Ok(()) after ssh had already exited and started no new server; the next request returned {:?}",
                                     r.map(|r| r.map(|_| "a reply"))
                                 ),
                             ));
@@ -1129,7 +1152,7 @@ impl Host for Client_ {
                         if took > Duration::from_secs(3) {
                             return Err(Failure::assert(
                                 "connect-bounded",
-                                format!("connect() took {took:?}: the probe's ssh exited at once, but a helper it started kept its stderr open and once() joins that pipe's thread"),
+                                format!("connect() took over 3 s: the probe's ssh exited at once, but a helper it started kept its stderr open and once() joins that pipe's thread"),
                             ));
                         }
                     }

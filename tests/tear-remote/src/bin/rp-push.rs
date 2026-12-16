@@ -224,6 +224,11 @@ fn truth(root: &Path, env: &[(String, String)]) -> Option<Checkout> {
         return None;
     }
     let (okp, push) = g(root, "work", &["remote", "get-url", "--push", "--all", "origin"], env);
+    // An origin or push URL with a line break, two push URLs included, names no one
+    // destination, so Slice refuses to read the checkout at all.
+    if origin.trim_end().contains(char::is_control) || okp && push.trim_end().contains(char::is_control) {
+        return None;
+    }
     let (_, branch) = g(root, "work", &["branch", "--show-current"], env);
     let (okh, head) = g(root, "work", &["rev-parse", "--verify", "HEAD"], env);
     Some(Checkout {

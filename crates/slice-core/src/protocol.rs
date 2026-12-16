@@ -18,8 +18,9 @@ use std::sync::{Arc, Mutex};
 /// Bumped whenever a request or reply changes shape.
 pub const VERSION: u32 = 3;
 
-/// Written by the Slice server on stdout before its first frame. The client discards whatever
-/// comes before it, up to [`MARKER_WITHIN`] bytes, so a login banner can't break the connection.
+/// Written by the Slice server on stdout before its first frame, after a newline (see
+/// [`announce`]). The client discards whatever comes before it, up to [`MARKER_WITHIN`] bytes,
+/// so a login banner can't break the connection.
 pub const MARKER: &[u8] = b"\x00SLICE-SERVER-1\x00";
 
 /// How far into the output the client looks for [`MARKER`].
@@ -181,7 +182,8 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
 pub fn skip_to_marker(r: &mut impl Read) -> io::Result<()> {
     let mut matched = 0;
     let mut byte = [0; 1];
-    for _ in 0..MARKER_WITHIN + MARKER.len() {
+    // The banner may fill MARKER_WITHIN; `announce`'s newline and the marker come after it.
+    for _ in 0..MARKER_WITHIN + 1 + MARKER.len() {
         r.read_exact(&mut byte)?;
         matched = if byte[0] == MARKER[matched] {
             matched + 1
@@ -255,18 +257,26 @@ pub fn serve(
     result
 }
 
-/// `slice-server --stdio`: writes [`MARKER`], then serves stdin and stdout with this
+/// `slice-server --stdio`: [`announce`]s itself, then serves stdin and stdout with this
 /// executable's build id.
 pub fn serve_stdio(tools: Tools) -> io::Result<()> {
     let exe = std::env::current_exe()
         .and_then(std::fs::read)
         .map_err(|e| io::Error::new(e.kind(), format!("can't read its own executable. {e}")))?;
     let build = build_id(&exe);
-    // Marks where the protocol starts, after anything the login shell printed.
     let mut stdout = io::stdout();
-    stdout.write_all(MARKER)?;
-    stdout.flush()?;
+    announce(&mut stdout)?;
     serve(io::stdin().lock(), stdout, &build, tools)
+}
+
+/// Marks where the protocol starts, after anything the login shell printed: a newline, then
+/// [`MARKER`]. The marker begins and ends with NUL, so a banner that ends in the marker
+/// without its last NUL would be completed by the marker's first byte. The newline isn't in
+/// the marker, so it ends any partial match before the real marker begins.
+pub fn announce(w: &mut impl Write) -> io::Result<()> {
+    w.write_all(b"\n")?;
+    w.write_all(MARKER)?;
+    w.flush()
 }
 
 /// What every request thread of one connection shares.
@@ -410,15 +420,20 @@ pub fn answer(request: Request) -> Response {
     }
 }
 
-/// Sends one reply. An answer too large for a frame goes out as an error instead, so one big
-/// diff can't end the connection.
+/// Sends one reply. An answer that can't be encoded goes out as an error instead, so every
+/// request is answered: one too large for a frame, so one big diff can't end the connection,
+/// or one that holds a value JSON can't carry, such as a path that isn't UTF-8.
 fn reply<W: Write>(output: &Mutex<W>, id: u64, response: &Response) -> io::Result<()> {
     let bytes = match encode(id, response) {
-        Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
-            let error = Response::Error("The answer is larger than Slice can receive.".into());
-            encode(id, &error)?
+        Ok(bytes) => bytes,
+        Err(e) => {
+            let error = if e.kind() == io::ErrorKind::InvalidInput {
+                "The answer is larger than Slice can receive.".to_owned()
+            } else {
+                format!("The Slice server couldn't send its answer. {e}")
+            };
+            encode(id, &Response::Error(error))?
         }
-        other => other?,
     };
     write_frame(&mut *lock(output), &bytes)
 }

@@ -12,7 +12,7 @@ pub mod test_sshd;
 mod tests;
 
 use crate::local::Result;
-use connection::Connection;
+use connection::{Connection, Got};
 use script::{BuildId, Script, command};
 use serde::{Deserialize, Serialize};
 pub use servers::{Candidate, Platform};
@@ -30,15 +30,21 @@ use std::time::{Duration, Instant};
 /// names, users and addresses, so nothing can be read as an ssh option or as shell syntax
 /// (ssh before 9.6 puts the host into a user's `ProxyCommand %h` unchanged), and leaves
 /// every other name to ssh, which reports a host it can't resolve. IPv6 addresses pass in
-/// both `::1` and `[::1]` form, with a `%zone`.
+/// both `::1` and `[::1]` form, with a `%zone`. A host is at most [`Host::MAX`] characters,
+/// as a DNS name is, so it always fits on ssh's command line.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Host(String);
 
 impl Host {
+    pub const MAX: usize = 255;
+
     pub fn parse(s: &str) -> Result<Host> {
         if s.is_empty() {
             return Err("Enter a host.".into());
+        }
+        if s.chars().count() > Host::MAX {
+            return Err(format!("A host can't be longer than {} characters.", Host::MAX));
         }
         // `user@-x` hands ssh, and a user's `ProxyCommand %h`, a host that starts with `-`.
         if s.starts_with('-') || s.contains("@-") {
@@ -122,12 +128,21 @@ pub struct Client {
     live: Mutex<Option<Arc<Connection>>>,
 }
 
-/// Why starting the installed server gave no connection.
-enum Start {
-    /// Not installed yet, or installed but not this build, or it answers in a way this
-    /// build can't read: installing this build may fix it.
-    Install,
-    /// ssh's exit status, when it ended, and the sentence for it.
+/// Why starting a Slice server on the host gave no connection.
+enum Why {
+    /// Nothing is installed there yet: the run script's exit 3.
+    Missing,
+    /// It answered Hello with another protocol version or build.
+    Mismatch,
+    /// It ended before its marker, though ssh worked: it crashed, couldn't be run, or quit.
+    /// stderr's last line, if any.
+    Quit(Option<String>),
+    /// Its marker came, then output that isn't a reply: something on the host printed a
+    /// marker of its own.
+    Garbled,
+    /// The host printed more than `MARKER_WITHIN` before the marker.
+    Flood,
+    /// Anything else, with ssh's exit status and the sentence for it.
     Failed(Option<i32>, String),
 }
 
@@ -256,14 +271,26 @@ impl Client {
         let server = servers::find(platform, &self.transport.servers);
         let build = server.as_deref().map(BuildId::of);
         let mut tried = Tried::default();
+        // Why the Slice app couldn't serve, for the sentence when nothing else is left.
+        let mut app = None;
         loop {
-            match servers::choose(&self.host, platform, tried, build.is_some())? {
+            let choice = match servers::choose(&self.host, platform, tried, build.is_some()) {
+                Ok(choice) => choice,
+                Err(e) if build.is_none() => {
+                    return Err(app.and_then(|why| self.app_failed(why, platform)).unwrap_or(e));
+                }
+                Err(e) => return Err(e),
+            };
+            match choice {
                 Choice::Installed => {
                     let build = build.as_ref().expect("chosen only when bundled");
                     match self.start(Script::Run(build), HELLO, |id| id == build.as_str()) {
                         Ok(connection) => return Ok(connection),
-                        Err(Start::Install) => tried.installed = true,
-                        Err(Start::Failed(_, e)) => return Err(e),
+                        // `choose` says when even a reinstall didn't match.
+                        Err(Why::Missing | Why::Mismatch) => tried.installed = true,
+                        // A damaged install may crash or fail to run: replace it, once.
+                        Err(Why::Quit(_)) if !tried.uploaded => tried.installed = true,
+                        Err(why) => return Err(self.failed(why)),
                     }
                 }
                 // The short wait only helps when an upload can follow a missing or older app.
@@ -275,8 +302,11 @@ impl Client {
                     Ok(connection) => return Ok(connection),
                     // Only ssh itself failing (255) stops here: an app that is missing,
                     // refused or another version leaves the upload.
-                    Err(Start::Failed(Some(255), e)) => return Err(e),
-                    Err(_) => tried.app = true,
+                    Err(Why::Failed(Some(255), e)) => return Err(e),
+                    Err(why) => {
+                        tried.app = true;
+                        app = Some(why);
+                    }
                 },
                 Choice::Upload => {
                     let (build, server) = build.as_ref().zip(server.as_deref()).expect("bundled");
@@ -305,7 +335,8 @@ impl Client {
 
     fn install(&self, build: &BuildId, server: &[u8]) -> Result<()> {
         let install = command(Script::Install(build));
-        let done = ssh::once(&self.transport, &self.host, &install, server, UPLOAD)?;
+        let upload = script::upload(server);
+        let done = ssh::once(&self.transport, &self.host, &install, &upload, UPLOAD)?;
         match done.code {
             Some(0) => Ok(()),
             code => Err(ssh::failure(&self.host, code, &done.stderr)),
@@ -319,21 +350,80 @@ impl Client {
         script: Script,
         hello: Duration,
         accept: impl Fn(&str) -> bool,
-    ) -> std::result::Result<Arc<Connection>, Start> {
+    ) -> std::result::Result<Arc<Connection>, Why> {
         let run = command(script);
         let connection = Connection::start(&self.transport, &self.host, &run)
-            .map_err(|e| Start::Failed(None, e))?;
+            .map_err(|e| Why::Failed(None, e))?;
         match connection.call(&Request::Hello { version: VERSION }, hello) {
             Ok(Response::Hello {
                 version, build: id, ..
             }) if version == VERSION && accept(&id) => Ok(connection),
-            Ok(_) => Err(Start::Install),
-            Err(_) => match connection.finish() {
-                (_, _, true) | (Some(script::MISSING), _, _) => Err(Start::Install),
-                (code, stderr, _) => {
-                    Err(Start::Failed(code, ssh::failure(&self.host, code, &stderr)))
-                }
-            },
+            Ok(_) => Err(Why::Mismatch),
+            Err(_) => {
+                let (code, stderr, got) = connection.finish();
+                // ssh exits 255 for its own failures; the scripts have their own statuses.
+                let quit = code.is_some_and(|c| c != 255 && !script::refused(c));
+                Err(match got {
+                    Got::Garbled => Why::Garbled,
+                    Got::Flood => Why::Flood,
+                    _ if code == Some(script::MISSING) => Why::Missing,
+                    Got::Nothing if quit => Why::Quit(ssh::last_line(&stderr)),
+                    Got::Marker if quit => Why::Failed(code, self.stopped(&stderr, false)),
+                    _ => Why::Failed(code, ssh::failure(&self.host, code, &stderr)),
+                })
+            }
         }
+    }
+
+    /// The sentence for an installed server that stopped before it answered Hello.
+    fn stopped(&self, stderr: &str, reinstalled: bool) -> String {
+        let again = if reinstalled {
+            ", even after reinstalling it"
+        } else {
+            ""
+        };
+        let said = ssh::last_line(stderr).map_or_else(String::new, |l| format!(" It said: {l}"));
+        format!(
+            "The Slice server on {} stopped before it answered{again}.{said}",
+            self.host.as_str()
+        )
+    }
+
+    /// The sentence for an installed server that couldn't serve, when nothing is left to try.
+    fn failed(&self, why: Why) -> String {
+        let host = self.host.as_str();
+        let quiet = "Make the login scripts there, such as ~/.bashrc, print nothing when there's no terminal.";
+        match why {
+            Why::Missing | Why::Mismatch => format!(
+                "The Slice server on {host} doesn't match this version of Slice, even after reinstalling it."
+            ),
+            Why::Quit(said) => self.stopped(said.as_deref().unwrap_or(""), true),
+            Why::Garbled => format!(
+                "{host} printed text before the Slice server started that Slice can't read past. {quiet}"
+            ),
+            Why::Flood => {
+                format!("{host} printed too much text before the Slice server could start. {quiet}")
+            }
+            Why::Failed(_, e) => e,
+        }
+    }
+
+    /// The sentence for a Mac whose Slice app couldn't serve, when this Slice has no macOS
+    /// server to upload instead; `None` leaves `choose`'s, for a Mac without the app.
+    fn app_failed(&self, why: Why, platform: Platform) -> Option<String> {
+        let host = self.host.as_str();
+        let manual = servers::manual_text(platform);
+        Some(match why {
+            Why::Missing => return None,
+            Why::Failed(Some(script::UNSAFE), _) => format!(
+                "Slice won't run the Slice app on {host}: ~/Applications/Slice.app or a folder it is in belongs to another user or others can write to it. Make them yours alone, or put a macOS Slice server in {manual}."
+            ),
+            Why::Mismatch => format!(
+                "The Slice app on {host} is a different version of Slice. Install this version of Slice there, or put a macOS Slice server in {manual}."
+            ),
+            _ => format!(
+                "The Slice app on {host} didn't start as a Slice server, so it may be too old. Update Slice there, or put a macOS Slice server in {manual}."
+            ),
+        })
     }
 }

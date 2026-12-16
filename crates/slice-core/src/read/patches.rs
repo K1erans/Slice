@@ -7,8 +7,13 @@ use std::{
     path::Path,
 };
 
+// Budgets count the JSON-encoded size (see [`json_len`]), because a Snapshot crosses the Slice
+// server's wire as one frame: a control byte costs six bytes there. A Snapshot carries at most
+// six budgeted categories (untracked, staged and unstaged changes, the tip commit, the stash
+// previews together, and merge conflicts), which leaves room for paths, history and refs.
 pub(super) const FILE_BYTES: usize = 512 * 1024;
-pub(super) const TOTAL_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const TOTAL_BYTES: usize = 2 * 1024 * 1024;
+const _: () = assert!(6 * TOTAL_BYTES + 4 * 1024 * 1024 <= crate::protocol::MAX_FRAME);
 const LARGE: &str = "Patch exceeds the preview limit. Inspect this change in Git.";
 const BINARY: &str = "Binary or non-UTF-8 file. No text preview.";
 
@@ -29,6 +34,10 @@ pub fn patch(root: &Path, sha: &str) -> Result<Vec<FileDiff>> {
 
 /// Compare the committed branch with its fork point, excluding worktree edits.
 pub fn branch_patch(target: &crate::Target, base: &str) -> Result<Vec<FileDiff>> {
+    // Git would read a base like --output=x as an option.
+    if base.starts_with('-') {
+        return Err("Choose a branch to compare with.".into());
+    }
     if &super::target(&target.root)? != target {
         return Err("The checkout changed. Refresh the repository to review it.".into());
     }
@@ -39,7 +48,8 @@ pub fn branch_patch(target: &crate::Target, base: &str) -> Result<Vec<FileDiff>>
     )
 }
 
-pub(super) fn stash(root: &Path, sha: &str) -> Result<Vec<FileDiff>> {
+/// One stash's files. The stash previews of a Snapshot share `budget`.
+pub(super) fn stash(root: &Path, sha: &str, budget: &mut usize) -> Result<Vec<FileDiff>> {
     actions::commit_id(sha)?;
     // Use the same immutable stash for both reads. "stash show" compares
     // the working tree to the base, but Pop --index also restores parent 2.
@@ -51,13 +61,12 @@ pub(super) fn stash(root: &Path, sha: &str) -> Result<Vec<FileDiff>> {
     )?;
     let shown: HashSet<_> = files.iter().map(|f| f.path.as_str()).collect();
     staged.retain(|f| !shown.contains(f.path.as_str()));
-    let mut remaining = TOTAL_BYTES.saturating_sub(files.iter().map(|f| f.unified.len()).sum());
-    for mut file in staged {
-        if file.unified.len() > remaining {
+    files.extend(staged);
+    for file in &mut files {
+        if json_len(&file.unified) > *budget {
             file.unified = LARGE.into();
         }
-        remaining = remaining.saturating_sub(file.unified.len());
-        files.push(file);
+        *budget = budget.saturating_sub(json_len(&file.unified));
     }
     Ok(files)
 }
@@ -155,7 +164,7 @@ fn read(root: &Path, command: &[&str], tail: &[&str]) -> Result<Vec<FileDiff>> {
                 match section {
                     None => BINARY.into(),
                     Some(s) if status.starts_with('R') && !s.contains("\n@@ ") => {
-                        format!("Renamed from {first}")
+                        format!("Renamed from {}", shown(first))
                     }
                     Some(s) => hunks(s).into(),
                 }
@@ -164,7 +173,7 @@ fn read(root: &Path, command: &[&str], tail: &[&str]) -> Result<Vec<FileDiff>> {
         if !fits(&unified, budget) {
             unified = LARGE.into();
         } else {
-            budget -= unified.len();
+            budget -= json_len(&unified);
         }
         files.push(FileDiff {
             path: path.into(),
@@ -216,8 +225,33 @@ fn hunks(section: &str) -> &str {
     }
 }
 
+/// The bytes `text` takes inside a JSON string, as serde_json writes it.
+pub(super) fn json_len(text: &str) -> usize {
+    text.bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0..0x20 => 6,
+            _ => 1,
+        })
+        .sum()
+}
+
+/// A path as one line of diff text: Git allows any byte but NUL in a name, and a line
+/// break would start a line the diff view reads as a hunk.
+fn shown(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if c.is_control() && c != '\t' {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn fits(text: &str, budget: usize) -> bool {
-    text.len() <= FILE_BYTES.min(budget)
+    json_len(text) <= FILE_BYTES.min(budget)
         && text.lines().take(5001).count() <= 5000
         && text.lines().all(|line| line.len() <= 16 * 1024)
 }
@@ -246,7 +280,11 @@ pub(super) fn added(path: &str, bytes: Option<&[u8]>, budget: &mut usize) -> Fil
     if !text.ends_with('\n') {
         unified.push_str("\n\\ No newline at end of file\n");
     }
-    *budget = budget.saturating_sub(unified.len());
+    let size = json_len(&unified);
+    if size > FILE_BYTES.min(*budget) {
+        return FileDiff::new(path, LARGE);
+    }
+    *budget -= size;
     FileDiff {
         path: path.into(),
         unified,

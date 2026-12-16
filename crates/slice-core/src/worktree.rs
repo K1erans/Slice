@@ -306,22 +306,57 @@ impl Open {
             Self::Existing(root) => return Ok(root.clone()),
             Self::Clone { dest, .. } | Self::Create { dest, .. } => dest.clone(),
         };
-        let parent = dest.parent().ok_or("Choose a destination folder.")?;
-        if dest.try_exists().map_err(|e| e.to_string())? || dest.is_symlink() {
-            return Err(
-                "Destination already exists. Pick another name or open the existing folder.".into(),
-            );
+        // A relative path or `~` would resolve against wherever this process runs.
+        if !dest.is_absolute() {
+            return Err("Enter an absolute path that starts with “/”.".into());
         }
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        match self {
+        let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else {
+            return Err("Choose a destination folder.".into());
+        };
+        // Check everything that can be checked before anything is made on disk.
+        match &self {
             Self::Clone { url, .. } => {
-                if !safe_clone_url(&url) {
+                if !safe_clone_url(url) {
                     return Err("Use a Git URL without credentials, a query or a fragment.".into());
                 }
-                let destination = dest
-                    .file_name()
-                    .and_then(|p| p.to_str())
-                    .ok_or("Invalid clone destination.")?;
+                if name.to_str().is_none() {
+                    return Err("Invalid clone destination.".into());
+                }
+            }
+            Self::Create { branch, .. } => new_branch(branch)?,
+            Self::Existing(_) => unreachable!(),
+        }
+        const EXISTS: &str =
+            "Destination already exists. Pick another name or open the existing folder.";
+        if dest.try_exists().map_err(|e| e.to_string())? || dest.is_symlink() {
+            return Err(EXISTS.into());
+        }
+        let parents = make_parents(parent)?;
+        // Claiming the folder is the one atomic step: of two Prepares into one destination,
+        // only one gets it, and only the one that made it ever removes it.
+        if let Err(e) = fs::create_dir(&dest) {
+            remove_parents(&parents);
+            return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+                EXISTS.into()
+            } else {
+                e.to_string()
+            });
+        }
+        let made = self.fill(&dest, parent, name);
+        if let Err(e) = &made
+            && !e.starts_with(KEPT)
+        {
+            let _ = fs::remove_dir_all(&dest);
+            remove_parents(&parents);
+        }
+        made.map(|()| dest)
+    }
+
+    /// Clones or creates the repository in `dest`, an empty folder this request made.
+    fn fill(self, dest: &Path, parent: &Path, name: &std::ffi::OsStr) -> Result<()> {
+        match self {
+            Self::Clone { url, .. } => {
+                let destination = name.to_str().ok_or("Invalid clone destination.")?;
                 git(parent, &["clone", "--", &url, destination])?;
             }
             Self::Create {
@@ -331,8 +366,7 @@ impl Open {
                 license,
                 ..
             } => {
-                fs::create_dir(&dest).map_err(|e| e.to_string())?;
-                git(&dest, &["init", "-b", &branch])?;
+                git(dest, &["init", "-b", &branch])?;
                 let mut files = Vec::new();
                 let mut write = |file: &'static str, data: &str| -> Result<()> {
                     fs::File::create_new(dest.join(file))
@@ -361,14 +395,14 @@ impl Open {
                 if !files.is_empty() {
                     let mut add = vec!["add", "--"];
                     add.extend(files);
-                    git(&dest, &add)?;
+                    git(dest, &add)?;
                     if git(
-                        &dest,
+                        dest,
                         &["-c", "user.useConfigOnly=true", "var", "GIT_AUTHOR_IDENT"],
                     )
                     .is_ok()
                         && git(
-                            &dest,
+                            dest,
                             &[
                                 "-c",
                                 "user.useConfigOnly=true",
@@ -378,16 +412,225 @@ impl Open {
                         )
                         .is_ok()
                     {
-                        git(&dest, &["commit", "-m", "Initial commit"]).map_err(|e| {
-                            format!(
-                                "Repository created. Open it locally to retry the first commit. {e}"
-                            )
+                        git(dest, &["commit", "-m", "Initial commit"]).map_err(|e| {
+                            format!("{KEPT} Open it locally to retry the first commit. {e}")
                         })?;
                     }
                 }
             }
-            _ => unreachable!(),
+            Self::Existing(_) => unreachable!(),
         }
-        Ok(dest)
+        Ok(())
+    }
+}
+
+/// How a Create that made the repository but not its first commit begins its error. Only then
+/// does a failed Prepare keep its folder, so the person can open it and commit.
+const KEPT: &str = "Repository created.";
+
+/// Refuses a name `git init -b` can't use or would read as something else, before any folder
+/// is made. Matches the branch name checks for an existing repository.
+fn new_branch(name: &str) -> Result<()> {
+    // `--branch` alone accepts `@{-1}` and substitutes a previous checkout.
+    if name == "@"
+        || name.starts_with('-')
+        || !git(Path::new("/"), &["check-ref-format", "--branch", name])
+            .is_ok_and(|out| out.trim_end() == name)
+    {
+        return Err("Choose a valid default branch name in Settings → Git.".into());
+    }
+    Ok(())
+}
+
+/// Makes `dir` and every missing folder above it. Returns the ones it made, outermost first.
+fn make_parents(dir: &Path) -> Result<Vec<PathBuf>> {
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|a| fs::symlink_metadata(a).is_err())
+        .collect();
+    let mut made = Vec::new();
+    for folder in missing.into_iter().rev() {
+        match fs::create_dir(folder) {
+            Ok(()) => made.push(folder.to_owned()),
+            // Another Prepare made it first, or `..` named one that is already there.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && folder.is_dir() => {}
+            Err(e) => {
+                remove_parents(&made);
+                return Err(e.to_string());
+            }
+        }
+    }
+    Ok(made)
+}
+
+/// Removes the folders [`make_parents`] made, innermost first, leaving any that are no
+/// longer empty.
+fn remove_parents(made: &[PathBuf]) {
+    for folder in made.iter().rev() {
+        let _ = fs::remove_dir(folder);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::Repo;
+    use std::sync::{Arc, Barrier};
+
+    fn create(dest: PathBuf, branch: &str) -> Open {
+        Open::Create {
+            dest,
+            branch: branch.into(),
+            readme: Some("hello\n".into()),
+            ignore: "Rust".into(),
+            license: "MIT".into(),
+        }
+    }
+
+    /// A repository with one commit to clone, inside a folder for destinations.
+    fn origin() -> (Repo, String) {
+        let place = Repo::new();
+        let seed = place.root.join("seed");
+        fs::create_dir(&seed).unwrap();
+        git(&seed, &["init", "-b", "main"]).unwrap();
+        fs::write(seed.join("f"), "f\n").unwrap();
+        git(&seed, &["add", "f"]).unwrap();
+        git(
+            &seed,
+            &["-c", "user.name=T", "-c", "user.email=t@e", "commit", "-m", "one"],
+        )
+        .unwrap();
+        let url = seed.display().to_string();
+        (place, url)
+    }
+
+    /// Whether `dir` is the top of its own repository.
+    fn repository(dir: &Path) -> bool {
+        git(dir, &["rev-parse", "--show-toplevel"])
+            .is_ok_and(|top| Path::new(top.trim_end()) == dir)
+    }
+
+    #[test]
+    fn two_prepares_into_one_folder_never_both_succeed_or_leave_a_failure_behind() {
+        let (place, url) = origin();
+        let clone = |dest: &Path| Open::Clone {
+            url: url.clone(),
+            dest: dest.to_owned(),
+        };
+        let failing = |dest: &Path| Open::Clone {
+            url: place.root.join("missing").display().to_string(),
+            dest: dest.to_owned(),
+        };
+        for round in 0..30 {
+            let dest = place.root.join(format!("race{round}"));
+            let pair = match round % 3 {
+                0 => [create(dest.clone(), "main"), create(dest.clone(), "main")],
+                1 => [clone(&dest), create(dest.clone(), "main")],
+                _ => [create(dest.clone(), "main"), failing(&dest)],
+            };
+            let start = Arc::new(Barrier::new(2));
+            let results: Vec<_> = pair
+                .map(|open| {
+                    let start = start.clone();
+                    std::thread::spawn(move || {
+                        start.wait();
+                        open.prepare()
+                    })
+                })
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect();
+            let won = results.iter().filter(|r| r.is_ok()).count();
+            assert!(won <= 1, "round {round}: {results:?}");
+            if won == 1 {
+                assert!(repository(&dest), "round {round}: {results:?}");
+            } else {
+                assert!(!dest.exists(), "round {round}: {results:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_relative_or_tilde_destination_is_refused_and_makes_nothing() {
+        let (place, url) = origin();
+        let mut results = Vec::new();
+        for dest in ["~/slice-test-tilde", "slice-test-rel/x", "slice-test-rel1"] {
+            let opens = [
+                Open::Clone {
+                    url: url.clone(),
+                    dest: dest.into(),
+                },
+                create(dest.into(), "main"),
+            ];
+            results.extend(opens.map(|open| open.prepare()));
+        }
+        // These would land in the test's working directory, so clean up before asserting.
+        let made: Vec<_> = ["~", "slice-test-rel", "slice-test-rel1"]
+            .into_iter()
+            .filter(|made| fs::symlink_metadata(made).is_ok())
+            .collect();
+        for made in &made {
+            let _ = fs::remove_dir_all(made);
+        }
+        assert_eq!(made, Vec::<&str>::new());
+        for result in results {
+            assert_eq!(
+                result.unwrap_err(),
+                "Enter an absolute path that starts with “/”."
+            );
+        }
+        drop(place);
+    }
+
+    #[test]
+    fn a_create_with_an_invalid_branch_makes_no_folder_and_can_be_retried() {
+        let place = Repo::new();
+        let parent = place.root.join("new");
+        let dest = parent.join("repo");
+        for branch in ["a..b", "", "a@{b", "@", "x.lock", "-x", "x\ny", "@{-1}"] {
+            assert_eq!(
+                create(dest.clone(), branch).prepare().unwrap_err(),
+                "Choose a valid default branch name in Settings → Git.",
+                "{branch:?}"
+            );
+            assert!(!parent.exists(), "{branch:?}");
+        }
+        assert_eq!(create(dest.clone(), "feat/x").prepare().unwrap(), dest);
+        assert_eq!(git(&dest, &["symbolic-ref", "HEAD"]).unwrap(), "refs/heads/feat/x\n");
+    }
+
+    #[test]
+    fn a_failed_prepare_leaves_no_folder_and_no_new_parents() {
+        let place = Repo::new();
+        let missing = place.root.join("missing").display().to_string();
+        let nested = place.root.join("a/b/c");
+        let failing = Open::Clone {
+            url: missing.clone(),
+            dest: nested.clone(),
+        };
+        assert!(failing.prepare().is_err());
+        assert!(!place.root.join("a").exists());
+
+        // `n/..` names `place` itself, which exists, so nothing is made.
+        for open in [
+            Open::Clone {
+                url: missing,
+                dest: place.root.join("n/.."),
+            },
+            create(place.root.join("n/.."), "main"),
+        ] {
+            assert!(open.prepare().is_err());
+            assert!(!place.root.join("n").exists());
+        }
+
+        // The folder is claimed before Git runs, so a clone that fails leaves it empty: it's
+        // removed, and the retry can run.
+        let dest = place.root.join("fresh");
+        let failing = Open::Clone {
+            url: place.root.join("missing").display().to_string(),
+            dest: dest.clone(),
+        };
+        assert!(failing.prepare().is_err());
+        assert!(!dest.exists());
     }
 }

@@ -99,7 +99,8 @@ impl Tools {
             Provider::Claude => (&["auth", "login"], "claude auth login"),
         };
         let mut sent = false;
-        let output = harness::run(
+        // These sign-ins open the browser, which can join the CLI's process group.
+        let output = harness::run_opening_browser(
             self.provider(provider)?,
             args,
             self.0.timeout(SIGN_IN),

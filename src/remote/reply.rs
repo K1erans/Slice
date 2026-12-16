@@ -67,7 +67,9 @@ fn snapshot(s: &Snapshot) -> bool {
         // The open repository is keyed by this root.
         && s.target.root.is_absolute()
         && (s.target.head.is_empty() || sha(&s.target.head))
-        && s.commits.iter().all(|c| sha(&c.sha) && diffs(&c.files))
+        && s.commits.iter().all(|c| {
+            sha(&c.sha) && diffs(&c.files) && c.stats.as_deref().is_none_or(counts)
+        })
         && s.tags.iter().all(|t| sha(&t.sha))
         && s.stashes.iter().all(|st| diffs(&st.files))
         && s.changes
@@ -102,14 +104,15 @@ fn diffs(files: &[FileDiff]) -> bool {
 }
 
 fn stats(stats: &HashMap<String, Vec<FileStat>>) -> bool {
-    // History cards add these counts up.
+    stats.iter().all(|(s, files)| sha(s) && counts(files))
+}
+
+/// Line counts History cards can add up without overflowing.
+fn counts(files: &[FileStat]) -> bool {
     let count = |n: usize| n as u64 <= LINES;
-    stats.iter().all(|(s, files)| {
-        sha(s)
-            && files
-                .iter()
-                .all(|f| count(f.additions) && count(f.deletions))
-    })
+    files
+        .iter()
+        .all(|f| count(f.additions) && count(f.deletions))
 }
 
 /// Every hunk starts inside its file. With the file's text (`head`) known, the new side

@@ -96,17 +96,32 @@ impl FakeSsh {
     /// Like `new`, with `login` run by the host's shell before each remote command, the way a
     /// login shell prints a banner. It goes inside a double-quoted string of the fake `ssh`.
     pub fn login(login: &str) -> FakeSsh {
+        FakeSsh::with(login, false)
+    }
+
+    /// Like `login`, but the remote command runs as a child of the fake `ssh`, the way sshd
+    /// runs it: killing `ssh` leaves it running until its stdin closes.
+    pub fn detached(login: &str) -> FakeSsh {
+        FakeSsh::with(login, true)
+    }
+
+    fn with(login: &str, detached: bool) -> FakeSsh {
         let dir = tempfile::Builder::new()
             .prefix("slice-fake-ssh")
             .tempdir()
             .unwrap();
         fs::create_dir(dir.path().join("home")).unwrap();
+        let (before, after) = if detached {
+            ("exec 3<&0; ", " <&3 3<&- & wait $!")
+        } else {
+            ("exec ", "")
+        };
         let script = format!(
             "#!/bin/sh\n\
              while [ \"$#\" -gt 0 ]; do a=\"$1\"; shift; [ \"$a\" = -- ] && break; done\n\
              shift\n\
              printf '%s\\n' \"$1\" >> '{log}'\n\
-             exec env -u XDG_CONFIG_HOME HOME='{home}' /bin/sh -c \"{login}$1\"\n",
+             {before}env -u XDG_CONFIG_HOME HOME='{home}' /bin/sh -c \"{login}$1\"{after}\n",
             log = dir.path().join("log").display(),
             home = dir.path().join("home").display(),
         );

@@ -1,6 +1,6 @@
 //! The real SSH transport, end to end: the product's own `remote` module (symlinked in, so
 //! `Client`, `Connection`, `ssh`, `script` and `Host` are the real files) runs the system `ssh`
-//! against a user-mode sshd on 127.0.0.1 that `scripts/env.sh` (in the session scratchpad) starts.
+//! against a user-mode sshd on 127.0.0.1 that `tests/tear-remote/rp-ssh-rig.sh` starts.
 //! The sshd's `ForceCommand` plays the remote login shell: bash (login), posix `sh`, a shell that
 //! prints on start, and one that prints after the command. The model drives banners, host keys,
 //! killed and stalled links, interrupted uploads and hostile host strings.
@@ -97,8 +97,19 @@ fn obs(line: String) {
     let _ = writeln!(f, "{line}");
 }
 
+/// The failure, with trial host names (`rp17`) made `rpN` so replays compare equal.
 fn bad(name: &str, message: impl Into<String>) -> Failure {
-    Failure::assert(name, message)
+    let message: String = message.into();
+    let mut out = String::new();
+    let mut rest = message.as_str();
+    while let Some(at) = rest.find("rp") {
+        out.push_str(&rest[..at]);
+        let digits = rest[at + 2..].chars().take_while(char::is_ascii_digit).count();
+        out.push_str(if digits > 0 { "rpN" } else { "rp" });
+        rest = &rest[at + 2 + digits..];
+    }
+    out.push_str(rest);
+    Failure::assert(name, out)
 }
 
 fn kill(sig: &str, pid: i32) {
@@ -219,7 +230,7 @@ fn pwned() -> Option<PathBuf> {
     [
         e.dir.join("PWNED"),
         e.dir.join("home/PWNED"),
-        PathBuf::from("/home/krkea/PWNED"),
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("PWNED"),
     ]
     .into_iter()
     .find(|p| p.exists())
@@ -413,6 +424,7 @@ fn apply(c: &Cfg) {
 
 fn spec_accepts(s: &str) -> bool {
     !s.is_empty()
+        && s.chars().count() <= 255
         && !s.starts_with('-')
         && !s.contains("@-")
         && s.chars()
@@ -544,6 +556,7 @@ enum Action {
     KillMid { ms: u64 },
     FaultUpload { kb: u64 },
     StopListener,
+    ConnectKill { ms: u64 },
     Hostile { i: usize },
     Config,
 }
@@ -700,7 +713,9 @@ impl Sess {
             }
             (Err(e), Expect::Ok) => {
                 self.connected = false;
+                let poisoned = self.truncated();
                 let check = match self.cfg.pre {
+                    _ if poisoned => "fault-heals",
                     Pre::FakeProbe => "banner-fake-probe",
                     Pre::PartialMarkerNoNul => "banner-partial-marker",
                     _ if self.cfg.after == After::Big && self.cfg.shell == Shell::Post => {
@@ -721,7 +736,12 @@ impl Sess {
                 let trust = format!(
                     "Connect to {host} once in Terminal with `ssh {host}` to trust it, then try again."
                 );
-                if *e != trust && on("hostkey-message") {
+                // An unknown key gets the advice to trust it; a changed one must not.
+                let said = match key {
+                    Key::Changed => e.contains("has changed") && e.contains(&format!("{host}")),
+                    _ => *e == trust,
+                };
+                if !said && on("hostkey-message") {
                     return Err(bad("hostkey-message", format!("{key:?}: {e}")));
                 }
                 if key == Key::Changed && *e == trust && on("changed-key-message") {
@@ -802,6 +822,15 @@ impl Sess {
             ));
         }
         Ok(())
+    }
+
+    /// Whether an interrupted upload left a server that isn't the one its folder names.
+    fn truncated(&self) -> bool {
+        let root = env().dir.join("home/.local/share/slice/server");
+        fs::read_dir(&root).into_iter().flatten().flatten().any(|e| {
+            fs::read(e.path().join("slice-server"))
+                .is_ok_and(|b| slice_core::protocol::build_id(&b) != e.file_name().to_string_lossy())
+        })
     }
 
     /// Every installed folder holds the server its name says.
@@ -937,6 +966,9 @@ impl Ssh {
                 s.lost("after sshd was killed")?;
             }
             Action::StopListener => {
+                // A live connection would make `connect` a no-op: start from none.
+                kill_sessions("KILL");
+                s.fresh();
                 kill("STOP", env().sshd);
                 let start = Instant::now();
                 let r = s.client.connect();
@@ -951,6 +983,32 @@ impl Ssh {
                     unreachable!();
                 }
                 s.gone("after a connect to a stalled sshd")?;
+            }
+            Action::ConnectKill { ms } => {
+                // A live connection would make `connect` a no-op: start from none.
+                kill_sessions("KILL");
+                s.fresh();
+                let t = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(ms));
+                    kill_sessions("KILL");
+                });
+                let start = Instant::now();
+                let r = s.client.connect();
+                t.join().unwrap();
+                obs(format!("connect killed at {ms} ms: {:?} in {:?}", r.as_ref().err(), start.elapsed()));
+                s.connected = r.is_ok();
+                if r.is_ok() {
+                    // The kill may have landed after the connect: either way the next request
+                    // must be an answer or a clean loss.
+                    match s.client.request(Request::Hello { version: VERSION }) {
+                        Ok(Response::Hello { .. }) => {}
+                        Err(e) if e.starts_with("Lost connection") => s.connected = false,
+                        other => return Err(bad("connect-kill-reply", format!("{other:?}"))),
+                    }
+                }
+                kill_sessions("KILL");
+                s.gone("after a connect was cut")?;
+                s.connected = false;
             }
             Action::Stall => {
                 let stopped = sessions();
@@ -1051,10 +1109,13 @@ impl Ssh {
                 s.installed()?;
                 kill_sessions("KILL");
                 s.fresh();
-                // A host that lost one upload must still connect on the next try.
+                // A host that lost one upload must still connect on the next try, unless
+                // something else about it keeps any connect from working.
                 let next = s.client.connect();
                 obs(format!("after the fault: {next:?}"));
+                s.connected = next.is_ok();
                 if let Err(e) = next
+                    && matches!(s.expect(), Expect::Ok)
                     && on("fault-heals")
                 {
                     return Err(bad(
@@ -1062,7 +1123,6 @@ impl Ssh {
                         format!("after an upload cut at {kb} KiB the next connect fails: {e}"),
                     ));
                 }
-                s.connected = true;
             }
             Action::Config => {
                 let leading: Vec<OsString> = vec![
@@ -1237,13 +1297,13 @@ impl Test for Everything {
 
     fn choices(&self, w: &World<'_, ()>) -> Vec<Choice<Action>> {
         let s = w.app::<Sess>("ssh");
-        let mut c = vec![
-            Choice::exact(Action::Connect).weight(8),
-            Choice::exact(Action::Wipe),
-            Choice::exact(Action::Config),
+        let mut c: Vec<(Action, u32)> = vec![
+            (Action::Connect, 8),
+            (Action::Wipe, 1),
+            (Action::Config, 1),
         ];
         for v in [Shell::Bash, Shell::Sh, Shell::Noisy, Shell::Post] {
-            c.push(Choice::exact(Action::Shell { v }));
+            c.push((Action::Shell { v }, 1));
         }
         for v in [
             Pre::None,
@@ -1258,36 +1318,51 @@ impl Test for Everything {
             Pre::FakeMarker,
             Pre::FakeProbe,
         ] {
-            c.push(Choice::exact(Action::Pre { v }));
+            c.push((Action::Pre { v }, 1));
         }
         for v in [After::None, After::Small, After::Big] {
-            c.push(Choice::exact(Action::After { v }));
+            c.push((Action::After { v }, 1));
         }
         for v in [Stderr::None, Stderr::Small, Stderr::Big, Stderr::Words] {
-            c.push(Choice::exact(Action::Stderr { v }));
+            c.push((Action::Stderr { v }, 1));
         }
         for v in [Banner::None, Banner::Small, Banner::Words, Banner::Big, Banner::Binary] {
-            c.push(Choice::exact(Action::Banner { v }));
+            c.push((Action::Banner { v }, 1));
         }
         for v in [Key::Known, Key::Unknown, Key::Changed] {
-            c.push(Choice::exact(Action::Key { v }));
+            c.push((Action::Key { v }, 1));
         }
         for v in [Auth::Allowed, Auth::Denied] {
-            c.push(Choice::exact(Action::Auth { v }));
+            c.push((Action::Auth { v }, 1));
         }
         for kb in [64, 1024, 6000] {
-            c.push(Choice::exact(Action::FaultUpload { kb }));
+            c.push((Action::FaultUpload { kb }, 1));
         }
+        for ms in [20, 80, 150, 300] {
+            c.push((Action::ConnectKill { ms }, 1));
+        }
+        c.push((Action::StopListener, 1));
         if s.connected {
-            c.push(Choice::exact(Action::Hello).weight(3));
-            c.push(Choice::exact(Action::Snap).weight(3));
-            c.push(Choice::exact(Action::Kill).weight(2));
+            c.push((Action::Hello, 3));
+            c.push((Action::Snap, 3));
+            c.push((Action::Kill, 2));
             for ms in [0, 2, 8] {
-                c.push(Choice::exact(Action::KillMid { ms }).weight(2));
+                c.push((Action::KillMid { ms }, 2));
             }
-            c.push(Choice::exact(Action::Stall));
+            c.push((Action::Stall, 1));
         }
-        c
+        // RP_OPS=Connect,After,Shell keeps only those actions, to aim a run at one finding.
+        if let Some(ops) = std::env::var("RP_OPS").ok().filter(|o| !o.is_empty()) {
+            let ops: Vec<&str> = ops.split(',').collect();
+            c.retain(|(a, _)| {
+                let name = format!("{a:?}");
+                let op = name.split([' ', '{']).next().unwrap_or("");
+                ops.iter().any(|o| *o == op)
+            });
+        }
+        c.into_iter()
+            .map(|(a, weight)| Choice::exact(a).weight(weight))
+            .collect()
     }
 
     fn act(&self, w: &mut World<'_, ()>, a: Action) -> Result<(), Failure> {

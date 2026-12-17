@@ -366,3 +366,72 @@ fn cache_key_covers_every_input() {
         assert_ne!(k, base);
     }
 }
+
+#[test]
+fn latest_is_the_last_done_round_of_a_target_at_any_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().to_path_buf());
+    let review = |revision: Revision, status: JobStatus, key: &str| JobRecord {
+        kind: JobKind::Review,
+        ..record(revision, status, key, Some(serde_json::json!(key)))
+    };
+    assert!(store.latest(&pr(7, "a"), JobKind::Review).is_none());
+    store
+        .put_latest(&review(pr(7, "a"), JobStatus::Done, "first"))
+        .unwrap();
+    // Another revision of the same PR sees it; another PR, branch or kind doesn't.
+    assert_eq!(
+        store.latest(&pr(7, "b"), JobKind::Review).unwrap().key,
+        "first"
+    );
+    assert!(store.latest(&pr(8, "a"), JobKind::Review).is_none());
+    assert!(store.latest(&pr(7, "a"), JobKind::Custom).is_none());
+    let branch = |name: &str, head: &str| Revision::Branch {
+        name: name.into(),
+        head: head.into(),
+    };
+    assert!(store.latest(&branch("7", "a"), JobKind::Review).is_none());
+
+    // A running or failed round is recorded under its revision but doesn't replace the latest.
+    store
+        .put_latest(&review(pr(7, "b"), JobStatus::Running, "second"))
+        .unwrap();
+    store
+        .put_latest(&review(pr(7, "b"), JobStatus::Failed("x".into()), "second"))
+        .unwrap();
+    assert_eq!(
+        store.latest(&pr(7, "b"), JobKind::Review).unwrap().key,
+        "first"
+    );
+    assert_eq!(
+        store.get(&pr(7, "b"), JobKind::Review).unwrap().key,
+        "second"
+    );
+    store
+        .put_latest(&review(pr(7, "b"), JobStatus::Done, "second"))
+        .unwrap();
+    assert_eq!(
+        store.latest(&pr(7, "a"), JobKind::Review).unwrap().key,
+        "second"
+    );
+
+    // Local changes are one target, whatever their hash.
+    let local = |hash: &str| Revision::LocalChanges { hash: hash.into() };
+    store
+        .put_latest(&review(local("x"), JobStatus::Done, "local"))
+        .unwrap();
+    assert_eq!(
+        store.latest(&local("y"), JobKind::Review).unwrap().key,
+        "local"
+    );
+
+    // An unreadable latest is a miss, set aside as `.bad`.
+    for name in files(dir.path()) {
+        let path = dir.path().join(&name);
+        if fs::read(&path).is_ok_and(|b| String::from_utf8_lossy(&b).contains("\"local\"")) {
+            fs::write(&path, "{").unwrap();
+        }
+    }
+    assert!(store.latest(&local("y"), JobKind::Review).is_none());
+    assert!(files(dir.path()).iter().any(|n| n.ends_with(".bad")));
+}

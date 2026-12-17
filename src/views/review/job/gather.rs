@@ -92,6 +92,10 @@ impl StoreAt {
     }
 }
 
+/// A change whose every file is left out of what a guide sends: no job starts, since its
+/// guide could place nothing.
+pub(crate) const ONLY_SKIPPED: &str = "There is nothing to guide: a guide leaves out lock files, bundles and generated files, and this change has nothing else.";
+
 pub(super) fn begin_gathering(
     s: &State,
     target: &ReviewTarget,

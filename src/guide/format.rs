@@ -37,8 +37,15 @@ pub fn schema() -> Value {
 
 /// The guide in a harness's answer: `structured` when it holds a section,
 /// otherwise whatever near-JSON `text` repairs to, validated against the
-/// paths that really changed.
-pub fn parse(structured: Option<&Value>, text: &str, changed: &[String]) -> Result<Guide, String> {
+/// paths that really changed. `skipped` changed too but was left out of what
+/// was sent (lock files, bundles, generated files): a chapter citing one
+/// drops it, without counting it as outside the change.
+pub fn parse(
+    structured: Option<&Value>,
+    text: &str,
+    changed: &[String],
+    skipped: &[String],
+) -> Result<Guide, String> {
     let repaired;
     let raw = match structured.filter(|v| has_sections(v)) {
         Some(raw) => raw,
@@ -47,7 +54,7 @@ pub fn parse(structured: Option<&Value>, text: &str, changed: &[String]) -> Resu
             &repaired
         }
     };
-    validate(raw, changed)
+    validate(raw, changed, skipped)
 }
 
 fn has_sections(raw: &Value) -> bool {
@@ -60,7 +67,7 @@ fn has_sections(raw: &Value) -> bool {
 /// is dropped, a file placed twice keeps its first placement, and a chapter
 /// that lost every file to that goes too. Past ten chapters the rest go, their
 /// files listed as not placed.
-fn validate(raw: &Value, changed: &[String]) -> Result<Guide, String> {
+fn validate(raw: &Value, changed: &[String], skipped: &[String]) -> Result<Guide, String> {
     let changed_set: HashSet<&str> = changed.iter().map(String::as_str).collect();
     let mut placed: HashSet<String> = HashSet::new();
     let mut outside: Vec<String> = Vec::new();
@@ -79,6 +86,9 @@ fn validate(raw: &Value, changed: &[String]) -> Result<Guide, String> {
         };
         let listed = chapter.section.diffs.len();
         chapter.section.diffs.retain(|d| {
+            if skipped.contains(&d.file) {
+                return false;
+            }
             if !changed_set.contains(d.file.as_str()) {
                 if !outside.contains(&d.file) {
                     outside.push(d.file.clone());

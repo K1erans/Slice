@@ -41,6 +41,7 @@ mod headless;
 pub mod remember;
 mod scenes;
 
+pub(crate) use gather::ONLY_SKIPPED;
 pub(crate) use gather::PrChange;
 use gather::{StoreAt, begin_gathering, empty_gathered, refreshed};
 pub(crate) use headless::{Inputs, guide as headless_guide, tools_setup};
@@ -869,6 +870,9 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         };
         let blocked = x.runner.blocked.is_some();
         let phase = match r.job.join() {
+            Ok(Ok(g)) if r.then_run && g.outgoing.files.is_empty() => {
+                Phase::Unreadable(ONLY_SKIPPED.into())
+            }
             // Generate writes the guide again: no cache, and the change as read just now.
             Ok(Ok(g)) if r.then_run && !blocked => Phase::Running(Box::new(run(s, Box::new(g), now))),
             Ok(Ok(g)) if !r.then_run => {
@@ -885,6 +889,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                         ready(s, g, guide, true, written_for, tx.clock());
                         return true;
                     }
+                    None if g.outgoing.files.is_empty() => Phase::Unreadable(ONLY_SKIPPED.into()),
                     None => Phase::Idle(g),
                 }
             }

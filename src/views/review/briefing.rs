@@ -880,7 +880,8 @@ pub mod sample {
         let (changed, skipped) = changed();
         let sent: Vec<String> = changed.into_iter().filter(|p| !skipped.contains(p)).collect();
         let raw: serde_json::Value = serde_json::from_str(ANSWER).expect("the sample answer is JSON");
-        let g = crate::guide::format::parse(Some(&raw), "", &sent).expect("the sample answer is a guide");
+        let g = crate::guide::format::parse(Some(&raw), "", &sent, &skipped)
+            .expect("the sample answer is a guide");
         let revision = match target {
             ReviewTarget::PullRequest(number) => Revision::PullRequest { number, head: "9f2c1ab".into() },
             ReviewTarget::Branch => Revision::Branch { name: "revoke-sessions".into(), head: "9f2c1ab".into() },

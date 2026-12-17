@@ -894,3 +894,27 @@ fn a_save_in_the_checkout_keeps_review_tools_open() {
         "the walkthrough is a tab away"
     );
 }
+
+#[test]
+fn a_change_of_only_lock_files_starts_no_guide() {
+    let repo = Repo::new();
+    for (file, body) in [("a.rs", "fn a() {}\n"), ("Cargo.lock", "version = 3\n")] {
+        fs::write(repo.root.join(file), body).unwrap();
+    }
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+    fs::write(repo.root.join("Cargo.lock"), "version = 4\n").unwrap();
+    let fake = Fake::new(&guide(&["Cargo.lock"]));
+    let mut rt = open_with(&repo, &fake);
+    rt.update(|s, tx| job::open(s, ReviewTarget::LocalChanges, tx));
+    wait(&mut rt, "the change read", settled);
+    assert!(
+        phase_is(&rt.state, |p| matches!(p, Phase::Unreadable(_))),
+        "no summary card to generate from"
+    );
+    assert!(shows(&rt, "There is nothing to guide"));
+    for _ in 0..5 {
+        rt.frame(0.05);
+    }
+    assert_eq!(fake.runs(), 0, "no paid run");
+}

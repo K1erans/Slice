@@ -71,9 +71,11 @@ pub(super) fn parse(g: &Gathered, result: Result<JobOutput, JobError>) -> Result
         .cloned()
         .collect();
     result.and_then(|out| {
-        format::parse(out.structured.as_ref(), &out.text, &valid).map_err(|message| JobError {
-            kind: JobErrorKind::InvalidOutput,
-            message,
+        format::parse(out.structured.as_ref(), &out.text, &valid, &o.skipped).map_err(|message| {
+            JobError {
+                kind: JobErrorKind::InvalidOutput,
+                message,
+            }
         })
     })
 }
@@ -151,6 +153,9 @@ pub(crate) fn guide(
             store_doors(store, &g.subject, &guide);
         }
         return Ok(assessed(&guide));
+    }
+    if g.outgoing.files.is_empty() {
+        return Err(failed(super::ONLY_SKIPPED.into()));
     }
     if cancel.load(Ordering::Acquire) {
         return Err(JobError {

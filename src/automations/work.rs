@@ -153,6 +153,7 @@ fn guide(inputs: Inputs, trigger: &Trigger, cancel: &AtomicBool) -> Outcome {
                 .into(),
         ),
         Err(e) if e.kind == JobErrorKind::Cancelled => Outcome::Cancelled(CANCELLED.into()),
+        Err(e) if e.message == job::ONLY_SKIPPED => Outcome::Skipped(e.message),
         Err(e) => Outcome::Failed(e.message),
     }
 }

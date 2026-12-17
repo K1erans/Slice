@@ -180,7 +180,7 @@ fn alive(pid: &str) -> bool {
 }
 
 /// a.rs, b.rs and Cargo.lock committed, then all three edited and new.rs added.
-fn changed_repo() -> Repo {
+pub(crate) fn changed_repo() -> Repo {
     let repo = Repo::new();
     for (file, body) in [
         ("a.rs", "fn a() {}\n"),

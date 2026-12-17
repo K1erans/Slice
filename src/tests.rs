@@ -487,7 +487,7 @@ mod guide_engine;
 mod guide_frame;
 mod ai_tools;
 mod ai_rereview;
-mod ai_ui;
+pub(crate) mod ai_ui;
 mod history_ui;
 
 #[test]

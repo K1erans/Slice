@@ -30,8 +30,10 @@ pub(crate) struct Panel {
     /// The checkout and pull request head the change was read at.
     read_at: (Option<Target>, Option<String>),
     pub(super) slots: [Slot; 4],
-    /// Custom review's rules for this repository, and the editor.
+    /// Custom review's rules for this repository, and the editor. Every panel of a repository holds the same list.
     pub(super) rules: Option<ai::Rules>,
+    /// The repository `rules` are of.
+    rules_at: Option<Location>,
     pub(super) rules_edit: TextEdit,
     pub(super) rules_error: Option<String>,
     pub(super) ask: Option<ai::Ask>,
@@ -123,6 +125,7 @@ impl Panel {
             read_at: (None, None),
             slots: Default::default(),
             rules: None,
+            rules_at: None,
             rules_edit: TextEdit::default(),
             rules_error: None,
             ask: None,
@@ -353,9 +356,32 @@ pub(super) fn save_rules(s: &mut State, target: &ReviewTarget) {
         .set(&lines)
         .err()
         .map(|e| format!("The rules could not be saved: {e}"));
-    let text = rules.list().join("\n");
-    p.rules_edit = TextEdit::new(&text);
-    p.slot_mut(Tool::Custom).plan = None;
+    let saved = rules.clone();
+    p.rules_at = Some(location.clone());
+    // Every panel of the repository holds the saved list, so none shows, sends or saves back an older one. An
+    // unsaved edit stays in its editor.
+    for p in s
+        .prs_ui
+        .real
+        .iter_mut()
+        .filter(|p| p.rules_at.as_ref() == Some(&location))
+    {
+        let shown = p.rules.as_ref().map(|r| r.list().join("\n"));
+        if p.target == *target || p.rules_edit.text.trim() == shown.unwrap_or_default().trim() {
+            p.rules_edit = TextEdit::new(saved.list().join("\n"));
+        }
+        p.rules = Some(saved.clone());
+        p.slot_mut(Tool::Custom).plan = None;
+    }
+}
+
+/// Custom review's rules for `location` as an open panel holds them.
+fn rules_of(s: &State, location: &Location) -> Option<ai::Rules> {
+    s.prs_ui
+        .real
+        .iter()
+        .find(|p| p.rules_at.as_ref() == Some(location))
+        .and_then(|p| p.rules.clone())
 }
 
 /// Dismiss, Restore or Add to review (local): the decision is kept with the stored report.
@@ -591,6 +617,11 @@ fn poll_one(s: &mut State, i: usize, now: f64, tx: &mut Tx) -> bool {
     // Who runs the tools, as of now: a new model or a sign-in changes what would be sent.
     let runner = job::tools_runner(&job::runner(s));
     let location = location(s, &target);
+    let wants_rules = s.prs_ui.real[i].rules.is_none() && s.prs_ui.real[i].method == Method::Custom;
+    let shared = location
+        .as_ref()
+        .filter(|_| wants_rules)
+        .and_then(|l| rules_of(s, l));
     let p = &mut s.prs_ui.real[i];
     if p.now.floor() != now.floor() && (p.running() || p.asking.is_some()) {
         changed = true;
@@ -648,14 +679,12 @@ fn poll_one(s: &mut State, i: usize, now: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
-    // Custom review's rules, read once a panel shows them.
-    if p.rules.is_none()
-        && p.method == Method::Custom
-        && let Some(location) = &location
-    {
-        let rules = ai::Rules::open(location);
+    // Custom review's rules, once a panel shows them: as another panel of the repository holds them, else read.
+    if wants_rules && let Some(location) = location {
+        let rules = shared.unwrap_or_else(|| ai::Rules::open(&location));
         p.rules_edit = TextEdit::new(rules.list().join("\n"));
         p.rules = Some(rules);
+        p.rules_at = Some(location);
         changed = true;
     }
     // The plan the summary card shows, for the tool on screen.
@@ -860,3 +889,7 @@ pub(super) fn scene_result(p: &mut Panel, tool: Tool, outcome: Outcome) {
 pub(super) fn scene_turns(p: &mut Panel, turns: Vec<ai::Turn>) {
     p.turns = turns;
 }
+
+#[cfg(test)]
+#[path = "real_tests.rs"]
+mod tests;

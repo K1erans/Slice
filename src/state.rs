@@ -762,6 +762,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.toasts.retain(|t| t.until > now);
     changed |= s.toasts.len() != before;
     changed |= views::pull_requests::poll(s, now, tx);
+    changed |= crate::automations::engine::poll(s, now, tx);
     changed |= views::review::poll(s, now, tx);
     changed |= views::tags::poll(s, now, tx);
     changed |= views::review::dialogs::poll(s, now, tx);

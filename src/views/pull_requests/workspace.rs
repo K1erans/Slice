@@ -34,7 +34,7 @@ pub struct Workspace {
     runs: u64,
 }
 
-/// Seconds between automatic re-reads while the Pull requests page shows.
+/// Seconds between automatic re-reads while the Pull requests page shows (or an automation is on).
 pub const REFRESH_SECS: f64 = 60.0;
 
 /// An auto-refresh read: the open PRs and the selected PR's detail with its head sha.
@@ -295,6 +295,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 demo,
                 saved_pending,
             });
+            crate::automations::engine::refreshed(s, tx);
             let list = super::listed(s, filter);
             let n = list
                 .iter()
@@ -382,11 +383,12 @@ impl Workspace {
     }
 }
 
-/// Auto-refresh: while the connected Pull requests page shows, re-read the open PRs and the
-/// selected PR every [`REFRESH_SECS`] on a worker thread, without the busy state. A tick that
-/// finds a job running skips; a read overtaken by a user's job is dropped.
+/// Auto-refresh: while the connected Pull requests page shows, or the connected repository has
+/// an enabled automation, re-read the open PRs and the selected PR every [`REFRESH_SECS`] on a
+/// worker thread, without the busy state. A tick that finds a job running skips; a read
+/// overtaken by a user's job is dropped.
 pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let showing = matches!(s.route, crate::state::Route::PullRequests(_));
+    let showing = matches!(s.route, crate::state::Route::PullRequests(_)) || crate::automations::engine::active(s);
     let g = &mut s.github;
     if !showing || g.live.is_none() {
         g.next_tick = None;
@@ -403,7 +405,10 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             return false;
         }
         match result {
-            Ok((prs, detail)) => merge(s, prs, detail, now),
+            Ok((prs, detail)) => {
+                merge(s, prs, detail, now);
+                crate::automations::engine::refreshed(s, tx);
+            }
             Err(_) => s.github.stale = Some(format!("Last updated {}", crate::views::review::dialogs::posted::ago(now - s.github.loaded_at))),
         }
         return true;

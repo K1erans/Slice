@@ -1,6 +1,7 @@
 use super::*;
 use crate::fixture::Repo;
 use crate::harness::tests::{CODEX_SHAPED, GITHUB_SHAPED, Scripts};
+use crate::job::{JobError, JobErrorKind, JobRequest, Policy};
 use std::fs;
 use std::io::{PipeReader, PipeWriter};
 use std::path::Path;
@@ -511,6 +512,9 @@ fn answer_leaves_harness_requests_to_serve() {
             harness: Harness::Codex,
         },
         Request::Cancel { id: 1 },
+        Request::Job {
+            request: job_request(Path::new("/srv/repo")),
+        },
     ] {
         assert!(matches!(answer(request), Response::Error(_)));
     }
@@ -644,4 +648,265 @@ fn closing_the_connection_stops_a_running_sign_in() {
     s.close().unwrap();
     assert!(start.elapsed() < Duration::from_secs(5));
     wait_for("the sign-in's group to die", || !group_alive(&pid));
+}
+
+fn job_request(cwd: &Path) -> JobRequest {
+    JobRequest {
+        harness: Harness::Claude,
+        model: None,
+        effort: None,
+        cwd: cwd.to_owned(),
+        prompt: "Write the guide.".into(),
+        schema: None,
+        policy: Policy::ReadOnly,
+        limit_secs: 60,
+    }
+}
+
+/// A fake Claude Code that appends its pid to `$HOME/pids`, runs `turn` for each prompt,
+/// acknowledges an interrupt and runs `end` once its input closes.
+fn fake_claude(scripts: &Scripts, turn: &str, end: &str) {
+    scripts.script(
+        "claude",
+        &format!(
+            r#"echo $$ >> "$HOME/pids"
+echo '{{"type":"system","subtype":"init"}}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"control_request"'*) echo '{{"type":"control_response","response":{{"subtype":"success","request_id":"slice-interrupt"}}}}' ;;
+    *)
+{turn}
+      ;;
+  esac
+done
+{end}"#
+        ),
+    );
+}
+
+const TOOL_USE: &str = r#"echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"$PWD/src/auth.rs\"}}]}}""#;
+const RESULT: &str = r#"echo '{"type":"result","subtype":"success","is_error":false,"result":"{\"title\":\"T\"}","structured_output":{"title":"T"}}'"#;
+/// Works forever: a grandchild sleeps, the tool ignores signals once its input closes.
+const STUCK: &str = "trap '' INT TERM HUP\nsleep 60";
+
+fn pids(scripts: &Scripts, count: usize) -> Vec<String> {
+    let file = scripts.dir.join("pids");
+    wait_for("the jobs to start", || {
+        fs::read_to_string(&file).is_ok_and(|p| p.lines().count() >= count)
+    });
+    fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_job_streams_progress_then_its_result() {
+    let scripts = Scripts::new();
+    let repo = Repo::new();
+    fake_claude(&scripts, &format!("{TOOL_USE}\n{RESULT}"), "");
+    let mut s = Session::hello_with(scripts.tools());
+    s.send(
+        5,
+        &Request::Job {
+            request: job_request(&repo.root),
+        },
+    );
+    assert!(matches!(s.next(), (5, Response::JobProgress(l)) if l == "Read: src/auth.rs"));
+    let (id, last) = s.next();
+    assert_eq!(id, 5);
+    let Response::Job(Ok(output)) = last else {
+        panic!("{last:?}")
+    };
+    assert_eq!(output.structured, Some(serde_json::json!({"title": "T"})));
+    // Progress keeps the request waiting on the client; the answer ends it.
+    assert!(Response::JobProgress("x".into()).interim());
+    assert!(!Response::Job(Err(cancelled())).interim());
+    s.close().unwrap();
+}
+
+fn cancelled() -> JobError {
+    JobError {
+        kind: JobErrorKind::Cancelled,
+        message: "The job was cancelled.".into(),
+    }
+}
+
+#[test]
+fn cancel_stops_one_job_and_its_process_group_and_leaves_the_others() {
+    let scripts = Scripts::new();
+    let repo = Repo::new();
+    fake_claude(&scripts, &format!("{TOOL_USE}\nsleep 60 &"), STUCK);
+    let mut s = Session::hello_with(scripts.tools());
+    for id in [7, 8] {
+        s.send(
+            id,
+            &Request::Job {
+                request: job_request(&repo.root),
+            },
+        );
+    }
+    let mut started = [s.next().0, s.next().0];
+    started.sort();
+    assert_eq!(started, [7, 8]);
+    let both = pids(&scripts, 2);
+    assert!(both.iter().all(|p| group_alive(p)));
+
+    // Cancelling an unknown id changes nothing.
+    assert!(matches!(
+        s.call(9, &Request::Cancel { id: 99 }),
+        Response::Cancelled
+    ));
+    s.send(10, &Request::Cancel { id: 7 });
+    let mut replies = [s.next(), s.next()];
+    replies.sort_by_key(|(id, _)| *id);
+    assert!(
+        matches!(&replies[0], (7, Response::Job(Err(e))) if *e == cancelled()),
+        "{replies:?}"
+    );
+    assert!(matches!(replies[1], (10, Response::Cancelled)));
+    // The cancelled job's group goes; the other job runs on.
+    wait_for("one group to die", || {
+        both.iter().filter(|p| group_alive(p)).count() == 1
+    });
+    // Nothing more comes for job 7: the next reply answers the next request.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(matches!(
+        s.call(11, &Request::Hello { version: VERSION }),
+        Response::Hello { .. }
+    ));
+    let start = Instant::now();
+    s.close().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert!(both.iter().all(|p| !group_alive(p)));
+}
+
+#[test]
+fn closing_the_connection_stops_every_running_job_before_serve_returns() {
+    let scripts = Scripts::new();
+    let repo = Repo::new();
+    fake_claude(&scripts, &format!("{TOOL_USE}\nsleep 60 &"), STUCK);
+    let mut s = Session::hello_with(scripts.tools());
+    for id in [2, 3, 4] {
+        s.send(
+            id,
+            &Request::Job {
+                request: job_request(&repo.root),
+            },
+        );
+    }
+    for _ in 0..3 {
+        assert!(matches!(s.next().1, Response::JobProgress(_)));
+    }
+    let all = pids(&scripts, 3);
+    let start = Instant::now();
+    s.close().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(10));
+    // Gone by the time `serve` returns, not some time after.
+    for pid in &all {
+        assert!(!group_alive(pid), "{pid}");
+    }
+}
+
+#[test]
+fn a_job_runs_only_at_the_full_path_of_a_checkout_root() {
+    let scripts = Scripts::new();
+    fake_claude(&scripts, RESULT, "");
+    let repo = Repo::new();
+    fs::create_dir(repo.root.join("sub")).unwrap();
+    let plain = Scripts::new();
+    let mut s = Session::hello_with(scripts.tools());
+    for (id, cwd) in [
+        (2, PathBuf::from("relative/repo")),
+        (3, PathBuf::from("")),
+        (4, repo.root.join("sub")),
+        (5, repo.root.join(".git")),
+        (6, plain.dir.clone()),
+        (7, PathBuf::from("/nonexistent/slice-checkout")),
+        (8, PathBuf::from(" /srv/repo ")),
+    ] {
+        let reply = s.call(
+            id,
+            &Request::Job {
+                request: job_request(&cwd),
+            },
+        );
+        assert!(
+            matches!(&reply, Response::Job(Err(e)) if e.kind == JobErrorKind::Failed && e.message == "The folder isn't the root of a Git checkout."),
+            "{cwd:?}: {reply:?}"
+        );
+    }
+    assert!(!scripts.dir.join("pids").exists(), "nothing ran");
+    // The root itself runs.
+    let reply = s.call(
+        9,
+        &Request::Job {
+            request: job_request(&repo.root),
+        },
+    );
+    assert!(matches!(reply, Response::Job(Ok(_))), "{reply:?}");
+    s.close().unwrap();
+}
+
+#[test]
+fn a_job_with_a_missing_tool_says_so() {
+    let repo = Repo::new();
+    let mut s = Session::hello_with(Scripts::new().tools());
+    let reply = s.call(
+        2,
+        &Request::Job {
+            request: job_request(&repo.root),
+        },
+    );
+    assert!(
+        matches!(&reply, Response::Job(Err(e)) if e.kind == JobErrorKind::NotInstalled),
+        "{reply:?}"
+    );
+    s.close().unwrap();
+}
+
+#[test]
+fn context_and_worktree_patch_run_on_the_repository() {
+    let repo = Repo::new();
+    fs::write(
+        repo.root.join("GLOSSARY.md"),
+        "# Terms\n\n**Door**: a decision.\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.root.join("gen.rs"),
+        "// @generated by a tool\nfn x() {}\n",
+    )
+    .unwrap();
+    fs::write(repo.root.join("a.txt"), "one\n").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+    fs::write(repo.root.join("a.txt"), "one\ntwo\n").unwrap();
+    let mut s = Session::hello();
+    let reply = s.call(
+        2,
+        &Request::Context {
+            path: repo.root.clone(),
+            branch: "main".into(),
+            paths: vec!["gen.rs".into(), "a.txt".into()],
+            plan: false,
+        },
+    );
+    let Response::Context(Ok(context)) = reply else {
+        panic!("{reply:?}")
+    };
+    assert!(context.glossary.is_some_and(|g| g.contains("**Door**")));
+    assert_eq!(context.generated, ["gen.rs"]);
+    assert_eq!(context.plan, None);
+
+    let target = snapshot(&mut s, 3, &repo.root).target;
+    let reply = s.call(4, &Request::WorktreePatch { target });
+    let Response::WorktreePatch(Ok(files)) = reply else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "a.txt");
+    assert!(files[0].unified.contains("+two"));
+    s.close().unwrap();
 }

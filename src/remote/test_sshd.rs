@@ -180,6 +180,11 @@ impl Sshd {
     pub const HOST: &str = "slice-e2e";
 
     pub fn start() -> Sshd {
+        Sshd::start_with("")
+    }
+
+    /// Like `start`, with `extra` lines appended to the sshd config.
+    pub fn start_with(extra: &str) -> Sshd {
         let dir = tempfile::Builder::new()
             .prefix("slice-sshd")
             .tempdir()
@@ -204,7 +209,7 @@ impl Sshd {
             format!(
                 "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\n\
                  PasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\n\
-                 PidFile {}\nStrictModes no\n",
+                 PidFile {}\nStrictModes no\n{extra}",
                 at("host_key").display(),
                 at("authorized_keys").display(),
                 at("sshd.pid").display(),

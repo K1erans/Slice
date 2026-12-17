@@ -13,7 +13,7 @@ use slice_core::worktree::Open;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 pub enum Backend {
@@ -179,14 +179,29 @@ impl Backend {
         tools: &harness::Tools,
         request: JobRequest,
         cancel: &AtomicBool,
-        on_progress: impl FnMut(&str),
+        mut on_progress: impl FnMut(&str),
     ) -> std::result::Result<JobOutput, JobError> {
-        match self {
-            Self::Local => tools.run_job(request, cancel, on_progress),
-            Self::Remote(_) => Err(JobError {
-                kind: JobErrorKind::Failed,
-                message: "Guides for remote repositories are not available yet.".into(),
+        let c = match self {
+            Self::Local => return tools.run_job(request, cancel, on_progress),
+            Self::Remote(c) => c,
+        };
+        let failed = |message: String| JobError {
+            kind: JobErrorKind::Failed,
+            message,
+        };
+        let reply = c.stream(Request::Job { request }, cancel, |interim| {
+            if let Response::JobProgress(line) = interim {
+                on_progress(&line);
+            }
+        });
+        match reply {
+            Ok(Response::Job(r)) => r,
+            Ok(_) => Err(failed(UNEXPECTED.into())),
+            Err(message) if cancel.load(Ordering::Acquire) => Err(JobError {
+                kind: JobErrorKind::Cancelled,
+                message,
             }),
+            Err(message) => Err(failed(message)),
         }
     }
 
@@ -199,17 +214,25 @@ impl Backend {
         paths: &[String],
         plan: bool,
     ) -> Result<RepoContext> {
-        match self {
-            Self::Local => slice_core::context::read(root, branch, paths, plan),
-            Self::Remote(_) => Err("Guides for remote repositories are not available yet.".into()),
+        let request = Request::Context {
+            path: root.to_owned(),
+            branch: branch.to_owned(),
+            paths: paths.to_vec(),
+            plan,
+        };
+        match self.call(request)? {
+            Response::Context(r) => r,
+            _ => Err(UNEXPECTED.into()),
         }
     }
 
     /// Uncommitted changes to tracked files, HEAD against the working tree.
     pub fn worktree_patch(&self, target: &Target) -> Result<Vec<FileDiff>> {
-        match self {
-            Self::Local => slice_core::read::worktree_patch(target),
-            Self::Remote(_) => Err("Guides for remote repositories are not available yet.".into()),
+        match self.call(Request::WorktreePatch {
+            target: target.clone(),
+        })? {
+            Response::WorktreePatch(r) => r,
+            _ => Err(UNEXPECTED.into()),
         }
     }
 }

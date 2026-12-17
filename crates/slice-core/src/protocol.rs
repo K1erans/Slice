@@ -3,20 +3,23 @@
 //! Review share one connection. Requests are a closed set that mirrors the Git layer: there is
 //! no request that runs a command.
 use crate::command::Children;
+use crate::context::RepoContext;
 use crate::harness::{Harness, HarnessStatus, Prompt, Tools};
 use crate::inbox::{self, Checkout, PrHead};
+use crate::job::{self, JobError, JobErrorKind, JobEvent, JobOutput, JobRequest};
 use crate::worktree::Open;
-use crate::{Action, FileDiff, FileStat, Result, Snapshot, Target, read, worktree};
+use crate::{Action, FileDiff, FileStat, Result, Snapshot, Target, context, read, worktree};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Bumped whenever a request or reply changes shape.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// Written by the Slice server on stdout before its first frame, after a newline (see
 /// [`announce`]). The client discards whatever comes before it, up to [`MARKER_WITHIN`] bytes,
@@ -89,9 +92,25 @@ pub enum Request {
     SignIn {
         harness: Harness,
     },
-    /// Stops the running request `id` (a SignIn).
+    /// Stops the running request `id` (a SignIn or a Job).
     Cancel {
         id: u64,
+    },
+    /// Runs an AI job in the checkout `request.cwd` names, with the harness signed in on this
+    /// machine: `Response::JobProgress` replies with the same id, then `Response::Job`.
+    Job {
+        request: JobRequest,
+    },
+    /// What a guide needs from the checkout at `path`; see `context::read`.
+    Context {
+        path: PathBuf,
+        branch: String,
+        paths: Vec<String>,
+        plan: bool,
+    },
+    /// Uncommitted changes to tracked files, HEAD against the working tree.
+    WorktreePatch {
+        target: Target,
     },
 }
 
@@ -122,6 +141,11 @@ pub enum Response {
     /// Interim: more replies with the same id follow.
     Prompt(Prompt),
     SignIn(Result<()>),
+    /// Interim: one progress line of a running job.
+    JobProgress(String),
+    Job(std::result::Result<JobOutput, JobError>),
+    Context(Result<RepoContext>),
+    WorktreePatch(Result<Vec<FileDiff>>),
     Cancelled,
     /// The request couldn't be read, or its answer couldn't be sent.
     Error(String),
@@ -130,7 +154,7 @@ pub enum Response {
 impl Response {
     /// More replies with the same id follow this one.
     pub fn interim(&self) -> bool {
-        matches!(self, Response::Prompt(_))
+        matches!(self, Response::Prompt(_) | Response::JobProgress(_))
     }
 }
 
@@ -241,6 +265,7 @@ pub fn serve(
         children: Arc::new(Children::default()),
         tools: Arc::new(tools),
         sign_in: Arc::default(),
+        jobs: Arc::default(),
         closed: Arc::default(),
         build: build.to_owned(),
     };
@@ -248,6 +273,9 @@ pub fn serve(
     let result = listen(&mut input, &connection, &mut threads);
     connection.closed.store(true, Ordering::Release);
     if let Some((_, cancel)) = &*lock(&connection.sign_in) {
+        cancel.store(true, Ordering::Release);
+    }
+    for (_, cancel) in &*lock(&connection.jobs) {
         cancel.store(true, Ordering::Release);
     }
     connection.children.stop();
@@ -286,6 +314,8 @@ struct Connection<W> {
     tools: Arc<Tools>,
     /// The running sign-in's id and its cancel flag; one at a time per connection.
     sign_in: Arc<Mutex<Option<SignIn>>>,
+    /// The running jobs' ids and cancel flags, any number at a time.
+    jobs: Arc<Mutex<Vec<RunningJob>>>,
     /// Set when the connection ends, so harness status checks stop too.
     closed: Arc<AtomicBool>,
     build: String,
@@ -293,6 +323,9 @@ struct Connection<W> {
 
 /// A running sign-in's request id and its cancel flag.
 type SignIn = (u64, Arc<AtomicBool>);
+
+/// A running job's request id and its cancel flag.
+type RunningJob = (u64, Arc<AtomicBool>);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -339,6 +372,9 @@ fn listen<W: Write + Send + 'static>(
                 {
                     cancel.store(true, Ordering::Release);
                 }
+                for (_, cancel) in lock(&c.jobs).iter().filter(|(job, _)| *job == running) {
+                    cancel.store(true, Ordering::Release);
+                }
                 reply(&output, id, &Response::Cancelled)?;
                 continue;
             }
@@ -364,6 +400,21 @@ fn listen<W: Write + Send + 'static>(
                     });
                     *lock(&slot) = None;
                     let _ = reply(&output, id, &Response::SignIn(result));
+                })
+            }
+            Request::Job { request } => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                lock(&c.jobs).push((id, cancel.clone()));
+                let jobs = c.jobs.clone();
+                Box::new(move || {
+                    let progress = |line: &str| {
+                        let _ = reply(&output, id, &Response::JobProgress(line.to_owned()));
+                    };
+                    let answer = |result| {
+                        let _ = reply(&output, id, &Response::Job(result));
+                    };
+                    run_job(&tools, request, &cancel, progress, answer);
+                    lock(&jobs).retain(|(_, flag)| !Arc::ptr_eq(flag, &cancel));
                 })
             }
             Request::Harness { harness } => {
@@ -412,12 +463,99 @@ pub fn answer(request: Request) -> Response {
         Request::CheckOutPr { path, head } => {
             Response::CheckOutPr(inbox::check_out_pr(&path, &head))
         }
+        Request::Context {
+            path,
+            branch,
+            paths,
+            plan,
+        } => Response::Context(context::read(&path, &branch, &paths, plan)),
+        Request::WorktreePatch { target } => Response::WorktreePatch(read::worktree_patch(&target)),
         // A harness runs with the tools `serve` was given, and a sign-in needs the connection
         // for its prompts; Slice checks its own computer's harnesses through the accounts module.
-        Request::Harness { .. } | Request::SignIn { .. } | Request::Cancel { .. } => {
-            Response::Error("Only the Slice server runs a harness.".into())
+        Request::Harness { .. }
+        | Request::SignIn { .. }
+        | Request::Cancel { .. }
+        | Request::Job { .. } => Response::Error("Only the Slice server runs a harness.".into()),
+    }
+}
+
+/// How long a tool may take to exit by itself after its answer before it is stopped.
+const AFTER_ANSWER: Duration = Duration::from_secs(5);
+
+/// Runs one job turn for a client: progress lines to `progress`, the outcome to `answer` as
+/// soon as it is known. Unlike `Tools::run_job`, it returns only once the tool's process group
+/// is gone, so a connection that ends leaves no process behind on the host.
+fn run_job(
+    tools: &Tools,
+    request: JobRequest,
+    cancel: &AtomicBool,
+    mut progress: impl FnMut(&str),
+    answer: impl FnOnce(std::result::Result<JobOutput, JobError>),
+) {
+    let harness = request.harness;
+    if !checkout_root(&request.cwd) {
+        return answer(Err(JobError {
+            kind: JobErrorKind::Failed,
+            message: "The folder isn't the root of a Git checkout.".into(),
+        }));
+    }
+    let job = match tools.start_job(request) {
+        Ok(job) => job,
+        Err(e) => return answer(Err(e)),
+    };
+    let mut answer = Some(answer);
+    let mut answered: Option<Instant> = None;
+    let mut give = |result, answered: &mut Option<Instant>| {
+        if let Some(answer) = answer.take() {
+            *answered = Some(Instant::now());
+            answer(result);
+        }
+    };
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            job.cancel();
+            give(
+                Err(job::error(harness, JobErrorKind::Cancelled, None)),
+                &mut answered,
+            );
+        }
+        if answered.is_some_and(|at| at.elapsed() > AFTER_ANSWER) {
+            job.cancel();
+        }
+        match job.next(Duration::from_millis(50)) {
+            Some(JobEvent::Progress(line)) if answered.is_none() => progress(&line),
+            Some(JobEvent::Progress(_)) | None => {}
+            Some(JobEvent::Result(output)) => {
+                job.close();
+                give(Ok(output), &mut answered);
+            }
+            Some(JobEvent::Error(e)) => give(Err(e), &mut answered),
+            // The session always reports why a turn ended before it finishes.
+            Some(JobEvent::Finished) => {
+                give(
+                    Err(job::error(harness, JobErrorKind::Failed, None)),
+                    &mut answered,
+                );
+                return;
+            }
         }
     }
+}
+
+/// Whether `path` is the full path of a checkout's root: the agent may read everything
+/// under its working folder, so it never starts in a parent or a part of one.
+fn checkout_root(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(top) = crate::command::git(path, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    let top = Path::new(top.strip_suffix('\n').unwrap_or(&top));
+    matches!(
+        (std::fs::canonicalize(path), std::fs::canonicalize(top)),
+        (Ok(a), Ok(b)) if a == b
+    )
 }
 
 /// Sends one reply. An answer that can't be encoded goes out as an error instead, so every

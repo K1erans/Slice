@@ -4,8 +4,10 @@ use super::{Action, Result, Snapshot, Target};
 use crate::remote::{Client, Host};
 use crate::state::{FileDiff, FileStat};
 use serde::{Deserialize, Serialize};
-use slice_core::harness::{Harness, HarnessStatus, Prompt};
+use slice_core::context::RepoContext;
+use slice_core::harness::{self, Harness, HarnessStatus, Prompt};
 use slice_core::inbox::{Checkout, PrHead};
+use slice_core::job::{JobError, JobErrorKind, JobOutput, JobRequest};
 use slice_core::protocol::{self, Request, Response};
 use slice_core::worktree::Open;
 use std::collections::HashMap;
@@ -165,6 +167,49 @@ impl Backend {
         match reply {
             Response::SignIn(r) => r,
             _ => Err(UNEXPECTED.into()),
+        }
+    }
+}
+
+impl Backend {
+    /// Runs an AI job on the repository's machine: here with `tools`, or on its host with the
+    /// harness signed in there. Progress lines go to `on_progress`; setting `cancel` stops it.
+    pub fn job(
+        &self,
+        tools: &harness::Tools,
+        request: JobRequest,
+        cancel: &AtomicBool,
+        on_progress: impl FnMut(&str),
+    ) -> std::result::Result<JobOutput, JobError> {
+        match self {
+            Self::Local => tools.run_job(request, cancel, on_progress),
+            Self::Remote(_) => Err(JobError {
+                kind: JobErrorKind::Failed,
+                message: "Guides for remote repositories are not available yet.".into(),
+            }),
+        }
+    }
+
+    /// The glossary, generated-file markers and (when `plan`) the reviewer's plan session, read on
+    /// the repository's machine.
+    pub fn context(
+        &self,
+        root: &Path,
+        branch: &str,
+        paths: &[String],
+        plan: bool,
+    ) -> Result<RepoContext> {
+        match self {
+            Self::Local => slice_core::context::read(root, branch, paths, plan),
+            Self::Remote(_) => Err("Guides for remote repositories are not available yet.".into()),
+        }
+    }
+
+    /// Uncommitted changes to tracked files, HEAD against the working tree.
+    pub fn worktree_patch(&self, target: &Target) -> Result<Vec<FileDiff>> {
+        match self {
+            Self::Local => slice_core::read::worktree_patch(target),
+            Self::Remote(_) => Err("Guides for remote repositories are not available yet.".into()),
         }
     }
 }

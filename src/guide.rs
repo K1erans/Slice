@@ -573,6 +573,22 @@ pub struct Attempt {
     pub verdict: Option<JevVerdict>,
 }
 
+/// Where a guide for real code came from. A review without one is the demo workspace's.
+#[derive(Clone, Debug)]
+pub struct RealGuide {
+    pub harness: slice_core::harness::Harness,
+    /// The model asked for; `None` is the tool's own default.
+    pub model: Option<String>,
+    /// "This computer", or the repository host's name.
+    pub place: String,
+    pub revision: crate::jobs::Revision,
+    /// Changed files left out of what was sent (noise and generated files). Not missed by the guide.
+    pub skipped: Vec<String>,
+    /// A pull request's declared door (its Merge Danger section); `None` is "not declared".
+    /// Always `None` for local changes and branches.
+    pub declared: Option<DoorKind>,
+}
+
 /// One guided review (of a PR, or of local changes). Owned by `State::review`.
 #[derive(Clone, Debug)]
 pub struct Review {
@@ -611,6 +627,8 @@ pub struct Review {
     /// says which comments are already on the pull request, so a follow-up
     /// sends only what is new ([`Review::outgoing`]).
     pub posted: Vec<PostedReview>,
+    /// Set for a guide of real code; `None` in the demo workspace.
+    pub real: Option<RealGuide>,
 }
 
 impl Review {
@@ -636,6 +654,7 @@ impl Review {
             stack: None,
             submitted: None,
             posted: Vec::new(),
+            real: None,
         }
     }
 
@@ -809,6 +828,31 @@ pub struct GuideSettings {
     pub jev: bool,
     /// Generated files start folded.
     pub fold_generated: bool,
+    /// Real repositories: read the reviewer's latest coding session on the branch (off by
+    /// default). `use_plan` above stays the demo's sample-plan switch.
+    pub read_plan: bool,
+    /// Real repositories: the model and effort asked of each harness.
+    pub claude: HarnessChoice,
+    pub codex: HarnessChoice,
+    /// Whether a Jev key is stored, and where; `None` when Jev isn't connected. The key itself
+    /// is never held in state.
+    pub jev_key: Option<crate::jev::KeyStore>,
+}
+
+/// The model and effort a guide job asks of one harness. `None` leaves it to the tool.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessChoice {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl GuideSettings {
+    pub fn choice(&self, harness: slice_core::harness::Harness) -> &HarnessChoice {
+        match harness {
+            slice_core::harness::Harness::Claude => &self.claude,
+            slice_core::harness::Harness::Codex => &self.codex,
+        }
+    }
 }
 
 impl Default for GuideSettings {
@@ -821,6 +865,13 @@ impl Default for GuideSettings {
             use_plan: true,
             jev: false,
             fold_generated: true,
+            read_plan: false,
+            claude: HarnessChoice {
+                model: Some("sonnet".into()),
+                effort: None,
+            },
+            codex: HarnessChoice::default(),
+            jev_key: None,
         }
     }
 }

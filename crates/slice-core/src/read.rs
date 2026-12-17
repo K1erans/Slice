@@ -10,7 +10,7 @@ use crate::{Branch, Commit, FileStat, MergeInProgress, Stash, Tag};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub use patches::{branch_patch, patch};
+pub use patches::{branch_patch, patch, worktree_patch};
 
 pub fn snapshot(path: &Path) -> Result<Snapshot> {
     let mut state = probe(path, true)?;

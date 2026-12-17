@@ -48,6 +48,8 @@ pub struct Layer {
     pub title: String,
     pub base: String,
     pub head: String,
+    /// The head commit: a push to the layer changes it (and its files).
+    pub sha: String,
 }
 
 /// The PRs `pr` is stacked on, bottom first, ending with `pr` itself: the open PR whose
@@ -78,6 +80,7 @@ pub fn stack(pr: &PullRequest, open: &[PullRequest]) -> Vec<Layer> {
             title: p.title.clone(),
             base: p.base.clone(),
             head: p.head_ref.clone(),
+            sha: p.head_sha.clone(),
         })
         .collect()
 }

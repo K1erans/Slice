@@ -151,6 +151,17 @@ pub(crate) fn ensure(s: &mut State, target: &ReviewTarget, tx: &mut Tx) {
         && page.key == key
     {
         if page.layers != layers {
+            // A layer pushed to since its files were read is read again.
+            let old = std::mem::take(&mut page.layers);
+            page.layer_files.retain(|number, _| {
+                let sha = |layers: &[Layer]| {
+                    layers
+                        .iter()
+                        .find(|l| l.number == *number)
+                        .map(|l| l.sha.clone())
+                };
+                sha(&old) == sha(&layers)
+            });
             page.layers = layers;
             page.layer = None;
         }

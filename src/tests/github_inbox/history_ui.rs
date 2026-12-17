@@ -159,3 +159,60 @@ fn history_ui_pr_stack_of_two_layers() {
         );
     });
 }
+
+#[test]
+fn history_ui_pr_stack_reads_a_lower_layer_again_after_a_push() {
+    fixture(
+        "history_ui_pr_stack_reads_a_lower_layer_again_after_a_push",
+        || {
+            let mut lower = pr_42();
+            lower["number"] = json!(41);
+            lower["title"] = json!("Lower layer");
+            lower["headRefName"] = json!("main");
+            lower["baseRefName"] = json!("trunk");
+            let mut list = list_reply();
+            list["data"]["repository"]["pullRequests"]["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(lower.clone());
+            gql("PullRequests", list);
+            let mut rt = connected();
+            let mut detail = detail_reply();
+            for field in ["number", "title", "headRefName", "baseRefName"] {
+                detail["data"]["repository"]["pullRequest"][field] = lower[field].clone();
+            }
+            gql("PullRequest", detail);
+            rest(
+                "repos/test/project/pulls/41",
+                json!({"number": 41, "head": {"ref": "main", "sha": "abc"}, "base": {"ref": "trunk"}}),
+            );
+            show(&mut rt, ReviewTarget::PullRequest(42), true);
+            assert!(
+                texts(&rt).iter().any(|t| t.contains("test.rs")),
+                "{:?}",
+                texts(&rt)
+            );
+
+            // #41 gets a new commit: the inbox's next list has its new head, and its files changed.
+            rest(
+                "repos/test/project/pulls/41/files?per_page=100",
+                json!([[{"filename": "lower.rs", "patch": "@@ -1 +1 @@\n-a\n+b"}]]),
+            );
+            let row = |rt: &mut Runtime<State>| {
+                let live = rt.state.github.live.as_mut().unwrap();
+                live.prs
+                    .iter_mut()
+                    .find(|p| p.number == 41)
+                    .unwrap()
+                    .head_sha = "f00d".into();
+            };
+            row(&mut rt);
+            show(&mut rt, ReviewTarget::PullRequest(42), true);
+            assert!(
+                texts(&rt).iter().any(|t| t.contains("lower.rs")),
+                "All layers shows #41's files now: {:?}",
+                texts(&rt)
+            );
+        },
+    );
+}

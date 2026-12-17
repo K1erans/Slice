@@ -52,22 +52,27 @@ impl Lines {
         Some(out.join("\n"))
     }
 
-    /// Where `anchor` (lines of code) is in `file` now: the first run of patch lines that reads the same.
-    pub fn find(&self, file: &str, anchor: &str) -> Option<(u32, u32)> {
+    /// Where `anchor` (lines of code) is in `file` now: still at `was` when those lines read the same, else the one
+    /// run of patch lines that does. `None` when no run does, or more than one does (it can't say which).
+    pub fn find(&self, file: &str, anchor: &str, was: (u32, u32)) -> Option<(u32, u32)> {
         if anchor.is_empty() {
             return None;
+        }
+        if self.span(file, was.0, was.1).as_deref() == Some(anchor) {
+            return Some(was);
         }
         let want: Vec<&str> = anchor.split('\n').collect();
         let lines = self.files.get(file)?;
         let len = want.len() as u32;
-        lines
-            .keys()
-            .find(|&&start| {
-                want.iter()
-                    .enumerate()
-                    .all(|(i, w)| lines.get(&(start + i as u32)).is_some_and(|l| l == w))
-            })
-            .map(|&start| (start, start + len - 1))
+        let mut runs = lines.keys().filter(|&&start| {
+            want.iter()
+                .enumerate()
+                .all(|(i, w)| lines.get(&(start + i as u32)).is_some_and(|l| l == w))
+        });
+        match (runs.next(), runs.next()) {
+            (Some(&start), None) => Some((start, start + len - 1)),
+            _ => None,
+        }
     }
 }
 
@@ -123,8 +128,8 @@ mod tests {
         assert_eq!(lines.span("a.rs", 3, 10), None, "the gap between hunks");
         assert_eq!(lines.span("a.rs", 0, 1), None);
         assert_eq!(lines.span("a.rs", 2, 1), None);
-        assert_eq!(lines.find("a.rs", "TWO\nthree"), Some((2, 3)));
-        assert_eq!(lines.find("a.rs", "gone"), None);
+        assert_eq!(lines.find("a.rs", "TWO\nthree", (1, 2)), Some((2, 3)));
+        assert_eq!(lines.find("a.rs", "gone", (1, 1)), None);
         assert_eq!(lines.path(" ./a.rs "), Some("a.rs".into()));
         assert_eq!(lines.path("b/a.rs"), Some("a.rs".into()));
         assert_eq!(lines.path("c.rs"), None);

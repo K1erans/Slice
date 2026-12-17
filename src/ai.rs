@@ -354,13 +354,15 @@ pub fn rereview(previous: &[Finding], fresh: Vec<Finding>, files: &[FileDiff]) -
     }
     let mut out: Vec<Finding> = Vec::new();
     for (p, matched) in previous.iter().zip(matches) {
-        // Where the earlier finding's code is now, if it is still there unchanged.
+        // Where the earlier finding's code is now, if it is still there unchanged (and not only in copies of it).
         let relocated = || {
-            lines.find(&p.file, &p.anchor).map(|(start, end)| Finding {
-                start,
-                end,
-                ..p.clone()
-            })
+            lines
+                .find(&p.file, &p.anchor, (p.start, p.end))
+                .map(|(start, end)| Finding {
+                    start,
+                    end,
+                    ..p.clone()
+                })
         };
         let next = match (p.state, matched) {
             (State::Open, found) => found,

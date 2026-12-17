@@ -139,3 +139,40 @@ fn ai_rereview_transitions() {
     assert_eq!(got[0].body, queued.body);
     assert_eq!((got[0].start, got[0].end), (3, 4));
 }
+
+/// A finding the fresh round doesn't repeat never moves onto another copy of its code: it stays on its own lines
+/// while they read the same, and with two copies elsewhere a dismissed one goes and a queued one keeps its lines.
+#[test]
+fn ai_rereview_never_moves_a_finding_onto_a_copy_of_its_code() {
+    use State::*;
+    // `done();` at line 2 (new) and at line 5 (where it always was).
+    let copies = vec![FileDiff::new(
+        "a.rs",
+        "@@ -1,3 +1,6 @@\n+fn z() {\n+    done();\n+}\n fn a() {\n     done();\n }\n",
+    )];
+    for (row, previous, expected) in [
+        (
+            "dismissed, still on its own lines",
+            finding("a.rs", 5, 5, "Done twice", DONE, Dismissed),
+            Some(5),
+        ),
+        (
+            "queued, still on its own lines",
+            finding("a.rs", 5, 5, "Done twice", DONE, Queued),
+            Some(5),
+        ),
+        (
+            "dismissed, its lines gone, two copies elsewhere: gone",
+            finding("a.rs", 9, 9, "Done twice", DONE, Dismissed),
+            None,
+        ),
+        (
+            "queued, its lines gone, two copies elsewhere: keeps its lines",
+            finding("a.rs", 9, 9, "Done twice", DONE, Queued),
+            Some(9),
+        ),
+    ] {
+        let got = ai::rereview(&[previous], vec![], &copies);
+        assert_eq!(got.first().map(|f| f.start), expected, "{row}");
+    }
+}

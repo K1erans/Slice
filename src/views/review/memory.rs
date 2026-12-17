@@ -77,12 +77,23 @@ pub fn place_label(e: &CarryEntry) -> String {
 /// - On a chapter: on that chapter while a chapter of that title is in the
 ///   guide; as a general comment naming it when not.
 /// - On the whole change: a general comment again.
+///
+/// A comment already on the pull request keeps its posted text, so it isn't
+/// sent again as an edit (as [`crate::guide::memory`] restores it).
 pub fn keep(s: &mut State, id: u64) {
     let Some(r) = s.review.as_mut() else { return };
     let Some(i) = r.carry_over.iter().position(|e| e.id == id && e.decision == CarryDecision::Pending) else { return };
     let e = r.carry_over[i].clone();
     // Its own id: a comment already on the pull request reads as posted, not as new.
     let new_id = e.id;
+    let posted = r.last_sent(id).is_some();
+    let earlier = |place: String| {
+        if posted {
+            e.text.clone()
+        } else {
+            format!("Earlier, on {place}: {}", e.text.trim())
+        }
+    };
     let chapter = |title: &str| r.guide.as_ref().and_then(|g| g.sections.iter().position(|sec| sec.title == title));
     match &e.place {
         CarryPlace::Chapter(title) => {
@@ -90,7 +101,7 @@ pub fn keep(s: &mut State, id: u64) {
                 Some(section) => r.section_comments.push(SectionComment { id: new_id, section, text: e.text.clone(), severity: e.severity }),
                 None => r.global_comments.push(GlobalComment {
                     id: new_id,
-                    text: format!("Earlier, on the chapter “{title}”: {}", e.text.trim()),
+                    text: earlier(format!("the chapter “{title}”")),
                     severity: e.severity,
                 }),
             }
@@ -99,7 +110,7 @@ pub fn keep(s: &mut State, id: u64) {
         CarryPlace::Line if e.status == CarryStatus::Gone => {
             r.global_comments.push(GlobalComment {
                 id: new_id,
-                text: format!("Earlier, on `{}` line {}: {}", e.file, e.line, e.text.trim()),
+                text: earlier(format!("`{}` line {}", e.file, e.line)),
                 severity: e.severity,
             });
         }
@@ -507,6 +518,84 @@ mod tests {
         let r = s.review.as_ref().unwrap();
         assert!(r.section_comments.is_empty());
         assert!(r.global_comments[0].text.starts_with("Earlier, on the chapter “Refunds are queued”"));
+    }
+
+    /// `ids` as posted on the pull request, each with its carried text.
+    fn post(s: &mut State, ids: &[(u64, crate::guide::CommentKind)]) {
+        let r = s.review.as_mut().unwrap();
+        let comments = ids
+            .iter()
+            .map(|&(id, kind)| {
+                let e = r.carry_over.iter().find(|e| e.id == id).unwrap();
+                crate::guide::PostedComment {
+                    id,
+                    kind,
+                    text: e.text.clone(),
+                    severity: e.severity,
+                    update: false,
+                    github: None,
+                }
+            })
+            .collect();
+        r.posted.push(crate::guide::PostedReview {
+            at: 0.0,
+            unix: 0,
+            action: crate::guide::ReviewAction::Comment,
+            comments,
+        });
+    }
+
+    #[test]
+    fn still_applies_on_a_posted_comment_keeps_its_posted_text() {
+        use crate::guide::{CommentKind, PostMark};
+        let mut s = State::new();
+        super::super::dialogs::ready_1482(&mut s);
+        // A chapter that left the guide, and a file that left the diff.
+        let e = s
+            .review
+            .as_mut()
+            .unwrap()
+            .carry_over
+            .iter_mut()
+            .find(|e| e.id == 9005)
+            .unwrap();
+        e.place = CarryPlace::Chapter("Refunds are queued".into());
+        e.status = CarryStatus::Gone;
+        post(
+            &mut s,
+            &[(9005, CommentKind::Chapter), (9004, CommentKind::Line)],
+        );
+        keep(&mut s, 9005);
+        keep(&mut s, 9004);
+        let r = s.review.as_ref().unwrap();
+        assert_eq!(r.global_comments.len(), 2);
+        for c in &r.global_comments {
+            assert!(
+                !c.text.starts_with("Earlier, on"),
+                "posted text kept: {}",
+                c.text
+            );
+            assert_eq!(
+                r.post_mark(c.id, &c.text, c.severity),
+                PostMark::Posted,
+                "not sent again as an edit"
+            );
+        }
+        assert!(
+            r.outgoing().iter().all(|o| o.id != 9004 && o.id != 9005),
+            "a post doesn't touch them"
+        );
+
+        // Never posted: still named where it was.
+        let mut s = State::new();
+        super::super::dialogs::ready_1482(&mut s);
+        keep(&mut s, 9004);
+        let r = s.review.as_ref().unwrap();
+        assert!(
+            r.global_comments[0]
+                .text
+                .starts_with("Earlier, on `src/refunds/status.ts` line 12: ")
+        );
     }
 
     #[test]

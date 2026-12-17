@@ -153,7 +153,13 @@ fn ask<'a>(answer: &'a str, code: &'a str, control: &'a str) -> Ask<'a> {
     }
 }
 
+/// The fake answers at once, but a loaded machine can take seconds, and a late answer
+/// would be asked again. Only the hang test needs a short limit, so it uses [`hasty`].
 fn fast(key: &str, ask: &Ask, base: &str) -> Result<Grade, String> {
+    grade_within(key, ask, base, Duration::from_secs(10))
+}
+
+fn hasty(key: &str, ask: &Ask, base: &str) -> Result<Grade, String> {
     grade_within(key, ask, base, Duration::from_secs(1))
 }
 
@@ -323,7 +329,7 @@ fn two_failures_are_an_error() {
 fn a_timeout_is_retried_then_an_error() {
     let jev = fake(vec![Reply::Hang]);
     let start = Instant::now();
-    let e = fast(KEY, &ask("a", "b", ""), &jev.base).unwrap_err();
+    let e = hasty(KEY, &ask("a", "b", ""), &jev.base).unwrap_err();
     assert!(e.contains("did not answer"), "{e}");
     assert_eq!(jev.seen.lock().unwrap().len(), 2);
     assert!(
@@ -333,7 +339,7 @@ fn a_timeout_is_retried_then_an_error() {
     );
     let jev = fake(vec![Reply::Hang, Reply::Answer(|_| 0.9)]);
     assert_eq!(
-        fast(KEY, &ask("a", "b", ""), &jev.base).unwrap(),
+        hasty(KEY, &ask("a", "b", ""), &jev.base).unwrap(),
         Grade::Match
     );
 }

@@ -323,7 +323,14 @@ pub fn session_for<'a>(s: &'a State, target: &ReviewTarget) -> Option<&'a Sessio
 /// written or being written) comes back as it was; another target's is cancelled.
 pub fn open(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
     s.navigate(Route::Review);
-    if let Some(x) = s.review_ui.real.as_mut().filter(|x| x.target == target) {
+    // A pull request's session is of the repository it was opened on.
+    let home = remember::opening(s, &target);
+    if let Some(x) = s
+        .review_ui
+        .real
+        .as_mut()
+        .filter(|x| x.target == target && remember::same(x, home.as_ref()))
+    {
         x.shown = true;
         return;
     }
@@ -344,6 +351,10 @@ pub fn open(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
         tried: None,
         asked: false,
     });
+    // Its memory is read now, from the record loaded while it is the PR on show.
+    if let Some(home) = home {
+        remember::ensure(s, home);
+    }
     read(s, false, tx);
 }
 

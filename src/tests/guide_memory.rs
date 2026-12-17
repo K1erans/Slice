@@ -76,6 +76,15 @@ fn two_chapters(first: &str, second: &str, unplaced: &[&str]) -> Value {
     })
 }
 
+/// `guide` with its second chapter a one-way door with a call stack: its card has two acts.
+fn one_way_second(mut guide: Value) -> Value {
+    let second = &mut guide["sections"][1];
+    second["door"]["kind"] = json!("one-way");
+    second["deepRead"]["callStack"] =
+        json!([{"fn": "log", "file": "lib.rs", "line": 1, "note": ""}]);
+    guide
+}
+
 fn wait_for(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
     let until = Instant::now() + Duration::from_secs(20);
     while !done(&rt.state) {
@@ -159,7 +168,7 @@ fn edited_repo() -> Repo {
 #[test]
 fn local_changes_come_back_after_a_restart_and_flag_what_changed() {
     let repo = edited_repo();
-    let fake = Fake::new(&two_chapters("a.rs", "b.rs", &[]));
+    let fake = Fake::new(&one_way_second(two_chapters("a.rs", "b.rs", &[])));
     let dir = Dir::new();
 
     // First run: tick both chapters, answer the check, comment, move to chapter 2.
@@ -173,7 +182,7 @@ fn local_changes_come_back_after_a_restart_and_flag_what_changed() {
     });
     comment(&mut rt, "a.rs", 3, 3, "Why two tries?");
     comment(&mut rt, "b.rs", 2, 2, "Log the error too.");
-    rt.update(|s, _| frame::go(s, Stop::Card(1), 0));
+    rt.update(|s, _| frame::go(s, Stop::Card(1), 1));
     assert!(
         dir.records().is_empty(),
         "written once it is quiet, not at once"
@@ -204,8 +213,8 @@ fn local_changes_come_back_after_a_restart_and_flag_what_changed() {
     assert!(r.changed.is_empty() && r.carry_over.is_empty());
     assert_eq!(
         frame::current(&rt.state),
-        (Stop::Card(1), 0),
-        "where the reader was"
+        (Stop::Card(1), 1),
+        "the card and the act the reader was on"
     );
     assert!(rt.find("review/out-of-date").is_none());
 
@@ -259,8 +268,8 @@ fn local_changes_come_back_after_a_restart_and_flag_what_changed() {
     );
     assert_eq!(
         frame::current(&rt.state),
-        (Stop::Card(1), 0),
-        "still on chapter 2"
+        (Stop::Card(1), 1),
+        "still on chapter 2, on the same act"
     );
     rt.update(|s, _| frame::go(s, Stop::Card(0), 0));
     for _ in 0..4 {
@@ -414,13 +423,13 @@ fn a_branch_review_comes_back_after_a_restart() {
     fs::write(repo.root.join("b.rs"), B_EDIT).unwrap();
     repo.git(&["add", "."]);
     repo.git(&["commit", "-m", "a and b"]);
-    let fake = Fake::new(&two_chapters("a.rs", "b.rs", &[]));
+    let fake = Fake::new(&one_way_second(two_chapters("a.rs", "b.rs", &[])));
     let dir = Dir::new();
     let mut rt = local(&repo, &fake, &dir);
     open_ready(&mut rt, ReviewTarget::Branch);
     rt.update(|s, _| {
         chapters::set_reviewed(s, 1, true);
-        frame::go(s, Stop::Card(1), 0);
+        frame::go(s, Stop::Card(1), 1);
     });
     comment(&mut rt, "a.rs", 2, 2, "Name the constant.");
     // Back writes it at once.
@@ -434,7 +443,7 @@ fn a_branch_review_comes_back_after_a_restart() {
     let r = review(&rt);
     assert_eq!(r.reviewed, [false, true]);
     assert_eq!(r.line_comments.len(), 1);
-    assert_eq!(frame::current(&rt.state), (Stop::Card(1), 0));
+    assert_eq!(frame::current(&rt.state), (Stop::Card(1), 1));
 }
 
 #[test]
@@ -471,6 +480,66 @@ fn an_unreadable_memory_is_set_aside_and_the_review_starts_clean() {
     quiet(&mut rt);
     let saved: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     assert_eq!(saved["memory"]["chapters"][1]["reviewed"], true);
+}
+
+/// A record whose `memory` a newer Slice wrote (a decision this one doesn't know): the
+/// guide starts fresh and says so once, the saved memory stays as it was until the reviewer
+/// changes the review, and the rest of the record is never set aside.
+#[test]
+fn a_newer_memory_stays_as_written_until_the_review_changes() {
+    let repo = edited_repo();
+    let fake = Fake::new(&two_chapters("a.rs", "b.rs", &[]));
+    let dir = Dir::new();
+    let mut rt = local(&repo, &fake, &dir);
+    open_ready(&mut rt, ReviewTarget::LocalChanges);
+    rt.update(|s, _| chapters::set_reviewed(s, 0, true));
+    quiet(&mut rt);
+    drop(rt);
+    let record = dir.records().pop().unwrap();
+    let newer = json!({"stop": 1, "decisions": {"7": "Snoozed"}, "later": [1, 2]});
+    fs::write(
+        &record,
+        json!({"someday": true, "memory": newer}).to_string(),
+    )
+    .unwrap();
+
+    let mut rt = local(&repo, &fake, &dir);
+    open_ready(&mut rt, ReviewTarget::LocalChanges);
+    run(&mut rt, 0.1);
+    assert_eq!(review(&rt).reviewed, [false, false], "starts fresh");
+    let errors: Vec<&String> = rt
+        .state
+        .toasts
+        .iter()
+        .filter(|t| t.is_error)
+        .map(|t| &t.message)
+        .collect();
+    assert_eq!(
+        errors,
+        ["Your saved progress on this guide couldn't be read, so it starts fresh."]
+    );
+    // Nothing changed: leaving writes nothing over it.
+    quiet(&mut rt);
+    rt.update(|s, _| job::back(s));
+    let saved = || -> Value { serde_json::from_slice(&fs::read(&record).unwrap()).unwrap() };
+    assert_eq!(saved()["memory"], newer, "written back as it was");
+    assert!(
+        !record.with_extension("json.bad").exists(),
+        "never set aside"
+    );
+
+    // A change replaces it; the rest of the record stays.
+    open_ready(&mut rt, ReviewTarget::LocalChanges);
+    rt.update(|s, _| chapters::set_reviewed(s, 1, true));
+    quiet(&mut rt);
+    let saved = saved();
+    assert_eq!(saved["memory"]["chapters"][1]["reviewed"], true);
+    assert_eq!(
+        saved["memory"]["decisions"].get("7"),
+        None,
+        "the unread one is replaced"
+    );
+    assert_eq!(saved["someday"], true);
 }
 
 // ---------------------------------------------------------------------------
@@ -572,7 +641,11 @@ fn pr_memory(opened: Opened) {
     let mut rt = opened.rt;
     pr_files(&[("test.rs", TEST_ABC), ("kept.rs", KEPT), ("help.rs", HELP)]);
     connect(&mut rt);
-    let fake = Fake::new(&two_chapters("test.rs", "kept.rs", &["help.rs"]));
+    let fake = Fake::new(&one_way_second(two_chapters(
+        "test.rs",
+        "kept.rs",
+        &["help.rs"],
+    )));
     rt.state.review_ui.engine = Some(fake.engine());
     open_pr_guide(&mut rt);
     assert_eq!(fake.runs(), 1);
@@ -587,7 +660,7 @@ fn pr_memory(opened: Opened) {
     comment(&mut rt, "test.rs", 6, 6, "These lines move");
     comment(&mut rt, "test.rs", 8, 8, "This gets rewritten");
     comment(&mut rt, "help.rs", 1, 1, "This file leaves");
-    rt.update(|s, _| frame::go(s, Stop::Card(1), 0));
+    rt.update(|s, _| frame::go(s, Stop::Card(1), 1));
     post_review(&mut rt);
     assert_eq!(last_review_comments().len(), 4);
     let ids: Vec<u64> = review(&rt).line_comments.iter().map(|c| c.id).collect();
@@ -643,7 +716,7 @@ fn pr_memory(opened: Opened) {
     );
     assert!(r.outgoing().is_empty(), "nothing to post twice");
     assert!(r.carry_over.is_empty(), "same head: nothing carried over");
-    assert_eq!(frame::current(&rt.state), (Stop::Card(1), 0));
+    assert_eq!(frame::current(&rt.state), (Stop::Card(1), 1));
 
     // A new head: test.rs changed, help.rs left the PR, kept.rs is as it was.
     pr_files(&[("test.rs", TEST_DEF), ("kept.rs", KEPT)]);
@@ -734,4 +807,121 @@ fn old_record(opened: Opened) {
     );
     assert_eq!(saved["viewed"][&path], json!(print), "and the viewed mark");
     assert_eq!(saved["memory"]["chapters"][0]["reviewed"], true);
+}
+
+#[test]
+fn a_guide_that_becomes_ready_while_another_pr_is_selected_keeps_its_memory() {
+    variant(
+        module_path!(),
+        "a_guide_that_becomes_ready_while_another_pr_is_selected_keeps_its_memory",
+        false,
+        pr_switch,
+    );
+}
+
+#[test]
+fn a_session_kept_across_a_reconnect_to_another_repo_keeps_to_its_own_record() {
+    variant(
+        module_path!(),
+        "a_session_kept_across_a_reconnect_to_another_repo_keeps_to_its_own_record",
+        false,
+        other_repo,
+    );
+}
+
+/// PR `n`'s reviews record in the fixture's config folder, for the repository connected now.
+fn pr_record(rt: &Runtime<State>, n: u32) -> PathBuf {
+    let live = rt.state.github.live.as_ref().unwrap();
+    let key = format!("github.com/{}/{}/{n}", live.repo.login, live.repo.name).to_lowercase();
+    PathBuf::from(format!("reviews/{}.json", blake3::hash(key.as_bytes())))
+}
+
+fn pr_switch(opened: Opened) {
+    let mut rt = opened.rt;
+    pr_files(&[("test.rs", TEST_ABC), ("kept.rs", KEPT), ("help.rs", HELP)]);
+    connect(&mut rt);
+    let fake = Fake::new(&two_chapters("test.rs", "kept.rs", &["help.rs"]));
+    rt.state.review_ui.engine = Some(fake.engine());
+    open_pr_guide(&mut rt);
+    rt.update(|s, _| chapters::set_reviewed(s, 0, true));
+    comment(&mut rt, "test.rs", 3, 3, "Keep me");
+    post_review(&mut rt);
+    quiet(&mut rt);
+    settle(&mut rt);
+
+    // Restart. Open the guide, and while it is read pick another pull request in the
+    // inbox (what workspace::switch does: PR 42's PullRequestsUi is stashed).
+    reconnect(&mut rt);
+    rt.update(|s, tx| job::open(s, ReviewTarget::PullRequest(42), tx));
+    let stash = std::mem::take(&mut rt.state.prs_ui);
+    rt.state.github.live.as_mut().unwrap().selected = Some(43);
+    wait_for(&mut rt, "the guide", job::ready_shown);
+    let r = review(&rt);
+    let on_open = (r.posted.len(), r.line_comments.len(), r.reviewed.clone());
+    // A change while the other PR is selected is saved too.
+    rt.update(|s, _| frame::go(s, Stop::Card(1), 0));
+    quiet(&mut rt);
+
+    // Back on PR 42 (its stashed record comes back): tick the other chapter, then restart.
+    rt.state.prs_ui = stash;
+    rt.state.github.live.as_mut().unwrap().selected = Some(42);
+    rt.update(|s, _| chapters::set_reviewed(s, 1, true));
+    quiet(&mut rt);
+    settle(&mut rt);
+    reconnect(&mut rt);
+    open_pr_guide(&mut rt);
+    let r = review(&rt);
+    let after = (r.posted.len(), r.line_comments.len(), r.reviewed.clone());
+    assert_eq!(
+        (on_open, after),
+        ((1, 1, vec![true, false]), (1, 1, vec![true, true])),
+        "(posted log, comments, ticks) when the guide opened, and after the next restart"
+    );
+    assert_eq!(frame::current(&rt.state), (Stop::Card(1), 0));
+}
+
+fn other_repo(opened: Opened) {
+    let mut rt = opened.rt;
+    pr_files(&[("test.rs", TEST_ABC), ("kept.rs", KEPT), ("help.rs", HELP)]);
+    connect(&mut rt);
+    let fake = Fake::new(&two_chapters("test.rs", "kept.rs", &["help.rs"]));
+    rt.state.review_ui.engine = Some(fake.engine());
+    open_pr_guide(&mut rt);
+    rt.update(|s, _| chapters::set_reviewed(s, 0, true));
+    quiet(&mut rt);
+    let mine = pr_record(&rt, 42);
+    let ticks = |path: &PathBuf| -> Vec<Value> {
+        let saved: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        saved["memory"]["chapters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["reviewed"].clone())
+            .collect()
+    };
+    assert_eq!(ticks(&mine), [json!(true), json!(false)]);
+
+    // Reconnected to another repository that has a PR #42 too; this session stays open.
+    rt.state.github.live.as_mut().unwrap().repo.name = "elsewhere".into();
+    let theirs = pr_record(&rt, 42);
+    rt.update(|s, _| chapters::set_reviewed(s, 1, true));
+    quiet(&mut rt);
+    assert!(
+        !theirs.exists(),
+        "nothing written into the other repository's #42"
+    );
+    assert_eq!(
+        ticks(&mine),
+        [json!(true), json!(true)],
+        "still saved where it belongs"
+    );
+
+    // Opening the other repository's #42 is a session of its own, not this one.
+    rt.update(|s, tx| job::open(s, ReviewTarget::PullRequest(42), tx));
+    assert!(
+        !job::ready_shown(&rt.state),
+        "not the other repository's guide"
+    );
+    assert_eq!(ticks(&mine), [json!(true), json!(true)]);
+    rt.state.review_ui.real = None;
 }

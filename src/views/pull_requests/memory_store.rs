@@ -2,8 +2,6 @@
 //! folder and the same record as a pull request's viewed marks and drafts
 //! ([`super::progress`]); local changes and branches get records of their own there, keyed
 //! by repository, branch and what was diffed.
-// The review lifecycle calls these; until it is wired, only the tests do.
-#![allow(dead_code)]
 use super::progress::{self, Record};
 use crate::github::Repo;
 use crate::guide::memory::Memory;
@@ -40,7 +38,20 @@ impl MemoryKey {
                 branch,
                 branch_review,
             } => {
-                let place = serde_json::to_string(location).unwrap_or_default();
+                // A path that isn't UTF-8 doesn't serialize: its raw bytes name it instead.
+                let place = serde_json::to_string(location).unwrap_or_else(|_| {
+                    let (host, path) = match location {
+                        Location::Local(path) => ("", path),
+                        Location::Remote { host, path } => (host.as_str(), path),
+                    };
+                    let bytes: String = path
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    format!("bytes\0{host}\0{bytes}")
+                });
                 let what = if *branch_review { "branch" } else { "changes" };
                 let key = format!("local\0{place}\0{branch}\0{what}");
                 dir.join(format!("{}.json", blake3::hash(key.as_bytes())))
@@ -56,11 +67,12 @@ pub(crate) fn reviews_dir() -> Option<PathBuf> {
 
 /// The memory saved for `key` in the reviews folder `dir`; empty when there is none. A record
 /// that doesn't parse is moved aside to `<name>.json.bad`, so the next load starts empty and
-/// the next save works; one that can't be read (permissions, IO) stays where it is. Either
-/// way the error is a sentence for the reviewer.
+/// the next save works; one that can't be read (permissions, IO) stays where it is, and so
+/// does a record whose memory alone this Slice can't read (see [`progress::StoredMemory`]). Either way
+/// the error is a sentence for the reviewer.
 pub(crate) fn load_memory(dir: &Path, key: &MemoryKey) -> Result<Memory, String> {
     let path = key.file(dir);
-    progress::read(&path).map(|r| r.memory).map_err(|e| {
+    let record = progress::read(&path).map_err(|e| {
         let unparsable = e
             .get_ref()
             .is_some_and(|inner| inner.is::<serde_json::Error>());
@@ -68,7 +80,8 @@ pub(crate) fn load_memory(dir: &Path, key: &MemoryKey) -> Result<Memory, String>
             let _ = fs::rename(&path, path.with_extension("json.bad"));
         }
         format!("Could not restore review. {e}")
-    })
+    })?;
+    record.memory.get().cloned()
 }
 
 /// Save `memory` into `key`'s record, keeping every other field of it. A record that can't
@@ -76,24 +89,70 @@ pub(crate) fn load_memory(dir: &Path, key: &MemoryKey) -> Result<Memory, String>
 pub(crate) fn save_memory(dir: &Path, key: &MemoryKey, memory: &Memory) -> io::Result<()> {
     let path = key.file(dir);
     let mut record = progress::read(&path)?;
-    record.memory = memory.clone();
+    record.memory.set(memory.clone());
     progress::write(&path, &record)
 }
 
-/// A connected pull request's memory, in its loaded record (one writer per file: the
-/// record is written whole by [`progress::save`]).
-pub(crate) fn pr_memory(s: &State, n: u32) -> Option<&Memory> {
-    s.prs_ui.records.get(&n).map(|r: &Record| &r.memory)
+/// Whether two connected repositories are the same on GitHub (one reviews record per PR).
+pub(crate) fn same_repo(a: &Repo, b: &Repo) -> bool {
+    a.login.eq_ignore_ascii_case(&b.login) && a.name.eq_ignore_ascii_case(&b.name)
 }
 
-/// Replace a connected pull request's memory and write its record, when it is loaded.
-pub(crate) fn set_pr_memory(s: &mut State, n: u32, memory: Memory) {
-    let Some(record) = s.prs_ui.records.get_mut(&n) else {
-        return;
-    };
-    if record.memory != memory {
-        record.memory = memory;
-        progress::save(s, n);
+/// PR `number`'s record as loaded in the inbox: only while `repo` is connected and the PR
+/// is selected (another PR's is parked with its drafts, and may be older than the file).
+fn loaded<'a>(s: &'a State, repo: &Repo, number: u32) -> Option<&'a Record> {
+    let live = s.github.live.as_ref()?;
+    if !same_repo(&live.repo, repo) || live.selected != Some(number) {
+        return None;
+    }
+    s.prs_ui.records.get(&number)
+}
+
+/// A pull request's memory: from its record loaded in the inbox, else from its file in `dir`.
+pub(crate) fn pr_memory(
+    s: &State,
+    dir: Option<&Path>,
+    repo: &Repo,
+    number: u32,
+) -> Result<Memory, String> {
+    match (loaded(s, repo, number), dir) {
+        (Some(record), _) => record.memory.get().cloned(),
+        (None, Some(dir)) => load_memory(
+            dir,
+            &MemoryKey::PullRequest {
+                repo: repo.clone(),
+                number,
+            },
+        ),
+        (None, None) => Ok(Memory::default()),
+    }
+}
+
+/// Save a pull request's memory into its file in `dir`, keeping the rest of the record, and
+/// into its record loaded in the inbox. [`progress::save`] keeps the memory on disk, so a
+/// parked record's older copy never writes over it.
+pub(crate) fn save_pr_memory(
+    s: &mut State,
+    dir: Option<&Path>,
+    repo: &Repo,
+    number: u32,
+    memory: &Memory,
+) -> io::Result<()> {
+    if loaded(s, repo, number).is_some()
+        && let Some(record) = s.prs_ui.records.get_mut(&number)
+    {
+        record.memory.set(memory.clone());
+    }
+    match dir {
+        Some(dir) => save_memory(
+            dir,
+            &MemoryKey::PullRequest {
+                repo: repo.clone(),
+                number,
+            },
+            memory,
+        ),
+        None => Ok(()),
     }
 }
 
@@ -299,6 +358,28 @@ mod tests {
     }
 
     #[test]
+    fn checkouts_whose_paths_are_not_utf8_get_records_of_their_own() {
+        use std::os::unix::ffi::OsStringExt;
+        let at = |path: &[u8]| MemoryKey::Local {
+            location: Location::Local(PathBuf::from(std::ffi::OsString::from_vec(path.to_vec()))),
+            branch: "main".into(),
+            branch_review: false,
+        };
+        let dir = Path::new("/r");
+        let (a, b) = (
+            at(b"/src/\xff-one").file(dir),
+            at(b"/src/\xfe-two").file(dir),
+        );
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            at(b"/src/\xff-one").file(dir),
+            "the same checkout, the same record"
+        );
+        assert_ne!(a, at(b"/src/shop").file(dir));
+    }
+
+    #[test]
     fn a_record_with_a_future_field_loads_and_keeps_it() {
         let dir = Dir::new("future");
         let key = local("feat", true);
@@ -322,7 +403,7 @@ mod tests {
             ("junk", &b"{ not json"[..]),
             ("binary", &[0xff, 0xfe, 0][..]),
             ("empty", &b""[..]),
-            ("wrong", &br#"{"memory":{"stop":"x"}}"#[..]),
+            ("wrong", &br#"{"viewed":[]}"#[..]),
         ] {
             let dir = Dir::new(name);
             let key = local("feat", false);
@@ -341,6 +422,48 @@ mod tests {
             assert!(load_memory(&dir.0, &key).unwrap().is_empty());
             save_memory(&dir.0, &key, &memory()).unwrap();
             assert_eq!(load_memory(&dir.0, &key).unwrap(), memory());
+        }
+    }
+
+    /// A newer Slice's `memory` (an enum value or a type this one doesn't know): the rest
+    /// of the record is not set aside, the memory reads as unreadable every time, and it is
+    /// written back as it was until a new memory replaces it.
+    #[test]
+    fn a_memory_this_slice_cannot_read_keeps_the_record_and_its_bytes() {
+        for (name, newer) in [
+            ("enum", r#"{"stop":1,"decisions":{"7":"Snoozed"}}"#),
+            ("type", r#"{"stop":"chapter two"}"#),
+            ("shape", r#"[1, 2]"#),
+        ] {
+            let dir = Dir::new(&format!("newer-{name}"));
+            let key = local("feat", false);
+            let path = key.file(&dir.0);
+            let written = format!(
+                r#"{{"viewed":{{"a.rs":"5f0c"}},"notes":[],"someday":1,"memory":{newer}}}"#
+            );
+            fs::write(&path, &written).unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    load_memory(&dir.0, &key).unwrap_err(),
+                    "Your saved progress on this guide couldn't be read, so it starts fresh.",
+                    "{name}"
+                );
+            }
+            assert!(!path.with_extension("json.bad").exists(), "{name}");
+            // Another part of Slice saving the record (viewed marks, drafts) keeps it.
+            let record = progress::read(&path).unwrap();
+            progress::write(&path, &record).unwrap();
+            assert_eq!(
+                json(&path),
+                serde_json::from_str::<serde_json::Value>(&written).unwrap(),
+                "{name}"
+            );
+            // A new memory replaces it and keeps the rest.
+            save_memory(&dir.0, &key, &memory()).unwrap();
+            assert_eq!(load_memory(&dir.0, &key).unwrap(), memory(), "{name}");
+            let saved = json(&path);
+            assert_eq!(saved["viewed"]["a.rs"], "5f0c", "{name}");
+            assert_eq!(saved["someday"], 1, "{name}");
         }
     }
 

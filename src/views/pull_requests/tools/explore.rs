@@ -14,20 +14,22 @@ pub(super) fn excerpt(file: &FileDiff, d: &LineDraft) -> String {
     lines.join("\n")
 }
 
-pub(super) fn snippet(file: &FileDiff, at: u32) -> El {
+/// The new-side lines `start..=end` of `file` highlighted, with three lines either side.
+pub(super) fn snippet(file: &FileDiff, start: u32, end: u32) -> El {
     let m = colors();
     let mut code = col().w_full().py(8.0).fill(m.bg).radius(size::RADIUS_MD);
     for l in parsed(file).hunks.iter().flat_map(|h| &h.lines) {
         let Some(n) = l.new else { continue };
-        if n.abs_diff(at) > 3 {
+        if n + 3 < start || n > end + 3 {
             continue;
         }
+        let at = (start..=end).contains(&n);
         code = code.child(
             row()
                 .w_full()
                 .gap(12.0)
                 .px(10.0)
-                .fill(if n == at { m.muted } else { m.bg })
+                .fill(if at { m.muted } else { m.bg })
                 .child(text(format!("{n:>3}")).font(ty::MONO).color(m.fg_muted))
                 .child(
                     text(l.text.clone())
@@ -41,6 +43,10 @@ pub(super) fn snippet(file: &FileDiff, at: u32) -> El {
         );
     }
     code
+}
+
+fn snippet_at(file: &FileDiff, at: u32) -> El {
+    snippet(file, at, at)
 }
 
 pub(super) fn tour(p: &PullRequest, t: &Tools, k: &Kit) -> El {
@@ -107,7 +113,7 @@ pub(super) fn tour(p: &PullRequest, t: &Tools, k: &Kit) -> El {
                         .key("prs/tools/open"),
                 ),
         )
-        .child(snippet(
+        .child(snippet_at(
             &p.files[file],
             if n == 1482 {
                 [18, 30, 10, 7][i]

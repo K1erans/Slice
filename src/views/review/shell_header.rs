@@ -250,6 +250,9 @@ fn real_header(mut bar: El, s: &State, x: &super::job::Session, k: &Kit, minimal
                 .child(text(super::job::source(s, x)).key("review/source").font(ty::META_MONO).color(m.fg_muted).truncate()),
         )
         .child(spacer());
+    if !matches!(x.target, ReviewTarget::PullRequest(_)) {
+        bar = bar.child(super::checkout::tabs(s, &x.target, false, k));
+    }
     let Some(r) = review.filter(|_| !minimal) else { return bar };
     if let Some(p) = progress(s, r).filter(|_| !super::frame::is_compact(s)) {
         bar = bar.child(p);

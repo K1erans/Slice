@@ -10,6 +10,10 @@ mod progress;
 mod threads;
 mod tools;
 mod workspace;
+
+/// Review tools on the review page of local changes and a branch.
+pub(crate) use tools::real_view::page as review_tools_page;
+pub(crate) use tools::real::open as open_review_tools;
 pub mod readiness;
 
 use crate::github::{self, Action};
@@ -96,6 +100,8 @@ pub struct PullRequestsUi {
     guide_origin: Option<PrTab>,
     step: usize,
     methods: std::collections::BTreeMap<u32, tools::Tools>,
+    /// The review tools of real targets: connected pull requests, local changes, a branch.
+    real: Vec<tools::real::Panel>,
     suggestion: Option<TextEdit>,
     records: std::collections::BTreeMap<u32, progress::Record>,
     file_search: TextEdit,
@@ -759,7 +765,7 @@ fn detail(s: &State, p: &PullRequest, k: &Kit) -> El {
         s, p,
         ui.tab,
         ui.detail_width > 0.0 && ui.detail_width < 590.0,
-        s.github.live.is_none(),
+        true,
         k,
     );
 
@@ -1475,6 +1481,32 @@ pub fn scene_suggestion(s: &mut State) {
 
 pub fn scene_tools(s: &mut State) {
     tools::scene(s, tools::Method::Ai);
+}
+
+/// Review tools on a connected pull request: the summary card, running, findings, an error, Ask
+/// AI; and on the review page of local changes.
+pub fn scene_tools_real_summary(s: &mut State) {
+    tools::scenes::summary(s);
+}
+
+pub fn scene_tools_real_running(s: &mut State) {
+    tools::scenes::running(s);
+}
+
+pub fn scene_tools_real_findings(s: &mut State) {
+    tools::scenes::findings(s);
+}
+
+pub fn scene_tools_real_error(s: &mut State) {
+    tools::scenes::error(s);
+}
+
+pub fn scene_tools_real_ask(s: &mut State) {
+    tools::scenes::ask(s);
+}
+
+pub fn scene_tools_real_local(s: &mut State) {
+    tools::scenes::local(s);
 }
 
 pub fn scene_custom(s: &mut State) {

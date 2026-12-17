@@ -23,7 +23,7 @@ use crate::theme::colors;
 
 pub mod briefing;
 pub mod chapters;
-mod checkout;
+pub(crate) mod checkout;
 #[cfg(test)]
 mod checkout_tests;
 pub mod deep_read;
@@ -45,6 +45,9 @@ pub struct ReviewUi {
     checkout: Option<checkout::Walk>,
     /// The guide of a real target (local changes, a branch, a connected pull request).
     pub real: Option<job::Session>,
+    /// Review tools shows on the review page for this local target (local changes or a branch)
+    /// instead of the walkthrough or the guide.
+    pub tools: Option<ReviewTarget>,
     /// Tests: the harness tools and store a real guide uses instead of this computer's.
     #[cfg(test)]
     pub engine: Option<job::Engine>,
@@ -115,6 +118,9 @@ const ERROR_TEXT: &str = "claude exited with code 1\n\nAPI Error: 529 {\"type\":
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let m = colors();
+    if let Some(target) = s.review_ui.tools.as_ref().filter(|_| s.is_local()) {
+        return crate::views::pull_requests::review_tools_page(s, target, k, layer);
+    }
     if let Some(x) = job::shown(s).filter(|_| !job::ready_shown(s)) {
         return shell_pages::real(s, x, k, layer);
     }
@@ -399,6 +405,14 @@ fn frame_keys_free(s: &State) -> bool {
 /// kept), then, in one column, the guide tab back to the work, and only then
 /// goes to the Briefing. An Esc right after something closed does nothing more.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.review_ui.tools.is_some() && s.is_local() {
+        let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift);
+        if ev.key == Key::Escape && plain && !tx.text_focused() {
+            checkout::leave_tools(s);
+            return true;
+        }
+        return false;
+    }
     if job::shown(s).is_some() && !job::ready_shown(s) {
         let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift);
         if ev.key == Key::Escape && plain && !tx.text_focused() {

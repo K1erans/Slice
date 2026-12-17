@@ -301,7 +301,7 @@ pub(super) fn view(s: &State, p: &PullRequest, t: &Tools, k: &Kit) -> El {
             .child(note(f.body));
         let expanded = r.expanded == Some(i);
         if expanded {
-            item = item.child(explore::snippet(file, f.line));
+            item = item.child(explore::snippet(file, f.line, f.line));
         }
         let mut bar = actions()
             .child(

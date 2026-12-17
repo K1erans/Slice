@@ -38,6 +38,8 @@ mod drafts;
 mod history;
 #[path = "guide_post.rs"]
 mod guide_post;
+#[path = "ai_ui_pr.rs"]
+mod ai_ui_pr;
 #[path = "guide_pr.rs"]
 mod guide_pr;
 mod open;
@@ -404,7 +406,7 @@ fn exercise(opened: Opened) {
     assert_eq!(live.prs[0].comments[0].verdict, Some(crate::state::Verdict::Approved));
     assert!(rt.state.prs_ui.comment.text.is_empty());
     assert!(rt.find("sidebar").is_none());
-    assert!(rt.find("prs/tools-tab").is_none());
+    assert!(rt.find("prs/tools-tab").is_some(), "Review tools on a connected PR");
     assert!(rt.find("prs/auto-merge").is_none());
     let last = || serde_json::from_str::<serde_json::Value>(&fs::read_to_string("last-body").unwrap()).unwrap();
     let request = || fs::read_to_string("last-request").unwrap().trim().to_owned();

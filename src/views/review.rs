@@ -31,6 +31,7 @@ pub mod dialogs;
 pub mod frame;
 pub mod job;
 pub mod memory;
+pub mod selection;
 pub mod whiteboard;
 
 pub(crate) mod shell_guide;
@@ -55,6 +56,8 @@ pub struct ReviewUi {
     pub dialogs: dialogs::DialogsUi,
     pub memory: memory::MemoryUi,
     pub frame: frame::FrameUi,
+    /// The file, chapter and comment the reader is on, kept across Guided and Diff.
+    pub selection: selection::Selection,
 }
 
 impl ReviewUi {

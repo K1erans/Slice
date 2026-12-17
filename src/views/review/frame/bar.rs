@@ -48,9 +48,9 @@ pub fn view(s: &State, r: &Review, g: &Guide, k: &Kit, layer: &mut Vec<El>) -> E
     controls = controls.child(spacer());
     if super::offers_full_diff(s) {
         controls = controls.child(
-            rune_kit::SegmentedControl::new(&["Full diff", "Chapter steps"], Some(usize::from(s.review_ui.frame.show_steps)))
+            rune_kit::SegmentedControl::new(&["Full diff", "Chapter steps"], Some(usize::from(super::shows_steps(s))))
                 .label("Beside the guide").fit()
-                .on_pick(|s: &mut State, i: usize, _: &mut Tx| s.review_ui.frame.show_steps = i == 1)
+                .on_pick(|s: &mut State, i: usize, _: &mut Tx| s.review_ui.frame.show_steps = Some(i == 1))
                 .build(k).key("review/work-mode"),
         );
     } else if !compact {

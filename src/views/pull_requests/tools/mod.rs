@@ -1,6 +1,7 @@
 //! Interactive review prototypes, available only in the sample repository.
 //! No providers, processes, network requests or file writes.
 mod explore;
+pub(crate) mod history;
 mod reviewers;
 mod sample;
 
@@ -267,6 +268,9 @@ pub(super) fn view(s: &State, p: &PullRequest, k: &Kit) -> El {
         Method::Tour => explore::tour(p, t, k),
         Method::Ask => explore::ask(p, t, k),
         Method::Semantic => explore::semantic(s, p, t, k),
+        Method::Commits | Method::Stack if s.github.live.is_some() => {
+            history::view(s, &crate::guide::ReviewTarget::PullRequest(p.number), t.method == Method::Stack, k)
+        }
         Method::Commits | Method::Stack => explore::history(s, p, t, k),
     };
     col()

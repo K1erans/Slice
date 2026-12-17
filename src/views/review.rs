@@ -23,7 +23,7 @@ use crate::theme::colors;
 
 pub mod briefing;
 pub mod chapters;
-mod checkout;
+pub(crate) mod checkout;
 #[cfg(test)]
 mod checkout_tests;
 pub mod deep_read;

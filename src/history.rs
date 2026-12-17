@@ -1,8 +1,6 @@
 //! The data behind the Commits and PR stack tools: a change's commits, one commit's files,
 //! and the chain of open PRs a PR is stacked on. Reads run Git or `gh`, so call them off
 //! the UI thread; [`stack`] is pure.
-// The PR tools (wave 2) are the callers; remove this once they land.
-#![allow(dead_code)]
 use crate::github::Repo;
 use crate::local::Location;
 use crate::state::{FileDiff, PrState, PullRequest};

@@ -34,6 +34,8 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("prs-tools-send", views::review::dialogs::send::scene_send),
     ("prs-tools-send-again", views::review::dialogs::send::scene_send_again),
     ("prs-tools-send-failed", views::review::dialogs::send::scene_send_failed),
+    ("prs-tools-real-commits", views::pull_requests::scene_real_commits),
+    ("prs-tools-real-stack", views::pull_requests::scene_real_stack),
     ("auto-merge", |s| s.route = Route::AutoMerge),
     ("prs-all", |s| s.route = Route::PullRequests(PrFilter::All)),
     ("prs-collaboration", |s| {

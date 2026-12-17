@@ -18,6 +18,9 @@ pub use threads::{scene_live_threads, scene_live_threads_unresolved};
 pub use workspace::{Workspace, filter};
 pub use pending::{scene_live_outdated_note, scene_live_suggestion};
 pub(crate) use progress::flush;
+pub use tools::history::{scene_real_commits, scene_real_stack};
+#[cfg(test)]
+pub(crate) use tools::history;
 pub use open::{scene_checkout_warning, scene_merged, scene_open_row};
 #[cfg(test)]
 pub(crate) use workspace::send;
@@ -46,7 +49,7 @@ fn host_place(host: &crate::remote::Host, path: &std::path::Path) -> String {
 }
 
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    workspace::poll(s, now, tx) | workspace::tick(s, now, tx) | tools::poll(s, now, tx) | auto_merge::poll(s, tx) | progress::poll(s, now, tx)
+    workspace::poll(s, now, tx) | workspace::tick(s, now, tx) | tools::poll(s, now, tx) | tools::history::poll(s, now, tx) | auto_merge::poll(s, tx) | progress::poll(s, now, tx)
 }
 
 /// Detail tab.
@@ -96,6 +99,8 @@ pub struct PullRequestsUi {
     guide_origin: Option<PrTab>,
     step: usize,
     methods: std::collections::BTreeMap<u32, tools::Tools>,
+    /// Commits and PR stack of a real target.
+    pub(crate) history: tools::history::HistoryUi,
     suggestion: Option<TextEdit>,
     records: std::collections::BTreeMap<u32, progress::Record>,
     file_search: TextEdit,

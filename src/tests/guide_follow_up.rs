@@ -578,7 +578,10 @@ fn switch_mid_post(opened: Opened) {
         "the post is out"
     );
 
-    // Another pull request's guide opens before the post lands.
+    // The reader picks another pull request in the inbox (42's state is parked, as switching
+    // does) and opens its guide before the post lands.
+    let parked = std::mem::take(&mut rt.state.prs_ui);
+    rt.state.github.live.as_mut().unwrap().selected = Some(43);
     rt.update(|s, tx| job::open(s, ReviewTarget::PullRequest(43), tx));
     let until = Instant::now() + Duration::from_secs(10);
     while rt.state.review_ui.dialogs.sending.is_some() {
@@ -590,7 +593,10 @@ fn switch_mid_post(opened: Opened) {
     let first = take_review().expect("the review reached GitHub");
     assert_eq!(bodies(&first), ["**Blocking:** Name it fresh"]);
 
-    // Back on PR 42: Posted ✓, the comment with what it became, nothing to send again.
+    // Back on PR 42 (its parked state, older than its file, returns): Posted ✓, the comment
+    // with what it became, nothing to send again.
+    rt.state.prs_ui = parked;
+    rt.state.github.live.as_mut().unwrap().selected = Some(42);
     rt.update(|s, tx| job::open(s, ReviewTarget::PullRequest(42), tx));
     wait(&mut rt, "the guide again", job::ready_shown);
     let r = rt.state.review.as_ref().unwrap();

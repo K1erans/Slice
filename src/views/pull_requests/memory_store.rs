@@ -108,22 +108,23 @@ fn loaded<'a>(s: &'a State, repo: &Repo, number: u32) -> Option<&'a Record> {
     s.prs_ui.records.get(&number)
 }
 
-/// A pull request's memory: from its record loaded in the inbox, else from its file in `dir`.
+/// A pull request's memory: from its file in `dir` (the newest copy: a post can land while
+/// the PR's inbox record is parked), else from its record loaded in the inbox.
 pub(crate) fn pr_memory(
     s: &State,
     dir: Option<&Path>,
     repo: &Repo,
     number: u32,
 ) -> Result<Memory, String> {
-    match (loaded(s, repo, number), dir) {
-        (Some(record), _) => record.memory.get().cloned(),
-        (None, Some(dir)) => load_memory(
+    match (dir, loaded(s, repo, number)) {
+        (Some(dir), _) => load_memory(
             dir,
             &MemoryKey::PullRequest {
                 repo: repo.clone(),
                 number,
             },
         ),
+        (None, Some(record)) => record.memory.get().cloned(),
         (None, None) => Ok(Memory::default()),
     }
 }

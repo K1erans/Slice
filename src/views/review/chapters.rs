@@ -582,6 +582,15 @@ pub(super) fn door_badge(kind: DoorKind, k: &Kit) -> El {
     }
 }
 
+/// A real guide's chapter with no door call: the guide couldn't classify it,
+/// and it is never shown as either door.
+pub(super) fn unclassified_badge(k: &Kit) -> El {
+    Badge::new("Unclassified")
+        .variant(BadgeVariant::Warning)
+        .build(k)
+        .help("The guide didn’t call this chapter a one-way or a two-way door. Read it as if it were one-way.")
+}
+
 /// "One-way" / "Two-way" and "Blast radius Large": compact tags whose tooltip
 /// gives the reason and ramifications; pressing them opens "Why / Impact".
 fn door_tags(g: &Guide, ci: usize, open: bool, k: &Kit) -> Option<El> {
@@ -708,6 +717,8 @@ pub fn chapter_left(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El 
     let mut tags = row().key("tags").gap(12.0).center_y().flex_wrap().child(reviewed_box(r, ci, k));
     if let Some(t) = door_tags(g, ci, ui.door_open.contains(&ci), k) {
         tags = tags.child(t);
+    } else if r.real.is_some() {
+        tags = tags.child(unclassified_badge(k).key(format!("review/card/{ci}/unclassified")));
     }
     c = c.child(tags);
     if ui.door_open.contains(&ci) {
@@ -766,6 +777,9 @@ pub fn card_left(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El {
         ),
         _ => "Changed files the guide did not place in a chapter. They are listed here so nothing is skipped.".to_owned(),
     };
+    if let (Some(real), CardKind::Unplaced) = (r.real.as_ref(), kind_of(g, ci)) {
+        return everything_else(s, r, g, ci, &real.skipped, k);
+    }
     let mut files = col().w_full().gap(6.0);
     for (f, _) in card_files(g, ci) {
         files = files.child(file_row(r, &f, k));
@@ -782,6 +796,79 @@ pub fn card_left(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El {
         .child(el().w_full().h(1.0).fill(m.border))
         .child(files)
         .child(section_comments(s, r, g, ci, k))
+}
+
+/// A real guide's Everything else: the changed files it missed, then the ones
+/// Slice left out of what was sent (noise and generated files), which the guide
+/// never saw and so never missed.
+fn everything_else(s: &State, r: &Review, g: &Guide, ci: usize, skipped: &[String], k: &Kit) -> El {
+    let m = colors();
+    let key = format!("review/chapter/{ci}");
+    let head = |title: &str, hint: String| {
+        col().w_full().gap(2.0).child(ui::eyebrow(title)).child(text(hint).font(ty::META).color(m.fg_muted).wrap())
+    };
+    let mut missed = col()
+        .key(format!("{key}/missed"))
+        .w_full()
+        .gap(6.0)
+        .child(head("Missed by the guide", format!("{} no chapter covers. Read them here.", plural(g.unplaced.len(), "changed file", "changed files"))));
+    for f in &g.unplaced {
+        missed = missed.child(file_row(r, f, k));
+    }
+    let mut c = col()
+        .key(key.clone())
+        .w_full()
+        .gap(12.0)
+        .px(24.0)
+        .pt(20.0)
+        .pb(24.0)
+        .child(text("Everything else").font(ty::H2).color(m.fg))
+        .child(el().w_full().h(1.0).fill(m.border))
+        .child(missed);
+    if !skipped.is_empty() {
+        let mut left_out = col()
+            .key(format!("{key}/skipped"))
+            .w_full()
+            .gap(6.0)
+            .pt(6.0)
+            .child(head("Left out of what was sent", "Lock files, minified bundles, source maps and generated files. The guide never saw them.".into()));
+        for f in skipped {
+            left_out = left_out.child(skipped_row(r, f).key(format!("{key}/skipped/{f}")));
+        }
+        c = c.child(left_out);
+    }
+    c.child(section_comments(s, r, g, ci, k))
+}
+
+/// A file left out of what was sent: name, folder, +/−. Diff shows its lines.
+pub(super) fn skipped_row(r: &Review, path: &str) -> El {
+    let m = colors();
+    let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+    let dir = path.rsplit_once('/').map(|(d, _)| d.to_owned()).unwrap_or_default();
+    let mut stats = row().gap(6.0);
+    if let Some(f) = r.file(path) {
+        if f.additions() > 0 {
+            stats = stats.child(text(format!("+{}", f.additions())).font(ty::META_MONO).color(m.fg_muted));
+        }
+        if f.deletions() > 0 {
+            stats = stats.child(text(format!("−{}", f.deletions())).font(ty::META_MONO).color(m.fg_muted));
+        }
+    }
+    row()
+        .help(path.to_owned())
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .radius(size::RADIUS_MD)
+        .border(1.0, m.border)
+        .border_dash(4.0, 3.0)
+        .child(rune::icon(&kinds::KIND_GENERATED, 13.0).color(m.fg_faint))
+        .child(text(name).font(ty::LABEL_MONO).color(m.fg_muted).nowrap())
+        .child(text(dir).font(ty::META_MONO).color(m.fg_faint).truncate().shrink().min_w(0.0))
+        .child(spacer())
+        .child(stats)
 }
 
 /// The Briefing's "Global comment" tab: comments on the whole change.

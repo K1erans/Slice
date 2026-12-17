@@ -9,7 +9,7 @@ use rune_kit::{Badge, BadgeVariant, Button, Checkbox, ControlSize, Keybind, Kit}
 use super::chapters::{self, kinds};
 use super::frame::{self, EXPLAIN, LeftTab, READ, Stop, UNDERSTAND};
 use super::whiteboard::{self, atoms::*};
-use crate::guide::{CarryDecision, CarryStatus, CodeRef, DoorKind, Guide, Provenance, Review};
+use crate::guide::{CarryDecision, CarryStatus, CodeRef, DoorKind, Guide, Provenance, Review, ReviewTarget};
 use crate::icons;
 use crate::state::*;
 use crate::theme::{colors, size, tint, ty};
@@ -59,6 +59,9 @@ pub fn left(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
         c = c.child(kinds::inline(&g.intent, ty::BODY, m.fg_muted));
     }
     c = c.child(facts);
+    if let Some(d) = doors(r, g, k) {
+        c = c.child(d.mt(4.0));
+    }
     if let Some(ov) = g.overview.as_ref().filter(|o| !o.trim().is_empty()) {
         c = c.child(
             col()
@@ -89,6 +92,77 @@ pub fn left(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
         );
     }
     c
+}
+
+/// A real pull request's doors: the one its author declared in the Merge
+/// Danger section beside the ones the guide assessed per chapter, and a
+/// callout when the author says two-way but a chapter is one-way.
+fn doors(r: &Review, g: &Guide, k: &Kit) -> Option<El> {
+    let real = r.real.as_ref()?;
+    if !matches!(r.target, ReviewTarget::PullRequest(_)) {
+        return None;
+    }
+    let m = colors();
+    let declared = match real.declared {
+        Some(kind) => chapters::door_badge(kind, k),
+        None => Badge::new("Not declared")
+            .high_contrast()
+            .build(k)
+            .help("The pull request has no Merge Danger section that says one-way or two-way."),
+    };
+    let count = |kind: Option<DoorKind>| g.sections.iter().filter(|sec| sec.door.as_ref().map(|d| d.kind) == kind).count();
+    let mut assessed = row().key("review/brief/doors/assessed").gap(6.0).center_y().flex_wrap();
+    for kind in [Some(DoorKind::OneWay), Some(DoorKind::TwoWay), None] {
+        let n = count(kind);
+        if n == 0 {
+            continue;
+        }
+        let badge = kind.map_or_else(|| chapters::unclassified_badge(k), |kind| chapters::door_badge(kind, k));
+        assessed = assessed.child(row().gap(4.0).center_y().child(badge).child(text(n.to_string()).font(ty::META).color(m.fg_muted)));
+    }
+    let side = |label_: &str, body: El| row().gap(8.0).center_y().child(text(label_.to_owned()).font(ty::META).color(m.fg_muted)).child(body);
+    let mut c = col().key("review/brief/doors").w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .gap(16.0)
+            .center_y()
+            .flex_wrap()
+            .child(side("Author declared", declared).key("review/brief/doors/declared"))
+            .child(side("Guide assessed", assessed)),
+    );
+    let first_one_way = g.sections.iter().position(|sec| sec.door.as_ref().is_some_and(|d| d.kind == DoorKind::OneWay));
+    if let (Some(DoorKind::TwoWay), Some(ci)) = (real.declared, first_one_way) {
+        c = c.child(stripe_box(
+            Some(m.danger),
+            m.bg,
+            size::RADIUS_MD,
+            row()
+                .key("review/brief/doors/mismatch")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(rune::icon(&TRIANGLE_ALERT, 14.0).color(m.danger))
+                .child(
+                    text(format!("Author says two-way · the guide found a one-way door in chapter {}", ci + 1))
+                        .font(ty::LABEL_MEDIUM)
+                        .color(m.fg)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("Open chapter")
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State| frame::go_stop(s, Stop::Card(ci)))
+                        .build(k)
+                        .key("review/brief/doors/mismatch/open"),
+                ),
+        ));
+    }
+    Some(c)
 }
 
 /// "→ 02": the chapter a ref lives in, as a link that shows its lines.
@@ -301,8 +375,13 @@ pub fn plan(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
         } else {
             format!("{} the guide did not place in a chapter", plural(g.unplaced.len(), "file", "files"))
         };
+        // A real guide's unplaced files are ones it missed: the files left out of what was sent aren't among them.
+        let what = if r.real.is_some() { format!("{} missed by the guide", plural(g.unplaced.len(), "file", "files")) } else { what };
         let (a, d) = files.iter().fold((0, 0), |(a, d), f| (a + f.additions(), d + f.deletions()));
         then.push(stop_row(format!("review/plan/{n}"), &kinds::KIND_GENERATED, "Everything else", text(what).font(SMALL).color(m.fg_muted).wrap(), stats(a, d), Stop::Card(n), k));
+    }
+    if let Some(row_) = skipped_row(r) {
+        then.push(row_);
     }
     if !g.tests.is_empty() {
         let files: Vec<&FileDiff> = g.tests.iter().filter_map(|t| r.file(&t.file)).collect();
@@ -363,6 +442,51 @@ pub fn plan(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
         }
     }
     c
+}
+
+/// "Left out of what was sent": a real guide's noise and generated files, by
+/// name. Not a stop: the guide never saw them, and Diff shows their lines.
+fn skipped_row(r: &Review) -> Option<El> {
+    let skipped = &r.real.as_ref()?.skipped;
+    if skipped.is_empty() {
+        return None;
+    }
+    let m = colors();
+    let names: Vec<&str> = skipped.iter().map(|p| p.rsplit('/').next().unwrap_or(p)).collect();
+    let shown = if names.len() > 4 { format!("{}, and {} more", names[..3].join(", "), names.len() - 3) } else { names.join(", ") };
+    let (a, d) = skipped.iter().filter_map(|p| r.file(p)).fold((0, 0), |(a, d), f| (a + f.additions(), d + f.deletions()));
+    let mut counts = row().gap(6.0);
+    if a > 0 {
+        counts = counts.child(text(format!("+{a}")).font(ty::META_MONO).color(m.fg_faint));
+    }
+    if d > 0 {
+        counts = counts.child(text(format!("−{d}")).font(ty::META_MONO).color(m.fg_faint));
+    }
+    Some(
+        row()
+            .key("review/plan/skipped")
+            .w_full()
+            .px(20.0)
+            .py(PLAN_ROW_PY)
+            .gap(14.0)
+            .items_start()
+            .border_sides([1.0, 0.0, 0.0, 0.0], m.border)
+            .child(row().h(20.0).center_y().child(rune::icon(&kinds::KIND_GENERATED, 15.0).color(m.fg_faint)))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text("Left out of what was sent").font(PLAN_TITLE).color(m.fg_muted))
+                    .child(
+                        text(format!("{}: {shown}. Noise and generated files, never sent to the guide.", plural(skipped.len(), "file", "files")))
+                            .font(SMALL)
+                            .color(m.fg_muted)
+                            .wrap(),
+                    ),
+            )
+            .child(row().h(20.0).center_y().child(counts)),
+    )
 }
 
 fn group_head(title: &str, hint: &str) -> El {
@@ -481,6 +605,8 @@ fn chapter_row(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El {
         if !door.blast_radius.is_empty() {
             tags = tags.child(chapters::blast_badge(&door.blast_radius, true, k));
         }
+    } else if r.real.is_some() {
+        tags = tags.child(chapters::unclassified_badge(k).key(format!("review/plan/{ci}/unclassified")));
     }
     let mut meta = vec![plural(acts, "screen", "screens")];
     // Only a chapter that reads from pseudocode and decisions folds its code;
@@ -674,4 +800,116 @@ fn stop_row(key: String, icon: &'static rune::Icon, title: &str, what: El, stats
             .on_press(move |s: &mut State| frame::go_stop(s, stop)),
         k,
     )
+}
+
+// ---------------------------------------------------------------------------
+// A real guide (scenes and tests): what `format::parse` makes of a harness's answer
+
+/// The changed files of the sample: two chapters with doors, one without, one
+/// file the guide missed, and two files left out of what was sent.
+pub mod sample {
+    use crate::guide::{DoorKind, RealGuide, Review, ReviewStatus, ReviewTarget};
+    use crate::jobs::Revision;
+    use crate::state::{FileDiff, Route, State};
+
+    pub const TOKEN: &str = "src/auth/token.rs";
+    pub const SESSION: &str = "src/auth/session.rs";
+    pub const LOG: &str = "src/log.rs";
+    pub const ROUTES: &str = "src/api/routes.rs";
+    pub const LOCK: &str = "Cargo.lock";
+    pub const BUNDLE: &str = "web/app.min.js";
+
+    pub fn files() -> Vec<FileDiff> {
+        vec![
+            FileDiff::new(TOKEN, "@@ -1,3 +1,5 @@\n pub fn ttl() -> u64 {\n-    3600\n+    let ttl = config::ttl_secs();\n+    ttl.clamp(60, 86_400)\n }\n"),
+            FileDiff::new(
+                SESSION,
+                "@@ -0,0 +1,7 @@\n+pub fn revoke_all(user: &User) {\n+    for session in sessions(user) {\n+        session.delete();\n+    }\n+    audit(\"sessions revoked\");\n+    notify(user);\n+}\n",
+            ),
+            FileDiff::new(LOG, "@@ -4,2 +4,3 @@\n pub fn audit(what: &str) {\n+    tracing::info!(what);\n }\n"),
+            FileDiff::new(ROUTES, "@@ -10,2 +10,3 @@\n     .route(\"/login\", login)\n+    .route(\"/logout-all\", logout_all)\n }\n"),
+            FileDiff::new(LOCK, "@@ -1,1 +1,1 @@\n-version = 3\n+version = 4\n"),
+            FileDiff::new(BUNDLE, "@@ -1,1 +1,1 @@\n-a()\n+b()\n"),
+        ]
+    }
+
+    /// The harness's answer: chapter 1 two-way, chapter 2 one-way with a written
+    /// prompt, chapter 3 with no door call. `routes.rs` is in no chapter.
+    pub const ANSWER: &str = r#"{
+      "title": "Revoke every session when a password changes",
+      "intent": "A changed password now signs the user out everywhere, and token lifetimes come from config.",
+      "sections": [
+        {
+          "title": "Token lifetime comes from config",
+          "overview": "The hard-coded hour becomes a configured value, clamped to a day.",
+          "diffs": [{ "file": "src/auth/token.rs", "summary": "Reads the TTL from config." }],
+          "door": { "kind": "two-way", "reason": "A config default, easy to change back.", "blastRadius": "Small", "ramifications": "Tokens live longer or shorter than intended." }
+        },
+        {
+          "title": "Sessions are revoked on a password change",
+          "overview": "Every session of the user is deleted, then the user is told.",
+          "diffs": [{ "file": "src/auth/session.rs", "summary": "Adds revoke_all." }],
+          "door": { "kind": "one-way", "reason": "Deleted sessions can't be restored.", "blastRadius": "Large", "ramifications": "Every signed-in device is signed out." },
+          "deepRead": {
+            "pseudocode": "for each session of user:  # new\n  delete it\naudit and notify",
+            "callStack": [{ "fn": "POST /password", "file": "src/api/password.rs", "line": 12, "note": "After the new hash is saved." }, { "fn": "revoke_all", "file": "src/auth/session.rs", "line": 1, "note": "" }],
+            "checks": [],
+            "evidence": { "before": "Old sessions stayed signed in.", "after": "Every session is deleted.", "proof": "" },
+            "prompts": [{ "question": "What happens to a session that is mid-request when revoke_all runs?", "answer": "It is deleted under the request: the next call with its cookie is refused, and the user has to sign in again.", "refs": [{ "file": "src/auth/session.rs", "start": 2, "end": 4 }] }]
+          }
+        },
+        {
+          "title": "Audit lines go to tracing",
+          "overview": "The audit helper also logs through tracing.",
+          "diffs": [{ "file": "src/log.rs", "summary": "Logs the audit line." }],
+          "door": { "kind": "sideways", "reason": "", "blastRadius": "", "ramifications": "" }
+        }
+      ],
+      "unplacedFiles": []
+    }"#;
+
+    /// Every changed path, and the ones left out of what was sent.
+    pub fn changed() -> (Vec<String>, Vec<String>) {
+        let all = files().into_iter().map(|f| f.path).collect();
+        (all, vec![LOCK.to_owned(), BUNDLE.to_owned()])
+    }
+
+    /// A Ready review of a real guide on `target`, on Route::Review. A pull request gets `declared` as
+    /// its Merge Danger door.
+    pub fn ready(s: &mut State, target: ReviewTarget, declared: Option<DoorKind>) {
+        let (changed, skipped) = changed();
+        let sent: Vec<String> = changed.into_iter().filter(|p| !skipped.contains(p)).collect();
+        let raw: serde_json::Value = serde_json::from_str(ANSWER).expect("the sample answer is JSON");
+        let g = crate::guide::format::parse(Some(&raw), "", &sent).expect("the sample answer is a guide");
+        let revision = match target {
+            ReviewTarget::PullRequest(number) => Revision::PullRequest { number, head: "9f2c1ab".into() },
+            ReviewTarget::Branch => Revision::Branch { name: "revoke-sessions".into(), head: "9f2c1ab".into() },
+            ReviewTarget::LocalChanges => Revision::LocalChanges { hash: "4be1".into() },
+        };
+        let pr = matches!(target, ReviewTarget::PullRequest(_));
+        let mut r = Review::new(target, files());
+        r.status = ReviewStatus::Ready;
+        r.engine = "Claude Code · sonnet".into();
+        r.reviewed = vec![false; g.sections.len()];
+        r.quiz_answers = vec![None; g.whiteboard.as_ref().map_or(0, |w| w.quiz.len())];
+        r.guide = Some(g);
+        r.real = Some(RealGuide {
+            harness: slice_core::harness::Harness::Claude,
+            model: Some("sonnet".into()),
+            place: "This computer".into(),
+            revision,
+            skipped,
+            declared: if pr { declared } else { None },
+        });
+        s.review = Some(r);
+        s.route = Route::Review;
+        s.review_ui.frame = Default::default();
+    }
+}
+
+/// A pull request whose author declared a two-way door, where the guide found a one-way one.
+pub fn scene_guide_doors(s: &mut State) {
+    sample::ready(s, crate::guide::ReviewTarget::PullRequest(212), Some(DoorKind::TwoWay));
+    // A compact window opens on the plan: show the briefing, where the doors are.
+    frame::show_tab(s, LeftTab::Main);
 }

@@ -183,29 +183,33 @@ fn finding(
                 .selectable(true),
         )
         .child(note(f.body.clone()));
-    let expanded = p.slot(tool).expanded.as_deref() == Some(f.id.as_str());
+    // An older revision's line numbers would point into today's code: no snippet, only the file.
+    let expanded = !old && p.slot(tool).expanded.as_deref() == Some(f.id.as_str());
     let file = files.iter().position(|x| x.path == f.file);
     if expanded && let Some(at) = file {
         item = item.child(explore::snippet(&files[at], f.start, f.end));
     }
     let (t, id) = (p.target.clone(), f.id.clone());
-    let mut bar = actions().child(
-        Button::new(if expanded { "Hide code" } else { "View code" })
-            .variant(ButtonVariant::Ghost)
-            .on_press(move |s: &mut State| {
-                if let Some(p) = real::panel_mut(s, &t) {
-                    let e = &mut p.slots[real::slot_of(tool)].expanded;
-                    *e = if e.as_deref() == Some(id.as_str()) {
-                        None
-                    } else {
-                        Some(id.clone())
-                    };
-                }
-            })
-            .build(k)
-            .key(format!("tools/code/{i}")),
-    );
-    if expanded {
+    let mut bar = actions();
+    if !old {
+        bar = bar.child(
+            Button::new(if expanded { "Hide code" } else { "View code" })
+                .variant(ButtonVariant::Ghost)
+                .on_press(move |s: &mut State| {
+                    if let Some(p) = real::panel_mut(s, &t) {
+                        let e = &mut p.slots[real::slot_of(tool)].expanded;
+                        *e = if e.as_deref() == Some(id.as_str()) {
+                            None
+                        } else {
+                            Some(id.clone())
+                        };
+                    }
+                })
+                .build(k)
+                .key(format!("tools/code/{i}")),
+        );
+    }
+    if expanded || old {
         let (t, path) = (p.target.clone(), f.file.clone());
         bar = bar.child(
             Button::new("Open file")
@@ -356,7 +360,11 @@ pub(super) fn tour(p: &Panel, stops: &[ai::Stop], old: bool, k: &Kit) -> El {
                         .key("tools/tour/open"),
                 ),
         )
-        .children(file(p, &stop.file).map(|f| explore::snippet(f, stop.start, stop.end)));
+        .children(
+            file(p, &stop.file)
+                .filter(|_| !old)
+                .map(|f| explore::snippet(f, stop.start, stop.end)),
+        );
     let revealed = slot.revealed;
     let (t1, t2, t3) = (target.clone(), target.clone(), target.clone());
     body.child(
@@ -432,7 +440,9 @@ pub(super) fn semantic(s: &State, p: &Panel, changes: &[ai::Change], old: bool, 
         list = list.child(hint("No changes in behaviour were found."));
     }
     for (i, c) in changes.iter().enumerate() {
-        let expanded = slot.open_change == Some(i);
+        // An older revision's change may not be in today's patch.
+        let patch = file(p, &c.file).filter(|_| !old);
+        let expanded = patch.is_some() && slot.open_change == Some(i);
         let t = p.target.clone();
         let place = if c.start == 0 {
             c.file.clone()
@@ -467,7 +477,7 @@ pub(super) fn semantic(s: &State, p: &Panel, changes: &[ai::Change], old: bool, 
                                 .min_w(0.0),
                         )
                         .child(spacer())
-                        .children(file(p, &c.file).is_some().then(|| {
+                        .children(patch.is_some().then(|| {
                             Button::new(if expanded { "Hide patch" } else { "Show patch" })
                                 .on_press(move |s: &mut State| {
                                     set_slot(s, &t, Tool::Semantic, |slot| {
@@ -478,7 +488,7 @@ pub(super) fn semantic(s: &State, p: &Panel, changes: &[ai::Change], old: bool, 
                                 .key(format!("tools/change/{i}/patch"))
                         })),
                 )
-                .children(expanded.then(|| file(p, &c.file)).flatten().map(|f| {
+                .children(patch.filter(|_| expanded).map(|f| {
                     crate::views::diff::file_diff(s, &format!("tools/patch/{i}"), f, s.diff_mode, k)
                 })),
         );

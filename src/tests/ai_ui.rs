@@ -515,3 +515,61 @@ fn run_says_why_it_waits_while_another_tool_runs() {
     assert_eq!(fake.runs(), 1, "Run does nothing while the tour runs");
 }
 
+/// Code tour and Semantic changes answers: stops and a change on a.rs's and b.rs's first lines.
+fn explore_answers(fake: &Fake) {
+    let stop = |file: &str| json!({"file": file, "start": 1, "end": 1, "title": format!("Stop {file}"), "narration": "Here.", "question": "Why?", "answer": "Retries."});
+    fake.answer("tour", &json!({"stops": [stop("a.rs"), stop("b.rs")]}));
+    fake.answer(
+        "semantic",
+        &json!({"changes": [{"kind": "changed", "name": "a", "before": "Once.", "after": "Retried.", "file": "a.rs", "start": 1, "end": 1}]}),
+    );
+}
+
+fn run_tool(rt: &mut Runtime<State>, fake: &Fake, method: &str, result: &'static str) {
+    press(rt, &format!("tools/method/{method}"));
+    wait(rt, "the card", drawn("tools/run"));
+    let runs = fake.runs();
+    press(rt, "tools/run");
+    wait(rt, "the result", |rt| {
+        fake.runs() > runs && rt.find(result).is_some() && rt.find("tools/running").is_none()
+    });
+}
+
+#[test]
+fn out_of_date_results_show_no_code_at_their_old_lines() {
+    let repo = changed_repo();
+    let fake = Fake::new();
+    fake.review(["a.rs", "b.rs"]);
+    explore_answers(&fake);
+    let mut rt = tools_tab(&repo, &fake);
+    run_tool(&mut rt, &fake, "ai", "tools/findings");
+    run_tool(&mut rt, &fake, "tour", "tools/tour");
+    assert!(shows(&rt, "fn a() { retry(); }"), "the stop's code");
+    run_tool(&mut rt, &fake, "semantic", "tools/semantic");
+    assert!(rt.find("tools/change/0/patch").is_some());
+
+    // The change moves on: every result is of an older revision.
+    edit_unseen(&repo);
+    rt.update(crate::local::refresh);
+    settle(&mut rt);
+    press(&mut rt, "review/tab/tools");
+    wait(&mut rt, "the out-of-date note", drawn("tools/out-of-date"));
+    assert!(
+        rt.find("tools/change/0/patch").is_none(),
+        "no patch of today's code"
+    );
+    press(&mut rt, "tools/method/tour");
+    assert!(rt.find("tools/out-of-date").is_some());
+    assert!(
+        !shows(&rt, "backoff()"),
+        "no code of today at the stop's old line"
+    );
+    press(&mut rt, "tools/method/ai");
+    assert!(rt.find("tools/out-of-date").is_some());
+    assert!(
+        rt.find("tools/code/0").is_none(),
+        "no View code at old lines"
+    );
+    assert!(rt.find("tools/open/0").is_some(), "the file still opens");
+}
+

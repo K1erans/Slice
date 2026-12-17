@@ -5,24 +5,11 @@ mod explore;
 pub(super) mod real;
 pub(super) mod real_view;
 mod results;
+pub(crate) mod history;
 mod reviewers;
 mod sample;
 pub(super) mod scenes;
 
-/// Commits and PR stack on a real target. Lane commits replaces this placeholder with
-/// `mod history;` (tools/history.rs), which also has `poll`.
-mod history {
-    use crate::guide::ReviewTarget;
-    use crate::state::State;
-    use rune::{El, Tx};
-    use rune_kit::Kit;
-
-    pub(crate) fn ensure(_s: &mut State, _target: &ReviewTarget, _tx: &mut Tx) {}
-
-    pub(crate) fn view(_s: &State, _target: &ReviewTarget, stack: bool, _k: &Kit) -> El {
-        super::title(if stack { "PR stack" } else { "Commits" })
-    }
-}
 
 use super::{LineDraft, PrTab};
 use crate::{

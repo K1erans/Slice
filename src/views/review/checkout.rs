@@ -47,7 +47,7 @@ fn committed(files: Vec<FileDiff>) -> Patches {
     Patches::Ready(files.into_iter().map(|file| Step::new(file, "Committed")).collect())
 }
 
-pub(super) fn comparison(s: &State, target: &Target) -> Option<(String, String)> {
+pub(crate) fn comparison(s: &State, target: &Target) -> Option<(String, String)> {
     let exists = |name: &str| s.branches.iter().any(|b| b.name == name);
     let candidates = [s.settings.default_branch.as_str(), "main", "master", "trunk"];
     let default = candidates.into_iter().find(|name| exists(name));

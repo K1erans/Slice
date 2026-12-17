@@ -40,6 +40,8 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("prs-tools-real-error", views::pull_requests::scene_tools_real_error),
     ("prs-tools-real-ask", views::pull_requests::scene_tools_real_ask),
     ("prs-tools-real-local", views::pull_requests::scene_tools_real_local),
+    ("prs-tools-real-commits", views::pull_requests::scene_real_commits),
+    ("prs-tools-real-stack", views::pull_requests::scene_real_stack),
     ("auto-merge", |s| s.route = Route::AutoMerge),
     ("prs-all", |s| s.route = Route::PullRequests(PrFilter::All)),
     ("prs-collaboration", |s| {

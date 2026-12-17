@@ -385,10 +385,11 @@ fn a_failing_or_missing_command_fails_with_why_and_its_output() {
 
 #[test]
 fn a_prompt_too_long_for_one_argument_says_to_use_stdin() {
-    // Linux takes at most 128 KiB in one argument.
+    // 4 MiB is over Linux's limit for one argument (32 pages: 2 MiB with 64 KiB pages) and macOS's
+    // 1 MiB for all arguments together.
     let (bin, repo) = (temp("bin"), temp("repo"));
     let tool = script(bin.path(), "tool", "exit 0\n");
-    let huge = "x".repeat(200 * 1024);
+    let huge = "x".repeat(4 << 20);
     let c = connector(
         &format!("{} {{prompt}}", tool.display()),
         Mode::Background,

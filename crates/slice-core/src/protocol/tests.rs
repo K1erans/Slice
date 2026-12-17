@@ -961,11 +961,12 @@ fn a_conversation_answers_each_turn_in_one_session_then_closes() {
     // An answer keeps the request open on the client.
     assert!(first.interim());
 
-    assert!(matches!(
-        s.call(6, &turn(5, "And the tests?")),
-        Response::Turn(Ok(()))
-    ));
-    let got = replies(&mut s, 2);
+    // The turn's own progress can reach the client before its acknowledgement: replies are
+    // matched by id, not order.
+    s.send(6, &turn(5, "And the tests?"));
+    let got = replies(&mut s, 3);
+    let (acks, got): (Vec<_>, Vec<_>) = got.into_iter().partition(|(id, _)| *id == 6);
+    assert!(matches!(&acks[..], [(6, Response::Turn(Ok(())))]), "{acks:?}");
     assert!(matches!(&got[0], (5, Response::JobProgress(_))), "{got:?}");
     assert_eq!(answer_text(&got[1].1), "answer 2");
     // One process heard both prompts.

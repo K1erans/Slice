@@ -12,7 +12,7 @@ use slice_core::job::{JobError, JobErrorKind, JobOutput, JobRequest};
 
 use super::patch::Lines;
 use super::{Finding, Outcome, Plan, Report, Setup, Source, Specialist, Tool, parse, prompt};
-use crate::jobs::{self, JobRecord, JobStatus};
+use crate::jobs::{self, JobRecord, JobStatus, Store};
 
 /// One pass's hard limit. The job module stops the harness and says so.
 pub const PASS_LIMIT_SECS: u64 = 10 * 60;
@@ -102,8 +102,7 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// Runs the tool and records it: Running, then Done with the outcome (the target's latest round), Failed or
-/// Cancelled.
+/// Runs the tool and records how it ended: Done with the outcome (the target's latest round), Failed or Cancelled.
 fn work(
     setup: &Setup,
     plan: &Plan,
@@ -114,7 +113,8 @@ fn work(
         return Err(failed("Ask AI runs as a conversation."));
     };
     let o = &plan.outgoing;
-    let mut record = JobRecord {
+    // Recorded when the job ends: until then the revision's last result stays its own.
+    let record = JobRecord {
         revision: setup.revision.clone(),
         kind,
         trigger: plan.trigger.clone(),
@@ -130,9 +130,6 @@ fn work(
         ),
         result: None,
     };
-    if let Some(store) = &setup.store {
-        let _ = store.put(&record);
-    }
     let outcome = setup
         .backend
         .connect()
@@ -152,18 +149,31 @@ fn work(
             }
         });
     if let Some(store) = &setup.store {
-        record.finished = Some(unix_now());
-        match &outcome {
-            Ok(o) => {
-                record.status = JobStatus::Done;
-                record.result = serde_json::to_value(o).ok();
-            }
-            Err(e) if e.kind == JobErrorKind::Cancelled => record.status = JobStatus::Cancelled,
-            Err(e) => record.status = JobStatus::Failed(e.message.clone()),
-        }
-        let _ = store.put_latest(&record);
+        close(store, record, &outcome);
     }
     outcome
+}
+
+/// Records how the job ended. A run that produced nothing never replaces a result the revision already has, so
+/// a cancelled, failed or dropped re-run keeps the last finished one.
+fn close(store: &Store, mut record: JobRecord, outcome: &Result<Outcome, JobError>) {
+    if outcome.is_err()
+        && store
+            .get(&record.revision, record.kind)
+            .is_some_and(|r| r.status == JobStatus::Done)
+    {
+        return;
+    }
+    record.finished = Some(unix_now());
+    match outcome {
+        Ok(o) => {
+            record.status = JobStatus::Done;
+            record.result = serde_json::to_value(o).ok();
+        }
+        Err(e) if e.kind == JobErrorKind::Cancelled => record.status = JobStatus::Cancelled,
+        Err(e) => record.status = JobStatus::Failed(e.message.clone()),
+    }
+    let _ = store.put_latest(&record);
 }
 
 /// Part of a tool record's key: bump it when a brief, schema or check changes.

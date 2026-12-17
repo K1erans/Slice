@@ -442,9 +442,9 @@ fn ai_review_survives_a_failing_specialist_and_fails_when_all_do() {
     let (_, _, outcome) = run(&setup, Tool::Review, &[]);
     let e = outcome.unwrap_err();
     assert_eq!(e.kind, JobErrorKind::Limited);
+    // The failed round replaces neither the revision's finished review nor the last good round.
     let record = fake.store().get(&setup.revision, JobKind::Review).unwrap();
-    assert!(matches!(record.status, JobStatus::Failed(_)));
-    // The failed round doesn't replace the last good one.
+    assert_eq!(record.status, JobStatus::Done);
     assert!(ai::last(&fake.store(), &setup.revision, Tool::Review).is_some());
 }
 
@@ -592,9 +592,13 @@ fn ai_decision_after_a_failed_rerun_at_the_same_revision_is_kept() {
         panic!("no stored report")
     };
     assert_eq!(r.findings[0].state, State::Dismissed);
-    // The failed run's own record stays as it was.
+    // The revision's own record keeps the finished report, with the decision too.
     let record = store.get(&setup.revision, JobKind::Review).unwrap();
-    assert!(matches!(record.status, JobStatus::Failed(_)));
+    assert_eq!(record.status, JobStatus::Done);
+    let Ok(Outcome::Report(r)) = serde_json::from_value(record.result.unwrap()) else {
+        panic!("no report in the revision's record")
+    };
+    assert_eq!(r.findings[0].state, State::Dismissed);
 }
 
 #[test]

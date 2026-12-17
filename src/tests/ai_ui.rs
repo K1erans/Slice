@@ -2,7 +2,7 @@
 //! each pass from files, and the review page's Review tools tab from the summary card to the
 //! findings, re-runs, cancel, errors and Ask AI.
 use crate::ai::{self, Tool};
-use crate::jobs::{JobKind, Revision, Store};
+use crate::jobs::{JobKind, JobStatus, Revision, Store};
 use crate::local::fixture::Repo;
 use crate::local::tests::{click, open_local, settle};
 use crate::state::State;
@@ -389,6 +389,97 @@ fn cancel_stops_the_harness_and_try_again_recovers_from_an_error() {
     press(&mut rt, "tools/try-again");
     wait(&mut rt, "the findings", drawn("tools/findings"));
     assert!(shows(&rt, "Retry has no limit"));
+}
+
+/// The review tools of the repository's local changes opened again, on a stored result.
+fn reopen(repo: &Repo, fake: &Fake) -> Runtime<State> {
+    let mut rt = open_local(repo);
+    rt.state.review_ui.engine = Some(fake.engine());
+    click(&mut rt, "changes/review");
+    click(&mut rt, "review/tab/tools");
+    wait(&mut rt, "the saved findings", drawn("tools/findings"));
+    rt
+}
+
+#[test]
+fn a_cancelled_dropped_or_failed_rerun_keeps_the_finished_review() {
+    let repo = changed_repo();
+    let fake = Fake::new();
+    fake.review(["a.rs", "b.rs"]);
+    let mut rt = tools_tab(&repo, &fake);
+    press(&mut rt, "tools/run");
+    wait(&mut rt, "the findings", drawn("tools/findings"));
+    let store = fake.store();
+    let (revision, _) = store_last(&store);
+    let rerun = |rt: &mut Runtime<State>| {
+        press(rt, "tools/again");
+        wait(rt, "the summary card", drawn("tools/summary"));
+        press(rt, "tools/run");
+    };
+    let running = |rt: &mut Runtime<State>, pids: usize| {
+        wait(rt, "the running page", |rt| {
+            rt.find("tools/running").is_some() && fake.pids().len() == pids
+        });
+    };
+    let stopped = || {
+        let start = Instant::now();
+        while fake.pids().iter().any(|p| alive(p)) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the harness is stopped"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    // Opened again: the findings with no run to get them back, and the revision's own record is
+    // still the finished review.
+    let kept = || -> Runtime<State> {
+        let runs = fake.runs();
+        let rt = reopen(&repo, &fake);
+        assert!(shows(&rt, "Retry has no limit") && shows(&rt, "Log leaks the key"));
+        assert_eq!(fake.runs(), runs);
+        let record = store
+            .get(&revision, JobKind::Review)
+            .expect("the revision's record");
+        assert_eq!(record.status, JobStatus::Done);
+        let Ok(ai::Outcome::Report(r)) = serde_json::from_value(record.result.unwrap()) else {
+            panic!("a report")
+        };
+        assert_eq!(r.findings.len(), 2);
+        rt
+    };
+
+    // Cancel.
+    fake.touch("quality.slow");
+    fake.touch("security.slow");
+    rerun(&mut rt);
+    running(&mut rt, 5);
+    press(&mut rt, "tools/cancel");
+    stopped();
+    drop(rt);
+    let mut rt = kept();
+
+    // The run dropped mid-way (another target, or Slice quit).
+    rerun(&mut rt);
+    running(&mut rt, 7);
+    drop(rt);
+    stopped();
+    let mut rt = kept();
+
+    // Every specialist fails: the error page, and the finished review when it is opened again.
+    fake.remove("quality.slow");
+    fake.remove("security.slow");
+    fake.touch("quality.fail");
+    fake.touch("security.fail");
+    rerun(&mut rt);
+    wait(&mut rt, "the error page", drawn("tools/error"));
+    drop(rt);
+    kept();
+    assert_eq!(
+        fake.runs(),
+        9,
+        "one review of three passes, three re-runs of two"
+    );
 }
 
 #[test]

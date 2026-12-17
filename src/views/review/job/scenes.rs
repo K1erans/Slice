@@ -61,6 +61,10 @@ fn scene(s: &mut State, runner: Runner, phase: impl FnOnce(&State, &Runner) -> P
         now: 0.0,
         snapshot: None,
         phase,
+        memory: None,
+        refresh: None,
+        tried: None,
+        asked: false,
     });
 }
 
@@ -189,5 +193,75 @@ pub fn scene_pr_ready(s: &mut State) {
         now: 0.0,
         snapshot: None,
         phase: Phase::Ready(Box::new(gathered)),
+        memory: None,
+        refresh: None,
+        tried: None,
+        asked: false,
     });
+}
+
+/// A real guide reopened on a new revision: the first chapter's file changed since it was
+/// ticked (flagged, unticked), the second is still ticked, and last round's comments are on
+/// the Last review tab as code unchanged / code changed / no longer in the diff, one of them
+/// written and never sent.
+pub fn scene_remembered(s: &mut State) {
+    use crate::guide::memory::{Memory, Round, SavedComments, SavedLine, anchor};
+    use crate::guide::{LineComment, ReviewAction, Severity, Side};
+    use crate::views::review::briefing::sample;
+
+    sample::ready(s, ReviewTarget::LocalChanges, None);
+    let Some(r) = s.review.as_mut() else { return };
+    let files = r.files.clone();
+    let line = |id: u64, file: &str, start: u32, text: &str, severity: Severity| {
+        let unified = files.iter().find(|f| f.path == file).map_or("", |f| f.unified.as_str());
+        SavedLine {
+            anchor: anchor(unified, Side::Additions, start, start),
+            comment: LineComment {
+                id,
+                file: file.into(),
+                side: Side::Additions,
+                start,
+                end: start,
+                text: text.into(),
+                severity,
+                from_last_round: false,
+            },
+        }
+    };
+    let mut memory = Memory::default();
+    r.reviewed = vec![true, true, false];
+    memory.capture(r, Some(1), 0, &[true, true, false]);
+    // The token file read differently then: its chapter changed since.
+    if let Some(print) = memory.files.get_mut(sample::TOKEN) {
+        *print = "an earlier revision".into();
+    }
+    let mut gone = line(3, sample::ROUTES, 11, "Does logout-all need a CSRF check?", Severity::ShouldFix);
+    gone.comment.file = "src/api/old_routes.rs".into();
+    let mut changed = line(2, sample::TOKEN, 3, "Clamp before the config is read.", Severity::Nit);
+    changed.anchor.lines = vec!["    ttl".into()];
+    memory.last_round = Some(Round {
+        revision: Revision::LocalChanges { hash: "earlier".into() },
+        at: 0,
+        action: Some(ReviewAction::Comment),
+        comments: SavedComments {
+            lines: vec![
+                line(1, sample::SESSION, 3, "Delete in one query, not one per session.", Severity::Blocking),
+                changed,
+                gone,
+            ],
+            ..Default::default()
+        },
+    });
+    // Written last time and never sent; its line has changed since.
+    let mut unsent = line(4, sample::TOKEN, 4, "Is a day the right ceiling?", Severity::ShouldFix);
+    unsent.anchor.lines = vec!["    ttl.clamp(60, 3_600)".into()];
+    memory.comments.lines.push(unsent);
+    let current = r.real.as_ref().map(|g| g.revision.clone()).expect("a real guide");
+    let restored = memory.restore(r, &current);
+    r.round_at = "2 days ago".into();
+    let f = &mut s.review_ui.frame;
+    for (j, _) in restored.visited.iter().enumerate().filter(|(_, v)| **v) {
+        f.visited.insert((j, 0));
+    }
+    crate::views::review::frame::show_tab(s, crate::views::review::frame::LeftTab::LastReview);
 }

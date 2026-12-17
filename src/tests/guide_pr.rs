@@ -93,6 +93,11 @@ fn generate_and_post(opened: Opened) {
 
     click(&mut rt, "review/guide/generate");
     wait(&mut rt, "the guide", job::ready_shown);
+    // In Paired, a real guide opens on the full diff like the demo; its chapter steps are a
+    // toggle away.
+    assert!(rt.find("review/full-diff").is_some(), "the full diff first");
+    click(&mut rt, "review/work-mode/segment1");
+    assert!(rt.find("review/full-diff").is_none());
     assert!(
         shows(&rt, "The retry itself"),
         "the frame shows the real chapter"
@@ -189,7 +194,7 @@ fn generate_and_post(opened: Opened) {
             .any(|t| t.message.starts_with("Would open"))
     );
 
-    // Back returns to the PR in the inbox, and the guide stays for Open guide.
+    // Back returns to the PR in the inbox, and Resume review reopens the guide.
     click(&mut rt, "prs/back");
     // (Posting a review shows the PR's conversation, as the inbox's own Post does.)
     assert!(
@@ -198,9 +203,12 @@ fn generate_and_post(opened: Opened) {
     );
     assert_eq!(rt.state.github.live.as_ref().unwrap().selected, Some(42));
     click(&mut rt, "prs/guided-review");
-    assert!(shows(&rt, "Open guide"));
+    assert!(
+        job::ready_shown(&rt.state) && rt.find("prs/steps").is_none(),
+        "the guide, not the file-by-file stepper"
+    );
     assert!(job::session_for(&rt.state, &ReviewTarget::PullRequest(42)).is_some());
-    assert_eq!(fake.runs(), 1);
+    assert_eq!(fake.runs(), 1, "the same session, no new run");
 }
 
 #[test]

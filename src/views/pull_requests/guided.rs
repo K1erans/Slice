@@ -77,17 +77,100 @@ pub(super) fn primary(s: &State, p: &PullRequest) -> bool {
 }
 
 pub(super) fn paired(s: &State) -> bool {
-    s.github.live.is_none() && s.settings.review_layout == ReviewLayout::Paired
+    s.settings.review_layout == ReviewLayout::Paired
+}
+
+/// A connected PR in the inbox, when the paired layout shows its tabs on the guide page.
+pub(crate) fn live_pr(s: &State, n: u32) -> Option<&PullRequest> {
+    s.github.live.as_ref().filter(|_| paired(s))?.prs.iter().find(|p| p.number == n)
+}
+
+/// The guided review button sits in the tab strip beside Diff (the demo's paired layout). A
+/// connected PR keeps it beside the title: its strip carries the Guided review tab instead.
+pub(super) fn button_in_tabs(s: &State) -> bool {
+    paired(s) && s.github.live.is_none()
+}
+
+/// Paired guided review: a ready guide on the guide page draws the full diff beside it, for
+/// the demo's PRs and for real local changes, branches and connected PRs.
+pub(crate) fn paired_review(s: &State) -> bool {
+    focused(s) || crate::views::review::job::ready_shown(s)
+}
+
+/// A connected PR has a guide session (written, being written, or its summary card): the tab
+/// strip offers it as Guided review.
+fn has_guide(s: &State, n: u32) -> bool {
+    s.github.live.is_some() && crate::views::review::job::session_for(s, &ReviewTarget::PullRequest(n)).is_some()
+}
+
+/// Guided → a PR tab: note where the reader was, leave the guide page, and carry the open
+/// line comment to the Files tab.
+fn leave_guide(s: &mut State) {
+    use crate::views::review::{job, selection};
+    let Some(target) = job::shown(s).map(|x| x.target.clone()) else {
+        return back(s);
+    };
+    let draft = job::ready_shown(s).then(|| {
+        selection::note_frame(s);
+        selection::take_draft(s)
+    });
+    job::back(s);
+    if let (ReviewTarget::PullRequest(n), Some(Some((d, text)))) = (target, draft) {
+        s.prs_ui.line_draft = Some(super::LineDraft { number: n, file: d.file, side: d.side, start: d.start, end: d.end });
+        s.prs_ui.line_text = text;
+    }
+}
+
+/// The Files tab opens: show the selected file of this PR (the chapter's, or the comment's).
+fn open_files(s: &mut State, n: u32) {
+    let sel = &s.review_ui.selection;
+    if sel.target != Some(ReviewTarget::PullRequest(n)) {
+        return;
+    }
+    let Some(file) = sel.file.clone() else { return };
+    if let Some(i) = super::progress::pr(s, n).and_then(|p| p.files.iter().position(|f| f.path == file)) {
+        s.prs_ui.focus_file = Some(i);
+        s.prs_ui.file_search.clear();
+        s.prs_ui.hide_viewed = false;
+    }
+}
+
+/// A PR tab → the guide: note the Files tab's file and open composer, then show the guide page
+/// (the same session, never a new run) on the chapter holding that file.
+fn open_guide(s: &mut State, n: u32, tx: &mut Tx) {
+    use crate::views::review::{job, selection};
+    let target = ReviewTarget::PullRequest(n);
+    let ui = &s.prs_ui;
+    let file = super::progress::pr(s, n)
+        .and_then(|p| ui.focus_file.and_then(|i| p.files.get(i)))
+        .map(|f| f.path.clone());
+    let lines = ui.line_draft.as_ref().filter(|d| d.number == n).map(|d| selection::Focus::Lines {
+        file: d.file.clone(),
+        side: d.side,
+        start: d.start,
+        end: d.end,
+    });
+    if let Some(file) = file {
+        selection::pick_file(s, &target, &file);
+    }
+    selection::pick_lines(s, &target, lines);
+    job::open(s, target, tx);
+    if job::ready_shown(s) {
+        selection::open_frame(s);
+    }
 }
 
 pub(super) fn button(s: &State, p: &PullRequest, k: &Kit) -> El {
     let n = p.number;
-    let state = progress(s, p);
+    let state = match progress(s, p) {
+        Progress::Start if has_guide(s, n) => Progress::Resume(0, 0),
+        state => state,
+    };
     let (label, icon) = match state {
         Progress::Start if s.github.live.is_none() && s.settings.review_layout == ReviewLayout::SideBySide => {
             ("Guide + diff".into(), &PLAY)
         }
-        Progress::Start if paired(s) && s.prs_ui.detail_width < 590.0 => ("Guided review".into(), &PLAY),
+        Progress::Start if button_in_tabs(s) && s.prs_ui.detail_width < 590.0 => ("Guided review".into(), &PLAY),
         Progress::Start => ("Start guided review".into(), &PLAY),
         Progress::Resume(_, 0) => ("Resume review".into(), &PLAY),
         Progress::Resume(done, total) => (format!("Resume review · {done}/{total}"), &PLAY),
@@ -111,6 +194,10 @@ pub fn open(s: &mut State, n: u32, tx: &mut Tx) {
     let Some(p) = super::progress::pr(s, n) else { return };
     if p.files.is_empty() || s.github.busy() {
         return;
+    }
+    // A connected PR's guide is where its review continues: the same session, not the stepper.
+    if has_guide(s, n) {
+        return open_guide(s, n, tx);
     }
     let changed = progress(s, p) == Progress::Changed;
     if let Some(live) = &s.github.live {
@@ -196,7 +283,8 @@ pub(crate) fn tabs(s: &State, p: &PullRequest, active: PrTab, compact: bool, too
         (PrTab::Guided, "Guided review", "prs/guide-tab", 0),
         (PrTab::Tools, "Review tools", "prs/tools-tab", 0),
     ] {
-        if tab == PrTab::Guided && (active != tab || !paired(s)) {
+        let guide = has_guide(s, n) && paired(s);
+        if tab == PrTab::Guided && !(active == tab && paired(s) || guide) {
             continue;
         }
         if tab == PrTab::Tools && !tools {
@@ -226,20 +314,29 @@ pub(crate) fn tabs(s: &State, p: &PullRequest, active: PrTab, compact: bool, too
         if selected {
             section = section.fill(m.muted).border(1.0, m.border_strong);
         }
-        tabs = tabs.child(ui::pressable(section, k).on_press(move |s: &mut State| {
-            if selected {
+        let section = ui::pressable(section, k).on_press(move |s: &mut State, tx: &mut Tx| {
+            // On the "posted" page the Guided review tab is still the selected one; pressing it goes back to the guide.
+            let done = s.review.as_ref().is_some_and(|r| r.submitted.is_some());
+            if selected && !(tab == PrTab::Guided && guide && done) {
                 return;
             }
+            if tab == PrTab::Guided && guide {
+                return open_guide(s, n, tx);
+            }
             if s.route == Route::Review {
-                back(s);
+                leave_guide(s);
             }
             if tab == PrTab::Tools {
                 super::tools::open(s, n);
             } else {
                 s.prs_ui.tab = tab;
             }
-        }));
-        if tab == PrTab::Files && active != PrTab::Guided && paired(s) {
+            if tab == PrTab::Files {
+                open_files(s, n);
+            }
+        });
+        tabs = tabs.child(section);
+        if tab == PrTab::Files && active != PrTab::Guided && button_in_tabs(s) {
             tabs = tabs.child(button(s, p, k));
         }
     }

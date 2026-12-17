@@ -13,6 +13,7 @@
 
 pub mod doors;
 pub mod format;
+pub mod memory;
 pub mod noise;
 pub mod prefs;
 pub mod prompt;
@@ -289,7 +290,7 @@ pub struct Guide {
 // ---------------------------------------------------------------------------
 // Comments and review memory
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Severity {
     Blocking,
     #[default]
@@ -308,14 +309,14 @@ impl Severity {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
     Additions,
     Deletions,
 }
 
 /// On a line or a range of one file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LineComment {
     pub id: u64,
     pub file: String,
@@ -325,12 +326,13 @@ pub struct LineComment {
     pub text: String,
     pub severity: Severity,
     /// Kept from the last round with "Still applies".
+    #[serde(default)]
     pub from_last_round: bool,
 }
 
 /// "Comment on this chapter". `section` indexes `Guide::sections`;
 /// `sections.len()` is "Everything else", `sections.len() + 1` is "Tests".
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SectionComment {
     pub id: u64,
     pub section: usize,
@@ -339,7 +341,7 @@ pub struct SectionComment {
 }
 
 /// About the whole change.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GlobalComment {
     pub id: u64,
     pub text: String,
@@ -370,7 +372,7 @@ impl CarryStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CarryDecision {
     Pending,
     /// "Still applies": back on its line, marked "From last round".
@@ -441,7 +443,7 @@ pub enum ReviewStatus {
     Error(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReviewAction {
     Comment,
     Approve,
@@ -469,7 +471,7 @@ pub enum Submitted {
 
 /// What a comment is written on. Ids are unique across the three kinds; the
 /// kind says how a post sends it (on its lines, under its chapter, in the summary).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommentKind {
     Line,
     Chapter,
@@ -477,7 +479,7 @@ pub enum CommentKind {
 }
 
 /// A comment exactly as one posted review sent it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PostedComment {
     pub id: u64,
     pub kind: CommentKind,
@@ -485,18 +487,29 @@ pub struct PostedComment {
     pub severity: Severity,
     /// An edit of a comment an earlier review already posted: sent as an
     /// update to that comment, never as a second copy of it.
+    #[serde(default)]
     pub update: bool,
+    /// The GitHub node id of what it became: the review comment for a line comment, the
+    /// review whose summary carried it for a chapter or global comment. `None` until GitHub's
+    /// reply was read back (and in the demo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
 }
 
 /// One review as it landed on the pull request. A pull request can get
 /// several from the same reviewer: the first, then follow-ups that carry only
 /// what is new since ([`Review::outgoing`]).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PostedReview {
-    /// App clock (seconds) when it landed.
+    /// App clock (seconds) when it landed. Meaningless after a restart: see `unix`.
+    #[serde(default)]
     pub at: f64,
+    /// Wall clock (Unix seconds) when it landed, so a restart can still say "Posted 2 days ago".
+    #[serde(default)]
+    pub unix: u64,
     pub action: ReviewAction,
     /// What this review sent. Comments posted before it are not in here.
+    #[serde(default)]
     pub comments: Vec<PostedComment>,
 }
 
@@ -549,7 +562,7 @@ pub struct StackLayer {
 }
 
 /// Jev's grade of a written answer against the code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JevVerdict {
     Matches,
     Generic,
@@ -568,9 +581,10 @@ impl JevVerdict {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Attempt {
     pub text: String,
+    #[serde(default)]
     pub verdict: Option<JevVerdict>,
 }
 
@@ -610,6 +624,9 @@ pub struct Review {
     pub section_comments: Vec<SectionComment>,
     pub global_comments: Vec<GlobalComment>,
     pub carry_over: Vec<CarryEntry>,
+    /// Chapters flagged "Changed since you read it": read or ticked against an earlier
+    /// revision whose files have changed since (see [`memory::Memory::restore`]).
+    pub changed: BTreeSet<usize>,
     /// When the last round was sent: "2 days ago".
     pub round_at: String,
 
@@ -647,6 +664,7 @@ impl Review {
             section_comments: Vec::new(),
             global_comments: Vec::new(),
             carry_over: Vec::new(),
+            changed: BTreeSet::new(),
             round_at: String::new(),
             quiz_answers: Vec::new(),
             check_answers: BTreeMap::new(),
@@ -712,7 +730,7 @@ impl Review {
                     PostMark::Edited => true,
                     PostMark::Posted => return None,
                 };
-                Some(PostedComment { id, kind, text: text.to_owned(), severity, update })
+                Some(PostedComment { id, kind, text: text.to_owned(), severity, update, github: None })
             })
             .collect()
     }
@@ -731,7 +749,8 @@ impl Review {
     pub fn record_post(&mut self, at: f64, action: ReviewAction, with_summary: bool) -> &PostedReview {
         let mut comments = self.outgoing();
         comments.retain(|c| with_summary || c.kind != CommentKind::Global);
-        self.posted.push(PostedReview { at, action, comments });
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.posted.push(PostedReview { at, unix, action, comments });
         self.posted.last().expect("just pushed")
     }
 

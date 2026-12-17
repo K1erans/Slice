@@ -50,7 +50,7 @@ impl Method {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Inline {
     pub body: String,
     pub path: String,
@@ -389,6 +389,70 @@ impl Repo {
     }
 }
 
+/// A change to something a review already put on a pull request, by its GraphQL node id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Edit {
+    /// Replace an inline review comment's body.
+    Comment { id: String, body: String },
+    /// In review `id`'s summary, replace the text `old` with `new` (a chapter or global
+    /// comment it carried). The rest of the summary stays as GitHub has it.
+    Summary { id: String, old: String, new: String },
+}
+
+/// The reviewer's latest review on a pull request, as GitHub has it: its node id and its
+/// inline comments (node id, path, body) in GitHub's order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Landed {
+    pub review: String,
+    pub comments: Vec<(String, String, String)>,
+}
+
+impl Repo {
+    /// The review this account last left on PR `n`: read right after posting one, to learn
+    /// the ids of what it became.
+    pub fn landed(&self, n: u32) -> Result<Landed> {
+        let mut vars = self.variables(Some(n));
+        vars["login"] = json!(self.login);
+        graphql::landed(&read(graphql::LANDED, vars)?)
+    }
+
+    /// Apply `edits` in order. Each is safe to repeat: a summary whose old text is gone and
+    /// whose new text is there is left alone, and a comment gets the same body again.
+    pub fn edit(&self, edits: &[Edit]) -> Result<()> {
+        if edits.is_empty() {
+            return Ok(());
+        }
+        if login()? != self.login {
+            return Err("GitHub account changed. Refresh first.".into());
+        }
+        for edit in edits {
+            match edit {
+                Edit::Comment { id, body } => {
+                    graphql(graphql::UPDATE_COMMENT, json!({"id":id,"body":body}))?;
+                }
+                Edit::Summary { id, old, new } => {
+                    let body = graphql::review_body(&read(graphql::REVIEW_BODY, json!({"id":id}))?)?;
+                    if let Some(body) = replace_once(&body, old, new) {
+                        graphql(graphql::UPDATE_REVIEW, json!({"id":id,"body":body}))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `body` with `old` replaced by `new`, or `None` when there is nothing to change: `new` is
+/// already there in its place, or `old` is gone (rewritten on GitHub, so left as it is).
+fn replace_once(body: &str, old: &str, new: &str) -> Option<String> {
+    // A rerun after `old` grew into `new` would find `old` again inside `new`.
+    if old.is_empty() || old == new || (new.contains(old) && body.contains(new)) {
+        return None;
+    }
+    let at = body.find(old)?;
+    Some(format!("{}{new}{}", &body[..at], &body[at + old.len()..]))
+}
+
 fn encode(name: &str) -> String {
     name.bytes()
         .map(|b| {
@@ -553,6 +617,23 @@ mod tests {
         assert_eq!(ago_at("2026-12-12T09:10:00Z", now), "2 days ago");
         assert_eq!(ago_at("", now), "");
         assert_eq!(ago_at("yesterday", now), "");
+    }
+
+    #[test]
+    fn a_summary_edit_replaces_only_the_old_text_once() {
+        let body = "Mine.\n\n**Chapter**\nSplit it.\n\nSplit it.";
+        assert_eq!(
+            replace_once(body, "Split it.", "Split it in two.").as_deref(),
+            Some("Mine.\n\n**Chapter**\nSplit it in two.\n\nSplit it.")
+        );
+        assert_eq!(replace_once("Rewritten on GitHub", "Split it.", "Two."), None, "gone: left alone");
+        assert_eq!(replace_once("Same", "Same", "Same"), None);
+        let grown = replace_once("A\n\nSplit it.", "Split it.", "Split it. Also here.").unwrap();
+        assert_eq!(grown, "A\n\nSplit it. Also here.");
+        assert_eq!(replace_once(&grown, "Split it.", "Split it. Also here."), None, "a rerun changes nothing");
+        assert_eq!(replace_once("Split it.", "Split it.", "Split"), Some("Split".into()));
+        assert_eq!(replace_once("Split", "Split it.", "Split"), None);
+        assert_eq!(replace_once("x", "", "y"), None);
     }
 
     #[test]

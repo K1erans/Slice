@@ -262,7 +262,7 @@ pub(super) fn dialog(s: &State, n: u32, k: &Kit, layer: &mut Vec<El>) {
             .label("Review summary")
             .width(None)
             .rows(2)
-            .placeholder(if kind.needs_summary() {
+            .placeholder(if kind.needs_summary() && notes.is_empty() {
                 "Summary required"
             } else {
                 "Optional summary"
@@ -357,6 +357,62 @@ pub(crate) fn mirror(s: &mut State, n: u32, lines: Vec<(u64, Inline)>, body: Str
     progress::save(s, n);
 }
 
+/// What the reader did in PR `n`'s pending review since the guide last mirrored into it, for
+/// the guide to take in (one comment store): their own notes, adopted (each is tagged with the
+/// id it gets from `ids`, so [`mirror`] keeps it in step from now on), mirrored notes they
+/// edited, and mirrored notes they removed. The mirror record is updated to match, so the next
+/// [`mirror`] changes nothing the reader did. Outdated notes are left where they are: they
+/// can't go on their lines.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct ReaderChanges {
+    pub adopted: Vec<(u64, Inline)>,
+    pub edited: Vec<(u64, Inline)>,
+    pub removed: Vec<u64>,
+}
+
+///
+/// `unsent`: the guide's line comments still to post. A mirrored line that is no longer one
+/// of them (posted, or on a file the PR doesn't have) is not the reader's doing.
+pub(crate) fn take_reader_changes(
+    s: &mut State,
+    n: u32,
+    unsent: &std::collections::BTreeSet<u64>,
+    mut ids: impl FnMut() -> u64,
+) -> ReaderChanges {
+    let mut out = ReaderChanges::default();
+    if !connected(s, n) {
+        return out;
+    }
+    let Some(p) = progress::pr(s, n) else { return out };
+    let files: Vec<String> = p.files.iter().map(|f| f.path.clone()).collect();
+    let record = s.prs_ui.records.get_mut(&n).expect("connected");
+    let mut mirrored = std::mem::take(&mut record.guide.lines);
+    mirrored.retain_mut(|(id, line)| match record.notes.iter().find(|note| note.guide == Some(*id)) {
+        _ if !unsent.contains(id) || !files.contains(&line.path) => true,
+        None => {
+            out.removed.push(*id);
+            false
+        }
+        Some(note) if !same_line(&note.line, line) => {
+            *line = note.line.clone();
+            out.edited.push((*id, note.line.clone()));
+            true
+        }
+        Some(_) => true,
+    });
+    for note in record.notes.iter_mut().filter(|note| note.guide.is_none() && !note.outdated) {
+        let id = ids();
+        note.guide = Some(id);
+        mirrored.push((id, note.line.clone()));
+        out.adopted.push((id, note.line.clone()));
+    }
+    record.guide.lines = mirrored;
+    if out != ReaderChanges::default() {
+        progress::save(s, n);
+    }
+    out
+}
+
 fn same_line(a: &Inline, b: &Inline) -> bool {
     (a.body.as_str(), a.path.as_str(), a.left, a.start, a.end) == (b.body.as_str(), b.path.as_str(), b.left, b.start, b.end)
 }
@@ -389,7 +445,7 @@ pub(crate) fn blocked(s: &State, n: u32, kind: ReviewKind) -> Option<&'static st
     if s.prs_ui.notes(n).iter().any(|note| note.outdated) {
         return Some("A pending comment is outdated: redo it in Pull requests first");
     }
-    if kind.needs_summary() && s.prs_ui.review.text.trim().is_empty() {
+    if super::summary_missing(s, n, kind) {
         return Some("Add a summary first");
     }
     None

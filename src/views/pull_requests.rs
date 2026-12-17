@@ -4,6 +4,7 @@ pub(crate) mod auto_merge;
 pub mod automations;
 mod controls;
 mod file_list;
+pub(crate) mod memory_store;
 pub mod guided;
 mod open;
 pub(crate) mod pending;
@@ -92,6 +93,12 @@ impl ReviewKind {
     fn needs_summary(self) -> bool {
         self != ReviewKind::Approve
     }
+}
+
+/// PR `n`'s pending review can't go out as `kind` for want of a summary: Comment and Request
+/// changes need one, unless line comments go out with them (they say what the review is).
+pub(crate) fn summary_missing(s: &State, n: u32, kind: ReviewKind) -> bool {
+    kind.needs_summary() && s.prs_ui.notes(n).is_empty() && s.prs_ui.review.text.trim().is_empty()
 }
 
 /// View-local state for this area (embedded in `State`).
@@ -260,7 +267,7 @@ fn can_submit(s: &State, p: &PullRequest) -> bool {
     can_review(s, p)
         && !s.github.busy()
         && !s.prs_ui.notes(p.number).iter().any(|note| note.outdated)
-        && (!s.prs_ui.review_kind.needs_summary() || !s.prs_ui.review.text.trim().is_empty())
+        && !summary_missing(s, p.number, s.prs_ui.review_kind)
 }
 
 fn submit_review(s: &mut State, number: u32, tx: &mut Tx) {
@@ -884,7 +891,7 @@ fn header(s: &State, p: &PullRequest, k: &Kit) -> El {
             .gap(8.0)
             .child(text(p.title.clone()).font(ty::ROW_TITLE).color(m.fg).truncate().shrink().min_w(0.0))
             .child(spacer())
-            .children((!guided::paired(s)).then(|| guided::button(s, p, k)));
+            .children((!guided::button_in_tabs(s)).then(|| guided::button(s, p, k)));
     }
     let mono = |s: &str| {
         row()
@@ -969,7 +976,7 @@ fn header(s: &State, p: &PullRequest, k: &Kit) -> El {
         .px(if narrow { 14.0 } else { size::DETAIL_PX })
         .pt(if narrow { 12.0 } else { size::DETAIL_PT })
         .pb(if narrow { 8.0 } else { 16.0 })
-        .child(row().w_full().gap(12.0).center_y().child(title).children((!guided::paired(s)).then(|| guided::button(s, p, k))))
+        .child(row().w_full().gap(12.0).center_y().child(title).children((!guided::button_in_tabs(s)).then(|| guided::button(s, p, k))))
         .child(
             row()
                 .w_full()
@@ -1314,9 +1321,10 @@ fn review_bar(s: &State, p: &PullRequest, k: &Kit) -> El {
     }
 
     let blocked = !can_submit(s, p);
-    let placeholder = match ui.review_kind {
-        ReviewKind::Approve => "Summary (optional)",
-        _ => "Summary (required)",
+    let placeholder = if ui.review_kind.needs_summary() && ui.notes(number).is_empty() {
+        "Summary (required)"
+    } else {
+        "Summary (optional)"
     };
     // Use the accent only once it can be submitted (rule: a disabled primary is never accented).
     let submit = Button::new("Submit review")

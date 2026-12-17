@@ -148,6 +148,8 @@ pub(in crate::views::review) fn record_post(
     let ui = &mut s.review_ui.dialogs;
     ui.now = ui.now.max(at);
     ui.age_wake = None;
+    // A real guide's review landed: the next revision carries it over.
+    crate::views::review::job::remember::record_round(s, Some(action));
     Some((follow_up, sent))
 }
 
@@ -455,7 +457,7 @@ pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             counts = counts.child(text(format!("This PR is {c}.")).font(ty::LABEL).color(m.warning));
         }
     }
-    if let Some(message) = real.and(s.github.error.as_ref()) {
+    if let Some(message) = real.and(s.github.error.as_ref().or(s.review_ui.dialogs.held.as_ref())) {
         counts = counts.child(text(message.clone()).font(ty::LABEL).color(m.warning).wrap());
     }
     body = body.child(counts);

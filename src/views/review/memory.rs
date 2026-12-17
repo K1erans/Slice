@@ -47,17 +47,6 @@ fn status_label(st: CarryStatus) -> (&'static str, &'static str) {
     }
 }
 
-fn next_id(r: &Review) -> u64 {
-    r.line_comments
-        .iter()
-        .map(|c| c.id)
-        .chain(r.section_comments.iter().map(|c| c.id))
-        .chain(r.global_comments.iter().map(|c| c.id))
-        .max()
-        .unwrap_or(0)
-        + 1
-}
-
 /// Comments whose code changed or left the diff: "probably addressed".
 fn addressed(e: &CarryEntry) -> bool {
     matches!(e.status, CarryStatus::Changed | CarryStatus::Gone)
@@ -92,7 +81,8 @@ pub fn keep(s: &mut State, id: u64) {
     let Some(r) = s.review.as_mut() else { return };
     let Some(i) = r.carry_over.iter().position(|e| e.id == id && e.decision == CarryDecision::Pending) else { return };
     let e = r.carry_over[i].clone();
-    let new_id = next_id(r);
+    // Its own id: a comment already on the pull request reads as posted, not as new.
+    let new_id = e.id;
     let chapter = |title: &str| r.guide.as_ref().and_then(|g| g.sections.iter().position(|sec| sec.title == title));
     match &e.place {
         CarryPlace::Chapter(title) => {

@@ -104,5 +104,9 @@ fn main() {
     if updates::start() { return; }
     rune::set_app_id(APP_ID);
     let scene = cfg!(debug_assertions) && std::env::args_os().any(|arg| arg == "--scene");
-    rune::App::new(if scene { spec() } else { startup_spec() }).chrome(chrome()).on_quit(|s, _| views::pull_requests::flush(s)).run();
+    rune::App::new(if scene { spec() } else { startup_spec() }).chrome(chrome()).on_quit(|s, _| {
+        // The guide's memory first: a pull request's lives in its inbox record, which the inbox flush writes.
+        views::review::job::remember::flush(s);
+        views::pull_requests::flush(s);
+    }).run();
 }

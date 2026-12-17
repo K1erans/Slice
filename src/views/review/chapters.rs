@@ -171,6 +171,8 @@ pub(super) fn next_id(s: &State) -> u64 {
         .chain(r.section_comments.iter().map(|c| c.id))
         .chain(r.global_comments.iter().map(|c| c.id))
         .chain(r.carry_over.iter().map(|c| c.id))
+        // Posted ones that are no longer in the review: a new comment never takes their id.
+        .chain(r.posted.iter().flat_map(|p| p.comment_ids()))
         .max()
         .unwrap_or(0)
         + 1
@@ -192,6 +194,10 @@ pub fn set_reviewed(s: &mut State, i: usize, on: bool) {
         r.reviewed.resize(i + 1, false);
     }
     r.reviewed[i] = on;
+    // Ticked again: read again, so no longer "Changed since you read it".
+    if on {
+        r.changed.remove(&i);
+    }
 }
 
 /// The "Reviewed" toggle. A one-way chapter whose written answer contradicts
@@ -715,6 +721,15 @@ pub fn chapter_left(s: &State, r: &Review, g: &Guide, ci: usize, k: &Kit) -> El 
     // The optional blocks are keyed, so opening the door note or the sketch
     // doesn't shift the identity (hover, focus) of what follows.
     let mut tags = row().key("tags").gap(12.0).center_y().flex_wrap().child(reviewed_box(r, ci, k));
+    if r.changed.contains(&ci) {
+        tags = tags.child(
+            Badge::new(super::frame::bar::CHANGED)
+                .variant(BadgeVariant::Warning)
+                .build(k)
+                .key(format!("review/card/{ci}/changed"))
+                .help("Its files changed since you last read or ticked it: read it again"),
+        );
+    }
     if let Some(t) = door_tags(g, ci, ui.door_open.contains(&ci), k) {
         tags = tags.child(t);
     } else if r.real.is_some() {

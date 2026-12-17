@@ -93,8 +93,9 @@ pub struct FrameUi {
     pub card_w: f32,
     /// The forward button took focus when this review's frame first showed.
     pub ready_focused: bool,
-    /// Keep the choice of chapter exercises or full diff with this guide.
-    pub show_steps: bool,
+    /// Keep the choice of chapter exercises or full diff with this guide. Unset: the full
+    /// diff, for the demo and a real guide alike.
+    pub show_steps: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -170,14 +171,19 @@ pub fn is_compact(s: &State) -> bool {
 
 fn offers_full_diff(s: &State) -> bool {
     !is_compact(s) && match s.settings.review_layout {
-        ReviewLayout::Paired => crate::views::pull_requests::guided::focused(s),
+        ReviewLayout::Paired => crate::views::pull_requests::guided::paired_review(s),
         ReviewLayout::SideBySide => true,
         ReviewLayout::Shortcut => false,
     }
 }
 
 pub(super) fn showing_full_diff(s: &State) -> bool {
-    offers_full_diff(s) && !s.review_ui.frame.show_steps
+    offers_full_diff(s) && !shows_steps(s)
+}
+
+/// The work column shows the chapter steps (when the full diff is offered beside the guide).
+pub(super) fn shows_steps(s: &State) -> bool {
+    s.review_ui.frame.show_steps.unwrap_or(false)
 }
 
 /// The guide tabs this stop has.
@@ -707,7 +713,7 @@ fn full_diff(s: &State, r: &Review, g: &Guide, stop: Stop, k: &Kit) -> El {
         .child(spacer())
         .child(Button::new(if last { "Show steps" } else if stop == Stop::Briefing { "Start reading" } else { "Next chapter" })
             .on_press(move |s: &mut State| {
-                if last { s.review_ui.frame.show_steps = true; } else { step_stop(s, 1); }
+                if last { s.review_ui.frame.show_steps = Some(true); } else { step_stop(s, 1); }
             }).build(k).key("review/footer/next"));
     col().key("review/full-diff").grow(1.0).w(0.0).min_w(0.0).min_h(0.0)
         .child(heading)

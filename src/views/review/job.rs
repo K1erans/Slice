@@ -37,6 +37,7 @@ use crate::state::*;
 
 mod gather;
 mod headless;
+pub mod remember;
 mod scenes;
 
 use gather::{StoreAt, begin_gathering, empty_gathered, refreshed};
@@ -65,7 +66,26 @@ pub struct Session {
     /// The checkout this session read. A new one makes an idle session read it again.
     snapshot: Option<Target>,
     pub phase: Phase,
+    /// The target's review memory, once a guide was Ready (`remember`).
+    memory: Option<remember::Remembered>,
+    /// A Ready guide's change moved on: it is being read again behind the guide.
+    refresh: Option<Refresh>,
+    /// The checkout and head a read behind the guide last failed for: not tried again.
+    tried: Option<Mark>,
+    /// The reviewer asked for a new guide (Generate, Try again, Regenerate) and has none yet:
+    /// a read that can't run it shows the card, never an earlier revision's guide.
+    asked: bool,
 }
+
+/// Reading a Ready guide's change again, off the UI thread, while the guide stays on show.
+struct Refresh {
+    job: JoinHandle<Result<Gathered, String>>,
+    snapshot: Option<Target>,
+    mark: Mark,
+}
+
+/// The checkout and the connected pull request's head, as a read saw them.
+type Mark = (Option<Target>, Option<String>);
 
 pub enum Phase {
     /// Reading the patch and the repository context.
@@ -315,10 +335,25 @@ pub fn session_for<'a>(s: &'a State, target: &ReviewTarget) -> Option<&'a Sessio
 pub fn open(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
     s.navigate(Route::Review);
     s.review_ui.tools = None;
-    if let Some(x) = s.review_ui.real.as_mut().filter(|x| x.target == target) {
+    // A pull request's session is of the repository it was opened on.
+    let home = remember::opening(s, &target);
+    if let Some(x) = s
+        .review_ui
+        .real
+        .as_mut()
+        .filter(|x| x.target == target && remember::same(x, home.as_ref()))
+    {
         x.shown = true;
+        // Back to a guide whose review was posted: the guide, Posted ✓ in its header, not the
+        // done page again.
+        if let Some(r) = s.review.as_mut().filter(|r| r.real.is_some() && r.target == target)
+            && matches!(r.submitted, Some(crate::guide::Submitted::Posted { .. }))
+        {
+            r.submitted = None;
+        }
         return;
     }
+    remember::flush(s);
     s.review_ui.real = None;
     if s.review.as_ref().is_some_and(|r| r.real.is_some()) {
         s.review = None;
@@ -330,13 +365,22 @@ pub fn open(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
         now: tx.clock(),
         snapshot: None,
         phase: Phase::Unreadable(String::new()),
+        memory: None,
+        refresh: None,
+        tried: None,
+        asked: false,
     });
+    // Its memory is read now, from the record loaded while it is the PR on show.
+    if let Some(home) = home {
+        remember::ensure(s, home);
+    }
     read(s, false, tx);
 }
 
 /// Back from the guide page: to the walkthrough, the changes or the pull request. A running
 /// job keeps going and the guide stays for when the reviewer comes back.
 pub fn back(s: &mut State) {
+    remember::flush(s);
     let Some(x) = s.review_ui.real.as_mut() else {
         return;
     };
@@ -364,6 +408,9 @@ pub fn generate(s: &mut State, tx: &mut Tx) {
     };
     if matches!(x.phase, Phase::Idle(_) | Phase::Failed(..) | Phase::Ready(_)) {
         read(s, true, tx);
+        if let Some(x) = s.review_ui.real.as_mut() {
+            x.asked = true;
+        }
     }
 }
 
@@ -449,9 +496,142 @@ fn moved_on(s: &State, x: &Session) -> bool {
     }
 }
 
-/// A Ready guide on the guide page whose change has moved on: it says so, with Regenerate.
+/// A Ready guide on the guide page whose change has moved on, or that was written for an
+/// earlier revision and shown over this one: it says so, with Regenerate.
 pub fn out_of_date(s: &State) -> bool {
-    shown(s).is_some_and(|x| matches!(x.phase, Phase::Ready(_)) && moved_on(s, x))
+    shown(s).is_some_and(|x| {
+        let Phase::Ready(g) = &x.phase else {
+            return false;
+        };
+        let written_for = s
+            .review
+            .as_ref()
+            .and_then(|r| r.real.as_ref())
+            .map(|real| &real.revision);
+        moved_on(s, x) || written_for.is_some_and(|w| *w != g.revision)
+    })
+}
+
+/// The checkout and the head a read sees now.
+fn mark(s: &State) -> Mark {
+    let head = s.github.live.as_ref().and_then(|l| l.sha.clone());
+    (s.local.target.clone(), head)
+}
+
+/// The change behind a Ready guide moved on: read it again behind the guide, once per
+/// checkout and head. `false` when nothing started.
+fn start_refresh(s: &mut State, tx: &mut Tx) -> bool {
+    let mark = mark(s);
+    let Some(x) = s.review_ui.real.as_ref() else {
+        return false;
+    };
+    if x.refresh.is_some() || x.tried.as_ref() == Some(&mark) {
+        return false;
+    }
+    let target = x.target.clone();
+    let runner = runner(s);
+    let job = begin_gathering(s, &target, &runner);
+    let snapshot = s.local.target.clone();
+    let x = s.review_ui.real.as_mut().expect("checked above");
+    match job {
+        Ok(job) => {
+            x.refresh = Some(Refresh {
+                job,
+                snapshot,
+                mark,
+            });
+            tx.wake_at(tx.clock() + 0.05);
+            true
+        }
+        Err(_) => {
+            x.tried = Some(mark);
+            false
+        }
+    }
+}
+
+/// A read behind a Ready guide finished: `true` when it was taken in.
+fn poll_refresh(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let Some(x) = s.review_ui.real.as_mut() else {
+        return false;
+    };
+    match &x.refresh {
+        None => false,
+        Some(r) if !r.job.is_finished() => {
+            tx.wake_at(now + 0.05);
+            false
+        }
+        Some(_) => {
+            let refresh = x.refresh.take().expect("checked above");
+            refreshed_change(s, refresh, tx);
+            true
+        }
+    }
+}
+
+/// The change read again behind a Ready guide. The same revision changes nothing. A new one
+/// shows its Done guide when there is one, else the guide on show over the new patch, its
+/// changed chapters flagged and last round carried over (Regenerate writes a new one).
+fn refreshed_change(s: &mut State, refresh: Refresh, tx: &mut Tx) {
+    let Refresh {
+        job,
+        snapshot,
+        mark,
+    } = refresh;
+    let read = match job.join() {
+        Ok(Ok(g)) => g,
+        _ => {
+            if let Some(x) = s.review_ui.real.as_mut() {
+                x.tried = Some(mark);
+            }
+            return;
+        }
+    };
+    let Some(x) = s.review_ui.real.as_ref() else {
+        return;
+    };
+    let Phase::Ready(was) = &x.phase else { return };
+    let same_home = x.memory.as_ref().map(|m| m.home.clone())
+        == remember::home_of(s, &x.target, &read.subject);
+    if read.revision == was.revision {
+        s.review_ui.real.as_mut().expect("checked above").snapshot = snapshot;
+        return;
+    }
+    if !same_home {
+        // Another branch: its own memory and guide, through Generate guide.
+        s.review_ui.real.as_mut().expect("checked above").tried = Some(mark);
+        return;
+    }
+    let mut read = Box::new(read);
+    let chosen = match read.cached.take() {
+        Some(guide) => Some((guide, None)),
+        None => earlier_guide(s, &read).map(|(g, rev)| (g, Some(rev))),
+    };
+    let Some((guide, written_for)) = chosen else {
+        s.review_ui.real.as_mut().expect("checked above").tried = Some(mark);
+        return;
+    };
+    s.review_ui.real.as_mut().expect("checked above").snapshot = snapshot;
+    ready(s, read, guide, true, written_for, tx);
+}
+
+/// The latest guide Slice has for the target, written for an earlier revision (D1): the
+/// one its memory names, from the results store, else the one on show.
+fn earlier_guide(s: &mut State, read: &Gathered) -> Option<(Guide, Revision)> {
+    let target = s.review_ui.real.as_ref()?.target.clone();
+    let home = remember::home_of(s, &target, &read.subject)?;
+    remember::ensure(s, home);
+    let named = remember::memory(s)
+        .and_then(|m| m.guide.clone())
+        .filter(|(rev, _)| *rev != read.revision);
+    if let Some((rev, key)) = named
+        && let Some(guide) = store(s).and_then(|st| st.cached_guide(&rev, &key))
+    {
+        return Some((guide, rev));
+    }
+    let r = s.review.as_ref().filter(|r| r.target == target)?;
+    let real = r.real.as_ref().filter(|real| real.revision != read.revision)?;
+    Some((r.guide.clone()?, real.revision.clone()))
 }
 
 fn gathered(x: &Session) -> Option<&Gathered> {
@@ -636,7 +816,13 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     // so its result is never shown; a Ready guide stays, saying it is out of date.
     if moved_on(s, x) {
         match &x.phase {
-            Phase::Ready(_) => {}
+            Phase::Ready(_) => {
+                if start_refresh(s, tx) {
+                    return true;
+                }
+                // A Ready guide stays as it is: nothing below applies to it.
+                return poll_refresh(s, now, tx) || changed;
+            }
             Phase::Gathering(r) => {
                 let then_run = r.then_run;
                 read(s, then_run, tx);
@@ -677,15 +863,26 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         };
         let blocked = x.runner.blocked.is_some();
         let phase = match r.job.join() {
-            Ok(Ok(mut g)) => match g.cached.take() {
-                // Generate writes the guide again: no cache, and the change as read just now.
-                _ if r.then_run && !blocked => Phase::Running(Box::new(run(s, Box::new(g), now))),
-                Some(guide) if !r.then_run => {
-                    ready(s, Box::new(g), guide, true);
-                    return true;
+            // Generate writes the guide again: no cache, and the change as read just now.
+            Ok(Ok(g)) if r.then_run && !blocked => Phase::Running(Box::new(run(s, Box::new(g), now))),
+            Ok(Ok(g)) if !r.then_run => {
+                let mut g = Box::new(g);
+                // This revision's guide, else the latest one for an earlier revision (D1).
+                let asked = s.review_ui.real.as_ref().is_some_and(|x| x.asked);
+                let chosen = match g.cached.take() {
+                    Some(guide) => Some((guide, None)),
+                    None if asked => None,
+                    None => earlier_guide(s, &g).map(|(guide, rev)| (guide, Some(rev))),
+                };
+                match chosen {
+                    Some((guide, written_for)) => {
+                        ready(s, g, guide, true, written_for, tx);
+                        return true;
+                    }
+                    None => Phase::Idle(g),
                 }
-                _ => Phase::Idle(Box::new(g)),
-            },
+            }
+            Ok(Ok(g)) => Phase::Idle(Box::new(g)),
             Ok(Err(e)) => Phase::Unreadable(e),
             Err(_) => Phase::Unreadable("Slice could not read the change.".into()),
         };
@@ -695,6 +892,10 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_at(now + 0.05);
         return true;
     }
+    if poll_refresh(s, now, tx) {
+        return true;
+    }
+    let x = s.review_ui.real.as_mut().expect("checked above");
     let Phase::Running(r) = &mut x.phase else {
         return changed;
     };
@@ -722,7 +923,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     match done {
         Some(result) => {
-            finish(s, result);
+            finish(s, result, tx);
             true
         }
         None => {
@@ -733,7 +934,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 /// The job answered: a guide in the frame, or the error page.
-fn finish(s: &mut State, result: Result<JobOutput, JobError>) {
+fn finish(s: &mut State, result: Result<JobOutput, JobError>, tx: &mut Tx) {
     let Some(x) = s.review_ui.real.as_mut() else {
         return;
     };
@@ -756,7 +957,7 @@ fn finish(s: &mut State, result: Result<JobOutput, JobError>) {
             if let Some(store) = &store {
                 headless::store_doors(store, &gathered.subject, &guide);
             }
-            ready(s, gathered, guide, false);
+            ready(s, gathered, guide, false, None, tx);
         }
         Err(e) => {
             let message = explain(&e, &runner.place, runner.harness);
@@ -773,15 +974,29 @@ fn finish(s: &mut State, result: Result<JobOutput, JobError>) {
     }
 }
 
-/// Fill `s.review` with a real guide and show it in the frame.
-fn ready(s: &mut State, mut gathered: Box<Gathered>, mut guide: Guide, cached: bool) {
-    let Some(x) = s.review_ui.real.as_mut() else {
+/// Fill `s.review` with a real guide and show it in the frame, with what the reviewer did
+/// on this target brought back from its memory. `written_for`: the guide is an earlier
+/// revision's, shown over this one (D1).
+fn ready(
+    s: &mut State,
+    mut gathered: Box<Gathered>,
+    mut guide: Guide,
+    cached: bool,
+    written_for: Option<Revision>,
+    tx: &mut Tx,
+) {
+    let Some(x) = s.review_ui.real.as_ref() else {
         return;
     };
     if !cached {
         gathered.by = None;
     }
     let target = x.target.clone();
+    // The review on show, Regenerate's or an earlier revision's, goes into the memory first.
+    remember::flush(s);
+    if let Some(home) = remember::home_of(s, &target, &gathered.subject) {
+        remember::ensure(s, home);
+    }
     let o = &gathered.outgoing;
     guide.plan = o.plan.as_ref().map(|p| PlanSource {
         source: format!(
@@ -805,27 +1020,56 @@ fn ready(s: &mut State, mut gathered: Box<Gathered>, mut guide: Guide, cached: b
         harness: o.harness,
         model: o.model.clone(),
         place: o.place.clone(),
-        revision: gathered.revision.clone(),
+        revision: written_for.clone().unwrap_or_else(|| gathered.revision.clone()),
         skipped: o.skipped.clone(),
         declared,
     });
-    // Regenerate keeps the reviewer's comments on the same target.
-    if let Some(old) = s
-        .review
-        .take()
-        .filter(|old| old.real.is_some() && old.target == target)
-    {
-        r.line_comments = old.line_comments;
-        r.section_comments = old.section_comments;
-        r.global_comments = old.global_comments;
-    }
     r.guide = Some(guide);
     r.status = ReviewStatus::Ready;
+    let restored = match remember::memory_mut(s) {
+        Some(m) => {
+            if written_for.is_none() {
+                m.guide = Some((gathered.revision.clone(), gathered.key.clone()));
+            }
+            let restored = m.restore(&mut r, &gathered.revision);
+            if !r.carry_over.is_empty()
+                && let Some(round) = &m.last_round
+            {
+                r.round_at = super::dialogs::posted::ago(unix_now().saturating_sub(round.at) as f64);
+            }
+            Some(restored)
+        }
+        // No memory (a target Slice can't key): only Regenerate's comments carry over.
+        None => {
+            if let Some(old) = s.review.take().filter(|old| old.real.is_some() && old.target == target) {
+                r.line_comments = old.line_comments;
+                r.section_comments = old.section_comments;
+                r.global_comments = old.global_comments;
+            }
+            None
+        }
+    };
+    // The posted log's app clock starts again with Slice: "Posted 2 days ago" reads the wall clock.
+    let clock = tx.clock();
+    for p in r.posted.iter_mut().filter(|p| p.unix > 0) {
+        p.at = clock - unix_now().saturating_sub(p.unix) as f64;
+    }
     s.review = Some(r);
     s.review_ui.frame = Default::default();
     s.review_ui.shell.active_chapter = 0;
+    if let Some(restored) = restored {
+        let f = &mut s.review_ui.frame;
+        for (j, _) in restored.visited.iter().enumerate().filter(|(_, v)| **v) {
+            f.visited.insert((j, 0));
+        }
+        if let Some(j) = restored.stop {
+            super::frame::go(s, super::frame::Stop::Card(j), restored.act);
+        }
+    }
+    remember::start_here(s);
     if let Some(x) = s.review_ui.real.as_mut() {
         x.phase = Phase::Ready(gathered);
+        x.asked = false;
     }
 }
 

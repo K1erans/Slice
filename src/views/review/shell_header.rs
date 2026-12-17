@@ -240,21 +240,35 @@ fn real_header(mut bar: El, s: &State, x: &super::job::Session, k: &Kit, minimal
     );
     let review = s.review.as_ref().filter(|r| super::job::ready_shown(s) && r.status == ReviewStatus::Ready && r.guide.is_some());
     let title = review.map_or_else(|| super::job::title(s, &x.target), |r| title_of(s, r));
-    bar = bar
-        .child(
+    let compact = super::frame::is_compact(s);
+    // A connected PR's guide pairs with its PR tabs (Conversation · Diff · Guided review), as
+    // the demo's does; narrow, the tabs keep the room and the title goes.
+    let pr = match x.target {
+        ReviewTarget::PullRequest(n) => crate::views::pull_requests::guided::live_pr(s, n),
+        _ => None,
+    };
+    if pr.is_none() || !compact {
+        bar = bar.child(
             col()
                 .key("review/heading")
-                .min_w(160.0)
+                .min_w(if pr.is_some() { 0.0 } else { 160.0 })
                 .shrink()
                 .child(text(title).font(ty::LABEL_SEMIBOLD).color(m.fg).truncate())
                 .child(text(super::job::source(s, x)).key("review/source").font(ty::META_MONO).color(m.fg_muted).truncate()),
-        )
-        .child(spacer());
-    if !matches!(x.target, ReviewTarget::PullRequest(_)) {
+        );
+    }
+    bar = bar.child(spacer());
+    if let Some(p) = pr {
+        use crate::views::pull_requests::{PrTab, guided};
+        bar = bar.child(guided::tabs(s, p, PrTab::Guided, compact, false, k));
+    } else if !matches!(x.target, ReviewTarget::PullRequest(_)) {
         bar = bar.child(super::checkout::tabs(s, &x.target, false, k));
     }
     let Some(r) = review.filter(|_| !minimal) else { return bar };
-    if let Some(p) = progress(s, r).filter(|_| !super::frame::is_compact(s)) {
+    if pr.is_some() {
+        bar = bar.child(divider());
+    }
+    if let Some(p) = progress(s, r).filter(|_| !compact) {
         bar = bar.child(p);
     }
     bar.child(diff_toggle(s, k))

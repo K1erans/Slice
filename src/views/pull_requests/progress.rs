@@ -3,6 +3,7 @@
 use super::{LineDraft, PrTab, PullRequestsUi, ReviewKind};
 use crate::github::{Inline, Repo};
 use crate::guide::Side;
+use crate::guide::memory::{Memory, fingerprint};
 use crate::state::{FileDiff, PullRequest, State};
 use crate::theme::store::config_dir;
 use rune::{TextEdit, Tx};
@@ -32,6 +33,60 @@ pub(super) struct Record {
     /// What a guide of this PR last put in it (see [`super::pending::mirror`]).
     #[serde(default, skip_serializing_if = "Mirror::is_empty")]
     pub guide: Mirror,
+    /// What a guided review of this target remembers (see [`crate::guide::memory`]). Its
+    /// writer is the guided review ([`super::memory_store`]): [`save`] keeps what is on disk.
+    #[serde(default, skip_serializing_if = "StoredMemory::is_empty")]
+    pub memory: StoredMemory,
+    /// Fields a newer Slice wrote: kept as they are, so going back a version loses nothing.
+    #[serde(flatten)]
+    other: BTreeMap<String, serde_json::Value>,
+}
+
+/// A record's `memory`. One this Slice can't read (a newer Slice's: an enum value or a type
+/// it doesn't know) is kept as it was written and written back unchanged until a new memory
+/// replaces it, so the rest of the record still loads. Fields a newer Slice added inside a
+/// readable memory are dropped on the next save.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub(crate) struct StoredMemory {
+    memory: Memory,
+    unread: Option<serde_json::Value>,
+}
+
+impl StoredMemory {
+    /// The memory; an unreadable one is a sentence for the reviewer.
+    pub(crate) fn get(&self) -> Result<&Memory, String> {
+        match self.unread {
+            Some(_) => Err("Your saved progress on this guide couldn't be read, so it starts fresh.".into()),
+            None => Ok(&self.memory),
+        }
+    }
+
+    pub(crate) fn set(&mut self, memory: Memory) {
+        *self = Self { memory, unread: None };
+    }
+
+    fn is_empty(&self) -> bool {
+        self.unread.is_none() && self.memory.is_empty()
+    }
+}
+
+impl Serialize for StoredMemory {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match &self.unread {
+            Some(raw) => raw.serialize(s),
+            None => self.memory.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StoredMemory {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(d)?;
+        Ok(match Memory::deserialize(&raw) {
+            Ok(memory) => Self { memory, unread: None },
+            Err(_) => Self { memory: Memory::default(), unread: Some(raw) },
+        })
+    }
 }
 
 /// A guide's comments as last mirrored into the pending review: its line comments by id and
@@ -211,14 +266,6 @@ impl Drafts {
     }
 }
 
-fn fingerprint(f: &FileDiff) -> String {
-    let mut hash = blake3::Hasher::new();
-    hash.update(f.blob.as_deref().unwrap_or("").as_bytes());
-    hash.update(&[0]);
-    hash.update(f.unified.as_bytes());
-    hash.finalize().to_hex().to_string()
-}
-
 impl Record {
     fn reconcile(&mut self, files: &[FileDiff]) {
         let hashes: BTreeMap<_, _> = files
@@ -283,8 +330,13 @@ pub(super) fn toggle(s: &mut State, n: u32, i: usize) {
 }
 
 fn path_for(dir: &Path, repo: &Repo, n: u32) -> PathBuf {
+    pr_file(&dir.join("reviews"), repo, n)
+}
+
+/// A pull request's record in the reviews folder `reviews`.
+pub(super) fn pr_file(reviews: &Path, repo: &Repo, n: u32) -> PathBuf {
     let key = format!("github.com/{}/{}/{}", repo.login, repo.name, n).to_lowercase();
-    dir.join("reviews").join(format!("{}.json", blake3::hash(key.as_bytes())))
+    reviews.join(format!("{}.json", blake3::hash(key.as_bytes())))
 }
 
 /// Read the pending list on the inbox worker so unopened PRs can appear after a restart.
@@ -298,7 +350,7 @@ pub(super) fn pending_index(repo: &Repo, prs: &[PullRequest]) -> std::collection
         .collect()
 }
 
-fn read(path: &Path) -> io::Result<Record> {
+pub(super) fn read(path: &Path) -> io::Result<Record> {
     match fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Record::default()),
@@ -306,8 +358,14 @@ fn read(path: &Path) -> io::Result<Record> {
     }
 }
 
-fn write(path: &Path, data: &Record) -> io::Result<()> {
-    if data.notes.is_empty() && data.viewed.is_empty() && data.drafts.is_empty() && data.guide.is_empty() {
+pub(super) fn write(path: &Path, data: &Record) -> io::Result<()> {
+    if data.notes.is_empty()
+        && data.viewed.is_empty()
+        && data.drafts.is_empty()
+        && data.guide.is_empty()
+        && data.memory.is_empty()
+        && data.other.is_empty()
+    {
         return match fs::remove_file(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             r => r,
@@ -376,9 +434,14 @@ pub(super) fn save(s: &mut State, n: u32) {
     let Some(record) = s.prs_ui.records.get_mut(&n) else { return };
     record.drafts = drafts;
     record.typed = None;
-    if let Some(dir) = config_dir()
-        && let Err(e) = write(&path_for(&dir, &live.repo, n), record)
-    {
+    let Some(dir) = config_dir() else { return };
+    let path = path_for(&dir, &live.repo, n);
+    // The memory may have been saved since this record was loaded (while another PR was
+    // selected): keep what is on disk.
+    if let Ok(disk) = read(&path) {
+        record.memory = disk.memory;
+    }
+    if let Err(e) = write(&path, record) {
         s.github.error = Some(format!("Could not save review progress. {e}"));
     }
 }

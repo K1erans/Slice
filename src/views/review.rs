@@ -31,6 +31,7 @@ pub mod dialogs;
 pub mod frame;
 pub mod job;
 pub mod memory;
+pub mod selection;
 pub mod whiteboard;
 
 pub(crate) mod shell_guide;
@@ -51,6 +52,9 @@ pub struct ReviewUi {
     /// Tests: the harness tools and store a real guide uses instead of this computer's.
     #[cfg(test)]
     pub engine: Option<job::Engine>,
+    /// Where review memory of local changes and branches is written; `None` is the config
+    /// folder's `reviews` (tests point it at a folder of their own).
+    pub memory_dir: Option<std::path::PathBuf>,
     pub shell: ShellUi,
     pub chapters: chapters::ChaptersUi,
     pub deep: deep_read::DeepReadUi,
@@ -58,6 +62,8 @@ pub struct ReviewUi {
     pub dialogs: dialogs::DialogsUi,
     pub memory: memory::MemoryUi,
     pub frame: frame::FrameUi,
+    /// The file, chapter and comment the reader is on, kept across Guided and Diff.
+    pub selection: selection::Selection,
 }
 
 impl ReviewUi {
@@ -311,6 +317,7 @@ pub fn start(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
 /// Called from `state::poll` every wake: advances fetching/generating.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = job::poll(s, now, tx);
+    changed |= job::remember::poll(s, now, tx);
     if s.is_local() {
         changed |= checkout::poll(s, now, tx);
         if !job::ready_shown(s) {
@@ -965,6 +972,8 @@ fn print_review(s: &mut State, approved: bool) {
     }
     let comments = r.total_comments();
     r.submitted = Some(Submitted::Printed { approved, comments });
+    // A real guide's review was sent: the next revision carries it over.
+    job::remember::record_round(s, None);
 }
 
 /// "Finish stack": print the whole stack's feedback.

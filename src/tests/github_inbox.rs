@@ -41,6 +41,12 @@ mod history_ui;
 mod guide_post;
 #[path = "ai_ui_pr.rs"]
 mod ai_ui_pr;
+#[path = "guide_follow_up.rs"]
+mod guide_follow_up;
+#[path = "guide_memory.rs"]
+mod guide_memory;
+#[path = "guide_paired.rs"]
+mod guide_paired;
 #[path = "guide_pr.rs"]
 mod guide_pr;
 mod open;
@@ -207,16 +213,18 @@ sha=abc
 if test -f changed; then sha=def; fi
 if test "$endpoint" = graphql; then
     test "$method $7 $8" = "POST --input -"
-    cat > graphql-body
-    if grep -q '"query":"mutation' graphql-body; then
-        field=$(sed -n 's/.*"query":"mutation[^{]*{ *\([A-Za-z]*\).*/\1/p' graphql-body)
+    # One body file per call: the app can have two GraphQL calls in flight at once.
+    body="graphql-body.$$"
+    cat > "$body"
+    trap 'rm -f "$body"' EXIT
+    if grep -q '"query":"mutation' "$body"; then
+        field=$(sed -n 's/.*"query":"mutation[^{]*{ *\([A-Za-z]*\).*/\1/p' "$body")
         echo "GRAPHQL $field" >> graphql-log
-        cat graphql-body >> graphql-bodies
-        echo >> graphql-bodies
+        printf '%s\n' "$(cat "$body")" >> graphql-bodies
         if test -f reject; then echo "Permission denied" >&2; exit 1; fi
         if test -f "gql/$field.json"; then cat "gql/$field.json"; else echo '{"data":{}}'; fi
     else
-        op=$(sed -n 's/.*"query":"query \([A-Za-z]*\).*/\1/p' graphql-body)
+        op=$(sed -n 's/.*"query":"query \([A-Za-z]*\).*/\1/p' "$body")
         if ! test -f "gql/$op.json"; then echo "No fixture reply gql/$op.json" >&2; exit 1; fi
         sed "s/@SHA@/$sha/g" "gql/$op.json"
     fi

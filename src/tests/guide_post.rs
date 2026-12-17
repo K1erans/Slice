@@ -19,7 +19,7 @@ fn guide_comments_join_the_pending_review_and_post_for_real() {
 }
 
 /// The guide as a harness answered it: one chapter over the PR's one file.
-fn fixture_guide() -> crate::guide::Guide {
+pub(super) fn fixture_guide() -> crate::guide::Guide {
     let answer = json!({
         "title": "Swap old for new",
         "intent": "Replace the old line.",
@@ -31,7 +31,7 @@ fn fixture_guide() -> crate::guide::Guide {
 }
 
 /// Opens a ready real guide of connected PR #42 on the Review route.
-fn open_guide(rt: &mut Runtime<State>) {
+pub(super) fn open_guide(rt: &mut Runtime<State>) {
     let guide = fixture_guide();
     rt.update(|s, _| {
         let files = s.github.live.as_ref().unwrap().prs[0].files.clone();
@@ -56,7 +56,7 @@ fn open_guide(rt: &mut Runtime<State>) {
     run(rt, 0.1);
 }
 
-fn line(id: u64, side: Side, text: &str, severity: Severity) -> LineComment {
+pub(super) fn line(id: u64, side: Side, text: &str, severity: Severity) -> LineComment {
     LineComment {
         id,
         file: "test.rs".into(),
@@ -69,7 +69,7 @@ fn line(id: u64, side: Side, text: &str, severity: Severity) -> LineComment {
     }
 }
 
-fn review(rt: &mut Runtime<State>, f: impl FnOnce(&mut Review)) {
+pub(super) fn review(rt: &mut Runtime<State>, f: impl FnOnce(&mut Review)) {
     rt.update(|s, _| f(s.review.as_mut().unwrap()));
     run(rt, 0.1);
 }
@@ -85,7 +85,7 @@ fn saved() -> Value {
     serde_json::from_slice(&fs::read(file).unwrap()).unwrap()
 }
 
-fn queued(rt: &Runtime<State>) -> Vec<String> {
+pub(super) fn queued(rt: &Runtime<State>) -> Vec<String> {
     rt.state
         .prs_ui
         .queued(42)
@@ -96,7 +96,7 @@ fn queued(rt: &Runtime<State>) -> Vec<String> {
 
 /// The submit dialog's post button. The connected inbox draws its own page for now, so the
 /// dialog isn't on screen to click.
-fn post(rt: &mut Runtime<State>) {
+pub(super) fn post(rt: &mut Runtime<State>) {
     rt.update(dialogs::post);
 }
 
@@ -210,6 +210,10 @@ fn comments_and_post(opened: Opened) {
     fs::remove_file("reject").unwrap();
     assert_eq!(rt.state.github.error.as_deref(), Some("Permission denied"));
     assert_eq!(rt.state.review.as_ref().unwrap().submitted, None);
+    assert!(
+        rt.state.review.as_ref().unwrap().posted.is_empty(),
+        "a refused post records nothing"
+    );
     assert_eq!(
         rt.state.review_ui.dialogs.open,
         dialogs::Open::Submit,
@@ -268,4 +272,17 @@ fn comments_and_post(opened: Opened) {
     run(&mut rt, 0.5);
     assert!(queued(&rt).is_empty());
     assert!(rt.state.prs_ui.review.text.is_empty());
+
+    // GitHub's reply couldn't be read back (this fixture has none), so Slice doesn't know which
+    // comment an edit would update: it isn't sent, as an update or as a second copy.
+    let r = rt.state.review.as_ref().unwrap();
+    assert!(r.posted[0].comments.iter().all(|c| c.github.is_none()));
+    review(&mut rt, |r| r.line_comments[0].text = "Name it newer".into());
+    assert!(queued(&rt).is_empty(), "an edit is never queued as new");
+    fs::remove_file("last-request").unwrap();
+    rt.update(|s, tx| dialogs::open_submit(s, ReviewAction::Comment, tx));
+    post(&mut rt);
+    settle(&mut rt);
+    assert!(!Path::new("last-request").exists() && graphql_log().is_empty());
+    assert_eq!(rt.state.review.as_ref().unwrap().posted.len(), 1);
 }

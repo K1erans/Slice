@@ -6,16 +6,13 @@ use crate::guide::{PostMark, Review, ReviewTarget};
 use crate::state::State;
 
 /// Where `target` lives: a connected pull request's checkout (on its head branch), or the open
-/// repository (on its branch). `None` in the demo workspace.
+/// repository (on its branch). `None` in the demo workspace, and for a pull request no longer in
+/// the inbox: its head branch isn't known, and the checkout's would pick the wrong session.
 pub fn place_of(s: &State, target: &ReviewTarget) -> Option<Place> {
     match target {
         ReviewTarget::PullRequest(n) => {
             let live = s.github.live.as_ref()?;
-            let branch = live
-                .prs
-                .iter()
-                .find(|p| p.number == *n)
-                .map_or_else(|| live.repo.branch.clone(), |p| p.head_ref.clone());
+            let branch = live.prs.iter().find(|p| p.number == *n)?.head_ref.clone();
             Some(Place {
                 location: live.repo.location.clone(),
                 branch,

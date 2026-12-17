@@ -1174,3 +1174,23 @@ fn when_changed(opened: Opened) {
     );
     assert!(engine::waiting(&rt.state).is_empty());
 }
+
+one!(
+    feedback_on_a_pr_that_left_the_inbox_has_nowhere_to_go,
+    left_inbox
+);
+
+/// Feedback on a pull request goes to its head branch. Once the PR leaves the inbox (merged while another one is
+/// selected) Slice no longer knows that branch, so there is nowhere to send it rather than the checkout's branch.
+fn left_inbox(opened: Opened) {
+    use crate::guide::ReviewTarget;
+    let mut rt = opened.rt;
+    list(vec![row(7, "s7", |p| p["headRefName"] = json!("seven"))]);
+    connect(&mut rt);
+    let place = |s: &State| crate::connectors::place_of(s, &ReviewTarget::PullRequest(7));
+    assert_eq!(place(&rt.state).map(|p| p.branch), Some("seven".into()));
+    list(vec![]);
+    tick(&mut rt);
+    assert_eq!(rt.state.github.live.as_ref().unwrap().selected, Some(42));
+    assert_eq!(place(&rt.state), None);
+}

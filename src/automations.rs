@@ -9,6 +9,7 @@ pub mod eval;
 pub mod events;
 pub mod risk;
 pub mod store;
+pub mod work;
 
 /// One changed file with its line counts, as counted for size and risk.
 pub use crate::guide::send::Changed;

@@ -162,6 +162,20 @@ fn bad_command_lines_say_why() {
         err("{prompt} x", Mode::Background, None),
         "The command has to start with a program, not {prompt}."
     );
+    // A PR author picks the branch name, and a session id comes from a file: neither names the
+    // program.
+    assert_eq!(
+        err("{branch} x {prompt}", Mode::Background, None),
+        "The command has to start with a program, not {branch}."
+    );
+    assert_eq!(
+        err(
+            "tool-{session} {prompt}",
+            Mode::Background,
+            Some(Harness::Claude)
+        ),
+        "The command has to start with a program, not {session}."
+    );
     assert!(
         err("tool --go", Mode::Terminal, None).starts_with("A terminal connector needs {prompt}")
     );
@@ -189,6 +203,27 @@ fn a_value_the_send_does_not_have_is_an_error() {
         ..values("p")
     };
     assert!(t.fill(&v).unwrap_err().contains("{session}"));
+}
+
+#[test]
+fn a_branch_that_looks_like_an_option_is_refused() {
+    // check-ref-format allows `--upload-pack=x`; as an argument a tool would read it as an option.
+    let t = parse("git fetch origin {branch}").unwrap();
+    for branch in ["--upload-pack=touch PWNED", "-x"] {
+        let v = Values {
+            branch: branch.into(),
+            ..values("p")
+        };
+        assert_eq!(
+            t.fill(&v).unwrap_err(),
+            format!("The branch {branch} starts with -, so it isn't sent as an argument.")
+        );
+    }
+    let v = Values {
+        branch: "kk/fix-x".into(),
+        ..values("p")
+    };
+    assert_eq!(t.fill(&v).unwrap().argv[3], "kk/fix-x");
 }
 
 // ---------------------------------------------------------------------------
@@ -349,6 +384,40 @@ fn a_failing_or_missing_command_fails_with_why_and_its_output() {
 }
 
 #[test]
+fn a_prompt_too_long_for_one_argument_says_to_use_stdin() {
+    // Linux takes at most 128 KiB in one argument.
+    let (bin, repo) = (temp("bin"), temp("repo"));
+    let tool = script(bin.path(), "tool", "exit 0\n");
+    let huge = "x".repeat(200 * 1024);
+    let c = connector(
+        &format!("{} {{prompt}}", tool.display()),
+        Mode::Background,
+        None,
+    );
+    assert_eq!(
+        deliver(&c, &place(repo.path()), &huge, &Opener::XdgTerminalExec),
+        Outcome::Failed {
+            reason: "The prompt is too long to pass as an argument. Use a Background connector without {prompt}, so the prompt goes on stdin.".into(),
+            output: None
+        }
+    );
+    let c = connector(
+        &format!("{} {{prompt}}", tool.display()),
+        Mode::Terminal,
+        None,
+    );
+    let term = script(bin.path(), "term", "exit 0\n");
+    let opener = Opener::Program(term.display().to_string());
+    assert_eq!(
+        deliver(&c, &place(repo.path()), &huge, &opener),
+        Outcome::Failed {
+            reason: "The prompt is too long to pass to a terminal. Use a Background connector without {prompt}, so the prompt goes on stdin.".into(),
+            output: None
+        }
+    );
+}
+
+#[test]
 fn a_session_connector_without_a_session_says_none_was_found() {
     let repo = temp("repo");
     let out = deliver(
@@ -408,7 +477,10 @@ fn a_terminal_connector_opens_the_terminal_on_the_tool_in_the_repository() {
 
 #[test]
 fn every_word_is_single_quoted_for_the_shell_that_runs_it() {
-    assert_eq!(connectors::run::quote("it's"), r"'it'\''s'");
+    // `'` and `\` are written outside the single quotes: fish reads `\'` and `\\` inside them as
+    // escapes, sh doesn't, and the line may reach either (a host's login shell, macOS Terminal).
+    assert_eq!(connectors::run::quote("it's"), r#"'it'"'"'s'"#);
+    assert_eq!(connectors::run::quote(r"a\b\"), r#"'a'"\\"'b'"\\"''"#);
     assert_eq!(connectors::run::quote(""), "''");
     // The host's shell reads the line ssh hands it: run it through sh the way the host would.
     let (bin, out, repo) = (temp("bin"), temp("out"), temp("dir 'x' $(y) `z`;"));
@@ -418,19 +490,32 @@ fn every_word_is_single_quoted_for_the_shell_that_runs_it() {
         NASTY.to_owned(),
         "'".into(),
         String::new(),
+        r"x\'; touch PWNED #".into(),
+        "trailing \\".into(),
+        r#"\\'"\"#.into(),
     ];
     let line = connectors::run::script(repo.path(), &argv_in);
-    let status = std::process::Command::new("sh")
-        .args(["-c", &line])
-        .stdin(std::process::Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success());
-    assert_eq!(argv(out.path()), [NASTY, "'", ""]);
-    assert_eq!(
-        fs::read_to_string(out.path().join("cwd")).unwrap().trim(),
-        repo.path().canonicalize().unwrap().display().to_string()
-    );
+    // fish only where it is installed; sh and bash always.
+    let shells = ["sh", "bash", "fish"]
+        .into_iter()
+        .filter(|sh| *sh != "fish" || std::process::Command::new(sh).arg("-v").output().is_ok());
+    for sh in shells {
+        let _ = fs::remove_file(out.path().join("argv"));
+        let status = std::process::Command::new(sh)
+            .args(["-c", &line])
+            .current_dir(out.path())
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{sh}");
+        assert_eq!(argv(out.path()), argv_in[1..], "{sh}");
+        assert_eq!(
+            fs::read_to_string(out.path().join("cwd")).unwrap().trim(),
+            repo.path().canonicalize().unwrap().display().to_string(),
+            "{sh}"
+        );
+        assert!(!repo.path().join("PWNED").exists(), "{sh}");
+    }
 }
 
 #[test]
@@ -443,7 +528,7 @@ fn terminals_open_with_the_right_arguments() {
         [
             "sh",
             "-c",
-            r"cd -- '/home/kk/ledger' && exec 'claude' 'it'\''s'"
+            r#"cd -- '/home/kk/ledger' && exec 'claude' 'it'"'"'s'"#
         ]
     );
     assert_eq!(
@@ -458,7 +543,7 @@ fn terminals_open_with_the_right_arguments() {
     assert_eq!(mac[0], "osascript");
     assert_eq!(
         mac[2],
-        r#"tell application "Terminal" to do script "'sh' '-c' 'cd -- '\\''/home/kk/ledger'\\'' && exec '\\''claude'\\'' '\\''it'\\''\\'\\'''\\''s'\\'''""#
+        r#"tell application "Terminal" to do script "'sh' '-c' 'cd -- '\"'\"'/home/kk/ledger'\"'\"' && exec '\"'\"'claude'\"'\"' '\"'\"'it'\"'\"'\"'\"'\"'\"'\"'\"'s'\"'\"''""#
     );
 
     // A remote repository: ssh -t to the host, the tool started in the repository folder there.
@@ -473,7 +558,7 @@ fn terminals_open_with_the_right_arguments() {
         inner[dashes + 1..],
         [
             "devbox".to_owned(),
-            r"cd -- '/srv/ledger' && exec 'claude' 'it'\''s'".to_owned()
+            r#"cd -- '/srv/ledger' && exec 'claude' 'it'"'"'s'"#.to_owned()
         ]
     );
     assert!(

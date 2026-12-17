@@ -428,8 +428,21 @@ pub fn record_round(s: &mut State, action: Option<ReviewAction>) {
     let Some(m) = s.review_ui.real.as_mut().and_then(|x| x.memory.as_mut()) else {
         return;
     };
-    let went = |id: u64| sent.contains(&id) && present.contains(&id);
-    let c = &m.memory.comments;
+    close_round(&mut m.memory, revision, action, |id| {
+        sent.contains(&id) && present.contains(&id)
+    });
+    let (home, memory) = (m.home.clone(), m.memory.clone());
+    write(s, &home, &memory);
+}
+
+/// The comments that `went` are the last round; its undecided carry-over is done with.
+fn close_round(
+    m: &mut Memory,
+    revision: crate::jobs::Revision,
+    action: Option<ReviewAction>,
+    went: impl Fn(u64) -> bool,
+) {
+    let c = &m.comments;
     let comments = SavedComments {
         lines: c
             .lines
@@ -445,13 +458,72 @@ pub fn record_round(s: &mut State, action: Option<ReviewAction>) {
             .collect(),
         global: c.global.iter().filter(|c| went(c.id)).cloned().collect(),
     };
-    m.memory.last_round = Some(Round {
+    m.last_round = Some(Round {
         revision,
         at: unix_now(),
         action,
         comments,
     });
-    m.memory.decisions.clear();
-    let (home, memory) = (m.home.clone(), m.memory.clone());
+    m.decisions.clear();
+}
+
+/// Whether the open session can be pull request `number` of `repo`'s: it is, or its memory
+/// home isn't known.
+pub fn session_of(s: &State, repo: &Repo, number: u32) -> bool {
+    let home = Home::PullRequest {
+        repo: repo.clone(),
+        number,
+    };
+    s.review_ui
+        .real
+        .as_ref()
+        .and_then(|x| x.memory.as_ref())
+        .is_none_or(|m| m.home == home)
+}
+
+/// A post to pull request `number` of `repo` moved on while its review wasn't on show (the
+/// reviewer opened another guide, or left): `change` its posted log in its memory and write
+/// it. The session's own memory when the session is that pull request's (its guide not ready
+/// yet), else the record's. `None` when that memory can't be read.
+pub fn posted_away<R>(
+    s: &mut State,
+    repo: &Repo,
+    number: u32,
+    change: impl FnOnce(&mut Vec<PostedReview>) -> R,
+) -> Option<R> {
+    let home = Home::PullRequest {
+        repo: repo.clone(),
+        number,
+    };
+    let session = s
+        .review_ui
+        .real
+        .as_mut()
+        .and_then(|x| x.memory.as_mut())
+        .filter(|m| m.home == home);
+    let mut memory = match session {
+        Some(m) => m.memory.clone(),
+        None => load(s, &home).ok()?,
+    };
+    let before = memory.posted.len();
+    let out = change(&mut memory.posted);
+    // A new review: what it carried is the last round, as `record_round` makes it.
+    if memory.posted.len() > before
+        && let Some(revision) = memory.revision.clone()
+    {
+        let sent: BTreeSet<u64> = memory.posted.iter().flat_map(|p| p.comment_ids()).collect();
+        let action = memory.posted.last().map(|p| p.action);
+        close_round(&mut memory, revision, action, |id| sent.contains(&id));
+    }
+    if let Some(m) = s
+        .review_ui
+        .real
+        .as_mut()
+        .and_then(|x| x.memory.as_mut())
+        .filter(|m| m.home == home)
+    {
+        m.memory = memory.clone();
+    }
     write(s, &home, &memory);
+    Some(out)
 }

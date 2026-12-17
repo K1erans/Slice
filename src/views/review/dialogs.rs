@@ -60,6 +60,9 @@ pub struct DialogsUi {
     pub sending: Option<(ReviewAction, usize)>,
     /// That post's worker and what it records once through (see [`github::poll`]).
     flight: Option<github::Flight>,
+    /// Why some edits of the last post weren't sent (their GitHub ids are unknown), while the
+    /// rest went out.
+    pub held: Option<String>,
     /// Clock at the last poll: "posted 4 min ago" is read against it.
     pub now: f64,
     /// When that age next reads differently (see [`posted::tick`]).

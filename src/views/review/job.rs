@@ -163,14 +163,19 @@ pub struct Engine {
 // Who runs it
 
 fn this_computer_tools(s: &State) -> harness::Tools {
-    if let Some(e) = &s.review_ui.engine {
-        return e.tools.clone();
+    match &s.review_ui.engine {
+        Some(e) => e.tools.clone(),
+        None => s.accounts.harness_tools().clone(),
     }
-    // Tests fail closed, as the accounts module's tools do.
-    #[cfg(test)]
-    return harness::Tools::fixture(std::path::Path::new("/nonexistent/slice-test-tools"));
-    #[cfg(not(test))]
-    harness::Tools::system()
+}
+
+/// The repository a target's guide reads and runs in: a connected pull request's checkout is
+/// the inbox's, which the demo can connect without opening a repository.
+fn location_of(s: &State, target: &ReviewTarget) -> Option<Location> {
+    match target {
+        ReviewTarget::PullRequest(_) => s.github.live.as_ref().map(|l| l.repo.location.clone()),
+        _ => s.local.location().cloned(),
+    }
 }
 
 /// The preferred harness, and whether and where it can run a job now.
@@ -239,7 +244,10 @@ pub fn engine_label(harness: Harness, model: Option<&str>) -> String {
 fn store(s: &State) -> Option<Store> {
     match &s.review_ui.engine {
         Some(e) => Some(Store::at(e.store.clone())),
-        None => s.local.location().and_then(Store::open),
+        None => {
+            let target = &s.review_ui.real.as_ref()?.target;
+            location_of(s, target).as_ref().and_then(Store::open)
+        }
     }
 }
 
@@ -380,7 +388,11 @@ pub fn reread(s: &mut State, tx: &mut Tx) {
 struct Ask {
     target: ReviewTarget,
     location: Location,
-    snapshot: Target,
+    /// The checkout's state, for local changes and branches.
+    snapshot: Option<Target>,
+    /// The checkout root and branch the context is read for.
+    root: PathBuf,
+    branch: String,
     entries: Vec<Entry>,
     /// Branch: what the branch is compared with (label, reference), or its latest commit.
     comparison: Option<(String, String)>,
@@ -413,23 +425,20 @@ fn begin_gathering(
     target: &ReviewTarget,
     runner: &Runner,
 ) -> Result<JoinHandle<Result<Gathered, String>>, String> {
-    let location = s
-        .local
-        .location()
-        .cloned()
-        .ok_or("Open a repository to write a guide.")?;
-    let snapshot = s
-        .local
-        .target
-        .clone()
-        .ok_or("The repository is still loading. Try again in a moment.")?;
+    let location = location_of(s, target).ok_or("Open a repository to write a guide.")?;
+    let snapshot = s.local.target.clone();
+    let loading = || "The repository is still loading. Try again in a moment.".to_owned();
     let (comparison, tip, pr) = match target {
-        ReviewTarget::LocalChanges => (None, None, None),
+        ReviewTarget::LocalChanges => {
+            snapshot.as_ref().ok_or_else(loading)?;
+            (None, None, None)
+        }
         ReviewTarget::Branch => {
+            let snapshot = snapshot.as_ref().ok_or_else(loading)?;
             if snapshot.head.is_empty() {
                 return Err("There are no commits on this branch yet.".into());
             }
-            let comparison = super::checkout::comparison(s, &snapshot);
+            let comparison = super::checkout::comparison(s, snapshot);
             let tip = comparison.is_none().then(|| {
                 s.commits
                     .first()
@@ -468,10 +477,21 @@ fn begin_gathering(
         Some(e) => StoreAt::Dir(e.store.clone()),
         None => StoreAt::Location(location.clone()),
     };
+    // A pull request's context is read in the inbox's checkout, for the PR's head branch.
+    let (root, branch) = match (target, &snapshot) {
+        (ReviewTarget::PullRequest(n), _) => {
+            let head = s.github.live.as_ref().and_then(|l| l.prs.iter().find(|p| p.number == *n));
+            (location.path().to_owned(), head.map(|p| p.head.clone()).unwrap_or_default())
+        }
+        (_, Some(t)) => (t.root.clone(), t.branch.clone()),
+        (_, None) => return Err(loading()),
+    };
     let ask = Ask {
         target: target.clone(),
         location,
         snapshot,
+        root,
+        branch,
         entries: s.local.entries.clone(),
         comparison,
         tip,
@@ -488,9 +508,9 @@ fn begin_gathering(
 fn gather(ask: Ask) -> Result<Gathered, String> {
     let backend = ask.location.backend();
     backend.connect()?;
-    let snapshot = &ask.snapshot;
     let (files, revision, subject) = match &ask.target {
         ReviewTarget::LocalChanges => {
+            let snapshot = ask.snapshot.as_ref().ok_or("The repository is still loading.")?;
             let mut files = backend.worktree_patch(snapshot)?;
             // `git diff HEAD` leaves out files Git doesn't track yet; the snapshot has them.
             for entry in &ask.entries {
@@ -516,6 +536,7 @@ fn gather(ask: Ask) -> Result<Gathered, String> {
             )
         }
         ReviewTarget::Branch => {
+            let snapshot = ask.snapshot.as_ref().ok_or("The repository is still loading.")?;
             let (files, base) = match &ask.comparison {
                 Some((label, reference)) => {
                     (backend.branch_patch(snapshot, reference)?, label.clone())
@@ -556,7 +577,7 @@ fn gather(ask: Ask) -> Result<Gathered, String> {
         }
     };
     let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
-    let context = backend.context(&snapshot.root, &snapshot.branch, &paths, ask.read_plan)?;
+    let context = backend.context(&ask.root, &ask.branch, &paths, ask.read_plan)?;
     let outgoing = prepare(&subject, &files, &context, &ask.instructions, &ask.runner);
     let key = key_of(&outgoing);
     let cached = ask
@@ -571,7 +592,7 @@ fn gather(ask: Ask) -> Result<Gathered, String> {
         instructions: ask.instructions,
         outgoing,
         key,
-        cwd: snapshot.root.clone(),
+        cwd: ask.root,
         cached,
     })
 }
@@ -735,16 +756,28 @@ fn run(s: &State, gathered: Box<Gathered>, now: f64) -> Running {
     let cancel = Arc::new(AtomicBool::new(false));
     let (send, events) = mpsc::channel();
     let tools = this_computer_tools(s);
-    let backend = s.local.location().map(Location::backend);
+    let backend = s
+        .review_ui
+        .real
+        .as_ref()
+        .and_then(|x| location_of(s, &x.target))
+        .map(|l| l.backend());
     let flag = cancel.clone();
     thread::spawn(move || {
         let result = match backend {
-            Some(backend) => {
-                let progress = send.clone();
-                backend.job(&tools, request, &flag, move |line| {
-                    let _ = progress.send(Event::Progress(line.to_owned()));
-                })
-            }
+            // A remote host's connection may have dropped since gathering: `job` doesn't connect.
+            Some(backend) => match backend.connect() {
+                Ok(()) => {
+                    let progress = send.clone();
+                    backend.job(&tools, request, &flag, move |line| {
+                        let _ = progress.send(Event::Progress(line.to_owned()));
+                    })
+                }
+                Err(message) => Err(JobError {
+                    kind: JobErrorKind::Failed,
+                    message,
+                }),
+            },
             None => Err(JobError {
                 kind: JobErrorKind::Failed,
                 message: "Open a repository to write a guide.".into(),
@@ -1061,7 +1094,7 @@ pub fn source(s: &State, x: &Session) -> String {
                 .github
                 .live
                 .as_ref()
-                .map(|l| format!("{}/{}", l.repo.login, l.repo.name))
+                .map(|l| l.repo.name.clone())
                 .unwrap_or_default();
             let branch = s
                 .github
@@ -1206,5 +1239,54 @@ pub fn scene_host_signin(s: &mut State) {
     };
     scene(s, runner, |s, r| {
         Phase::Idle(Box::new(scene_gathered(s, r)))
+    });
+}
+
+/// A connected pull request's real guide, ready: the frame in the connected inbox's shell.
+pub fn scene_pr_ready(s: &mut State) {
+    crate::views::pull_requests::scene_live_list(s);
+    super::dialogs::ready_1482(s);
+    let Some((title, body, base)) = s
+        .github
+        .live
+        .as_ref()
+        .and_then(|l| l.prs.iter().find(|p| p.number == 1482))
+        .map(|p| (p.title.clone(), p.body.clone(), p.base.clone()))
+    else {
+        return;
+    };
+    let runner = claude_here();
+    let mut gathered = scene_gathered(s, &runner);
+    let head = "abc123".to_owned();
+    let declared = doors::declared(&body);
+    gathered.subject = Owned::PullRequest {
+        number: 1482,
+        title,
+        body,
+        head: head.clone(),
+        base,
+    };
+    gathered.revision = Revision::PullRequest { number: 1482, head };
+    let Some(r) = s.review.as_mut() else { return };
+    gathered.files = r.files.clone();
+    r.carry_over.clear();
+    r.round_at.clear();
+    r.stack = None;
+    r.engine = engine_label(runner.harness, runner.model.as_deref());
+    r.real = Some(RealGuide {
+        harness: runner.harness,
+        model: runner.model.clone(),
+        place: runner.place.clone(),
+        revision: gathered.revision.clone(),
+        skipped: Vec::new(),
+        declared,
+    });
+    s.review_ui.real = Some(Session {
+        target: ReviewTarget::PullRequest(1482),
+        shown: true,
+        runner,
+        now: 0.0,
+        snapshot: None,
+        phase: Phase::Ready(Box::new(gathered)),
     });
 }

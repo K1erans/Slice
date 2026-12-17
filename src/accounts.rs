@@ -298,6 +298,12 @@ impl Accounts {
             .unwrap_or(&HostStatus::Checking)
     }
 
+    /// This computer's harness tools, with the rules the sign-in checks ran them under: AI jobs
+    /// here use the same executables the reviewer connected.
+    pub(crate) fn harness_tools(&self) -> &slice_core::harness::Tools {
+        self.tools.harness()
+    }
+
     pub fn connected(&self, p: Provider) -> Option<&str> {
         match self.status(p) {
             Status::Connected(label) => Some(label),

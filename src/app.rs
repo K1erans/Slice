@@ -163,6 +163,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("review-guide-running", views::review::job::scene_running),
     ("review-guide-error", views::review::job::scene_error),
     ("review-guide-host-signin", views::review::job::scene_host_signin),
+    ("review-guide-pr-ready", views::review::job::scene_pr_ready),
     ("review-guide-settings", views::settings::scene_guide_real),
     ("review-guide-settings-jev", views::settings::scene_guide_jev),
     // --- stashes / tags / conflicts ---
@@ -239,7 +240,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     // The connected inbox has its own account, checkout and sync actions.
     if let Some(live) = &s.github.live {
-        let page = views::pull_requests::view(s, live.filter, &k, &mut layer);
+        // A connected PR's guide takes the inbox's place until Back returns to the PR.
+        let page = if pr_guide_shown(s) {
+            views::review::view(s, &k, &mut layer)
+        } else {
+            views::pull_requests::view(s, live.filter, &k, &mut layer)
+        };
         layer.push(views::overlays::toasts(s, &k));
         return rune_kit::root(col().key("shell").w_full().h_full().fill(m.bg).child(page), layer);
     }
@@ -290,6 +296,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     rune_kit::root(shell, layer)
 }
 
+/// The guide page of a connected pull request is showing: it draws and takes keys in the
+/// connected inbox's shell.
+fn pr_guide_shown(s: &State) -> bool {
+    s.route == Route::Review
+        && views::review::job::shown(s)
+            .is_some_and(|x| matches!(x.target, crate::guide::ReviewTarget::PullRequest(_)))
+}
+
 fn chord(spec: &str) -> Chord {
     Chord::parse(spec).expect("valid chord")
 }
@@ -309,6 +323,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.github.live.is_some() || s.github.dialog.is_some() || s.github.busy() {
         if is("mod+q") {
             tx.quit();
+        } else if pr_guide_shown(s) && s.github.dialog.is_none() {
+            return views::review::on_key(s, ev, tx);
         } else if s.github.live.is_some() && !s.github.busy() && s.github.dialog.is_none() {
             if is("mod+3") || is("mod+4") {
                 views::pull_requests::filter(s, if is("mod+3") { PrFilter::WaitingOnYou } else { PrFilter::Yours }, tx);

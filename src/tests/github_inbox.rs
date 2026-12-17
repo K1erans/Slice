@@ -37,6 +37,8 @@ mod checks;
 mod drafts;
 #[path = "guide_post.rs"]
 mod guide_post;
+#[path = "guide_pr.rs"]
+mod guide_pr;
 mod open;
 mod threads;
 

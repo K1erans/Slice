@@ -21,8 +21,9 @@ static ID: AtomicUsize = AtomicUsize::new(0);
 
 /// A fake Claude Code in its own folder, which is also its HOME. It records its argv, working
 /// directory, pid and each run, then answers every turn with `guide.json`. A file `slow` makes
-/// it hang mid-turn; `overload` makes it fail the way an overloaded API does.
-struct Fake {
+/// it hang mid-turn until it is stopped (well past any wall time a loaded test box takes);
+/// `overload` makes it fail the way an overloaded API does.
+pub(crate) struct Fake {
     dir: PathBuf,
 }
 
@@ -40,7 +41,7 @@ while IFS= read -r line; do
       ;;
     *)
       echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"git diff --stat"}}]}}'
-      if test -f "$HOME/slow"; then sleep 30; fi
+      if test -f "$HOME/slow"; then sleep 600; fi
       if test -f "$HOME/overload"; then
         echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 529 Overloaded"}'
         exit 1
@@ -52,7 +53,7 @@ done
 "#;
 
 impl Fake {
-    fn new(guide: &Value) -> Self {
+    pub(crate) fn new(guide: &Value) -> Self {
         let dir = std::env::temp_dir().join(format!(
             "slice-guide-engine-{}-{}",
             std::process::id(),
@@ -66,7 +67,7 @@ impl Fake {
         Self { dir }
     }
 
-    fn engine(&self) -> Engine {
+    pub(crate) fn engine(&self) -> Engine {
         Engine {
             tools: harness::Tools::fixture(&self.dir),
             harness: Harness::Claude,
@@ -82,11 +83,11 @@ impl Fake {
         fs::remove_file(self.dir.join(name)).unwrap();
     }
 
-    fn read(&self, name: &str) -> String {
+    pub(crate) fn read(&self, name: &str) -> String {
         fs::read_to_string(self.dir.join(name)).unwrap_or_default()
     }
 
-    fn runs(&self) -> usize {
+    pub(crate) fn runs(&self) -> usize {
         self.read("runs").lines().count()
     }
 }
@@ -105,7 +106,7 @@ impl Drop for Fake {
 }
 
 /// A guide that places `placed` in one one-way chapter and nothing else.
-fn guide(placed: &[&str]) -> Value {
+pub(crate) fn guide(placed: &[&str]) -> Value {
     let diffs: Vec<Value> = placed
         .iter()
         .map(|f| json!({"file": f, "summary": "What changed here."}))
@@ -136,11 +137,11 @@ fn wait(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
     settle(rt);
 }
 
-fn phase_is(s: &State, f: fn(&Phase) -> bool) -> bool {
+pub(crate) fn phase_is(s: &State, f: fn(&Phase) -> bool) -> bool {
     s.review_ui.real.as_ref().is_some_and(|x| f(&x.phase))
 }
 
-fn shows(rt: &Runtime<State>, label: &str) -> bool {
+pub(crate) fn shows(rt: &Runtime<State>, label: &str) -> bool {
     rt.elements()
         .iter()
         .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(label)))
@@ -305,10 +306,15 @@ fn cancel_stops_the_harness_and_returns_to_the_card() {
     let pid = fake.read("pid").trim().to_owned();
     assert!(alive(&pid));
 
-    // Quiet for 30 s: the heartbeat says so.
+    // Quiet for 30 s on the virtual clock: the heartbeat says so. The fake still hangs, however
+    // slowly the box runs these frames.
     for _ in 0..40 {
         rt.frame(1.0);
     }
+    assert!(
+        phase_is(&rt.state, |p| matches!(p, Phase::Running(_))),
+        "still running"
+    );
     assert!(
         shows(&rt, "Still thinking…"),
         "the heartbeat after a quiet spell"
@@ -482,4 +488,51 @@ fn a_new_target_cancels_the_running_job() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A remote repository's guide runs on its host: the real Slice server behind a fake `ssh`
+/// runs the fake `claude` there (`SLICE_HARNESS_FIXTURE`), in the host's checkout.
+#[test]
+fn a_remote_repository_writes_its_guide_on_the_host() {
+    use crate::remote::test_sshd::{FakeSsh, server_binary, servers};
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "new.rs"]));
+    let ssh = FakeSsh::login(&format!(
+        "SLICE_HARNESS_FIXTURE='{}'; export SLICE_HARNESS_FIXTURE; ",
+        fake.dir.display()
+    ));
+    let host = crate::remote::Host::parse("guide-host").unwrap();
+    crate::remote::Client::register(&host, ssh.transport(servers(server_binary())));
+    let mut rt =
+        rune::App::new(crate::spec()).headless_runtime((1360., 820.), rune::Env::new(true, 1.0));
+    settle(&mut rt);
+    let root = repo.root.canonicalize().unwrap();
+    rt.update(|s, tx| {
+        crate::local::open_remote(
+            s,
+            host.clone(),
+            crate::local::Open::Existing(root.clone()),
+            tx,
+        )
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.local.error, None);
+    assert!(rt.state.local.remote().is_some());
+    rt.state.review_ui.engine = Some(fake.engine());
+
+    rt.update(|s, tx| job::open(s, ReviewTarget::LocalChanges, tx));
+    wait(&mut rt, "the summary card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+    assert!(shows(&rt, "guide-host"), "the card names the host");
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+    let r = rt.state.review.as_ref().unwrap();
+    assert_eq!(r.real.as_ref().unwrap().place, "guide-host");
+    assert_eq!(r.guide.as_ref().unwrap().unplaced, ["b.rs"]);
+    assert_eq!(
+        PathBuf::from(fake.read("cwd").trim()),
+        root,
+        "the job ran in the host's checkout"
+    );
 }

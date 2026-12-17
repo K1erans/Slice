@@ -105,6 +105,8 @@ fn divider() -> El {
 /// never shrinks.
 pub fn header(s: &State, k: &Kit, minimal: bool) -> El {
     let m = colors();
+    // Drawn before the chapters: their comment cards learn here whether they can be sent.
+    dialogs::send::begin_frame(s);
     let review = s.review.as_ref();
     let mut bar = row()
         .key("review/header")
@@ -264,7 +266,26 @@ fn real_header(mut bar: El, s: &State, x: &super::job::Session, k: &Kit, minimal
                 .build(k)
                 .key("review/regenerate"),
         )
+        .child(send_to(s, k))
         .child(submit_buttons(s, r, true, k).ml(4.0))
+}
+
+/// "Send to…": everything not yet on the pull request, to one of the reviewer's connectors.
+fn send_to(s: &State, k: &Kit) -> El {
+    let unsent = crate::connectors::review_feedback(s).is_some();
+    IconButton::new(&icons::SEND)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Large)
+        .label("Send to…")
+        .help(if unsent { "Send to…: your unsent comments to one of your connectors" } else { "Send to…: write a comment first" })
+        .disabled(!unsent)
+        .on_press(|s: &mut State| {
+            if let Some(f) = crate::connectors::review_feedback(s) {
+                crate::connectors::open_send(s, f);
+            }
+        })
+        .build(k)
+        .key("review/send-to")
 }
 
 /// The Slice logo.

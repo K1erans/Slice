@@ -478,6 +478,7 @@ fn hidden_sidebar_keeps_collaboration_tabs_and_updates_the_pending_list() {
 }
 
 mod review_tools;
+mod connectors;
 
 mod guided_button;
 mod auto_merge;

@@ -8,6 +8,7 @@
 //! `settings/theme.rs`.
 
 mod account;
+mod connectors;
 mod git;
 mod guide;
 mod theme;
@@ -49,6 +50,8 @@ pub struct SettingsUi {
     pub theme_name: TextEdit,
     /// Guided review: the Jev key, Codex's model, and a key save in flight.
     pub guide: guide::GuideUi,
+    /// Connectors: the one being edited and its fields.
+    pub connectors: connectors::ConnectorsUi,
     /// The theme colour selected for the picker (a `theme::ROLES` key), and its colour.
     pub color: Option<(&'static str, rune_kit::Hsv)>,
     /// The colour group tab shown (index into `theme::RoleGroup::ALL`).
@@ -61,6 +64,7 @@ const TABS: &[(SettingsTab, &str, &Icon)] = &[
     (SettingsTab::Account, "Account", &icons::USER),
     (SettingsTab::Git, "Git", &icons::GIT_BRANCH),
     (SettingsTab::GuidedReview, "Guided review", &icons::SPARKLES),
+    (SettingsTab::Connectors, "Connectors", &icons::SEND),
     (SettingsTab::Appearance, "Appearance", &icons::PALETTE),
     (SettingsTab::Shortcuts, "Shortcuts", &icons::KEYBOARD),
     #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -72,6 +76,7 @@ fn tab_slug(t: SettingsTab) -> &'static str {
         SettingsTab::Account => "account",
         SettingsTab::Git => "git",
         SettingsTab::GuidedReview => "guide",
+        SettingsTab::Connectors => "connectors",
         SettingsTab::Appearance => "appearance",
         SettingsTab::Shortcuts => "shortcuts",
         #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -122,9 +127,9 @@ pub fn sync_edits(s: &mut State) {
     }
 }
 
-/// Background work the pages started (saving the Jev key).
+/// Background work the pages started (saving the Jev key), and a connector send in flight.
 pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
-    guide::poll(s, now, tx)
+    guide::poll(s, now, tx) | crate::connectors::poll(s)
 }
 
 /// Done: back to where Settings was opened from.
@@ -151,6 +156,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         SettingsTab::Account => account::view(s, k),
         SettingsTab::Git => git::view(s, k, layer),
         SettingsTab::GuidedReview => guide::view(s, k, layer),
+        SettingsTab::Connectors => connectors::view(s, k),
         SettingsTab::Appearance => appearance(s, k),
         SettingsTab::Shortcuts => shortcuts(s,k),
         #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -622,6 +628,20 @@ pub fn scene_guide_jev(s: &mut State) {
     s.settings.guide.jev_key = Some(crate::jev::KeyStore::File);
     scene_guide_real(s);
     s.settings_ui.guide.reveal = true;
+}
+/// The connectors of the connector scenes, without opening Settings.
+pub fn scene_connector_list(s: &mut State) {
+    connectors::scene(s, false);
+}
+/// Two connectors from the templates and a custom one whose command doesn't parse.
+pub fn scene_connectors(s: &mut State) {
+    connectors::scene(s, false);
+    scene(s, SettingsTab::Connectors);
+}
+/// Editing the Claude Code connector, with a send in its log.
+pub fn scene_connectors_edit(s: &mut State) {
+    connectors::scene(s, true);
+    scene(s, SettingsTab::Connectors);
 }
 pub fn scene_appearance(s: &mut State) {
     scene(s, SettingsTab::Appearance);

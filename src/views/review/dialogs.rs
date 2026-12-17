@@ -19,6 +19,7 @@ mod github;
 mod open_pr;
 pub mod posted;
 mod regenerate;
+pub mod send;
 mod submit;
 
 #[cfg(test)]
@@ -75,6 +76,7 @@ pub fn overlays(s: &State, k: &Kit, layer: &mut Vec<El>) {
         Open::Submit => submit::dialog(s, k, layer),
         Open::Regenerate => regenerate::dialog(s, k, layer),
     }
+    send::dialog(s, k, layer);
 }
 
 /// The PR body's Evidence section and screenshots, when it has one.

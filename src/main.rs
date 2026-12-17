@@ -6,6 +6,7 @@
 
 mod accounts;
 mod app;
+mod connectors;
 mod github;
 mod local;
 mod icons;

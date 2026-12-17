@@ -47,6 +47,8 @@ pub struct SettingsUi {
     pub diff_font: NumberFieldState,
     /// The custom theme's name field (applied on Enter or leaving it).
     pub theme_name: TextEdit,
+    /// Guided review: the Jev key, Codex's model, and a key save in flight.
+    pub guide: guide::GuideUi,
     /// The theme colour selected for the picker (a `theme::ROLES` key), and its colour.
     pub color: Option<(&'static str, rune_kit::Hsv)>,
     /// The colour group tab shown (index into `theme::RoleGroup::ALL`).
@@ -110,12 +112,19 @@ pub fn sync_edits(s: &mut State) {
     if ui.instructions.text != st.guide.instructions {
         ui.instructions = TextEdit::new(&st.guide.instructions);
     }
+    guide::sync_edits(s);
+    let (st, ui) = (&s.settings, &mut s.settings_ui);
     if ui.theme_name.text != st.theme().name {
         ui.theme_name = TextEdit::new(&st.theme().name);
     }
     if ui.diff_font.value() != Some(st.diff_font_size as f64) {
         ui.diff_font = NumberFieldState::new(Some(st.diff_font_size as f64));
     }
+}
+
+/// Background work the pages started (saving the Jev key).
+pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
+    guide::poll(s, now, tx)
 }
 
 /// Done: back to where Settings was opened from.
@@ -601,6 +610,19 @@ pub fn scene_guide(s: &mut State) {
         "Call the ledger \"the book\". Put migrations first. Flag anything that touches idempotency keys.".into();
     scene(s, SettingsTab::GuidedReview);
 }
+/// A real repository open, Claude Code preferred, with an effort chosen.
+pub fn scene_guide_real(s: &mut State) {
+    guide::open_real(s);
+    s.accounts.preferred = Some(crate::accounts::Provider::Claude);
+    s.settings.guide.claude.effort = Some("high".into());
+    scene_guide(s);
+}
+/// Jev connected on a computer with no keychain: the key is in a private file.
+pub fn scene_guide_jev(s: &mut State) {
+    s.settings.guide.jev_key = Some(crate::jev::KeyStore::File);
+    scene_guide_real(s);
+    s.settings_ui.guide.reveal = true;
+}
 pub fn scene_appearance(s: &mut State) {
     scene(s, SettingsTab::Appearance);
 }
@@ -695,6 +717,118 @@ mod tests {
         rt.click("settings/guide/jev");
         run(&mut rt, 0.2);
         assert_eq!(rt.state.settings.guide.jev, !jev);
+    }
+
+    /// The Guided review page with a real repository open, tall enough to show every group.
+    fn real_guide(preferred: crate::accounts::Provider) -> Runtime<State> {
+        let mut rt = App::new(crate::spec()).headless_runtime((1440.0, 2400.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            guide::open_real(s);
+            s.accounts.preferred = Some(preferred);
+            open(s, SettingsTab::GuidedReview);
+        });
+        run(&mut rt, 0.2);
+        rt
+    }
+
+    /// Opens `select` and picks its `option`th option (the open list keys them `option<i>`).
+    fn choose(rt: &mut Runtime<State>, select: &str, option: usize) {
+        rt.click(&format!("{select}-trigger"));
+        run(rt, 0.2);
+        rt.click(&format!("option{option}"));
+        run(rt, 0.2);
+    }
+
+    #[test]
+    fn guide_settings_real_page_shows_the_real_controls() {
+        let mut rt = real_guide(crate::accounts::Provider::Claude);
+        for key in [
+            "settings/guide/model-row",
+            "settings/guide/effort-row",
+            "settings/guide/instructions",
+            "settings/guide/plan",
+            "settings/guide/fold",
+            "settings/guide/tests",
+            "settings/guide/jev-key",
+            "settings/guide/jev-connect",
+        ] {
+            assert!(rt.find(key).is_some(), "{key}");
+        }
+        // The demo's simulated grading is gone.
+        assert!(rt.find("settings/guide/jev").is_none());
+        // Read my plan is the real switch, off by default; the demo's sample-plan switch is untouched.
+        assert!(!rt.state.settings.guide.read_plan);
+        let sample = rt.state.settings.guide.use_plan;
+        rt.click("settings/guide/plan");
+        run(&mut rt, 0.2);
+        assert!(rt.state.settings.guide.read_plan);
+        assert_eq!(rt.state.settings.guide.use_plan, sample);
+    }
+
+    #[test]
+    fn guide_settings_model_and_effort_go_to_the_preferred_harness() {
+        let mut rt = real_guide(crate::accounts::Provider::Claude);
+        choose(&mut rt, "settings/guide/model", 1); // sonnet, opus, haiku
+        choose(&mut rt, "settings/guide/effort", 4); // Tool default, low, medium, high, xhigh, max
+        let g = &rt.state.settings.guide;
+        assert_eq!(g.claude.model.as_deref(), Some("opus"));
+        assert_eq!(g.claude.effort.as_deref(), Some("xhigh"));
+        assert_eq!(g.codex, crate::guide::HarnessChoice::default(), "Codex untouched");
+        choose(&mut rt, "settings/guide/effort", 0);
+        assert_eq!(rt.state.settings.guide.claude.effort, None);
+
+        let mut rt = real_guide(crate::accounts::Provider::Codex);
+        // Codex takes no xhigh.
+        rt.click("settings/guide/effort-trigger");
+        run(&mut rt, 0.2);
+        assert!(rt.find("option3").is_some());
+        assert!(rt.find("option4").is_none());
+        rt.click("option3"); // Tool default, low, medium, high
+        run(&mut rt, 0.2);
+        // The model is typed; padding is trimmed and empty means Codex's default.
+        rt.click("settings/guide/model");
+        run(&mut rt, 0.1);
+        rt.key(rune::KeyEvent { key: rune::Key::Text("  gpt-5.5 ".into()), mods: Default::default() });
+        run(&mut rt, 0.1);
+        let g = &rt.state.settings.guide;
+        assert_eq!(g.codex.effort.as_deref(), Some("high"));
+        assert_eq!(g.codex.model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(g.claude.model.as_deref(), Some("sonnet"), "Claude untouched");
+    }
+
+    #[test]
+    fn guide_settings_connect_jev_saves_through_the_key_store() {
+        let mut rt = real_guide(crate::accounts::Provider::Claude);
+        rt.state.settings_ui.guide.save_key = |key| {
+            if key == "ts_good" { Ok(crate::jev::KeyStore::File) } else { Err("That doesn't look like a Typesafe API key.".into()) }
+        };
+        rt.state.settings_ui.guide.forget_key = || {};
+        // Nothing typed: Connect does nothing.
+        rt.click("settings/guide/jev-connect");
+        run(&mut rt, 0.2);
+        assert_eq!(rt.state.settings.guide.jev_key, None);
+
+        rt.state.settings_ui.guide.jev_key = TextEdit::new("bad key");
+        run(&mut rt, 0.1);
+        rt.click("settings/guide/jev-connect");
+        run(&mut rt, 0.3);
+        assert_eq!(rt.state.settings.guide.jev_key, None);
+        assert!(rt.state.settings_ui.guide.jev_error.is_some(), "the error shows");
+
+        rt.state.settings_ui.guide.jev_key = TextEdit::new("  ts_good\n");
+        run(&mut rt, 0.1);
+        rt.click("settings/guide/jev-connect");
+        run(&mut rt, 0.3);
+        assert_eq!(rt.state.settings.guide.jev_key, Some(crate::jev::KeyStore::File));
+        assert_eq!(rt.state.settings_ui.guide.jev_error, None);
+        assert!(rt.state.settings_ui.guide.jev_key.text.is_empty(), "the key isn't kept in the field");
+        assert!(rt.find("settings/guide/jev-key").is_none());
+
+        rt.click("settings/guide/jev-disconnect");
+        run(&mut rt, 0.2);
+        assert_eq!(rt.state.settings.guide.jev_key, None);
+        assert!(rt.find("settings/guide/jev-key").is_some());
     }
 
     #[test]

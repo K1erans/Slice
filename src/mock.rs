@@ -576,7 +576,8 @@ pub fn settings() -> Settings {
         confirm_force_push: true,
         diff_font_size: 12,
         show_whitespace: false,
-        guide: crate::guide::GuideSettings::default(),
+        // Saved in `<config>/guide.json`; the defaults in tests and on a first launch.
+        guide: crate::guide::prefs::load(),
         theme_id: crate::theme::DEFAULT_ID.into(),
         custom_themes: Vec::new(),
     }

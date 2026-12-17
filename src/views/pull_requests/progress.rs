@@ -382,6 +382,7 @@ pub(super) fn read(path: &Path) -> io::Result<Record> {
 
 pub(super) fn write(path: &Path, data: &Record) -> io::Result<()> {
     if data.notes.is_empty()
+        && data.submitted.is_empty()
         && data.viewed.is_empty()
         && data.drafts.is_empty()
         && data.guide.is_empty()
@@ -655,6 +656,19 @@ mod tests {
         write(&path, &Record { drafts: Drafts::of(&blank, &p), ..Default::default() }).unwrap();
         assert!(!path.exists(), "whitespace is no draft");
         assert!(read(&path).unwrap().drafts.is_empty());
+    }
+
+    #[test]
+    fn a_record_of_only_submitted_findings_is_kept() {
+        let path = temp("submitted");
+        let record = Record {
+            submitted: vec!["finding-1".into()],
+            ..Default::default()
+        };
+        write(&path, &record).unwrap();
+        let loaded = read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(loaded.submitted, ["finding-1"]);
     }
 
     #[test]

@@ -461,7 +461,15 @@ fn consider(
     read: bool,
     tx: &mut Tx,
 ) {
-    if rule.when != event {
+    // A PR merged or closed while a rule waited on it, or a rule whose When changed since: its wait ends here.
+    if rule.when != event || !matches!(pr.state, PrState::Open | PrState::Draft) {
+        if let Some(repo) = s.automations.repo.as_mut() {
+            let before = repo.ledger.pending.len();
+            repo.ledger
+                .pending
+                .retain(|w| !(w.rule == rule.id && w.pr == pr.number && w.event == event));
+            s.automations.dirty |= repo.ledger.pending.len() != before;
+        }
         return;
     }
     let Some(live) = &s.github.live else { return };

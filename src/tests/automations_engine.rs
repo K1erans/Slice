@@ -1194,3 +1194,39 @@ fn left_inbox(opened: Opened) {
     assert_eq!(rt.state.github.live.as_ref().unwrap().selected, Some(42));
     assert_eq!(place(&rt.state), None);
 }
+
+one!(a_door_wait_ends_when_its_pr_is_merged, merged_while_waiting);
+
+/// A rule waiting on a PR's doors doesn't fire once that PR is merged in Slice: the merge rewrites the listed row
+/// before the next list refresh, and the doors arriving then end the wait instead of starting a run.
+fn merged_while_waiting(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = Fake::install(&mut rt);
+    connect(&mut rt);
+    save(
+        &mut rt,
+        vec![rule("door", Event::Pushed, vec![Condition::AnyOneWay])],
+    );
+    tick(&mut rt);
+    push(&mut rt);
+    run(&mut rt, 0.3);
+    assert_eq!(engine::waiting(&rt.state).len(), 1);
+    rt.update(|s, _| {
+        let live = s.github.live.as_mut().unwrap();
+        live.prs.iter_mut().find(|p| p.number == 42).unwrap().state = crate::state::PrState::Merged;
+    });
+    let store = crate::automations::work::context(&rt.state)
+        .unwrap()
+        .store
+        .expect("a job store in the fixture");
+    store
+        .set_doors(42, "def", None, &[Some(DoorKind::OneWay)])
+        .unwrap();
+    wait(&mut rt, "the wait to end", |s| {
+        engine::waiting(s).is_empty()
+    });
+    run(&mut rt, 0.3);
+    assert!(fake.calls().is_empty(), "{:?}", fake.heads());
+    assert_eq!(done(&rt.state), 0);
+    fs::remove_file("changed").unwrap();
+}

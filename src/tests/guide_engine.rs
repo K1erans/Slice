@@ -147,8 +147,31 @@ pub(crate) fn shows(rt: &Runtime<State>, label: &str) -> bool {
         .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(label)))
 }
 
-fn alive(pid: &str) -> bool {
-    !pid.is_empty() && std::path::Path::new(&format!("/proc/{pid}")).exists()
+/// Whether process `pid` exists, through `kill -0`: macOS has no /proc. A zombie still counts, as it did there.
+pub(crate) fn alive(pid: &str) -> bool {
+    pid.trim().parse::<u32>().is_ok_and(|pid| pid > 0)
+        && std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
+#[test]
+fn alive_sees_a_running_process_and_not_a_finished_one() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    assert!(alive(&pid), "a running process is alive");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!alive(&pid), "a reaped process is gone");
+    assert!(
+        !alive("") && !alive("0") && !alive("-1"),
+        "no pid is no process"
+    );
 }
 
 /// A repository with a.rs, b.rs and Cargo.lock committed, then all three edited and new.rs added.

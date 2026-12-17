@@ -161,6 +161,7 @@ impl Fake {
                 place: "This computer".into(),
             },
             store: Some(self.store()),
+            sensitive: crate::automations::risk::defaults(),
         }
     }
 }

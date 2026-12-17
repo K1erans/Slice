@@ -637,6 +637,7 @@ pub(crate) fn read_for_tools(
             instructions: g.instructions,
             runner: tools_runner(&runner),
             store: store.and_then(|at| at.open()),
+            sensitive: crate::automations::risk::defaults(),
         })
     }))
 }

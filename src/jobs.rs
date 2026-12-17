@@ -32,9 +32,11 @@ pub enum JobKind {
     Semantic,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Trigger {
     Manual,
+    /// Started by an automation: its id and its name when it fired.
+    Automation { rule: String, name: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

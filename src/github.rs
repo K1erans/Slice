@@ -307,6 +307,14 @@ impl Repo {
         commits::files(pages, sha)
     }
 
+    /// Publishes a commit status on `sha` (`POST repos/{name}/statuses/{sha}`): `state` success, pending, failure or
+    /// error. A write: never retried.
+    pub fn set_status(&self, sha: &str, context: &str, state: &str, description: &str) -> Result<()> {
+        let sha = commits::commit_id(sha)?;
+        let body = json!({"state": state, "context": context, "description": description});
+        api("POST", &format!("repos/{}/statuses/{sha}", self.name), Some(body), false).map(|_| ())
+    }
+
     pub fn apply(&self, action: Action, n: u32, sha: &str, base: &str) -> Result<Option<u32>> {
         if login()? != self.login {
             return Err("GitHub account changed. Refresh first.".into());

@@ -827,6 +827,7 @@ pub(super) fn scene_panel(s: &mut State, target: ReviewTarget, files: Vec<FileDi
             place: job::HERE.into(),
         },
         store: None,
+        sensitive: crate::automations::risk::defaults(),
     };
     s.prs_ui.real.retain(|p| p.target != target);
     let mut p = Panel::new(target);

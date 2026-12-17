@@ -28,6 +28,8 @@ pub enum Route {
     PullRequests(PrFilter),
     /// Repository-wide merge queue in the demo workspace.
     AutoMerge,
+    /// The connected repository's automations: rules and run log.
+    Automations,
     /// Guided review of `State::review` (a PR or local changes).   Ctrl+R
     Review,
     /// Stashed changes.
@@ -258,6 +260,10 @@ pub struct PullRequest {
     pub deletions: usize,
     /// Your review is requested.
     pub review_requested: bool,
+    /// The head commit (headRefOid). Empty for demo PRs.
+    pub head_sha: String,
+    /// Label names, as GitHub returns them.
+    pub labels: Vec<String>,
     /// Opened by you.
     pub mine: bool,
     pub unread: bool,
@@ -518,6 +524,7 @@ pub struct State {
     pub settings: Settings,
     /// The reviewer's connectors, their send log, and a send in progress.
     pub connectors: crate::connectors::Connectors,
+    pub automations: crate::automations::engine::Runtime,
 
     // View-local state, one per area. Each is owned by that area's file.
     pub sidebar_ui: views::sidebar::SidebarUi,
@@ -580,6 +587,7 @@ impl State {
                 st
             },
             connectors: crate::connectors::Connectors::load(),
+            automations: Default::default(),
             sidebar_ui: Default::default(),
             toolbar_ui: Default::default(),
             changes_ui: Default::default(),

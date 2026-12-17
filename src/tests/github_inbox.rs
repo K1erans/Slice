@@ -222,6 +222,9 @@ if test "$method" != GET; then
     test "$7 $8" = "--input -"
     cat > last-body
     echo "$method $endpoint" > last-request
+    echo "$method $endpoint" >> requests
+    cat last-body >> request-bodies
+    echo >> request-bodies
     if test -f reject; then echo "Permission denied" >&2; exit 1; fi
     case "$endpoint" in
       */merge) echo '{"merged":true}' ;;
@@ -275,6 +278,7 @@ fn pr_42() -> Value {
         "headRefName": "feature", "headRefOid": "@SHA@", "baseRefName": "main",
         "additions": 1, "deletions": 1, "author": {"login": "sam"},
         "reviewRequests": {"nodes": [{"requestedReviewer": {"__typename": "User", "login": "tester"}}]},
+        "labels": {"nodes": [{"name": "backend"}]},
         "reviewDecision": "APPROVED", "mergeable": "MERGEABLE", "mergeStateStatus": "UNSTABLE",
     })
 }

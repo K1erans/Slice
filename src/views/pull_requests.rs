@@ -1,6 +1,7 @@
 //! Pull request inbox. The demo is local. Connecting a checkout opens a
 //! separate GitHub workspace with its own selected PR and action handlers.
 pub(crate) mod auto_merge;
+pub mod automations;
 mod controls;
 mod file_list;
 pub mod guided;

@@ -191,6 +191,8 @@ pub struct Setup {
     pub runner: Runner,
     /// `None`: nothing is stored (no config folder).
     pub store: Option<Store>,
+    /// The repository's sensitive-path globs (risk tier).
+    pub sensitive: Vec<String>,
 }
 
 impl Setup {
@@ -214,6 +216,8 @@ pub struct Plan {
     pub previous: Option<Report>,
     /// Custom review's rules, as sent.
     pub rules: Vec<String>,
+    /// Who started it; recorded on the job.
+    pub trigger: crate::jobs::Trigger,
 }
 
 /// What `tool` will send for `setup`. `rules`: the repository's rules (Custom review only).
@@ -287,6 +291,7 @@ pub fn prepare(setup: &Setup, tool: Tool, rules: &[String]) -> Plan {
         passes,
         previous,
         rules,
+        trigger: crate::jobs::Trigger::Manual,
     }
 }
 

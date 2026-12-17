@@ -18,6 +18,7 @@ fragment Summary on PullRequest {
   author { login }
   headRepositoryOwner { login }
   reviewRequests(first: 50) { nodes { requestedReviewer { __typename ... on User { login } } } }
+  labels(first: 20) { nodes { name } }
 }";
 
 /// One page of open PRs, newest first, with the head commit's check rollup. Pages stay
@@ -206,6 +207,10 @@ fn summary(v: &Value, login: &str) -> Result<PullRequest> {
         additions: v["additions"].as_u64().unwrap_or(0) as usize,
         deletions: v["deletions"].as_u64().unwrap_or(0) as usize,
         review_requested: requested,
+        head_sha: text(v, "headRefOid").unwrap_or_default(),
+        labels: nodes(&v["labels"])
+            .filter_map(|l| l["name"].as_str().map(str::to_owned))
+            .collect(),
         unread: false,
         comments: vec![],
         files: vec![],

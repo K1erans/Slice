@@ -83,6 +83,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         Route::PullRequests(_) if s.settings.layout == Layout::Sidebar && s.sidebar_visible => "Pull requests",
         Route::PullRequests(filter) => filter.label(),
         Route::AutoWiki => "AutoWiki",
+        Route::Automations => "Automations",
         Route::ApiBot => "API Bot",
         Route::Tags => "Tags",
         Route::Stashes => "Stashes",

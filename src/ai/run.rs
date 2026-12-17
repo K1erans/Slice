@@ -12,7 +12,7 @@ use slice_core::job::{JobError, JobErrorKind, JobOutput, JobRequest};
 
 use super::patch::Lines;
 use super::{Finding, Outcome, Plan, Report, Setup, Source, Specialist, Tool, parse, prompt};
-use crate::jobs::{self, JobRecord, JobStatus, Trigger};
+use crate::jobs::{self, JobRecord, JobStatus};
 
 /// One pass's hard limit. The job module stops the harness and says so.
 pub const PASS_LIMIT_SECS: u64 = 10 * 60;
@@ -117,7 +117,7 @@ fn work(
     let mut record = JobRecord {
         revision: setup.revision.clone(),
         kind,
-        trigger: Trigger::Manual,
+        trigger: plan.trigger.clone(),
         status: JobStatus::Running,
         started: unix_now(),
         finished: None,

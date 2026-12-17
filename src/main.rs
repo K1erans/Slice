@@ -6,6 +6,7 @@
 
 mod accounts;
 mod ai;
+mod automations;
 mod app;
 mod connectors;
 mod github;

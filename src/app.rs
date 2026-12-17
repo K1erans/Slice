@@ -280,6 +280,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Route::History => (views::history::view(s, &k, &mut layer), false),
         Route::Branch(i) => (views::branch::view(s, i, &k, &mut layer), false),
         Route::AutoMerge => (views::pull_requests::auto_merge::queue::view(s, &k, &mut layer), false),
+        Route::Automations => (views::pull_requests::automations::view(s, &k, &mut layer), false),
         Route::PullRequests(f) => (views::pull_requests::view(s, f, &k, &mut layer), false),
         Route::Stashes => (views::stashes::view(s, &k, &mut layer), false),
         Route::Tags => (views::tags::view(s, &k, &mut layer), false),

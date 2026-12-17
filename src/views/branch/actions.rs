@@ -82,6 +82,8 @@ pub(super) fn create_pr(s: &mut State, i: usize, tx: &mut Tx) {
         additions: files.iter().map(FileDiff::additions).sum(),
         deletions: files.iter().map(FileDiff::deletions).sum(),
         review_requested: false,
+        head_sha: String::new(),
+        labels: vec![],
         mine: true,
         unread: false,
         comments: Vec::new(),

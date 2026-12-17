@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod claude;
@@ -99,27 +99,36 @@ impl Tools {
             return Err(error(harness, JobErrorKind::Cancelled, None));
         }
         let job = self.start_job(request)?;
-        loop {
+        let outcome = loop {
             if cancel.load(Ordering::Acquire) {
                 job.cancel();
-                return Err(error(harness, JobErrorKind::Cancelled, None));
+                break Err(error(harness, JobErrorKind::Cancelled, None));
             }
             match job.next(Duration::from_millis(50)) {
                 Some(JobEvent::Progress(line)) => on_progress(&line),
-                Some(JobEvent::Result(output)) => {
-                    job.close();
-                    return Ok(output);
-                }
-                Some(JobEvent::Error(e)) => return Err(e),
+                Some(JobEvent::Result(output)) => break Ok(output),
+                Some(JobEvent::Error(e)) => break Err(e),
                 // The session always reports why a turn ended before it finishes.
                 Some(JobEvent::Finished) => {
-                    return Err(error(harness, JobErrorKind::Failed, None));
+                    break Err(error(harness, JobErrorKind::Failed, None));
                 }
                 None => {}
             }
-        }
+        };
+        // The process group goes before the call returns: the tool exits once its input
+        // closes, and a cancel kills it after the grace. Past the bound, dropping the job
+        // cancels it.
+        job.close();
+        let until = Instant::now() + SETTLE;
+        while job.next(until.saturating_duration_since(Instant::now())) != Some(JobEvent::Finished)
+            && Instant::now() < until
+        {}
+        outcome
     }
 }
+
+/// How long [`Tools::run_job`] waits for the tool's process group to end before it returns.
+const SETTLE: Duration = Duration::from_secs(3);
 
 const SHELL_GUIDANCE: &str = "Shell access in this session is limited to an allowlist of read-only commands, \
 and anything outside it is refused without a prompt. Run each command on its own \
@@ -170,8 +179,30 @@ pub(crate) fn timed_out(harness: Harness, limit_secs: u64) -> JobError {
     }
 }
 
+/// A reason is quoted only when it is plain words: letters, digits, spaces and basic
+/// punctuation, with no long run of token-like characters and no URL carrying a user.
 fn quotable(reason: &str) -> Option<String> {
     let reason = clean(reason, 120);
+    let plain = reason.chars().all(|c| {
+        c.is_alphanumeric()
+            || c == ' '
+            || ".,:;!?'\"()-_/@\u{2018}\u{2019}\u{201c}\u{201d}".contains(c)
+    });
+    let mut run = 0;
+    let long_run = reason.chars().any(|c| {
+        run = if c.is_ascii_alphanumeric() || "+/=_-".contains(c) {
+            run + 1
+        } else {
+            0
+        };
+        run >= 20
+    });
+    let url_user = reason
+        .split(' ')
+        .any(|word| word.contains("://") && word.contains('@'));
+    if !plain || long_run || url_user {
+        return None;
+    }
     let lower = reason.to_ascii_lowercase();
     let secret = [
         "bearer",

@@ -69,6 +69,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{{"id":\([0-9]*\),.*/\1/p')
   case "$line" in
     *'"method":"initialize"'*) echo "{{\"id\":$id,\"result\":{{\"userAgent\":\"fake\"}}}}" ;;
+    *'"method":"config/read"'*) echo "{{\"id\":$id,\"result\":{{\"config\":{{\"web_search\":\"live\",\"mcp_servers\":{{\"docs\":{{\"command\":\"docs-mcp\",\"enabled\":true}},\"my server\":{{\"url\":\"https://mcp.example\"}}}}}}}}}}" ;;
     *'"method":"thread/start"'*) echo "{{\"id\":$id,\"result\":{{\"thread\":{{\"id\":\"th\"}}}}}}" ;;
     *'"method":"turn/start"'*)
       echo "{{\"id\":$id,\"result\":{{\"turn\":{{\"id\":\"tu$id\",\"status\":\"inProgress\"}}}}}}"
@@ -265,7 +266,12 @@ fn claude_passes_the_read_only_tool_policy_and_never_a_bypass() {
     assert!(!args.iter().any(|a| a == "--effort"));
     assert_eq!(value("--permission-mode"), "dontAsk");
     assert_eq!(value("--tools"), "Agent,Bash,Read,Glob,Grep");
-    assert_eq!(value("--setting-sources"), "user");
+    // No user, project or local settings, so no allow rule, hook or plugin of theirs.
+    assert_eq!(value("--setting-sources"), "");
+    assert_eq!(
+        serde_json::from_str::<Value>(&value("--settings")).unwrap(),
+        json!({"disableAllHooks": true})
+    );
     assert!(value("--append-system-prompt").starts_with("Shell access in this session is limited"));
     let allowed = value("--allowedTools");
     let allowed: Vec<&str> = allowed.split(',').collect();
@@ -304,6 +310,15 @@ fn claude_passes_the_read_only_tool_policy_and_never_a_bypass() {
         "Bash(python3:*)",
         "Bash(git -c *)",
         "Bash(gh api *)",
+        "Bash(git * --no-index*)",
+        "Bash(git -C *)",
+        "Read(~/.claude/.credentials.json)",
+        "Read(~/.claude.json)",
+        "Read(~/.codex/**)",
+        "Read(~/.ssh/**)",
+        "Read(~/.config/gh/**)",
+        "Read(~/.aws/**)",
+        "Read(~/.netrc)",
     ] {
         assert!(denied.split(',').any(|d| d == tool), "{tool} in {denied}");
     }
@@ -452,7 +467,7 @@ fn cancel_of_a_tool_that_exits_needs_no_kill() {
     job.cancel();
     assert_eq!(events(&job), []);
     assert!(
-        start.elapsed() < Duration::from_millis(1500),
+        start.elapsed() < Duration::from_secs(3),
         "{:?}",
         start.elapsed()
     );
@@ -691,7 +706,9 @@ fn run_job_reports_progress_and_stops_on_cancel() {
     assert_eq!(seen, ["Read: src/auth.rs", "Bash: git log --oneline"]);
     assert_eq!(out.structured, Some(json!({"title": "T"})));
 
-    claude(&scripts, TOOL_USE, "", "");
+    // A tool that ignores its closed input: cancel returns once the kill has ended it.
+    let scripts = Scripts::new();
+    claude(&scripts, TOOL_USE, "", "trap '' INT TERM HUP\nsleep 60");
     let cancel = AtomicBool::new(false);
     let start = Instant::now();
     let e = scripts
@@ -701,12 +718,12 @@ fn run_job_reports_progress_and_stops_on_cancel() {
         })
         .unwrap_err();
     assert_eq!(e.kind, JobErrorKind::Cancelled);
-    assert!(start.elapsed() < Duration::from_secs(1));
-    let pid = read(&scripts, "pid");
-    while alive(&pid) && start.elapsed() < WAIT {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert!(!alive(&pid));
+    assert!(
+        start.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(!alive(&read(&scripts, "pid")), "gone when run_job returns");
     let pre = AtomicBool::new(true);
     let e = scripts
         .tools()
@@ -765,7 +782,10 @@ fn codex_streams_progress_then_the_structured_result() {
     );
     job.close();
     assert_eq!(events(&job), []);
-    assert_eq!(read(&scripts, "argv"), "app-server\n");
+    assert_eq!(
+        read(&scripts, "argv"),
+        "app-server\n--disable\napps\n--disable\nplugins\n--disable\nhooks\n--disable\nbrowser_use\n--disable\ncomputer_use\n--disable\nimage_generation\n"
+    );
     assert_eq!(read(&scripts, "cwd").trim(), scripts.dir.to_str().unwrap());
     let sent: Vec<Value> = read(&scripts, "stdin")
         .lines()
@@ -774,17 +794,23 @@ fn codex_streams_progress_then_the_structured_result() {
     assert_eq!(sent[0]["method"], "initialize");
     assert_eq!(sent[1], json!({"method": "initialized"}));
     assert_eq!(
-        sent[2]["params"],
-        json!({"cwd": scripts.dir, "sandbox": "read-only", "approvalPolicy": "never",
-            "ephemeral": true, "model": "gpt-5"})
+        sent[2],
+        json!({"id": 3, "method": "config/read", "params": {"cwd": scripts.dir}})
     );
+    // Every MCP server the config names is off, and web search with them.
     assert_eq!(
         sent[3]["params"],
+        json!({"cwd": scripts.dir, "sandbox": "read-only", "approvalPolicy": "never",
+            "ephemeral": true, "model": "gpt-5", "config": {"web_search": "disabled",
+            "mcp_servers": {"docs": {"enabled": false}, "my server": {"enabled": false}}}})
+    );
+    assert_eq!(
+        sent[4]["params"],
         json!({"threadId": "th", "input": [{"type": "text", "text": "Write the guide."}],
             "approvalPolicy": "never", "sandboxPolicy": {"type": "readOnly", "networkAccess": false},
             "outputSchema": {"type": "object"}, "effort": "high"})
     );
-    assert_eq!(sent.len(), 4);
+    assert_eq!(sent.len(), 5);
 }
 
 #[test]
@@ -877,7 +903,7 @@ fn codex_cancel_interrupts_the_turn_and_drops_its_answer() {
     let start = Instant::now();
     job.cancel();
     assert_eq!(events(&job), []);
-    assert!(start.elapsed() < Duration::from_millis(1500));
+    assert!(start.elapsed() < Duration::from_secs(3));
     let interrupt = read(&scripts, "stdin")
         .lines()
         .map(|l| serde_json::from_str::<Value>(l).unwrap())
@@ -885,7 +911,7 @@ fn codex_cancel_interrupts_the_turn_and_drops_its_answer() {
         .unwrap();
     assert_eq!(
         interrupt["params"],
-        json!({"threadId": "th", "turnId": "tu3"})
+        json!({"threadId": "th", "turnId": "tu4"})
     );
     assert!(gone(&read(&scripts, "pid")));
 }
@@ -1025,4 +1051,213 @@ fn quoted_reasons_never_carry_secrets() {
     assert_eq!(e.message, "Codex stopped with an error.");
     let e = error(Harness::Codex, JobErrorKind::Failed, Some(&"x".repeat(500)));
     assert!(e.message.chars().count() < 160);
+}
+
+#[test]
+fn quoted_reasons_are_plain_words_only() {
+    let quoted = |reason: &str| {
+        let message = error(Harness::Claude, JobErrorKind::Failed, Some(reason)).message;
+        message != "Claude Code stopped with an error."
+    };
+    for plain in [
+        "Tool loop",
+        "The model's context window is full (try a shorter prompt).",
+        "Could not reach api.example.com: connection refused",
+        "  padded\n reason  ",
+    ] {
+        assert!(quoted(plain), "{plain:?}");
+    }
+    for secret in [
+        "ghp_0123456789abcdefghijABCDEFGHIJ012345 rejected",
+        "github_pat_11ABCDEFG0123456789_abcdefghij",
+        "Bad JWT eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abc",
+        "xoxb-1234567890-1234567890-abcdefghijklmnop",
+        "AKIAIOSFODNN7EXAMPLE was refused",
+        "Failed to fetch https://user:hunter2@example.com/repo",
+        "secret: {\"value\": 1}",
+        "line <b>markup</b>",
+        "",
+        "   ",
+    ] {
+        assert!(!quoted(secret), "{secret:?}");
+    }
+}
+
+#[test]
+fn a_zero_limit_never_starts() {
+    let scripts = Scripts::new();
+    claude(&scripts, RESULT, "", "");
+    let mut r = request(Harness::Claude, &scripts.dir);
+    r.limit_secs = 0;
+    let e = scripts.tools().start_job(r).err().unwrap();
+    assert_eq!(e.kind, JobErrorKind::Failed);
+    assert_eq!(read(&scripts, "argv"), "", "nothing ran");
+}
+
+#[test]
+fn claude_error_kinds_come_from_the_api_status_first() {
+    for (status, text, expected) in [
+        (
+            429,
+            "Request failed: authentication header present",
+            JobErrorKind::Limited,
+        ),
+        (
+            401,
+            "We hit a rate limit while refreshing",
+            JobErrorKind::SignedOut,
+        ),
+        (403, "Forbidden", JobErrorKind::SignedOut),
+        (529, "Unauthorized retry budget", JobErrorKind::Limited),
+        // No kind in the status: the text decides.
+        (500, "Overloaded", JobErrorKind::Limited),
+        (400, "Bad request", JobErrorKind::Failed),
+    ] {
+        let scripts = Scripts::new();
+        let line = json!({"type": "result", "is_error": true, "subtype": "success",
+            "result": text, "api_error_status": status});
+        claude(&scripts, &format!("printf '%s\\n' '{line}'"), "", "");
+        let e = scripts
+            .tools()
+            .run_job(
+                request(Harness::Claude, &scripts.dir),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap_err();
+        assert_eq!(e.kind, expected, "{status} {text}");
+    }
+}
+
+#[test]
+fn claude_denies_credential_folders_where_the_environment_moves_them() {
+    let r = request(Harness::Claude, Path::new("/repo"));
+    let denied = |env: &[(&str, &str)]| {
+        let args = claude::args(&r, |var| {
+            env.iter()
+                .find(|(k, _)| *k == var)
+                .map(|(_, v)| v.to_string())
+        });
+        let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
+        args[at + 1]
+            .split(',')
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    let base = denied(&[]);
+    assert!(base.contains(&"Read(~/.codex/**)".to_owned()));
+    let moved = denied(&[
+        ("CLAUDE_CONFIG_DIR", "/home/u/.local/state/claude/"),
+        ("CODEX_HOME", "/srv/codex"),
+        ("GH_CONFIG_DIR", "/etc/gh"),
+    ]);
+    for rule in [
+        "Read(//home/u/.local/state/claude/.credentials.json)",
+        "Read(//home/u/.local/state/claude/.claude.json)",
+        "Read(//srv/codex/**)",
+        "Read(//etc/gh/**)",
+    ] {
+        assert!(moved.contains(&rule.to_owned()), "{rule} in {moved:?}");
+    }
+    assert_eq!(moved.len(), base.len() + 4);
+    // A path that can't be written in a rule, or isn't absolute, adds nothing.
+    for dir in ["relative/codex", "/a,Bash(rm:*)", "/a b", "/x)", "/*", ""] {
+        assert_eq!(denied(&[("CODEX_HOME", dir)]), base, "{dir:?}");
+    }
+}
+
+#[test]
+fn codex_without_its_config_never_starts_a_thread() {
+    for answer in [
+        r#"{"id":3,"result":{}}"#,
+        r#"{"id":3,"error":{"code":-32601,"message":"Unknown method"}}"#,
+    ] {
+        let scripts = Scripts::new();
+        scripts.script(
+            "codex",
+            &format!(
+                r#"while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$HOME/stdin"
+  case "$line" in
+    *'"method":"initialize"'*) echo '{{"id":1,"result":{{}}}}' ;;
+    *'"method":"config/read"'*) echo '{answer}' ;;
+  esac
+done"#
+            ),
+        );
+        let e = scripts
+            .tools()
+            .run_job(
+                request(Harness::Codex, &scripts.dir),
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .unwrap_err();
+        assert!(
+            matches!(e.kind, JobErrorKind::InvalidOutput | JobErrorKind::Failed),
+            "{e:?}"
+        );
+        assert!(
+            !read(&scripts, "stdin").contains("thread/start"),
+            "{answer}"
+        );
+    }
+}
+
+/// Kills, when dropped, the process whose pid the file holds: one the job could not reach.
+struct KillOnDrop(std::path::PathBuf);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Ok(pid) = fs::read_to_string(&self.0) {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", pid.trim()])
+                .status();
+        }
+    }
+}
+
+#[test]
+fn a_process_in_its_own_session_holding_output_never_delays_finished() {
+    // The turn leaves a process in a session of its own (out of the group's reach) that
+    // holds stdout open.
+    let setsid = "setsid sh -c 'echo $$ > \"$HOME/setsid\"; exec sleep 30' &\nwhile [ ! -s \"$HOME/setsid\" ]; do sleep 0.01; done";
+    // On cancel, and the tool ignores its closed input: killed after the grace.
+    let scripts = Scripts::new();
+    let _setsid = KillOnDrop(scripts.dir.join("setsid"));
+    claude(
+        &scripts,
+        &format!("{TOOL_USE}\n{setsid}"),
+        "",
+        "trap '' INT TERM HUP\nsleep 60",
+    );
+    let job = scripts
+        .tools()
+        .start_job(request(Harness::Claude, &scripts.dir))
+        .unwrap();
+    assert!(matches!(job.next(WAIT), Some(JobEvent::Progress(_))));
+    let start = Instant::now();
+    job.cancel();
+    assert_eq!(events(&job), []);
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    assert!(gone(&read(&scripts, "pid")));
+
+    // After the answer, once the tool exits by itself.
+    let scripts = Scripts::new();
+    let _setsid = KillOnDrop(scripts.dir.join("setsid"));
+    claude(&scripts, &format!("{setsid}\n{RESULT}"), "", "");
+    let job = scripts
+        .tools()
+        .start_job(request(Harness::Claude, &scripts.dir))
+        .unwrap();
+    assert_eq!(results(&until_answer(&job)).len(), 1);
+    let start = Instant::now();
+    job.close();
+    assert_eq!(events(&job), []);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
 }

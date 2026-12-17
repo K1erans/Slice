@@ -7,10 +7,29 @@ use super::{
 use crate::harness::Harness;
 use serde_json::{Value, json};
 
-pub(super) const ARGS: &[&str] = &["app-server"];
+/// The app-server without the features that reach past the read-only sandbox: ChatGPT apps
+/// (the `codex_apps` MCP server), plugins with their MCP servers and hooks, the user's hooks,
+/// and browser, computer and image tools.
+pub(super) const ARGS: &[&str] = &[
+    "app-server",
+    "--disable",
+    "apps",
+    "--disable",
+    "plugins",
+    "--disable",
+    "hooks",
+    "--disable",
+    "browser_use",
+    "--disable",
+    "computer_use",
+    "--disable",
+    "image_generation",
+];
 
 const INITIALIZE: u64 = 1;
 const THREAD: u64 = 2;
+/// The effective config, read to turn off each MCP server it names.
+const CONFIG: u64 = 3;
 
 pub(super) struct Codex {
     cwd: String,
@@ -39,7 +58,7 @@ impl Codex {
             model: request.model.clone(),
             effort: request.effort.clone(),
             schema: request.schema.clone(),
-            next_id: 3,
+            next_id: 4,
             thread: None,
             turn: None,
             pending: None,
@@ -257,19 +276,43 @@ impl Protocol for Codex {
             }
             let result = &message["result"];
             return match id.as_u64() {
-                Some(INITIALIZE) => {
+                Some(INITIALIZE) => vec![
+                    Step::Write(json!({"method": "initialized"}).to_string()),
+                    Step::Write(
+                        json!({"id": CONFIG, "method": "config/read",
+                            "params": {"cwd": self.cwd}})
+                        .to_string(),
+                    ),
+                ],
+                // Without the config, the servers it would start are unknown.
+                Some(CONFIG) if !result["config"].is_object() => {
+                    self.busy = false;
+                    vec![Step::Error(error(
+                        Harness::Codex,
+                        JobErrorKind::InvalidOutput,
+                        None,
+                    ))]
+                }
+                Some(CONFIG) => {
+                    // MCP tools run outside the sandbox, so every server the config names is
+                    // off for this thread (an empty `mcp_servers` table would merge, not
+                    // replace). Web search is off too.
+                    let servers: serde_json::Map<String, Value> = result["config"]["mcp_servers"]
+                        .as_object()
+                        .into_iter()
+                        .flat_map(|servers| servers.keys())
+                        .map(|name| (name.clone(), json!({"enabled": false})))
+                        .collect();
                     let mut params = json!({"cwd": self.cwd, "sandbox": "read-only",
-                        "approvalPolicy": "never", "ephemeral": true});
+                        "approvalPolicy": "never", "ephemeral": true,
+                        "config": {"web_search": "disabled", "mcp_servers": servers}});
                     if let Some(model) = &self.model {
                         params["model"] = json!(model);
                     }
-                    vec![
-                        Step::Write(json!({"method": "initialized"}).to_string()),
-                        Step::Write(
-                            json!({"id": THREAD, "method": "thread/start", "params": params})
-                                .to_string(),
-                        ),
-                    ]
+                    vec![Step::Write(
+                        json!({"id": THREAD, "method": "thread/start", "params": params})
+                            .to_string(),
+                    )]
                 }
                 Some(THREAD) => {
                     self.thread = result["thread"]["id"].as_str().map(str::to_owned);

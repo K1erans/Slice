@@ -2195,3 +2195,340 @@ fn a_host_too_long_for_ssh_is_refused_as_it_is_typed() {
         );
     }
 }
+
+fn job_request(cwd: &Path) -> slice_core::job::JobRequest {
+    slice_core::job::JobRequest {
+        harness: slice_core::harness::Harness::Claude,
+        model: None,
+        effort: None,
+        cwd: cwd.to_owned(),
+        prompt: "Write the guide.".into(),
+        schema: None,
+        policy: slice_core::job::Policy::ReadOnly,
+        limit_secs: 60,
+    }
+}
+
+/// Runs a job on `client`'s host through the app's seam, collecting its progress lines.
+fn run_job(
+    client: &Arc<Client>,
+    cwd: &Path,
+    cancel: &AtomicBool,
+) -> (
+    Vec<String>,
+    std::result::Result<slice_core::job::JobOutput, slice_core::job::JobError>,
+) {
+    let mut seen = Vec::new();
+    let tools = slice_core::harness::Tools::fixture(Path::new("/nonexistent"));
+    let result = api(client).job(&tools, job_request(cwd), cancel, |line| {
+        seen.push(line.to_owned())
+    });
+    (seen, result)
+}
+
+#[test]
+fn a_remote_job_relays_progress_then_its_answer() {
+    use slice_core::job::JobErrorKind;
+    let dir = tempfile::tempdir().unwrap();
+    let (_ssh, client) = signing(
+        dir.path(),
+        "fake-job",
+        "    cwd = body['Job']['request']['cwd']\n    if cwd == '/srv/repo':\n        send(id, {'JobProgress': 'Read: src/auth.rs'})\n        send(id, {'JobProgress': 'Bash: git log --oneline'})\n        send(id, {'Job': {'Ok': {'structured': {'title': 'T'}, 'text': '{}'}}})\n    else:\n        send(id, {'Job': {'Err': {'kind': 'SignedOut', 'message': 'Claude Code is not signed in. ' + 'x' * 2000}}})",
+    );
+    let (seen, result) = run_job(&client, Path::new("/srv/repo"), &AtomicBool::new(false));
+    assert_eq!(seen, ["Read: src/auth.rs", "Bash: git log --oneline"]);
+    let output = result.unwrap();
+    assert_eq!(output.structured, Some(serde_json::json!({"title": "T"})));
+    assert_eq!(output.text, "{}");
+
+    // The host's error is the job's error, its text bounded.
+    let (seen, result) = run_job(&client, Path::new("/srv/other"), &AtomicBool::new(false));
+    assert!(seen.is_empty());
+    let e = result.unwrap_err();
+    assert_eq!(e.kind, JobErrorKind::SignedOut);
+    assert!(e.message.starts_with("Claude Code is not signed in. "));
+    assert_eq!(e.message.chars().count(), 1001);
+    assert!(client.connection().is_some());
+}
+
+#[test]
+fn cancelling_a_remote_job_sends_cancel_and_says_cancelled() {
+    use slice_core::job::JobErrorKind;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("cancel.log");
+    let (_ssh, client) = signing(
+        dir.path(),
+        "fake-job-cancel",
+        &format!(
+            "    if 'Job' in body:\n        open({log:?} + '.job', 'w').write(str(id))\n        send(id, {{'JobProgress': 'Read: a.rs'}})\n    elif 'Cancel' in body:\n        send(id, 'Cancelled')\n        send(body['Cancel']['id'], {{'Job': {{'Err': {{'kind': 'Cancelled', 'message': 'The job was cancelled.'}}}}}})\n        open({log:?}, 'w').write(str(body['Cancel']['id']))",
+            log = log.display().to_string()
+        ),
+    );
+    let cancel = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let mut seen = 0;
+    let e = api(&client)
+        .job(
+            &slice_core::harness::Tools::fixture(Path::new("/nonexistent")),
+            job_request(Path::new("/srv/repo")),
+            &cancel,
+            |_| {
+                seen += 1;
+                cancel.store(true, Ordering::Relaxed);
+            },
+        )
+        .unwrap_err();
+    assert_eq!(seen, 1);
+    assert_eq!(e.kind, JobErrorKind::Cancelled);
+    assert_eq!(e.message, "The job was cancelled.");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let wait = std::time::Instant::now();
+    while !log.exists() {
+        assert!(
+            wait.elapsed() < Duration::from_secs(5),
+            "no Cancel reached the host"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        fs::read_to_string(dir.path().join("cancel.log.job")).unwrap(),
+        "Cancel names the Job"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(client.connection().is_some(), "late replies are dropped");
+}
+
+#[test]
+fn a_bad_job_progress_line_ends_the_connection() {
+    let long = "a".repeat(121);
+    for (name, line) in [
+        ("fake-progress-newline", "Read: a.rs\\nBash: rm -rf /"),
+        ("fake-progress-escape", "Read: \\u001b[31ma.rs"),
+        ("fake-progress-bidi", "Read: \\u202egnp.exe"),
+        ("fake-progress-zero-width", "Read: a\\u200b.rs"),
+        ("fake-progress-empty", ""),
+        ("fake-progress-blank", "   "),
+        ("fake-progress-long", long.as_str()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (_ssh, client) = signing(
+            dir.path(),
+            name,
+            &format!(
+                "    send(id, {{'JobProgress': '{line}'}})\n    send(id, {{'Job': {{'Ok': {{'structured': None, 'text': 'x'}}}}}})"
+            ),
+        );
+        let (seen, result) = run_job(&client, Path::new("/srv/repo"), &AtomicBool::new(false));
+        assert!(seen.is_empty(), "{name}: {seen:?}");
+        let e = result.unwrap_err();
+        assert_eq!(e.message, format!("Lost connection to {name}."), "{name}");
+        assert!(client.connection().is_none(), "{name}");
+    }
+    // Exactly 120 characters is a line.
+    let dir = tempfile::tempdir().unwrap();
+    let full = "é".repeat(120);
+    let (_ssh, client) = signing(
+        dir.path(),
+        "fake-progress-full",
+        &format!(
+            "    send(id, {{'JobProgress': '{full}'}})\n    send(id, {{'Job': {{'Ok': {{'structured': None, 'text': 'x'}}}}}})"
+        ),
+    );
+    let (seen, result) = run_job(&client, Path::new("/srv/repo"), &AtomicBool::new(false));
+    assert_eq!(seen, [full]);
+    assert!(result.is_ok());
+}
+
+#[test]
+fn job_progress_answers_only_a_job_and_a_prompt_never_a_job() {
+    // Progress for a sign-in.
+    let dir = tempfile::tempdir().unwrap();
+    let (_ssh, client) = signing(
+        dir.path(),
+        "fake-progress-for-sign-in",
+        "    send(id, {'JobProgress': 'Read: a.rs'})",
+    );
+    let err = client
+        .stream(sign_in(), &AtomicBool::new(false), |_| {})
+        .unwrap_err();
+    assert_eq!(err, "Lost connection to fake-progress-for-sign-in.");
+    // Progress for an ordinary request.
+    ends_the_connection(
+        "fake-stray-progress",
+        "    send(id, {'JobProgress': 'Read: a.rs'})",
+    );
+    // A sign-in prompt for a job.
+    let dir = tempfile::tempdir().unwrap();
+    let (_ssh, client) = signing(
+        dir.path(),
+        "fake-prompt-for-job",
+        "    send(id, {'Prompt': {'Code': 'ABCD-1234'}})",
+    );
+    let (_, result) = run_job(&client, Path::new("/srv/repo"), &AtomicBool::new(false));
+    assert_eq!(
+        result.unwrap_err().message,
+        "Lost connection to fake-prompt-for-job."
+    );
+}
+
+#[test]
+fn a_context_reply_beyond_its_limits_ends_the_connection() {
+    use slice_core::context::{Plan, RepoContext};
+    let request = || Request::Context {
+        path: "/srv/repo".into(),
+        branch: "main".into(),
+        paths: vec!["gen.rs".into()],
+        plan: true,
+    };
+    let good = RepoContext {
+        glossary: Some("g".repeat(4_000)),
+        generated: vec!["gen.rs".into()],
+        plan: Some(Plan {
+            harness: slice_core::harness::Harness::Claude,
+            modified: 1,
+            messages: 2,
+            text: "p".repeat(20_000),
+        }),
+    };
+    let mut glossary = good.clone();
+    glossary.glossary = Some("g".repeat(4_001));
+    let mut unasked = good.clone();
+    unasked.generated = vec!["/etc/passwd".into()];
+    let mut plan = good.clone();
+    plan.plan.as_mut().unwrap().text = "p".repeat(20_001);
+    for (name, context) in [
+        ("fake-context-glossary", glossary),
+        ("fake-context-unasked", unasked),
+        ("fake-context-plan", plan),
+    ] {
+        reply_ends_the_connection(name, request(), Response::Context(Ok(context)));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ssh = FakeSsh::new();
+    let client = Arc::new(Client::new(
+        host("fake-context-good"),
+        ssh.transport(replying(dir.path(), &Response::Context(Ok(good.clone())))),
+    ));
+    client.connect().unwrap();
+    let got = api(&client)
+        .context(Path::new("/srv/repo"), "main", &["gen.rs".into()], true)
+        .unwrap();
+    assert_eq!(got, good);
+}
+
+#[test]
+fn a_worktree_patch_reply_with_hunks_past_the_file_ends_the_connection() {
+    let (_repo, snapshot) = real_snapshot();
+    let mut file = snapshot.commits[0].files[0].clone();
+    file.head = Some("one\n".into());
+    file.unified = "@@ -1,1 +9,1 @@\n-one\n+two\n".into();
+    reply_ends_the_connection(
+        "fake-worktree-patch-past",
+        Request::WorktreePatch {
+            target: snapshot.target.clone(),
+        },
+        Response::WorktreePatch(Ok(vec![file])),
+    );
+}
+
+/// The real `slice-server` on a fake host runs a fake `claude` from `$SLICE_HARNESS_FIXTURE`
+/// in the checkout, and the app reads the guide's context and patch there too.
+#[test]
+fn a_job_runs_on_the_host_with_the_harness_there() {
+    let fixture = tempfile::tempdir().unwrap();
+    let claude = fixture.path().join("claude");
+    fs::write(&claude, FAKE_CLAUDE).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    let ssh = FakeSsh::login(&format!(
+        "SLICE_HARNESS_FIXTURE='{}'; export SLICE_HARNESS_FIXTURE; ",
+        fixture.path().display()
+    ));
+    let client = Arc::new(Client::new(
+        host("fake-job-host"),
+        ssh.transport(servers(server_binary())),
+    ));
+    let repo = repo();
+    fs::write(repo.root.join("README"), "hello\nthere\n").unwrap();
+    client.connect().unwrap();
+    job_runs_on_the_host(&client, &repo, fixture.path());
+}
+
+/// A fake Claude Code: records where it ran, reports one read and answers.
+const FAKE_CLAUDE: &str = r#"#!/bin/sh
+pwd > "$HOME/cwd"
+echo '{"type":"system","subtype":"init"}'
+while IFS= read -r line; do
+  echo "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"$PWD/README\"}}]}}"
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"{\"title\":\"T\"}","structured_output":{"title":"T"}}'
+done
+"#;
+
+fn job_runs_on_the_host(client: &Arc<Client>, repo: &Repo, fixture: &Path) {
+    let (seen, result) = run_job(client, &repo.root, &AtomicBool::new(false));
+    assert_eq!(seen, ["Read: README"]);
+    assert_eq!(
+        result.unwrap().structured,
+        Some(serde_json::json!({"title": "T"}))
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.join("cwd")).unwrap().trim(),
+        repo.root.to_str().unwrap()
+    );
+    // A folder that isn't a checkout's root is refused there.
+    let (_, result) = run_job(client, &repo.root.join(".git"), &AtomicBool::new(false));
+    assert_eq!(
+        result.unwrap_err().message,
+        "The folder isn't the root of a Git checkout."
+    );
+    let backend = api(client);
+    let snapshot = backend.snapshot(&repo.root).unwrap();
+    let patch = backend.worktree_patch(&snapshot.target).unwrap();
+    assert_eq!(patch.len(), 1);
+    assert!(patch[0].unified.contains("+there"));
+    let context = backend
+        .context(&repo.root, "main", &["README".into()], false)
+        .unwrap();
+    assert_eq!(context.generated, Vec::<String>::new());
+}
+
+/// Opt-in: `SLICE_SSH_E2E=1 cargo test --locked remote::tests::job_over_real_ssh -- --test-threads=1`.
+/// The job runs on a user-mode sshd's host with `SLICE_HARNESS_FIXTURE` set there by sshd.
+#[test]
+fn job_over_real_ssh() {
+    if std::env::var_os("SLICE_SSH_E2E").is_none_or(|v| v != "1") {
+        eprintln!("skipped: set SLICE_SSH_E2E=1 to run the ssh end-to-end test");
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let claude = fixture.path().join("claude");
+    fs::write(&claude, FAKE_CLAUDE).unwrap();
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+    let sshd = Sshd::start_with(&format!(
+        "SetEnv SLICE_HARNESS_FIXTURE={}\n",
+        fixture.path().display()
+    ));
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let dir = installed(&home, &build());
+    let created: Vec<PathBuf> = dir
+        .ancestors()
+        .take(3)
+        .filter(|d| !d.exists())
+        .map(PathBuf::from)
+        .collect();
+    let client = Client::register(&host(Sshd::HOST), sshd.transport(servers(server_binary())));
+    let repo = repo();
+    fs::write(repo.root.join("README"), "hello\nthere\n").unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.connect().unwrap();
+        job_runs_on_the_host(&client, &repo, fixture.path());
+    }));
+    kill_servers(&dir);
+    if let Some(top) = created.last() {
+        let _ = fs::remove_dir_all(top);
+    }
+    drop(sshd);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}

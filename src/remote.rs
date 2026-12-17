@@ -90,6 +90,9 @@ const HELLO: Duration = Duration::from_secs(60);
 const APP_HELLO: Duration = Duration::from_secs(10);
 /// How long a sign-in may take: a person reads a code and types it in a browser.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(16 * 60);
+/// How long past its own limit a job's answer may take to arrive: the host stops the tool at
+/// the limit and then answers.
+const JOB_SLACK: Duration = Duration::from_secs(60);
 /// How long the upload of a server may take.
 const UPLOAD: Duration = Duration::from_secs(600);
 
@@ -220,10 +223,11 @@ impl Client {
         }
     }
 
-    /// Sends a request whose answer comes with interim replies (a sign-in): `on_interim` gets
-    /// each checked interim reply, and the final reply is returned. Setting `cancel` asks the
-    /// host to stop the request and returns at once; the host's answer to that is dropped. A
-    /// reply that arrived before the cancel was seen still counts: the host may have finished.
+    /// Sends a request whose answer comes with interim replies (a sign-in or a job):
+    /// `on_interim` gets each checked interim reply, and the final reply is returned. Setting
+    /// `cancel` asks the host to stop the request and returns at once; the host's answer to
+    /// that is dropped. A reply that arrived before the cancel was seen still counts: the host
+    /// may have finished.
     pub fn stream(
         &self,
         request: Request,
@@ -232,7 +236,14 @@ impl Client {
     ) -> Result<Response> {
         let lost = || connection::lost(self.host.as_str());
         let connection = self.connection().ok_or_else(lost)?;
-        let deadline = Instant::now() + SIGN_IN_WAIT;
+        let (wait, cancelled) = match &request {
+            Request::Job { request } => (
+                Duration::from_secs(request.limit_secs).saturating_add(JOB_SLACK),
+                "The job was cancelled.",
+            ),
+            _ => (SIGN_IN_WAIT, "Sign-in cancelled."),
+        };
+        let deadline = Instant::now() + wait;
         let (id, replies) = connection.send(&request)?;
         loop {
             let response = match connection.receive(&replies, deadline, Some(cancel))? {
@@ -243,7 +254,7 @@ impl Client {
                         connection.forget(id);
                         // Its reply goes to its own id, which nobody reads.
                         let _ = connection.send(&Request::Cancel { id });
-                        return Err("Sign-in cancelled.".into());
+                        return Err(cancelled.into());
                     }
                 },
             };

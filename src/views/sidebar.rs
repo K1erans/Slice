@@ -81,6 +81,7 @@ fn destination(s: &State, route: Route, icons_only: bool, tabs: bool) -> El {
         }
         Route::PullRequests(f) => {
             (s.route != Route::Review || (s.settings.review_layout != ReviewLayout::Shortcut && !s.is_local()))
+                && s.route != Route::Automations
                 && pull_requests::current_filter(s) == Some(f)
         }
         _ => std::mem::discriminant(&route) == std::mem::discriminant(&s.route),
@@ -141,8 +142,15 @@ fn destination(s: &State, route: Route, icons_only: bool, tabs: bool) -> El {
     }
     item.on_press(move |s: &mut State, tx: &mut Tx| match route {
         Route::Branch(_) => crate::views::branch::show_branches(s, tx),
-        Route::PullRequests(f) => pull_requests::filter(s, f, tx),
+        Route::PullRequests(f) => {
+            // The connected inbox keeps its filter on the way back from Automations.
+            if s.route == Route::Automations {
+                s.navigate(Route::PullRequests(f));
+            }
+            pull_requests::filter(s, f, tx)
+        }
         Route::AutoMerge => pull_requests::auto_merge::queue::show(s),
+        Route::Automations => pull_requests::automations::show(s),
         Route::Review => crate::views::review::choose_source(s),
         // The open History entry goes back from a commit to the list.
         Route::History if s.route == Route::History => s.history_ui.open = None,
@@ -155,6 +163,7 @@ fn collaboration(s: &State) -> impl Iterator<Item = Route> {
         .into_iter()
         .map(Route::PullRequests)
         .chain(s.github.live.is_none().then_some(Route::AutoMerge))
+        .chain(s.github.live.is_some().then_some(Route::Automations))
 }
 
 /// The live workspace and hidden sidebar still expose every collaboration tab.
@@ -351,6 +360,9 @@ pub fn view(s: &State, (width, height): (f32, f32), k: &Kit, layer: &mut Vec<El>
             sections = sections.child(items(Route::Review));
         }
         sections = sections.child(items(Route::AutoMerge));
+        if s.github.live.is_some() {
+            sections = sections.child(items(Route::Automations));
+        }
     }
     nav.child(header)
         .child(repo)

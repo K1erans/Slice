@@ -34,6 +34,9 @@ pub struct ToolbarUi {
     pub fetches: u32,
     /// Fake commits created by mock pulls (for unique SHAs).
     pub pulled: u32,
+    /// The Automations page's own state (`views/pull_requests/automations.rs`), here because `State` has no slot
+    /// for it.
+    pub automations: crate::views::pull_requests::automations::AutomationsUi,
 }
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {

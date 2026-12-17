@@ -47,6 +47,8 @@ mod open;
 mod threads;
 #[path = "automations_work.rs"] mod automations_work;
 #[path = "automations_engine.rs"] mod automations_engine;
+#[path = "automations_ui.rs"]
+mod automations_ui;
 
 fn script(path: &Path, body: &str) {
     fs::write(path, body).unwrap();

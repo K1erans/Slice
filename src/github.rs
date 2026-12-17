@@ -164,6 +164,18 @@ fn list(endpoint: &str) -> Result<Vec<Value>> {
     Ok(pages.into_iter().flatten().collect())
 }
 
+/// The changed files of the pull request at REST `endpoint` (`repos/<name>/pulls/<n>`).
+fn files(endpoint: &str) -> Result<Vec<FileDiff>> {
+    list(&format!("{endpoint}/files"))?
+        .iter()
+        .map(|f| {
+            let mut file = FileDiff::new(&required(f, "filename")?, f["patch"].as_str().unwrap_or(""));
+            file.blob = f["sha"].as_str().map(str::to_owned);
+            Ok(file)
+        })
+        .collect()
+}
+
 fn slug(url: &str) -> Result<String> {
     let error = "Choose a Git checkout with a github.com origin (HTTPS or SSH).";
     let rest = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
@@ -275,11 +287,7 @@ impl Repo {
         let data = read(graphql::DETAIL, self.variables(Some(n)))?;
         let (mut pr, sha, changed) = graphql::detail(&data, &self.login, n)?;
         let endpoint = format!("repos/{}/pulls/{n}", self.name);
-        for f in list(&format!("{endpoint}/files"))? {
-            let mut file = FileDiff::new(&required(&f, "filename")?, f["patch"].as_str().unwrap_or(""));
-            file.blob = f["sha"].as_str().map(str::to_owned);
-            pr.files.push(file);
-        }
+        pr.files = files(&endpoint)?;
         if changed.is_some_and(|count| count != pr.files.len() as u64) {
             return Err("GitHub returned an incomplete file list. Review this PR on GitHub.".into());
         }
@@ -293,6 +301,17 @@ impl Repo {
             return Err("This pull request changed while loading. Refresh to load the latest version.".into());
         }
         Ok((pr, sha))
+    }
+
+    /// PR `n`'s changed files with their patches, as [`Repo::detail`] reads them, at head commit `head`. REST GETs
+    /// only. Fails if the head is no longer `head`.
+    pub fn files_at(&self, n: u32, head: &str) -> Result<Vec<FileDiff>> {
+        let endpoint = format!("repos/{}/pulls/{n}", self.name);
+        let files = files(&endpoint)?;
+        if get(&endpoint)?["head"]["sha"] != head {
+            return Err("This pull request changed while loading. Refresh to load the latest version.".into());
+        }
+        Ok(files)
     }
 
     /// A PR's commits, newest first, at most 100, without files. REST GET only.

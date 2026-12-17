@@ -11,6 +11,7 @@ mod github;
 mod local;
 mod icons;
 mod guide;
+mod history;
 mod jev;
 mod jobs;
 mod mock;

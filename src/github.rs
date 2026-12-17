@@ -8,6 +8,7 @@ use crate::local::Location;
 use crate::state::{FileDiff, PrComment, PullRequest, Verdict};
 use serde_json::{Value, json};
 
+mod commits;
 mod graphql;
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -292,6 +293,18 @@ impl Repo {
             return Err("This pull request changed while loading. Refresh to load the latest version.".into());
         }
         Ok((pr, sha))
+    }
+
+    /// A PR's commits, newest first, at most 100, without files. REST GET only.
+    pub fn commits(&self, n: u32) -> Result<Vec<slice_core::Commit>> {
+        commits::list(api("GET", &format!("repos/{}/pulls/{n}/commits?per_page=100", self.name), None, true)?)
+    }
+
+    /// One commit's files with their patches, read like [`Repo::detail`] reads a PR's.
+    pub fn commit_files(&self, sha: &str) -> Result<Vec<FileDiff>> {
+        let sha = commits::commit_id(sha)?;
+        let pages = api("GET", &format!("repos/{}/commits/{sha}?per_page=100", self.name), None, true)?;
+        commits::files(pages, sha)
     }
 
     pub fn apply(&self, action: Action, n: u32, sha: &str, base: &str) -> Result<Option<u32>> {

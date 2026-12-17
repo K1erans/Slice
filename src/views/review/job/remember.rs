@@ -4,9 +4,10 @@
 //! last changed, or at once when they leave the review. A guide that becomes Ready gets it
 //! back ([`Memory::restore`]).
 //!
-//! One memory per target: a connected pull request's lives in its loaded reviews record
-//! and is written with it (`progress::save`, one writer per file); local changes and a
-//! branch get records of their own, keyed by repository, branch and what was diffed.
+//! One memory per target: a connected pull request's lives in its reviews record, keyed by
+//! repository and number (the repository the session was opened on); local changes and a
+//! branch get records of their own, keyed by repository, branch and what was diffed. A memory
+//! that could not be read is never written over until the reviewer changes the review.
 //!
 //! Anchors are not kept beside the comments: [`Memory::capture`] reads them from
 //! `Review::files`, the one patch a review is shown against for its whole life, so they are
@@ -17,6 +18,7 @@ use std::path::PathBuf;
 use rune::Tx;
 
 use super::{Owned, Phase, location_of, unix_now};
+use crate::github::Repo;
 use crate::guide::memory::{Memory, Round, SavedComments};
 use crate::guide::{
     Attempt, CarryDecision, GlobalComment, LineComment, PostedReview, Review, ReviewAction,
@@ -31,15 +33,39 @@ use crate::views::review::frame::Stop;
 const SAVE_AFTER: f64 = 1.0;
 
 /// Whose memory: the same for every revision of one target.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(super) enum Home {
-    /// In the connected pull request's loaded reviews record.
-    PullRequest(u32),
+    /// In the pull request's reviews record.
+    PullRequest { repo: Repo, number: u32 },
     Local {
         location: Location,
         branch: String,
         branch_review: bool,
     },
+}
+
+impl PartialEq for Home {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::PullRequest { repo: a, number: m },
+                Self::PullRequest { repo: b, number: n },
+            ) => m == n && memory_store::same_repo(a, b),
+            (
+                Self::Local {
+                    location: a,
+                    branch: b,
+                    branch_review: r,
+                },
+                Self::Local {
+                    location: x,
+                    branch: y,
+                    branch_review: z,
+                },
+            ) => a == x && b == y && r == z,
+            _ => false,
+        }
+    }
 }
 
 /// The memory of the session's target, and when it was last written.
@@ -52,6 +78,9 @@ pub struct Remembered {
     typed: Option<(Snap, f64)>,
     /// A sentence for the reviewer: the memory could not be read or written.
     error: Option<String>,
+    /// The saved memory could not be read: nothing is written until the review changes, so
+    /// a record this Slice can't read stays as it was.
+    unread: bool,
     /// The card on show at the last poll (`None` before the first): leaving a card read it.
     last_stop: Option<Option<usize>>,
 }
@@ -90,10 +119,37 @@ pub(super) fn home_of(s: &State, target: &ReviewTarget, subject: &Owned) -> Opti
         })
     };
     match (target, subject) {
-        (ReviewTarget::PullRequest(n), _) => Some(Home::PullRequest(*n)),
+        // The repository the session was opened on (its memory is read then).
+        (ReviewTarget::PullRequest(n), _) => {
+            let opened = s.review_ui.real.as_ref().and_then(|x| x.memory.as_ref());
+            match opened.map(|m| &m.home) {
+                Some(home @ Home::PullRequest { number, .. }) if number == n => Some(home.clone()),
+                _ => opening(s, target),
+            }
+        }
         (ReviewTarget::LocalChanges, Owned::LocalChanges { branch }) => local(branch, false),
         (ReviewTarget::Branch, Owned::Branch { branch, .. }) => local(branch, true),
         _ => None,
+    }
+}
+
+/// A pull request's home when its session opens: the repository connected now.
+pub(super) fn opening(s: &State, target: &ReviewTarget) -> Option<Home> {
+    match target {
+        ReviewTarget::PullRequest(number) => Some(Home::PullRequest {
+            repo: s.github.live.as_ref()?.repo.clone(),
+            number: *number,
+        }),
+        _ => None,
+    }
+}
+
+/// Whether session `x` can be `home`'s (a pull request's, from [`opening`]): not when it
+/// is a pull request's of another repository.
+pub(super) fn same(x: &super::Session, home: Option<&Home>) -> bool {
+    match (x.memory.as_ref().map(|m| &m.home), home) {
+        (Some(a @ Home::PullRequest { .. }), Some(b)) => a == b,
+        _ => true,
     }
 }
 
@@ -105,30 +161,33 @@ fn dir(s: &State) -> Option<PathBuf> {
         .or_else(memory_store::reviews_dir)
 }
 
-fn key(home: &Home) -> Option<MemoryKey> {
-    match home {
-        Home::PullRequest(_) => None,
+fn key(home: &Home) -> MemoryKey {
+    match home.clone() {
+        Home::PullRequest { repo, number } => MemoryKey::PullRequest { repo, number },
         Home::Local {
             location,
             branch,
             branch_review,
-        } => Some(MemoryKey::Local {
-            location: location.clone(),
-            branch: branch.clone(),
-            branch_review: *branch_review,
-        }),
+        } => MemoryKey::Local {
+            location,
+            branch,
+            branch_review,
+        },
     }
 }
 
-/// `home`'s memory as saved. A pull request's comes from its loaded record (the reader
-/// already set an unreadable one aside and said so).
+/// `home`'s memory as saved. A pull request's comes from its record loaded in the inbox when
+/// it is, else from its file.
 fn load(s: &State, home: &Home) -> Result<Memory, String> {
-    match (home, dir(s), key(home)) {
-        (Home::PullRequest(n), ..) => {
-            Ok(memory_store::pr_memory(s, *n).cloned().unwrap_or_default())
+    let dir = dir(s);
+    match home {
+        Home::PullRequest { repo, number } => {
+            memory_store::pr_memory(s, dir.as_deref(), repo, *number)
         }
-        (_, Some(dir), Some(key)) => memory_store::load_memory(&dir, &key),
-        _ => Ok(Memory::default()),
+        Home::Local { .. } => match dir {
+            Some(dir) => memory_store::load_memory(&dir, &key(home)),
+            None => Ok(Memory::default()),
+        },
     }
 }
 
@@ -155,6 +214,7 @@ pub(super) fn ensure(s: &mut State, home: Home) {
             memory,
             saved: None,
             typed: None,
+            unread: error.is_some(),
             error,
             last_stop: None,
         });
@@ -239,20 +299,23 @@ fn save(s: &mut State) {
     m.memory.capture(r, p.stop, p.act, &p.visited);
     m.saved = Some(now);
     m.typed = None;
+    m.unread = false;
     let (home, memory) = (m.home.clone(), m.memory.clone());
     write(s, &home, &memory);
 }
 
 fn write(s: &mut State, home: &Home, memory: &Memory) {
-    let result = match (home, dir(s), key(home)) {
-        (Home::PullRequest(n), ..) => {
-            memory_store::set_pr_memory(s, *n, memory.clone());
-            Ok(())
+    let dir = dir(s);
+    let result = match home {
+        Home::PullRequest { repo, number } => {
+            memory_store::save_pr_memory(s, dir.as_deref(), repo, *number, memory)
         }
-        (_, Some(dir), Some(key)) => memory_store::save_memory(&dir, &key, memory)
-            .map_err(|e| format!("Could not save review progress. {e}")),
-        _ => Ok(()),
-    };
+        Home::Local { .. } => match &dir {
+            Some(dir) => memory_store::save_memory(dir, &key(home), memory),
+            None => Ok(()),
+        },
+    }
+    .map_err(|e| format!("Could not save review progress. {e}"));
     if let (Err(e), Some(m)) = (
         result,
         s.review_ui.real.as_mut().and_then(|x| x.memory.as_mut()),
@@ -314,10 +377,15 @@ fn read_again(s: &mut State) {
     }
 }
 
-/// The card on show now is where the reader starts: leaving it reads it.
+/// The card on show now is where the reader starts: leaving it reads it. A memory that could
+/// not be read is written only once the review changes from here.
 pub(super) fn start_here(s: &mut State) {
+    let now = snap(s);
     if let Some(m) = s.review_ui.real.as_mut().and_then(|x| x.memory.as_mut()) {
         m.last_stop = None;
+        if m.unread {
+            m.saved = now;
+        }
     }
 }
 

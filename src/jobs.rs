@@ -24,6 +24,12 @@ pub enum Revision {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobKind {
     Guide,
+    /// AI review: specialist passes and a judge.
+    Review,
+    /// Custom review: the reviewer's rules.
+    Custom,
+    Tour,
+    Semantic,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +68,7 @@ struct Doors {
     assessed: Vec<Option<DoorKind>>,
 }
 
+#[derive(Clone)]
 pub struct Store {
     dir: PathBuf,
 }
@@ -84,6 +91,23 @@ impl Store {
     pub fn get(&self, revision: &Revision, kind: JobKind) -> Option<JobRecord> {
         read::<JobRecord>(&self.record_path(revision, kind))
             .filter(|r| r.revision == *revision && r.kind == kind)
+    }
+
+    /// Records `record`, and, when it is Done, keeps it as its target's latest of its kind: a re-review reads the
+    /// last round there, whichever revision it was of.
+    pub fn put_latest(&self, record: &JobRecord) -> io::Result<()> {
+        self.put(record)?;
+        if record.status != JobStatus::Done {
+            return Ok(());
+        }
+        write(&self.latest_path(&record.revision, record.kind), record)
+    }
+
+    /// The latest Done record of `kind` for `revision`'s target (the same pull request, branch or working tree) at
+    /// any revision.
+    pub fn latest(&self, revision: &Revision, kind: JobKind) -> Option<JobRecord> {
+        read::<JobRecord>(&self.latest_path(revision, kind))
+            .filter(|r| r.kind == kind && lineage(&r.revision) == lineage(revision))
     }
 
     /// The guide of a finished run whose request had this key; anything else is a miss.
@@ -131,6 +155,11 @@ impl Store {
         self.dir.join(file_name(&("job", revision, kind)))
     }
 
+    fn latest_path(&self, revision: &Revision, kind: JobKind) -> PathBuf {
+        self.dir
+            .join(file_name(&("latest", lineage(revision), kind)))
+    }
+
     fn doors_path(&self, number: u32, head: &str) -> PathBuf {
         self.dir.join(file_name(&("doors", number, head)))
     }
@@ -159,11 +188,24 @@ pub fn cache_key(
     h.finalize().to_hex().to_string()
 }
 
+/// What a revision is of, whichever revision: the pull request, the branch, or the working tree.
+fn lineage(revision: &Revision) -> (&'static str, String) {
+    match revision {
+        Revision::PullRequest { number, .. } => ("pr", number.to_string()),
+        Revision::Branch { name, .. } => ("branch", name.clone()),
+        Revision::LocalChanges { .. } => ("local", String::new()),
+    }
+}
+
 fn folder(config: &Path, location: &Location) -> PathBuf {
+    config.join("jobs").join(location_key(location))
+}
+
+/// A repository's name in Slice's config folders: one per Location, so a local checkout and the same path on a host
+/// never share files.
+pub fn location_key(location: &Location) -> String {
     let json = serde_json::to_string(location).expect("a Location always serializes");
-    config
-        .join("jobs")
-        .join(blake3::hash(json.as_bytes()).to_hex().as_str())
+    blake3::hash(json.as_bytes()).to_hex().to_string()
 }
 
 fn file_name(id: &impl Serialize) -> String {

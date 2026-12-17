@@ -5,6 +5,7 @@
 //! `target/debug/slice --tree tree.json --scene changes`.
 
 mod accounts;
+mod ai;
 mod app;
 mod github;
 mod local;

@@ -1,4 +1,4 @@
-//! What will be sent: the one summary of a guide job that the card shows and the job sends.
+//! What will be sent: the one summary of a guide job or an AI tool that the card shows and the job sends.
 //!
 //! The summary card and the job both read [`Outgoing`], so what the reviewer is shown is exactly what leaves the
 //! machine. Pure: the repository context is read beforehand, on the machine that holds the repository.
@@ -33,6 +33,16 @@ pub enum Subject<'a> {
         base: &'a str,
         patch: &'a [FileDiff],
     },
+}
+
+/// What the prompt is for. Both read the same files, context and instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Task {
+    /// The guide: its methodology, then the change.
+    Guide,
+    /// An AI tool: the change with its patch inlined, so findings are checked against exactly what was sent. The
+    /// tool puts its own brief in front. `rules`: the instructions are the reviewer's numbered rules (Custom review).
+    Tool { rules: bool },
 }
 
 pub struct Inputs<'a> {
@@ -77,7 +87,13 @@ impl Outgoing {
     }
 }
 
+/// What a guide job sends.
 pub fn prepare(inputs: Inputs) -> Outgoing {
+    prepare_for(Task::Guide, inputs)
+}
+
+/// What a guide job or an AI tool sends: the same files, skipped noise, context and instructions either way.
+pub fn prepare_for(task: Task, inputs: Inputs) -> Outgoing {
     let mut files: Vec<Changed> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut changed: Vec<String> = Vec::new();
@@ -107,15 +123,18 @@ pub fn prepare(inputs: Inputs) -> Outgoing {
         .glossary
         .as_deref()
         .filter(|g| !g.trim().is_empty());
-    let prompt = Prompt {
+    let request = Prompt {
         subject: &inputs.subject,
         files: &files,
         skipped: &skipped,
         glossary,
         instructions: instructions.as_deref(),
         plan: inputs.context.plan.as_ref(),
-    }
-    .compose();
+    };
+    let prompt = match task {
+        Task::Guide => request.compose(),
+        Task::Tool { rules } => request.change(inputs.files, rules),
+    };
     Outgoing {
         harness: inputs.harness,
         model: inputs.model.map(String::from),

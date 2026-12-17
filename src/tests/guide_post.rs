@@ -424,3 +424,58 @@ fn older_patch(opened: Opened) {
     run(&mut rt, 0.3);
     assert_eq!(queued(&rt), ["**Blocking:** Name it fresh", "Brand new"]);
 }
+
+#[test]
+fn a_suggestion_moves_to_the_guide_with_its_draft() {
+    variant(
+        module_path!(),
+        "a_suggestion_moves_to_the_guide_with_its_draft",
+        false,
+        suggestion_moves,
+    );
+}
+
+fn suggestion_moves(opened: Opened) {
+    use super::guide_paired::real_pr_guide;
+    let mut rt = opened.rt;
+    let _fake = real_pr_guide(&mut rt);
+    press(&mut rt, "prs/files");
+
+    // A draft in Files with a suggested edit, then Guided review.
+    rt.update(|s, _| {
+        s.prs_ui.line_draft = Some(LineDraft {
+            number: 42,
+            file: "test.rs".into(),
+            side: Side::Additions,
+            start: 1,
+            end: 1,
+        });
+        s.prs_ui.line_text = rune::TextEdit::new("Name it fresh");
+        *s.prs_ui.suggestion_draft() = Some(rune::TextEdit::new("fresh"));
+    });
+    run(&mut rt, 0.2);
+    press(&mut rt, "prs/guide-tab");
+    assert!(
+        rt.state.review_ui.chapters.draft.is_some(),
+        "the draft moved to the guide"
+    );
+    assert_eq!(
+        rt.state.review_ui.chapters.draft_text.text, "Name it fresh\n\n```suggestion\nfresh\n```",
+        "with its suggestion"
+    );
+    assert_eq!(
+        rt.state.prs_ui.suggestion_text(),
+        None,
+        "nothing left behind in Files"
+    );
+
+    // Back in Files, the draft (its suggestion in its text) is one composer again, with no
+    // suggestion left over to go out with other lines.
+    press(&mut rt, "prs/files");
+    assert!(rt.state.prs_ui.line_draft.is_some());
+    assert_eq!(
+        rt.state.prs_ui.line_text.text,
+        "Name it fresh\n\n```suggestion\nfresh\n```"
+    );
+    assert_eq!(rt.state.prs_ui.suggestion_text(), None);
+}

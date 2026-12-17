@@ -133,6 +133,8 @@ fn leave_guide(s: &mut State) {
             })
         };
         s.prs_ui.line_text = text;
+        // A suggestion left in Files was another draft's.
+        s.prs_ui.suggestion = None;
     }
 }
 
@@ -177,8 +179,27 @@ fn open_guide(s: &mut State, n: u32, tx: &mut Tx) {
     selection::pick_lines(s, &target, lines);
     job::open(s, target, tx);
     if job::ready_shown(s) {
+        let held = s.prs_ui.line_draft.is_some();
         selection::open_frame(s);
+        if held && s.prs_ui.line_draft.is_none() {
+            carry_suggestion(s);
+        }
     }
+}
+
+/// A draft that moved to the guide takes its suggested edit along, as the suggestion block it
+/// is posted as: left in Files, it would go out with the next lines picked there.
+fn carry_suggestion(s: &mut State) {
+    let Some(edit) = s.prs_ui.suggestion.take() else {
+        return;
+    };
+    let text = &mut s.review_ui.chapters.draft_text;
+    let mut body = text.text.trim_end().to_owned();
+    if !body.is_empty() {
+        body.push_str("\n\n");
+    }
+    body.push_str(&super::pending::suggestion_block(&edit.text));
+    text.replace_text(&body);
 }
 
 pub(super) fn button(s: &State, p: &PullRequest, k: &Kit) -> El {

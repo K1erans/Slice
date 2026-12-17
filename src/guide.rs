@@ -14,6 +14,7 @@
 pub mod doors;
 pub mod format;
 pub mod noise;
+pub mod prefs;
 pub mod prompt;
 pub mod send;
 

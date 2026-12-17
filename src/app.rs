@@ -159,6 +159,8 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("review-posted-nothing-new", views::review::dialogs::scene_posted_nothing_new),
     ("review-posted-followup", views::review::dialogs::scene_posted_followup),
     ("review-followup-dialog", views::review::dialogs::scene_followup_dialog),
+    ("review-guide-settings", views::settings::scene_guide_real),
+    ("review-guide-settings-jev", views::settings::scene_guide_jev),
     // --- stashes / tags / conflicts ---
     ("stashes", |s| s.route = Route::Stashes),
     ("tags", |s| s.route = Route::Tags),

@@ -552,3 +552,30 @@ fn a_blank_answer_is_not_sent() {
     assert!(attempts(&rt).is_empty());
     assert!(server.bodies.lock().unwrap().is_empty());
 }
+
+#[test]
+fn an_answer_written_before_connecting_jev_can_be_graded_after() {
+    let server = fake(200);
+    let mut rt = pr(None);
+    answer(&mut rt, ANSWER);
+    assert!(shows(&rt, "Connect Jev to grade answers"));
+
+    rt.update(|s, _| {
+        s.settings.guide.jev_key = Some(crate::jev::KeyStore::Keychain);
+        s.review_ui.deep.jev_test = Some((KEY.into(), server.base.clone()));
+    });
+    run(&mut rt, 0.1);
+    assert!(!shows(&rt, "Connect Jev to grade answers"));
+    let grade = "review/dr/1/written/0/attempt/0/jev/grade";
+    assert!(rt.find(grade).is_some(), "the answer offers a grade");
+    rt.click(grade);
+    until(&mut rt, |rt| attempts(rt)[0].verdict.is_some());
+    assert_eq!(attempts(&rt)[0].verdict, Some(JevVerdict::Matches));
+    run(&mut rt, 0.1);
+    assert!(rt.find(grade).is_none(), "graded once");
+    assert_eq!(
+        server.bodies.lock().unwrap().len(),
+        2,
+        "the code and a control"
+    );
+}

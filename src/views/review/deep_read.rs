@@ -985,7 +985,18 @@ fn grade_line(s: &State, chapter_i: usize, pi: usize, ai: usize, a: &Attempt, k:
                 );
             }
             if s.settings.guide.jev_key.is_some() {
-                return None;
+                // Written before Jev was connected: graded when asked.
+                return Some(
+                    row().mt(6.0).child(
+                        Button::new("Grade with Jev")
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
+                                regrade(s, chapter_i, pi, ai, tx)
+                            })
+                            .build(k)
+                            .key(format!("{key}/jev/grade")),
+                    ),
+                );
             }
             Some(
                 row().mt(6.0).child(

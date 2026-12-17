@@ -178,7 +178,7 @@ pub(super) fn start_grade(
     tx.wake_at(tx.clock() + 0.05);
 }
 
-/// "Grade again" after a failed grade.
+/// "Grade again" after a failed grade, and "Grade with Jev" on an answer written before Jev was connected.
 pub(super) fn regrade(s: &mut State, chapter: usize, p: usize, attempt: usize, tx: &mut Tx) {
     if s.settings.guide.jev_key.is_some() && !grading(s, chapter, p, attempt) {
         start_grade(s, chapter, p, attempt, endpoint(s), tx);

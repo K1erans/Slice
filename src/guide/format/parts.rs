@@ -9,8 +9,8 @@ use super::questions::Tagged;
 use crate::guide::{
     CallFrame, ChangeEvidence, CodeRef, Decision, Deviation, DiffRef, Door, Provenance, QuizKind,
     QuizQuestion, Section, Sketch, SketchFormat, Whiteboard, WrittenPrompt, doors,
-    prompt::invisible,
 };
+use slice_core::job::invisible;
 
 const NO_CAP: usize = usize::MAX;
 /// No one field of model text is longer: the frame has to lay it out.

@@ -97,9 +97,7 @@ fn plain(s: &str, max: usize) -> bool {
 /// A job's progress line: what the host's `slice_core::job` makes of the tool's own output.
 fn progress(line: &str) -> bool {
     let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}')
-            || matches!(c, '\u{2060}'..='\u{2069}' | '\u{feff}')
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || slice_core::job::invisible(c)
     };
     !line.trim().is_empty() && line.chars().count() <= 120 && !line.chars().any(hidden)
 }

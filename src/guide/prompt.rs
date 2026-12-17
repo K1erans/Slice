@@ -210,7 +210,7 @@ fn fenced(lang: &str, text: &str) -> String {
 /// control character or Unicode line separator becomes a space, invisible characters go. A plain path stays verbatim.
 fn one_line(text: &str) -> String {
     text.chars()
-        .filter(|&c| !invisible(c))
+        .filter(|&c| !slice_core::job::invisible(c))
         .map(|c| {
             if c.is_whitespace() || c.is_control() {
                 ' '
@@ -223,30 +223,6 @@ fn one_line(text: &str) -> String {
         .to_owned()
 }
 
-/// Unicode's default-ignorable code points (bidi controls, zero-width and joiner characters, variation selectors,
-/// tag characters …): drawn as nothing, so untrusted text could hide words with them.
-pub(super) fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'
-            | '\u{34f}'
-            | '\u{61c}'
-            | '\u{115f}'..='\u{1160}'
-            | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0f}'
-            | '\u{feff}'
-            | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fff8}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e0fff}'
-    )
-}
 
 #[cfg(test)]
 mod tests;

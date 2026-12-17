@@ -283,7 +283,8 @@ pub(crate) fn clean(text: &str, max: usize) -> String {
 
 /// Unicode's default-ignorable code points (bidi controls, zero-width and joiner characters,
 /// variation selectors, tag characters …): drawn as nothing, so they can hide what text says.
-fn invisible(c: char) -> bool {
+/// Slice's other checks of untrusted text use the same table.
+pub fn invisible(c: char) -> bool {
     matches!(
         c,
         '\u{ad}'

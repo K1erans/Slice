@@ -226,6 +226,52 @@ impl Backend {
         }
     }
 
+    /// Starts a live AI job session on the repository's machine, for follow-up turns (Ask AI).
+    pub fn start_job(
+        &self,
+        tools: &harness::Tools,
+        request: JobRequest,
+    ) -> std::result::Result<Conversation, JobError> {
+        match self {
+            Self::Local => tools.start_job(request).map(|job| Conversation(Live::Local(job))),
+            // Lane `remote` replaces this arm.
+            Self::Remote(_) => Err(JobError {
+                kind: JobErrorKind::Failed,
+                message: "Follow-up questions on a repository host are not built yet.".into(),
+            }),
+        }
+    }
+
+    /// The id of the reviewer's newest `harness` session in this checkout (on `branch` when one
+    /// exists), read on the repository's machine. `None`: there is none.
+    pub fn session(&self, root: &Path, branch: &str, harness: Harness) -> Result<Option<String>> {
+        // Lane `remote` replaces both arms with `slice_core::context::latest_session`.
+        let _ = (root, branch, harness);
+        Ok(None)
+    }
+
+    /// Runs a connector's command on the repository's machine, in `run.cwd`.
+    pub fn run_command(
+        &self,
+        run: &slice_core::exec::CommandRun,
+        cancel: &AtomicBool,
+    ) -> Result<slice_core::exec::CommandOutput> {
+        match self {
+            Self::Local => slice_core::exec::run(run, cancel),
+            // Lane `remote` replaces this arm.
+            Self::Remote(_) => Err("Connectors on a repository host are not built yet.".into()),
+        }
+    }
+
+    /// The commits on HEAD that `base` doesn't have, newest first, at most 100, without files.
+    pub fn commits(&self, root: &Path, base: &str) -> Result<Vec<slice_core::Commit>> {
+        match self {
+            Self::Local => slice_core::read::commits(root, base),
+            // Lane `remote` replaces this arm.
+            Self::Remote(_) => Err("Commits on a repository host are not built yet.".into()),
+        }
+    }
+
     /// Uncommitted changes to tracked files, HEAD against the working tree.
     pub fn worktree_patch(&self, target: &Target) -> Result<Vec<FileDiff>> {
         match self.call(Request::WorktreePatch {
@@ -373,5 +419,44 @@ mod tests {
         ));
         let devbox = Client::get(&Host::parse("devbox").unwrap());
         assert!(matches!(there.backend(), Backend::Remote(c) if Arc::ptr_eq(&c, &devbox)));
+    }
+}
+
+/// A live AI job session on the repository's machine: progress, an answer per turn, another turn
+/// on request. Dropping it cancels the session.
+pub struct Conversation(Live);
+
+enum Live {
+    Local(slice_core::job::Job),
+    // Lane `remote` adds the host's session.
+}
+
+impl Conversation {
+    /// The next event, waiting at most `wait`. `Finished` is always last, and repeats.
+    pub fn next(&self, wait: std::time::Duration) -> Option<slice_core::job::JobEvent> {
+        match &self.0 {
+            Live::Local(job) => job.next(wait),
+        }
+    }
+
+    /// Another turn, after a `Result`.
+    pub fn send(&self, prompt: &str) -> Result<()> {
+        match &self.0 {
+            Live::Local(job) => job.send(prompt),
+        }
+    }
+
+    /// Ends the session after its last turn.
+    pub fn close(&self) {
+        match &self.0 {
+            Live::Local(job) => job.close(),
+        }
+    }
+
+    /// Stops it now; afterwards only `Finished`.
+    pub fn cancel(&self) {
+        match &self.0 {
+            Live::Local(job) => job.cancel(),
+        }
     }
 }

@@ -3,6 +3,7 @@
 pub mod actions;
 mod command;
 pub mod context;
+pub mod exec;
 #[cfg(any(test, feature = "fixture"))]
 pub mod fixture;
 pub mod harness;

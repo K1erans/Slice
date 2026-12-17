@@ -10,7 +10,7 @@ pub(crate) mod tests;
 
 use crate::remote::Host;
 use crate::state::*;
-pub use backend::{Backend, Location};
+pub use backend::{Backend, Conversation, Location};
 use rune::{El, Tx};
 #[cfg(test)]
 pub use slice_core::{fixture, read};

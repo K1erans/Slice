@@ -25,6 +25,7 @@ struct Seen {
     expect: Option<String>,
     body: serde_json::Value,
     /// The key showed up in some process's argv or environment while the request was open.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     key_in_proc: bool,
 }
 
@@ -219,6 +220,9 @@ fn sends_what_jrep_sends() {
     );
 }
 
+// Reads every process's argv and environment from /proc, which macOS doesn't have. The request
+// assertions above still run there.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_key_is_never_in_argv_or_environment() {
     let jev = fake(vec![Reply::Answer(|_| 0.9)]);

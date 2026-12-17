@@ -35,6 +35,8 @@ macro_rules! pair {
 
 mod checks;
 mod drafts;
+#[path = "guide_post.rs"]
+mod guide_post;
 mod open;
 mod threads;
 

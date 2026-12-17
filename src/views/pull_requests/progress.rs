@@ -29,6 +29,26 @@ pub(super) struct Record {
     /// Text not yet written and when it last changed.
     #[serde(skip)]
     typed: Option<(Drafts, f64)>,
+    /// What a guide of this PR last put in it (see [`super::pending::mirror`]).
+    #[serde(default, skip_serializing_if = "Mirror::is_empty")]
+    pub guide: Mirror,
+}
+
+/// A guide's comments as last mirrored into the pending review: its line comments by id and
+/// the block it wrote into the summary. Only changes since are applied, so a note the reader
+/// removed, or a summary they rewrote, stays as they left it until that comment changes.
+#[derive(Serialize, Deserialize, Default)]
+pub(super) struct Mirror {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lines: Vec<(u64, Inline)>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+}
+
+impl Mirror {
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.body.is_empty()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -40,6 +60,9 @@ pub(super) struct Note {
     pub excerpt: String,
     #[serde(skip)]
     pub outdated: bool,
+    /// The guide line comment this note mirrors; `None` for the reader's own notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guide: Option<u64>,
 }
 
 impl Note {
@@ -56,6 +79,7 @@ impl Note {
             line,
             fingerprint: fingerprint(f),
             outdated: false,
+            guide: None,
         }
     }
 }
@@ -283,7 +307,7 @@ fn read(path: &Path) -> io::Result<Record> {
 }
 
 fn write(path: &Path, data: &Record) -> io::Result<()> {
-    if data.notes.is_empty() && data.viewed.is_empty() && data.drafts.is_empty() {
+    if data.notes.is_empty() && data.viewed.is_empty() && data.drafts.is_empty() && data.guide.is_empty() {
         return match fs::remove_file(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             r => r,

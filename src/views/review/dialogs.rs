@@ -15,6 +15,7 @@ use crate::guide::{Review, ReviewAction, ReviewStatus, ReviewTarget};
 use crate::state::*;
 
 pub mod evidence;
+mod github;
 mod open_pr;
 pub mod posted;
 mod regenerate;
@@ -54,6 +55,9 @@ pub struct DialogsUi {
     pub summary: TextEdit,
     /// Mock post in flight: completes at this clock time (see [`poll`]).
     pub posting: Option<f64>,
+    /// A real guide's review on its way to GitHub: its decision and how many inline
+    /// comments it carries (see [`github::poll`]).
+    pub sending: Option<(ReviewAction, usize)>,
     /// Clock at the last poll: "posted 4 min ago" is read against it.
     pub now: f64,
     /// When that age next reads differently (see [`posted::tick`]).
@@ -94,7 +98,10 @@ pub fn open_submit(s: &mut State, action: ReviewAction, tx: &mut Tx) {
         }
         return;
     };
-    let own = s.pull_requests.iter().any(|p| p.number == n && p.mine);
+    let own = match github::pr(s) {
+        Some(n) => github::own(s, n),
+        None => s.pull_requests.iter().any(|p| p.number == n && p.mine),
+    };
     let summary = submit::default_summary(r);
     let ui = &mut s.review_ui.dialogs;
     ui.action = Some(if own { ReviewAction::Comment } else { action });
@@ -102,6 +109,11 @@ pub fn open_submit(s: &mut State, action: ReviewAction, tx: &mut Tx) {
     ui.posting = None;
     ui.open = Open::Submit;
     let _ = tx;
+}
+
+/// The submit dialog's post button: the open review's post with the decision picked.
+pub fn post(s: &mut State, tx: &mut Tx) {
+    submit::post(s, tx);
 }
 
 /// Open the Regenerate dialog (instructions).
@@ -123,7 +135,7 @@ pub fn open_pr_dialog(s: &mut State) {
 /// Close whichever dialog is open (not while posting).
 pub fn close(s: &mut State) {
     let ui = &mut s.review_ui.dialogs;
-    if ui.posting.is_some() {
+    if ui.posting.is_some() || ui.sending.is_some() {
         return;
     }
     ui.open = Open::None;
@@ -132,7 +144,7 @@ pub fn close(s: &mut State) {
 /// Completes the mock "Posting…" when due. The lead wires this into
 /// `state::poll` (or `review::poll`). Returns true when it changed state.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let aged = posted::tick(s, now, tx);
+    let aged = posted::tick(s, now, tx) | github::poll(s, now);
     match s.review_ui.dialogs.posting {
         Some(due) if now >= due => {
             submit::finish_post(s, tx);

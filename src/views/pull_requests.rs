@@ -5,7 +5,7 @@ mod controls;
 mod file_list;
 pub mod guided;
 mod open;
-mod pending;
+pub(crate) mod pending;
 mod progress;
 mod threads;
 mod tools;

@@ -505,6 +505,9 @@ fn a_server_folder_others_can_write_is_refused() {
     );
     client.connect().unwrap();
     kill_servers(&ssh.home());
+    while client.connection().is_some() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let dir = installed(&ssh.home(), &build());
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
     let before = ssh.commands().len();
@@ -1952,12 +1955,40 @@ fn a_home_that_isnt_a_full_path_is_refused_by_every_script() {
     );
 }
 
-/// Whether process `pid` is running (not gone, and not a zombie).
+/// Whether process `pid` is running (not gone, and not a zombie), through `ps`: macOS has no
+/// /proc.
 fn running(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-        stat.rsplit_once(')')
-            .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z'))
-    })
+    pid > 0
+        && std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .is_ok_and(|out| {
+                let stat = String::from_utf8_lossy(&out.stdout);
+                out.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+            })
+}
+
+#[test]
+fn running_sees_a_running_process_and_not_a_finished_one() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(running(pid), "a running process runs");
+    child.kill().unwrap();
+    // Killed but not yet reaped: a zombie, which has finished.
+    let start = std::time::Instant::now();
+    while running(pid) {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "a zombie is not running"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait().unwrap();
+    assert!(!running(pid), "a reaped process is gone");
+    assert!(!running(0), "no pid is no process");
 }
 
 #[test]

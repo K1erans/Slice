@@ -93,6 +93,8 @@ fn report(files: &[FileDiff]) -> Report {
     }
 }
 
+/// Review tools on a connected pull request: the summary card, running, findings, an error, Ask
+/// AI; and on the review page of local changes.
 pub fn summary(s: &mut State) {
     live_panel(s, Method::Ai);
 }

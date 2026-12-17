@@ -8,7 +8,15 @@ use super::*;
 use crate::ai::{Outcome, Tool};
 use crate::guide::ReviewTarget;
 use crate::theme::primary_kit;
-use crate::views::review::job::{self, Blocked};
+use crate::views::review::job;
+use crate::views::review::shell_pages::{self, Aim, approx_size, fact, minutes};
+
+const TOOLS: Aim = Aim {
+    key: "tools",
+    to: "run the review tools",
+    there: "run the review tools there",
+    diff: false,
+};
 
 /// File rows a summary card lists before "and n more"; progress lines on the running page.
 const FILE_ROWS: usize = 8;
@@ -155,40 +163,6 @@ fn tool_page(s: &State, p: &Panel, tool: Tool, k: &Kit) -> El {
 // ---------------------------------------------------------------------------
 // Summary card
 
-/// One fact on the summary card: a muted label, then its value.
-fn fact(key: &str, label: &str, value: String) -> El {
-    let m = colors();
-    row()
-        .key(key.to_owned())
-        .w_full()
-        .gap(12.0)
-        .items_start()
-        .child(
-            text(label.to_owned())
-                .font(ty::LABEL)
-                .color(m.fg_muted)
-                .w(120.0)
-                .min_w(120.0),
-        )
-        .child(
-            text(value)
-                .font(ty::LABEL)
-                .color(m.fg)
-                .wrap()
-                .grow(1.0)
-                .min_w(0.0),
-        )
-}
-
-/// "About 14 KB".
-fn approx_size(bytes: usize) -> String {
-    match bytes {
-        0..1024 => format!("About {bytes} bytes"),
-        1024..1_048_576 => format!("About {} KB", bytes.div_ceil(1024)),
-        _ => format!("About {:.1} MB", bytes as f64 / 1_048_576.0),
-    }
-}
-
 /// "this computer", "devbox".
 fn place_name(place: &str) -> String {
     if place == job::HERE {
@@ -266,7 +240,7 @@ fn summary(s: &State, p: &Panel, tool: Tool, k: &Kit) -> El {
                 .child(run)
                 .children(rules_missing.then(|| hint("Add a rule to run Custom review."))),
         ),
-        Some(b) => content.child(blocker(s, b, k)),
+        Some(b) => content.child(shell_pages::blocked(s, b, &TOOLS, k)),
     };
     let effort = o
         .effort
@@ -310,11 +284,12 @@ fn summary(s: &State, p: &Panel, tool: Tool, k: &Kit) -> El {
                 "{} · {effort}",
                 job::engine_label(o.harness, o.model.as_deref())
             ),
+            false,
         ))
-        .child(fact("tools/place", "Runs on", o.place.clone()))
-        .child(fact("tools/size", "Prompt", approx_size(o.bytes())));
+        .child(fact("tools/place", "Runs on", o.place.clone(), false))
+        .child(fact("tools/size", "Prompt", approx_size(o.bytes()), false));
     if tool == Tool::Review {
-        facts = facts.child(fact("tools/passes", "Passes", plan.passes.join(" · ")));
+        facts = facts.child(fact("tools/passes", "Passes", plan.passes.join(" · "), false));
     }
     facts = facts.child(fact(
         "tools/also",
@@ -324,6 +299,7 @@ fn summary(s: &State, p: &Panel, tool: Tool, k: &Kit) -> El {
         } else {
             also.join(" · ")
         },
+        false,
     ));
     let mut files = col()
         .key("tools/files")
@@ -418,83 +394,8 @@ fn rules(p: &Panel, k: &Kit) -> El {
         )
 }
 
-/// Why no tool can run now, and the way to fix it.
-fn blocker(s: &State, blocked: &Blocked, k: &Kit) -> El {
-    let mut out = col().key("tools/blocked").w_full().gap(12.0);
-    match blocked {
-        Blocked::Checking => {
-            out = out.child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(Spinner::new().size(16.0).color(colors().fg_muted).build(k))
-                    .child(hint("Checking your coding tools…")),
-            );
-        }
-        Blocked::NotConnected => {
-            out = out
-                .child(
-                    Callout::warning()
-                        .title("No coding tool is connected")
-                        .description("Connect Codex or Claude Code and choose your preferred one in Settings → Account to run the review tools.")
-                        .build(k)
-                        .key("tools/not-connected"),
-                )
-                .child(
-                    Button::new("Open Settings")
-                        .icon(&icons::SETTINGS)
-                        .on_press(|s: &mut State| crate::views::settings::open(s, SettingsTab::Account))
-                        .build(k)
-                        .key("tools/settings")
-                        .self_start(),
-                );
-        }
-        Blocked::HostSignedOut { host, harness } => {
-            let (host_name, name, harness) = (host.as_str().to_owned(), harness.name(), *harness);
-            let how = if harness.device_sign_in().is_some() {
-                format!(
-                    "Sign in to {name} on {host_name} to run the review tools there, next to the code."
-                )
-            } else {
-                format!(
-                    "Run `{}` on {host_name} in a terminal, then refresh.",
-                    harness.terminal_command()
-                )
-            };
-            out = out
-                .child(
-                    Callout::warning()
-                        .title(format!("No coding tool is signed in on {host_name}"))
-                        .description(how)
-                        .build(k)
-                        .key("tools/host-signed-out"),
-                )
-                .child(
-                    Button::new(format!("Sign in on {host_name}"))
-                        .icon(&icons::LOG_IN)
-                        .on_press(move |s: &mut State, tx: &mut Tx| {
-                            crate::accounts::sign_in_host(s, harness, tx)
-                        })
-                        .build(k)
-                        .key("tools/host-sign-in")
-                        .self_start(),
-                );
-            if let Some(panel) = crate::views::welcome::pending(s, k) {
-                out = out.child(panel);
-            }
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // Running and errors
-
-/// "0:42", "12:05".
-fn minutes(sec: f64) -> String {
-    let sec = sec.max(0.0).floor() as u64;
-    format!("{}:{:02}", sec / 60, sec % 60)
-}
 
 fn running(p: &Panel, tool: Tool, r: &real::Running, k: &Kit) -> El {
     let m = colors();
@@ -748,7 +649,7 @@ fn ask(s: &State, p: &Panel, k: &Kit) -> El {
             .child(ui::primary_when_actionable(send, can_ask, k).key("tools/send")),
     );
     if let Some(b) = &blocked {
-        body = body.child(blocker(s, b, k));
+        body = body.child(shell_pages::blocked(s, b, &TOOLS, k));
     }
     if let Some((started, line)) = &p.asking {
         let t = target.clone();

@@ -217,7 +217,7 @@ fn previous(plan: &Plan) -> &[Finding] {
     plan.previous.as_ref().map_or(&[], |r| &r.findings)
 }
 
-/// The report of this round: the fresh findings merged with the last round's.
+/// The report of this round: the fresh findings merged with the last round's, most severe first.
 fn report(
     setup: &Setup,
     plan: &Plan,
@@ -225,8 +225,11 @@ fn report(
     reviewers: Vec<String>,
     dropped: u32,
 ) -> Outcome {
+    let mut findings = super::rereview(previous(plan), fresh, &setup.files);
+    // Blocking first, then Should fix, then Nit; the reviewers' order within each.
+    findings.sort_by_key(|f| crate::guide::Severity::ALL.iter().position(|s| *s == f.severity));
     Outcome::Report(Report {
-        findings: super::rereview(previous(plan), fresh, &setup.files),
+        findings,
         reviewers,
         round: plan.previous.as_ref().map_or(1, |r| r.round + 1),
         dropped,

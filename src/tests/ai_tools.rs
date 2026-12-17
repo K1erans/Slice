@@ -578,6 +578,65 @@ fn ai_rereview_sends_the_last_round_and_keeps_dismissed_findings_dismissed() {
 }
 
 #[test]
+fn ai_decision_after_a_failed_rerun_at_the_same_revision_is_kept() {
+    let fake = Fake::new();
+    review_answers(&fake);
+    let setup = fake.setup(branch(), files());
+    let first = report(run(&setup, Tool::Review, &[]).2);
+    fake.touch("quality.fail");
+    fake.touch("security.fail");
+    assert!(run(&setup, Tool::Review, &[]).2.is_err());
+    let store = fake.store();
+    let id = first.findings[0].id.clone();
+    assert!(ai::set_state(&store, &setup.revision, Tool::Review, &id, State::Dismissed).unwrap());
+    // What a reload shows: the latest round, with the decision.
+    let Some((_, Outcome::Report(r))) = ai::last(&store, &setup.revision, Tool::Review) else {
+        panic!("no stored report")
+    };
+    assert_eq!(r.findings[0].state, State::Dismissed);
+    // The failed run's own record stays as it was.
+    let record = store.get(&setup.revision, JobKind::Review).unwrap();
+    assert!(matches!(record.status, JobStatus::Failed(_)));
+}
+
+#[test]
+fn ai_findings_come_blocking_first_then_should_fix_then_nit() {
+    let fake = Fake::new();
+    let mut nit = finding("a.rs", 2, 2, "suggestion", "Name it");
+    nit["rule"] = json!(1);
+    let mut should = finding("a.rs", 3, 3, "warning", "Should one");
+    should["rule"] = json!(1);
+    let mut blocking = finding("a.rs", 2, 3, "critical", "Blocking one");
+    blocking["rule"] = json!(1);
+    let mut should2 = finding("b.rs", 1, 1, "warning", "Should two");
+    should2["rule"] = json!(1);
+    fake.answer("custom", &json!({"findings": [nit, should, blocking, should2]}));
+    let setup = fake.setup(branch(), files());
+    let r = report(run(&setup, Tool::Custom, &["A rule.".into()]).2);
+    let got: Vec<&str> = r.findings.iter().map(|f| f.title.as_str()).collect();
+    assert_eq!(got, ["Blocking one", "Should one", "Should two", "Name it"]);
+}
+
+#[test]
+fn ai_every_tool_asks_for_plain_text() {
+    let fake = Fake::new();
+    review_answers(&fake);
+    let setup = fake.setup(branch(), files());
+    let _ = run(&setup, Tool::Review, &[]);
+    let _ = run(&setup, Tool::Custom, &["A rule.".into()]);
+    let _ = run(&setup, Tool::Tour, &[]);
+    let _ = run(&setup, Tool::Semantic, &[]);
+    let mut ask = Ask::start(setup.clone(), ai::prepare(&setup, Tool::Ask, &[]));
+    ask.ask("Why?", None);
+    answer(&mut ask);
+    let prompts = fake.prompts();
+    assert_eq!(prompts.len(), 7, "three review passes, custom, tour, semantic, ask");
+    for prompt in prompts {
+        assert!(prompt.contains("Write plain text, not Markdown"), "{prompt}");
+    }
+}
+
+#[test]
 fn ai_custom_review_runs_the_rules_and_names_each_finding_by_its_rule() {
     let fake = Fake::new();
     let setup = fake.setup(branch(), files());
@@ -811,6 +870,29 @@ fn ai_ask_cancel_stops_the_turn_and_the_next_question_starts_again() {
     let pid = fake.pids()[1].clone();
     drop(ask);
     wait_for("the dropped conversation to stop", || !alive(&pid));
+}
+
+#[test]
+fn ai_ask_dropped_ends_its_session_busy_or_idle() {
+    let fake = Fake::new();
+    let setup = fake.setup(branch(), files());
+    let plan = ai::prepare(&setup, Tool::Ask, &[]);
+    // Idle: the session is closed after its last answer.
+    let mut ask = Ask::start(setup.clone(), plan.clone());
+    ask.ask("Why?", None);
+    assert_eq!(answer(&mut ask), AskEvent::Answer("Answer 1".into()));
+    let pid = fake.pids()[0].clone();
+    drop(ask);
+    wait_for("the idle session to end", || !alive(&pid));
+
+    // Busy: the question being answered is stopped.
+    fake.touch("ask.slow");
+    let mut ask = Ask::start(setup, plan);
+    ask.ask("Slow?", None);
+    wait_for("the second session", || fake.pids().len() == 2);
+    let pid = fake.pids()[1].clone();
+    drop(ask);
+    wait_for("the busy session to end", || !alive(&pid));
 }
 
 #[test]

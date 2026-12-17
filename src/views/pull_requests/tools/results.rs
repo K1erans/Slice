@@ -124,7 +124,7 @@ pub(super) fn findings(s: &State, p: &Panel, tool: Tool, r: &ai::Report, old: bo
         if f.state == ai::State::Dismissed && !slot.show_dismissed {
             continue;
         }
-        content = content.child(finding(s, p, tool, i, f, files, pr, k));
+        content = content.child(finding(s, p, tool, i, f, files, pr, old, k));
     }
     content
 }
@@ -138,6 +138,7 @@ fn finding(
     f: &ai::Finding,
     files: &[FileDiff],
     pr: Option<u32>,
+    old: bool,
     k: &Kit,
 ) -> El {
     let m = colors();
@@ -239,7 +240,9 @@ fn finding(
             .key(format!("tools/dismiss/{i}")),
         );
     }
-    let can_add = f.state == ai::State::Open && pr.is_none_or(|n| real::can_queue(s, n, f));
+    // An older revision's lines may name other code now: Send to… only.
+    let can_add =
+        !old && f.state == ai::State::Open && pr.is_none_or(|n| real::can_queue(s, n, f));
     if can_add {
         let (t, id) = (p.target.clone(), f.id.clone());
         bar = bar.child(

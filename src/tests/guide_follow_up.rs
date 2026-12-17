@@ -692,7 +692,12 @@ fn reopen_posted(opened: Opened) {
     assert!(unsent(&rt).is_empty(), "nothing new to send");
 
     // Back to pull requests, then Resume review: the guide, its header saying Posted ✓.
-    review(&mut rt, |r| r.submitted = Some(Submitted::Posted { action: ReviewAction::RequestChanges, inline: 1 }));
+    review(&mut rt, |r| {
+        r.submitted = Some(Submitted::Posted {
+            action: ReviewAction::RequestChanges,
+            inline: 1,
+        })
+    });
     press(&mut rt, "review/done/back");
     press(&mut rt, "prs/guided-review");
     assert!(job::ready_shown(&rt.state));

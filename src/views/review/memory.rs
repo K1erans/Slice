@@ -20,7 +20,10 @@ use super::chapters::severity_badge;
 use super::whiteboard::atoms::{chip, keyable};
 use rune_kit::{Badge, BadgeVariant};
 
-use crate::guide::{CarryDecision, CarryEntry, CarryPlace, CarryStatus, CodeRef, GlobalComment, LineComment, Review, SectionComment, Side};
+use crate::guide::{
+    CarryDecision, CarryEntry, CarryPlace, CarryStatus, CodeRef, GlobalComment, LineComment,
+    Review, SectionComment,
+};
 use crate::icons;
 use crate::state::*;
 use crate::theme::{colors, size, ty};
@@ -72,8 +75,8 @@ pub fn place_label(e: &CarryEntry) -> String {
 }
 
 /// "Still applies": back into this review.
-/// - On lines: on its line (marked "From last round") while the file is still
-///   in the diff; as a general comment when not.
+/// - On lines: on its lines, side and range as written (marked "From last
+///   round"), while the file is still in the diff; as a general comment when not.
 /// - On a chapter: on that chapter while a chapter of that title is in the
 ///   guide; as a general comment naming it when not.
 /// - On the whole change: a general comment again.
@@ -117,9 +120,9 @@ pub fn keep(s: &mut State, id: u64) {
         CarryPlace::Line => r.line_comments.push(LineComment {
             id: new_id,
             file: e.file.clone(),
-            side: Side::Additions,
+            side: e.side,
             start: e.line,
-            end: e.line,
+            end: e.end.max(e.line),
             text: e.text.clone(),
             severity: e.severity,
             from_last_round: true,
@@ -596,6 +599,32 @@ mod tests {
                 .text
                 .starts_with("Earlier, on `src/refunds/status.ts` line 12: ")
         );
+    }
+
+    #[test]
+    fn still_applies_keeps_an_unsent_comments_side_and_range() {
+        use crate::guide::Side;
+        let mut s = State::new();
+        scene_carry_over_unsent(&mut s);
+        let e = s
+            .review
+            .as_mut()
+            .unwrap()
+            .carry_over
+            .iter_mut()
+            .find(|e| e.id == 9011)
+            .unwrap();
+        // Written on removed lines 35..=37, which have changed since.
+        e.side = Side::Deletions;
+        e.end = 37;
+        keep(&mut s, 9011);
+        let r = s.review.as_ref().unwrap();
+        let c = r
+            .line_comments
+            .iter()
+            .find(|c| c.id == 9011)
+            .expect("back on its lines");
+        assert_eq!((c.side, c.start, c.end), (Side::Deletions, 35, 37));
     }
 
     #[test]

@@ -398,7 +398,10 @@ pub struct CarryEntry {
     pub id: u64,
     /// Empty unless `place` is [`CarryPlace::Line`].
     pub file: String,
+    /// Its lines, `line..=end` on `side`.
     pub line: u32,
+    pub side: Side,
+    pub end: u32,
     /// The anchored line's text.
     pub anchor: String,
     pub text: String,

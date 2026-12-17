@@ -678,3 +678,101 @@ fn the_queue_runs_two_at_once_and_a_failure_skips_the_rest() {
     );
     assert_eq!(done(&rt.state), 2);
 }
+
+one!(a_guide_rule_chains_into_a_door_rule, chain);
+
+/// The two-step chain with real actions and fake harnesses: a push runs rule "guide" (Guided review), whose one-way
+/// chapter lets the waiting rule "doors" (any chapter one-way → AI review) fire once on the same head. Nothing is
+/// selected and the review page stays closed throughout.
+fn chain(opened: Opened) {
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    let fake = crate::tests::ai_ui::Fake::new();
+    fake.answer("ask", &crate::tests::guide_engine::guide(&["test.rs"]));
+    fake.review(["test.rs", "test.rs"]);
+    rt.state.review_ui.engine = Some(fake.engine());
+    let mut doors = rule("doors", Event::Pushed, vec![Condition::AnyOneWay]);
+    doors.actions = vec![Action::Run {
+        job: Job::AiReview,
+        engine: None,
+    }];
+    save(&mut rt, vec![rule("guide", Event::Pushed, vec![]), doors]);
+    tick(&mut rt);
+    {
+        let live = rt.state.github.live.as_mut().unwrap();
+        (live.selected, live.sha) = (None, None);
+    }
+
+    push(&mut rt);
+    let until = Instant::now() + Duration::from_secs(60);
+    while done(&rt.state) < 2 {
+        assert!(
+            Instant::now() < until,
+            "the chain stalled: {:#?}",
+            engine::log(&rt.state)
+        );
+        assert!(
+            !engine::log(&rt.state).iter().any(|e| matches!(
+                e.outcome,
+                Outcome::Failed(_) | Outcome::Cancelled(_) | Outcome::Skipped(_)
+            )),
+            "{:#?}",
+            engine::log(&rt.state)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        rt.frame(0.05);
+    }
+    let log: Vec<(String, String, Outcome)> = engine::log(&rt.state)
+        .iter()
+        .map(|e| (e.rule.clone(), e.action.clone(), e.outcome.clone()))
+        .collect();
+    assert_eq!(
+        log,
+        [
+            (
+                "guide".into(),
+                "Guided review".into(),
+                Outcome::Done("One-way door".into())
+            ),
+            (
+                "doors".into(),
+                "AI review".into(),
+                Outcome::Done("2 findings".into())
+            ),
+        ]
+    );
+    let doors_entry = &engine::log(&rt.state)[1];
+    assert_eq!(doors_entry.head, "def");
+    assert_eq!(doors_entry.matched, ["A chapter is a one-way door"]);
+    let store = fake.store();
+    assert_eq!(
+        store.assessed_doors(42, "def"),
+        Some(vec![Some(DoorKind::OneWay)])
+    );
+    let revision = crate::jobs::Revision::PullRequest {
+        number: 42,
+        head: "def".into(),
+    };
+    let review = store
+        .get(&revision, crate::jobs::JobKind::Review)
+        .expect("an AI review record");
+    assert_eq!(
+        review.trigger,
+        Trigger::Automation {
+            rule: "doors".into(),
+            name: "Rule doors".into()
+        }
+    );
+    assert!(
+        rt.state.review_ui.real.is_none(),
+        "the review page stayed closed"
+    );
+
+    // Another refresh on the same head starts nothing.
+    let runs = fake.runs();
+    tick(&mut rt);
+    run(&mut rt, 0.5);
+    assert_eq!(fake.runs(), runs);
+    assert_eq!(engine::log(&rt.state).len(), 2);
+    fs::remove_file("changed").unwrap();
+}

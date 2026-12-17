@@ -1,14 +1,18 @@
 //! The Slice server's wire protocol. Each frame is a 4-byte big-endian length and a JSON
 //! [`Envelope`]; the id pairs a reply with its request, so the main job, the stats worker and
-//! Review share one connection. Requests are a closed set that mirrors the Git layer: there is
-//! no request that runs a command.
+//! Review share one connection. Requests are a closed set that mirrors the Git layer; the only
+//! request that runs a command of the user's choosing is [`Request::RunCommand`], their own
+//! connector, in a checkout's root.
 use crate::command::Children;
 use crate::context::RepoContext;
+use crate::exec::{self, CommandOutput, CommandRun};
 use crate::harness::{Harness, HarnessStatus, Prompt, Tools};
 use crate::inbox::{self, Checkout, PrHead};
-use crate::job::{self, JobError, JobErrorKind, JobEvent, JobOutput, JobRequest};
+use crate::job::{self, Job, JobError, JobErrorKind, JobEvent, JobOutput, JobRequest};
 use crate::worktree::Open;
-use crate::{Action, FileDiff, FileStat, Result, Snapshot, Target, context, read, worktree};
+use crate::{
+    Action, Commit, FileDiff, FileStat, Result, Snapshot, Target, context, read, worktree,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -19,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Bumped whenever a request or reply changes shape.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 /// Written by the Slice server on stdout before its first frame, after a newline (see
 /// [`announce`]). The client discards whatever comes before it, up to [`MARKER_WITHIN`] bytes,
@@ -92,7 +96,7 @@ pub enum Request {
     SignIn {
         harness: Harness,
     },
-    /// Stops the running request `id` (a SignIn or a Job).
+    /// Stops the running request `id` (a SignIn, a Job, a Conversation or a RunCommand).
     Cancel {
         id: u64,
     },
@@ -111,6 +115,39 @@ pub enum Request {
     /// Uncommitted changes to tracked files, HEAD against the working tree.
     WorktreePatch {
         target: Target,
+    },
+    /// Starts a live AI job session, like `Job`, that takes more turns: `Response::JobProgress`
+    /// and one `Response::Answer` per turn reply with the same id, then `Response::Conversation`
+    /// once the session is over and its tool is gone. It ends on `Close` after its last turn,
+    /// on `Cancel`, at its limit, on an error, and when the connection ends.
+    Conversation {
+        request: JobRequest,
+    },
+    /// Sends another turn to the running conversation `id`, after its last `Answer`.
+    Turn {
+        id: u64,
+        prompt: String,
+    },
+    /// Ends the running conversation `id` after its last turn.
+    Close {
+        id: u64,
+    },
+    /// Runs the user's own command (a connector) in the checkout root `run.cwd` names;
+    /// `Cancel` stops it.
+    RunCommand {
+        run: CommandRun,
+    },
+    /// The id of the user's newest `harness` session in the checkout at `root`; see
+    /// `context::session`.
+    Session {
+        root: PathBuf,
+        branch: String,
+        harness: Harness,
+    },
+    /// The commits on HEAD that `base` doesn't have; see `read::commits`.
+    Commits {
+        root: PathBuf,
+        base: String,
     },
 }
 
@@ -146,6 +183,15 @@ pub enum Response {
     Job(std::result::Result<JobOutput, JobError>),
     Context(Result<RepoContext>),
     WorktreePatch(Result<Vec<FileDiff>>),
+    /// Interim: one turn's answer in a conversation.
+    Answer(JobOutput),
+    /// The conversation is over: `Ok` after `Close`, or why it ended.
+    Conversation(std::result::Result<(), JobError>),
+    Turn(Result<()>),
+    Closed,
+    RunCommand(Result<CommandOutput>),
+    Session(Result<Option<String>>),
+    Commits(Result<Vec<Commit>>),
     Cancelled,
     /// The request couldn't be read, or its answer couldn't be sent.
     Error(String),
@@ -154,7 +200,10 @@ pub enum Response {
 impl Response {
     /// More replies with the same id follow this one.
     pub fn interim(&self) -> bool {
-        matches!(self, Response::Prompt(_) | Response::JobProgress(_))
+        matches!(
+            self,
+            Response::Prompt(_) | Response::JobProgress(_) | Response::Answer(_)
+        )
     }
 }
 
@@ -266,6 +315,7 @@ pub fn serve(
         tools: Arc::new(tools),
         sign_in: Arc::default(),
         jobs: Arc::default(),
+        conversations: Arc::default(),
         closed: Arc::default(),
         build: build.to_owned(),
     };
@@ -314,8 +364,11 @@ struct Connection<W> {
     tools: Arc<Tools>,
     /// The running sign-in's id and its cancel flag; one at a time per connection.
     sign_in: Arc<Mutex<Option<SignIn>>>,
-    /// The running jobs' ids and cancel flags, any number at a time.
+    /// The running jobs', conversations' and commands' ids and cancel flags, any number at a
+    /// time.
     jobs: Arc<Mutex<Vec<RunningJob>>>,
+    /// The running conversations by id, for their next turn and their close.
+    conversations: Arc<Mutex<HashMap<u64, Arc<Job>>>>,
     /// Set when the connection ends, so harness status checks stop too.
     closed: Arc<AtomicBool>,
     build: String,
@@ -324,7 +377,7 @@ struct Connection<W> {
 /// A running sign-in's request id and its cancel flag.
 type SignIn = (u64, Arc<AtomicBool>);
 
-/// A running job's request id and its cancel flag.
+/// A running job's, conversation's or command's request id and its cancel flag.
 type RunningJob = (u64, Arc<AtomicBool>);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -417,6 +470,50 @@ fn listen<W: Write + Send + 'static>(
                     lock(&jobs).retain(|(_, flag)| !Arc::ptr_eq(flag, &cancel));
                 })
             }
+            Request::Conversation { request } => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                lock(&c.jobs).push((id, cancel.clone()));
+                let (jobs, conversations) = (c.jobs.clone(), c.conversations.clone());
+                Box::new(move || {
+                    converse(&tools, request, &cancel, &conversations, id, |response| {
+                        let _ = reply(&output, id, &response);
+                    });
+                    lock(&jobs).retain(|(_, flag)| !Arc::ptr_eq(flag, &cancel));
+                })
+            }
+            Request::Turn {
+                id: running,
+                prompt,
+            } => {
+                let job = lock(&c.conversations).get(&running).cloned();
+                let result = match job {
+                    Some(job) => job.send(&prompt),
+                    None => Err(ENDED.into()),
+                };
+                reply(&output, id, &Response::Turn(result))?;
+                continue;
+            }
+            Request::Close { id: running } => {
+                if let Some(job) = lock(&c.conversations).get(&running) {
+                    job.close();
+                }
+                reply(&output, id, &Response::Closed)?;
+                continue;
+            }
+            Request::RunCommand { run } => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                lock(&c.jobs).push((id, cancel.clone()));
+                let jobs = c.jobs.clone();
+                Box::new(move || {
+                    let result = if checkout_root(&run.cwd) {
+                        exec::run(&run, &cancel)
+                    } else {
+                        Err(NOT_ROOT.into())
+                    };
+                    lock(&jobs).retain(|(_, flag)| !Arc::ptr_eq(flag, &cancel));
+                    let _ = reply(&output, id, &Response::RunCommand(result));
+                })
+            }
             Request::Harness { harness } => {
                 let closed = c.closed.clone();
                 Box::new(move || {
@@ -470,12 +567,29 @@ pub fn answer(request: Request) -> Response {
             plan,
         } => Response::Context(context::read(&path, &branch, &paths, plan)),
         Request::WorktreePatch { target } => Response::WorktreePatch(read::worktree_patch(&target)),
+        Request::Session {
+            root,
+            branch,
+            harness,
+        } => Response::Session(context::session(&root, &branch, harness)),
+        // `git log` would read a base that starts with `-` as an option, `--output` among them.
+        Request::Commits { base, .. } if base.is_empty() || base.starts_with('-') => {
+            Response::Commits(Err("The comparison base is not valid.".into()))
+        }
+        Request::Commits { root, base } => Response::Commits(read::commits(&root, &base)),
         // A harness runs with the tools `serve` was given, and a sign-in needs the connection
         // for its prompts; Slice checks its own computer's harnesses through the accounts module.
+        // A command is cancelled through the connection too.
         Request::Harness { .. }
         | Request::SignIn { .. }
         | Request::Cancel { .. }
-        | Request::Job { .. } => Response::Error("Only the Slice server runs a harness.".into()),
+        | Request::Job { .. }
+        | Request::Conversation { .. }
+        | Request::Turn { .. }
+        | Request::Close { .. }
+        | Request::RunCommand { .. } => {
+            Response::Error("Only the Slice server runs a harness.".into())
+        }
     }
 }
 
@@ -494,10 +608,7 @@ fn run_job(
 ) {
     let harness = request.harness;
     if !checkout_root(&request.cwd) {
-        return answer(Err(JobError {
-            kind: JobErrorKind::Failed,
-            message: "The folder isn't the root of a Git checkout.".into(),
-        }));
+        return answer(Err(not_root()));
     }
     let job = match tools.start_job(request) {
         Ok(job) => job,
@@ -539,6 +650,69 @@ fn run_job(
                 return;
             }
         }
+    }
+}
+
+/// Runs one conversation for a client: each reply to `send`, the last one
+/// `Response::Conversation`, sent as soon as the session's end is known. Like [`run_job`], it
+/// returns only once the tool's process group is gone.
+fn converse(
+    tools: &Tools,
+    request: JobRequest,
+    cancel: &AtomicBool,
+    conversations: &Mutex<HashMap<u64, Arc<Job>>>,
+    id: u64,
+    mut send: impl FnMut(Response),
+) {
+    let harness = request.harness;
+    if !checkout_root(&request.cwd) {
+        return send(Response::Conversation(Err(not_root())));
+    }
+    let job = match tools.start_job(request) {
+        Ok(job) => Arc::new(job),
+        Err(e) => return send(Response::Conversation(Err(e))),
+    };
+    lock(conversations).insert(id, job.clone());
+    let mut ended = false;
+    // The session's end goes out once, as soon as it is known; the loop runs on until the
+    // tool's process group is gone.
+    fn end(
+        result: std::result::Result<(), JobError>,
+        ended: &mut bool,
+        send: &mut impl FnMut(Response),
+    ) {
+        if !std::mem::replace(ended, true) {
+            send(Response::Conversation(result));
+        }
+    }
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            job.cancel();
+            let cancelled = job::error(harness, JobErrorKind::Cancelled, None);
+            end(Err(cancelled), &mut ended, &mut send);
+        }
+        match job.next(Duration::from_millis(50)) {
+            None => {}
+            Some(JobEvent::Progress(line)) if !ended => send(Response::JobProgress(line)),
+            Some(JobEvent::Result(output)) if !ended => send(Response::Answer(output)),
+            Some(JobEvent::Progress(_) | JobEvent::Result(_)) => {}
+            Some(JobEvent::Error(e)) => end(Err(e), &mut ended, &mut send),
+            Some(JobEvent::Finished) => break,
+        }
+    }
+    lock(conversations).remove(&id);
+    end(Ok(()), &mut ended, &mut send);
+}
+
+/// What `Turn` answers for a conversation that isn't running.
+const ENDED: &str = "This session has ended.";
+
+const NOT_ROOT: &str = "The folder isn't the root of a Git checkout.";
+
+fn not_root() -> JobError {
+    JobError {
+        kind: JobErrorKind::Failed,
+        message: NOT_ROOT.into(),
     }
 }
 

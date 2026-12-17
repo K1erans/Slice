@@ -81,6 +81,85 @@ pub(super) fn latest(
     fallback.map(|(session, words)| plan(&session, &words))
 }
 
+/// The id of the newest `harness` session that ran in `root`, preferring one on `branch`
+/// among the newest few; see `context::latest_session`.
+pub(super) fn latest_session(
+    home: &Path,
+    codex: &Path,
+    root: &Path,
+    branch: &str,
+    harness: Harness,
+    now: u64,
+) -> Option<String> {
+    let real_root = fs::canonicalize(root).ok();
+    let mut sessions: Vec<(Session, String)> = match harness {
+        Harness::Claude => claude_sessions(home, root)
+            .into_iter()
+            .filter_map(|s| {
+                let id = s.path.file_stem()?.to_str()?.to_owned();
+                Some((s, id))
+            })
+            .collect(),
+        Harness::Codex => codex_sessions(codex, root, real_root.as_deref(), now)
+            .into_iter()
+            .filter_map(|s| {
+                let id = codex_meta(&s.path)?["id"].as_str()?.to_owned();
+                Some((s, id))
+            })
+            .collect(),
+    };
+    sessions
+        .retain(|(s, id)| now.saturating_sub(s.modified) < MAX_AGE_SECS && super::session_id(id));
+    sessions.sort_by_key(|(s, _)| std::cmp::Reverse(s.modified));
+    let mut fallback = None;
+    for (session, id) in sessions.into_iter().take(MAX_CHECKED) {
+        let on_branch = match harness {
+            Harness::Claude => {
+                let Some(file) = open_regular(&session.path) else {
+                    continue;
+                };
+                let (on_branch, cwd) = claude_place(lines(file), branch);
+                // Two checkouts can share a slug (`a-b` and `a/b`): the session must have run in this one.
+                let here = cwd.is_some_and(|cwd| {
+                    cwd.starts_with(root)
+                        || real_root.as_deref().is_some_and(|real| {
+                            fs::canonicalize(&cwd).is_ok_and(|c| c.starts_with(real))
+                        })
+                });
+                if !here {
+                    continue;
+                }
+                on_branch
+            }
+            Harness::Codex => session.branch.as_deref() == Some(branch),
+        };
+        if on_branch || branch.is_empty() {
+            return Some(id);
+        }
+        fallback.get_or_insert(id);
+    }
+    fallback
+}
+
+/// Whether a transcript's record names `branch`, and the folder the session started in.
+fn claude_place(transcript: impl Iterator<Item = String>, branch: &str) -> (bool, Option<PathBuf>) {
+    let mut on_branch = false;
+    let mut cwd = None;
+    for line in transcript {
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        on_branch |= record["gitBranch"].as_str() == Some(branch);
+        if cwd.is_none() {
+            cwd = record["cwd"].as_str().map(PathBuf::from);
+        }
+        if on_branch && cwd.is_some() {
+            break;
+        }
+    }
+    (on_branch, cwd)
+}
+
 fn plan(session: &Session, words: &Words) -> Plan {
     let (text, messages) = words.capped();
     Plan {

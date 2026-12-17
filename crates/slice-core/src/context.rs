@@ -47,6 +47,12 @@ const GLOSSARY_BYTES: u64 = 16 * 1024;
 
 /// Reads the context for `root` with the user's own home folder and Codex folder (`$CODEX_HOME`).
 pub fn read(root: &Path, branch: &str, paths: &[String], plan: bool) -> crate::Result<RepoContext> {
+    let (home, codex, now) = own_folders();
+    read_with(&home, &codex, root, branch, paths, plan, now)
+}
+
+/// The user's home folder, Codex folder (`$CODEX_HOME`, else `~/.codex`) and the time now.
+fn own_folders() -> (PathBuf, PathBuf, u64) {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_default();
@@ -57,7 +63,43 @@ pub fn read(root: &Path, branch: &str, paths: &[String], plan: bool) -> crate::R
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    read_with(&home, &codex, root, branch, paths, plan, now)
+    (home, codex, now)
+}
+
+/// The id of the user's newest `harness` session in the checkout at `root` (on `branch` when one
+/// is), read with their own home and Codex folders, so a connector can resume it.
+pub fn session(root: &Path, branch: &str, harness: Harness) -> crate::Result<Option<String>> {
+    if !root.is_dir() {
+        return Err("The repository folder is missing.".into());
+    }
+    let (home, codex, now) = own_folders();
+    Ok(latest_session(&home, &codex, root, branch, harness, now))
+}
+
+/// [`session`] with the folders and clock given. Claude Code's id is its transcript's file
+/// name; Codex's is the `id` its rollout's `session_meta` names. Sessions older than two weeks,
+/// and ids that aren't [`session_id`]s, are skipped.
+pub fn latest_session(
+    home: &Path,
+    codex_home: &Path,
+    root: &Path,
+    branch: &str,
+    harness: Harness,
+    now: u64,
+) -> Option<String> {
+    plan::latest_session(home, codex_home, root, branch, harness, now)
+}
+
+/// A session id that is safe as one command-line word: ASCII letters, digits, `-` and `_`,
+/// not starting with `-` (so it can't read as an option), at most 128 characters. Real ids
+/// are UUIDs.
+pub fn session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// [`read`] with the home folder and clock given, for tests. Codex sessions are read from `<home>/.codex`.

@@ -233,21 +233,31 @@ impl Backend {
         request: JobRequest,
     ) -> std::result::Result<Conversation, JobError> {
         match self {
-            Self::Local => tools.start_job(request).map(|job| Conversation(Live::Local(job))),
-            // Lane `remote` replaces this arm.
-            Self::Remote(_) => Err(JobError {
-                kind: JobErrorKind::Failed,
-                message: "Follow-up questions on a repository host are not built yet.".into(),
-            }),
+            Self::Local => tools
+                .start_job(request)
+                .map(|job| Conversation(Live::Local(job))),
+            Self::Remote(c) => c
+                .converse(request)
+                .map(|session| Conversation(Live::Remote(Box::new(session))))
+                .map_err(|message| JobError {
+                    kind: JobErrorKind::Failed,
+                    message,
+                }),
         }
     }
 
     /// The id of the reviewer's newest `harness` session in this checkout (on `branch` when one
     /// exists), read on the repository's machine. `None`: there is none.
+    /// The id is one plain word (`slice_core::context::session_id`).
     pub fn session(&self, root: &Path, branch: &str, harness: Harness) -> Result<Option<String>> {
-        // Lane `remote` replaces both arms with `slice_core::context::latest_session`.
-        let _ = (root, branch, harness);
-        Ok(None)
+        match self.call(Request::Session {
+            root: root.to_owned(),
+            branch: branch.to_owned(),
+            harness,
+        })? {
+            Response::Session(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
     }
 
     /// Runs a connector's command on the repository's machine, in `run.cwd`.
@@ -258,17 +268,23 @@ impl Backend {
     ) -> Result<slice_core::exec::CommandOutput> {
         match self {
             Self::Local => slice_core::exec::run(run, cancel),
-            // Lane `remote` replaces this arm.
-            Self::Remote(_) => Err("Connectors on a repository host are not built yet.".into()),
+            Self::Remote(c) => {
+                match c.stream(Request::RunCommand { run: run.clone() }, cancel, |_| {})? {
+                    Response::RunCommand(r) => r,
+                    _ => Err(UNEXPECTED.into()),
+                }
+            }
         }
     }
 
     /// The commits on HEAD that `base` doesn't have, newest first, at most 100, without files.
     pub fn commits(&self, root: &Path, base: &str) -> Result<Vec<slice_core::Commit>> {
-        match self {
-            Self::Local => slice_core::read::commits(root, base),
-            // Lane `remote` replaces this arm.
-            Self::Remote(_) => Err("Commits on a repository host are not built yet.".into()),
+        match self.call(Request::Commits {
+            root: root.to_owned(),
+            base: base.to_owned(),
+        })? {
+            Response::Commits(r) => r,
+            _ => Err(UNEXPECTED.into()),
         }
     }
 
@@ -428,7 +444,8 @@ pub struct Conversation(Live);
 
 enum Live {
     Local(slice_core::job::Job),
-    // Lane `remote` adds the host's session.
+    /// Boxed: the host's session carries its connection's bookkeeping.
+    Remote(Box<crate::remote::Conversation>),
 }
 
 impl Conversation {
@@ -436,6 +453,7 @@ impl Conversation {
     pub fn next(&self, wait: std::time::Duration) -> Option<slice_core::job::JobEvent> {
         match &self.0 {
             Live::Local(job) => job.next(wait),
+            Live::Remote(session) => session.next(wait),
         }
     }
 
@@ -443,6 +461,7 @@ impl Conversation {
     pub fn send(&self, prompt: &str) -> Result<()> {
         match &self.0 {
             Live::Local(job) => job.send(prompt),
+            Live::Remote(session) => session.send(prompt),
         }
     }
 
@@ -450,6 +469,7 @@ impl Conversation {
     pub fn close(&self) {
         match &self.0 {
             Live::Local(job) => job.close(),
+            Live::Remote(session) => session.close(),
         }
     }
 
@@ -457,6 +477,7 @@ impl Conversation {
     pub fn cancel(&self) {
         match &self.0 {
             Live::Local(job) => job.cancel(),
+            Live::Remote(session) => session.cancel(),
         }
     }
 }

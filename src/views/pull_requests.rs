@@ -871,7 +871,7 @@ fn header(s: &State, p: &PullRequest, k: &Kit) -> El {
             .gap(8.0)
             .child(text(p.title.clone()).font(ty::ROW_TITLE).color(m.fg).truncate().shrink().min_w(0.0))
             .child(spacer())
-            .children((!guided::paired(s)).then(|| guided::button(s, p, k)));
+            .children((!guided::button_in_tabs(s)).then(|| guided::button(s, p, k)));
     }
     let mono = |s: &str| {
         row()
@@ -956,7 +956,7 @@ fn header(s: &State, p: &PullRequest, k: &Kit) -> El {
         .px(if narrow { 14.0 } else { size::DETAIL_PX })
         .pt(if narrow { 12.0 } else { size::DETAIL_PT })
         .pb(if narrow { 8.0 } else { 16.0 })
-        .child(row().w_full().gap(12.0).center_y().child(title).children((!guided::paired(s)).then(|| guided::button(s, p, k))))
+        .child(row().w_full().gap(12.0).center_y().child(title).children((!guided::button_in_tabs(s)).then(|| guided::button(s, p, k))))
         .child(
             row()
                 .w_full()

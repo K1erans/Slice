@@ -95,6 +95,10 @@ pub(super) fn view(s: &State, p: &PullRequest, k: &Kit) -> El {
                         s.prs_ui.step = i;
                     } else {
                         s.prs_ui.focus_file = Some(i);
+                        if let Some(f) = super::progress::pr(s, n).and_then(|p| p.files.get(i)) {
+                            let path = f.path.clone();
+                            crate::views::review::selection::pick_file(s, &crate::guide::ReviewTarget::PullRequest(n), &path);
+                        }
                     }
                 }),
         );

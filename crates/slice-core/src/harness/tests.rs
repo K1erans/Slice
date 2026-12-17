@@ -387,6 +387,29 @@ fn cancelling_a_sign_in_stops_it_and_its_helpers() {
     assert!(!scripts.dir.join("late").exists());
 }
 
+/// macOS has no `setsid` command to start one with.
+#[cfg(target_os = "linux")]
+#[test]
+fn cancelling_a_sign_in_stops_a_helper_in_a_session_of_its_own() {
+    let scripts = Scripts::new();
+    scripts.script(
+        "codex",
+        r#"setsid sh -c 'sleep .45; touch "$HOME/late"' &
+        echo 'Enter code: ABCD-12345'
+        wait"#,
+    );
+    let cancel = AtomicBool::new(false);
+    let error = scripts
+        .tools()
+        .sign_in(Harness::Codex, &cancel, |_| {
+            cancel.store(true, Ordering::Release)
+        })
+        .unwrap_err();
+    assert_eq!(error, "Sign-in cancelled.");
+    std::thread::sleep(Duration::from_millis(550));
+    assert!(!scripts.dir.join("late").exists());
+}
+
 #[test]
 fn a_link_with_invisible_bidi_or_space_characters_is_never_a_prompt() {
     for link in [

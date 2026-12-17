@@ -657,7 +657,16 @@ impl Host for Prepare {
         self.round(app, vec![action], ctx).map(|mut v| v.remove(0))
     }
 
-    fn round(&self, app: &mut Sandbox, actions: Vec<Action>, _: &HostCtx) -> Result<Vec<String>, Failure> {
+    fn round(&self, app: &mut Sandbox, actions: Vec<Action>, ctx: &HostCtx) -> Result<Vec<String>, Failure> {
+        // A Race already runs two Prepares at once, so a round that also holds a Race runs its
+        // actions one after another.
+        if actions.len() > 1 && actions.iter().any(|a| matches!(a, Action::Race { .. })) {
+            let mut out = Vec::new();
+            for a in actions {
+                out.extend(self.round(app, vec![a], ctx)?);
+            }
+            return Ok(out);
+        }
         if let [Action::Race { pair }] = actions[..] {
             app.parity = false;
             let mut last = Vec::new();

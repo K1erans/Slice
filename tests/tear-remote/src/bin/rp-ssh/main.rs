@@ -18,8 +18,10 @@ mod state {
 }
 mod theme {
     pub mod store {
+        /// The rig's config folder. `env()` puts this tree's fixture server in it as a manual
+        /// install, so the client uploads that build and nothing found next to this binary.
         pub fn config_dir() -> Option<std::path::PathBuf> {
-            None
+            Some(crate::env().dir.join("cfg"))
         }
     }
 }
@@ -69,6 +71,17 @@ fn env() -> &'static Env {
         let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
         let dir = PathBuf::from(var("RP_DIR"));
         std::env::set_current_dir(&dir).unwrap();
+        let server = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/slice-server");
+        let manual = dir
+            .join("cfg/server")
+            .join(format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
+        fs::create_dir_all(&manual).unwrap();
+        fs::copy(&server, manual.join("slice-server")).unwrap_or_else(|e| {
+            panic!(
+                "{}: {e}. Build it first with cargo build -p slice-server --features fixture",
+                server.display()
+            )
+        });
         Env {
             port: var("RP_PORT").parse().unwrap(),
             fwd: var("RP_FWD").parse().unwrap(),

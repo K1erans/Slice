@@ -2,6 +2,7 @@
 //! Each host gets one long-lived ssh process running the host's Slice server
 //! (`slice_core::protocol`), which Slice installs there itself.
 mod connection;
+mod conversation;
 mod reply;
 mod script;
 mod servers;
@@ -13,6 +14,7 @@ mod tests;
 
 use crate::local::Result;
 use connection::{Connection, Got};
+pub use conversation::Conversation;
 use script::{BuildId, Script, command};
 use serde::{Deserialize, Serialize};
 pub use servers::{Candidate, Platform};
@@ -241,6 +243,10 @@ impl Client {
                 Duration::from_secs(request.limit_secs).saturating_add(JOB_SLACK),
                 "The job was cancelled.",
             ),
+            Request::RunCommand { run } => (
+                Duration::from_secs(run.limit_secs).saturating_add(JOB_SLACK),
+                "The connector was cancelled.",
+            ),
             _ => (SIGN_IN_WAIT, "Sign-in cancelled."),
         };
         let deadline = Instant::now() + wait;
@@ -271,6 +277,16 @@ impl Client {
                 },
             }
         }
+    }
+
+    /// Starts a live AI job session on the host. Its replies come through the returned
+    /// [`Conversation`], which belongs to this connection: losing it ends the session.
+    pub fn converse(&self, request: slice_core::job::JobRequest) -> Result<Conversation> {
+        let connection = self
+            .connection()
+            .ok_or_else(|| connection::lost(self.host.as_str()))?;
+        let limit = Duration::from_secs(request.limit_secs).saturating_add(JOB_SLACK);
+        Conversation::start(connection, self.host.as_str(), request, limit)
     }
 
     /// Starts a Slice server on the host, trying the ways `servers::choose` offers in turn.

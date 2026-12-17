@@ -802,3 +802,167 @@ fn plan_ignores_old_codex_sessions() {
     );
     assert_eq!(rig.plan("main"), None);
 }
+
+// --- Latest session -----------------------------------------------------------
+
+impl Rig {
+    fn session(&self, branch: &str, harness: Harness) -> Option<String> {
+        latest_session(
+            &self.home(),
+            &self.home().join(".codex"),
+            &self.root,
+            branch,
+            harness,
+            now(),
+        )
+    }
+
+    /// A Codex rollout that opens with `session_meta` naming `id`, `cwd` and `branch`.
+    fn codex_meta(&self, name: &str, id: serde_json::Value, cwd: &Path, branch: &str, ago: u64) {
+        let meta = line(serde_json::json!({
+            "type": "session_meta",
+            "payload": {"id": id, "cwd": cwd, "thread_source": "user", "source": "cli", "git": {"branch": branch}},
+        }));
+        self.codex(name, &meta, ago);
+    }
+}
+
+#[test]
+fn latest_session_without_sessions_is_none() {
+    let rig = Rig::new();
+    assert_eq!(rig.session("main", Harness::Claude), None);
+    assert_eq!(rig.session("main", Harness::Codex), None);
+}
+
+#[test]
+fn latest_claude_session_is_the_newest_transcript_on_this_branch() {
+    let rig = Rig::new();
+    rig.claude(
+        "1f0e-aaaa.jsonl",
+        &transcript("feature-x", "Plan x", "more"),
+        5,
+    );
+    rig.claude(
+        "2f0e-bbbb.jsonl",
+        &transcript("other", "Newer work", "more"),
+        1,
+    );
+    rig.claude(
+        "3f0e-cccc.jsonl",
+        &transcript("feature-x", "Older x", "more"),
+        9,
+    );
+    assert_eq!(
+        rig.session("feature-x", Harness::Claude).as_deref(),
+        Some("1f0e-aaaa")
+    );
+    // No session on the branch, or no branch: the newest of any.
+    assert_eq!(
+        rig.session("nope", Harness::Claude).as_deref(),
+        Some("2f0e-bbbb")
+    );
+    assert_eq!(
+        rig.session("", Harness::Claude).as_deref(),
+        Some("2f0e-bbbb")
+    );
+    // Only the asked harness's sessions count.
+    assert_eq!(rig.session("feature-x", Harness::Codex), None);
+}
+
+#[test]
+fn latest_claude_session_needs_no_words_but_must_have_run_in_this_checkout() {
+    let rig = Rig::new();
+    // A session to resume, not a plan: one with only its first record counts.
+    rig.claude("quiet.jsonl", "", 3);
+    // Same slug, another checkout (`my-app` and `my.app`), and newer: not this one's.
+    let other = line(serde_json::json!({"type": "system", "cwd": rig.temp.0.join("dev/my-app")}));
+    rig.claude_raw("other.jsonl", &other, 1);
+    // No working folder at all.
+    rig.claude_raw("nowhere.jsonl", &transcript("main", "words", "more"), 2);
+    assert_eq!(
+        rig.session("main", Harness::Claude).as_deref(),
+        Some("quiet")
+    );
+}
+
+#[test]
+fn latest_codex_session_is_named_by_its_session_meta() {
+    use serde_json::json;
+    let rig = Rig::new();
+    let elsewhere = rig.temp.0.join("dev").join("other");
+    rig.codex_meta("rollout-a.jsonl", json!("0199-main"), &rig.root, "main", 3);
+    rig.codex_meta(
+        "rollout-b.jsonl",
+        json!("0199-topic"),
+        &rig.root,
+        "topic",
+        2,
+    );
+    rig.codex_meta("rollout-c.jsonl", json!("0199-else"), &elsewhere, "main", 1);
+    let sub = line(
+        json!({"type": "session_meta", "payload": {"id": "0199-sub", "cwd": rig.root, "thread_source": "subagent", "source": {"subagent": {}}, "git": {"branch": "main"}}}),
+    );
+    rig.codex("rollout-sub.jsonl", &sub, 1);
+    assert_eq!(
+        rig.session("main", Harness::Codex).as_deref(),
+        Some("0199-main")
+    );
+    assert_eq!(
+        rig.session("nope", Harness::Codex).as_deref(),
+        Some("0199-topic")
+    );
+    assert_eq!(rig.session("main", Harness::Claude), None);
+}
+
+#[test]
+fn latest_session_skips_old_sessions_and_ids_that_arent_plain() {
+    use serde_json::json;
+    let rig = Rig::new();
+    rig.claude("old.jsonl", "", 15 * 24);
+    assert_eq!(rig.session("main", Harness::Claude), None);
+    // An id goes on a command line: one that could read as an option, or isn't one word
+    // of plain characters, is never offered.
+    rig.claude("good-one.jsonl", "", 9);
+    for (i, bad) in ["-rf", "has space", "semi;colon", "e\u{301}", "a\u{202e}b"]
+        .iter()
+        .enumerate()
+    {
+        rig.claude(&format!("{bad}.jsonl"), "", i as u64 + 1);
+    }
+    rig.claude(&format!("{}.jsonl", "a".repeat(200)), "", 1);
+    assert_eq!(
+        rig.session("main", Harness::Claude).as_deref(),
+        Some("good-one")
+    );
+
+    rig.codex_meta(
+        "rollout-good.jsonl",
+        json!("0199-good"),
+        &rig.root,
+        "main",
+        9,
+    );
+    for (i, bad) in [
+        json!("--yolo"),
+        json!(""),
+        json!(" 0199 "),
+        json!(42),
+        json!(null),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rig.codex_meta(&format!("rollout-{i}.jsonl"), bad, &rig.root, "main", 1);
+    }
+    assert_eq!(
+        rig.session("main", Harness::Codex).as_deref(),
+        Some("0199-good")
+    );
+}
+
+#[test]
+fn session_of_a_missing_checkout_is_an_error() {
+    let rig = Rig::new();
+    assert!(session(&rig.root.join("gone"), "main", Harness::Claude).is_err());
+    assert!(session(&rig.root, "main", Harness::Claude).is_ok());
+}

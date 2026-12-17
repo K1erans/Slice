@@ -910,3 +910,341 @@ fn context_and_worktree_patch_run_on_the_repository() {
     assert!(files[0].unified.contains("+two"));
     s.close().unwrap();
 }
+
+// --- Conversations, commands, sessions and commits ----------------------------------
+
+/// A turn that answers "answer <n>" for the n-th prompt and records each prompt line.
+const NUMBERED: &str = r#"printf '%s\n' "$line" >> "$HOME/prompts"
+n=$((${n:-0}+1))
+echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"answer $n\"}""#;
+
+fn answer_text(response: &Response) -> &str {
+    match response {
+        Response::Answer(output) => &output.text,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The next `count` replies, sorted by id; replies to one id keep their order.
+fn replies(s: &mut Session, count: usize) -> Vec<(u64, Response)> {
+    let mut got: Vec<_> = (0..count).map(|_| s.next()).collect();
+    got.sort_by_key(|(id, _)| *id);
+    got
+}
+
+fn converse(s: &mut Session, id: u64, cwd: &Path) {
+    s.send(
+        id,
+        &Request::Conversation {
+            request: job_request(cwd),
+        },
+    );
+}
+
+fn turn(id: u64, prompt: &str) -> Request {
+    Request::Turn {
+        id,
+        prompt: prompt.into(),
+    }
+}
+
+#[test]
+fn a_conversation_answers_each_turn_in_one_session_then_closes() {
+    let scripts = Scripts::new();
+    let repo = Repo::new();
+    fake_claude(&scripts, &format!("{TOOL_USE}\n{NUMBERED}"), "");
+    let mut s = Session::hello_with(scripts.tools());
+    converse(&mut s, 5, &repo.root);
+    assert!(matches!(s.next(), (5, Response::JobProgress(l)) if l == "Read: src/auth.rs"));
+    let (id, first) = s.next();
+    assert_eq!((id, answer_text(&first)), (5, "answer 1"));
+    // An answer keeps the request open on the client.
+    assert!(first.interim());
+
+    assert!(matches!(
+        s.call(6, &turn(5, "And the tests?")),
+        Response::Turn(Ok(()))
+    ));
+    let got = replies(&mut s, 2);
+    assert!(matches!(&got[0], (5, Response::JobProgress(_))), "{got:?}");
+    assert_eq!(answer_text(&got[1].1), "answer 2");
+    // One process heard both prompts.
+    let pid = pids(&scripts, 1);
+    assert_eq!(pid.len(), 1);
+    let prompts = fs::read_to_string(scripts.dir.join("prompts")).unwrap();
+    assert_eq!(prompts.lines().count(), 2);
+    assert!(prompts.contains("And the tests?"));
+
+    // A turn for a conversation that isn't running.
+    assert!(matches!(
+        s.call(8, &turn(99, "Hello?")),
+        Response::Turn(Err(e)) if e == "This session has ended."
+    ));
+    s.send(9, &Request::Close { id: 5 });
+    let got = replies(&mut s, 2);
+    assert!(
+        matches!(&got[0], (5, Response::Conversation(Ok(())))),
+        "{got:?}"
+    );
+    assert!(matches!(&got[1], (9, Response::Closed)));
+    assert!(!Response::Conversation(Ok(())).interim());
+    // The tool is gone by the time the end is sent, and the session takes no more turns.
+    assert!(!group_alive(&pid[0]));
+    assert!(matches!(
+        s.call(10, &turn(5, "More?")),
+        Response::Turn(Err(e)) if e == "This session has ended."
+    ));
+    // Closing one that isn't running is harmless.
+    assert!(matches!(
+        s.call(11, &Request::Close { id: 5 }),
+        Response::Closed
+    ));
+    s.close().unwrap();
+}
+
+#[test]
+fn cancel_ends_a_conversation_and_its_process_group() {
+    let scripts = Scripts::new();
+    let repo = Repo::new();
+    fake_claude(&scripts, &format!("{TOOL_USE}\nsleep 60 &"), STUCK);
+    let mut s = Session::hello_with(scripts.tools());
+    converse(&mut s, 5, &repo.root);
+    assert!(matches!(s.next(), (5, Response::JobProgress(_))));
+    // A turn while one is running is refused; the running one goes on.
+    assert!(matches!(
+        s.call(6, &turn(5, "Too soon")),
+        Response::Turn(Err(e)) if e == "Wait for the answer before sending another message."
+    ));
+    let pid = pids(&scripts, 1);
+    s.send(6, &Request::Cancel { id: 5 });
+    let got = replies(&mut s, 2);
+    assert!(
+        matches!(&got[0], (5, Response::Conversation(Err(e))) if *e == cancelled()),
+        "{got:?}"
+    );
+    assert!(matches!(got[1], (6, Response::Cancelled)));
+    wait_for("the conversation's group to die", || !group_alive(&pid[0]));
+    // Nothing more comes for it.
+    assert!(matches!(
+        s.call(7, &Request::Hello { version: VERSION }),
+        Response::Hello { .. }
+    ));
+    s.close().unwrap();
+}
+
+#[test]
+fn closing_the_connection_ends_every_conversation_before_serve_returns() {
+    let scripts = Scripts::new();
+    let repo = Repo::new();
+    fake_claude(&scripts, &format!("{NUMBERED}\nsleep 60 &"), STUCK);
+    let mut s = Session::hello_with(scripts.tools());
+    converse(&mut s, 2, &repo.root);
+    converse(&mut s, 3, &repo.root);
+    for _ in 0..2 {
+        assert!(matches!(s.next().1, Response::Answer(_)));
+    }
+    // Idle between turns, each holds a live tool until the connection goes.
+    let all = pids(&scripts, 2);
+    assert!(all.iter().all(|p| group_alive(p)));
+    let start = Instant::now();
+    s.close().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(10));
+    for pid in &all {
+        assert!(!group_alive(pid), "{pid}");
+    }
+}
+
+#[test]
+fn a_conversation_ends_at_its_limit() {
+    let scripts = Scripts::new();
+    let repo = Repo::new();
+    fake_claude(&scripts, NUMBERED, "");
+    let mut s = Session::hello_with(scripts.tools());
+    let mut request = job_request(&repo.root);
+    request.limit_secs = 1;
+    s.send(4, &Request::Conversation { request });
+    assert_eq!(answer_text(&s.next().1), "answer 1");
+    let pid = pids(&scripts, 1);
+    let (id, end) = s.next();
+    assert_eq!(id, 4);
+    assert!(
+        matches!(&end, Response::Conversation(Err(e)) if e.kind == JobErrorKind::TimedOut),
+        "{end:?}"
+    );
+    assert!(!group_alive(&pid[0]));
+    s.close().unwrap();
+}
+
+#[test]
+fn a_conversation_starts_only_at_a_checkout_root_with_its_tool() {
+    let repo = Repo::new();
+    let scripts = Scripts::new();
+    fake_claude(&scripts, NUMBERED, "");
+    let mut s = Session::hello_with(scripts.tools());
+    for (id, cwd) in [
+        (2, repo.root.join(".git")),
+        (3, PathBuf::from("relative")),
+        (4, PathBuf::from(" /srv/repo ")),
+    ] {
+        converse(&mut s, id, &cwd);
+        let reply = s.next();
+        assert!(
+            matches!(&reply, (got, Response::Conversation(Err(e))) if *got == id && e.message == "The folder isn't the root of a Git checkout."),
+            "{cwd:?}: {reply:?}"
+        );
+    }
+    assert!(!scripts.dir.join("pids").exists(), "nothing ran");
+    s.close().unwrap();
+
+    let mut s = Session::hello_with(Scripts::new().tools());
+    converse(&mut s, 2, &repo.root);
+    assert!(
+        matches!(s.next(), (2, Response::Conversation(Err(e))) if e.kind == JobErrorKind::NotInstalled)
+    );
+    s.close().unwrap();
+}
+
+fn command(cwd: &Path, argv: &[&str], stdin: Option<&str>) -> Request {
+    Request::RunCommand {
+        run: CommandRun {
+            cwd: cwd.to_owned(),
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            stdin: stdin.map(str::to_owned),
+            limit_secs: 60,
+        },
+    }
+}
+
+#[test]
+fn run_command_runs_in_the_checkout_root_with_its_input() {
+    let repo = Repo::new();
+    let mut s = Session::hello();
+    let script = r#"pwd -P; cat; printf '%s|' "$@" >&2; exit 3"#;
+    let reply = s.call(
+        2,
+        &command(
+            &repo.root,
+            &["/bin/sh", "-c", script, "sh", "two words", "$(touch PWNED)"],
+            Some("the prompt\n"),
+        ),
+    );
+    let Response::RunCommand(Ok(output)) = reply else {
+        panic!("{reply:?}")
+    };
+    let root = fs::canonicalize(&repo.root).unwrap();
+    assert_eq!(output.code, Some(3));
+    assert_eq!(output.stdout, format!("{}\nthe prompt\n", root.display()));
+    assert_eq!(output.stderr, "two words|$(touch PWNED)|");
+    assert!(!repo.root.join("PWNED").exists());
+    // Only at a checkout's full root, and a missing program says so.
+    for (id, cwd) in [(3, repo.root.join(".git")), (4, PathBuf::from("relative"))] {
+        assert!(matches!(
+            s.call(id, &command(&cwd, &["/bin/true"], None)),
+            Response::RunCommand(Err(e)) if e == "The folder isn't the root of a Git checkout."
+        ));
+    }
+    assert!(matches!(
+        s.call(5, &command(&repo.root, &["slice-no-such-program"], None)),
+        Response::RunCommand(Err(e)) if e == "slice-no-such-program was not found."
+    ));
+    assert!(matches!(
+        s.call(6, &command(&repo.root, &[], None)),
+        Response::RunCommand(Err(_))
+    ));
+    // `answer` alone can't run one: a command needs the connection to be cancelled.
+    assert!(matches!(
+        answer(command(&repo.root, &["/bin/true"], None)),
+        Response::Error(_)
+    ));
+    s.close().unwrap();
+}
+
+fn stuck_command(repo: &Repo, pid: &Path) -> Request {
+    let script = format!(
+        "echo $$ > '{0}.tmp'; mv '{0}.tmp' '{0}'; sleep 60",
+        pid.display()
+    );
+    command(&repo.root, &["/bin/sh", "-c", &script], None)
+}
+
+#[test]
+fn cancel_or_disconnect_stops_a_command_and_its_group() {
+    let repo = Repo::new();
+    let scripts = Scripts::new();
+    let pid = scripts.dir.join("pid");
+    let mut s = Session::hello();
+    s.send(2, &stuck_command(&repo, &pid));
+    wait_for("the command to start", || pid.exists());
+    let first = fs::read_to_string(&pid).unwrap().trim().to_owned();
+    s.send(3, &Request::Cancel { id: 2 });
+    let got = replies(&mut s, 2);
+    assert!(
+        matches!(&got[0], (2, Response::RunCommand(Err(e))) if e == "The connector was cancelled."),
+        "{got:?}"
+    );
+    assert!(!group_alive(&first));
+
+    fs::remove_file(&pid).unwrap();
+    s.send(4, &stuck_command(&repo, &pid));
+    wait_for("the command to start", || pid.exists());
+    let second = fs::read_to_string(&pid).unwrap().trim().to_owned();
+    let start = Instant::now();
+    s.close().unwrap();
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert!(!group_alive(&second));
+}
+
+#[test]
+fn commits_and_session_run_on_the_repository() {
+    let repo = Repo::new();
+    repo.git(&["config", "commit.gpgsign", "false"]);
+    for name in ["a", "b", "c"] {
+        fs::write(repo.root.join(name), name).unwrap();
+        repo.git(&["add", name]);
+        repo.git(&["commit", "-m", &format!("add {name}")]);
+    }
+    let base = repo.git(&["rev-parse", "HEAD~2"]).trim().to_owned();
+    let mut s = Session::hello();
+    let reply = s.call(
+        2,
+        &Request::Commits {
+            root: repo.root.clone(),
+            base: base.clone(),
+        },
+    );
+    let Response::Commits(Ok(commits)) = reply else {
+        panic!("{reply:?}")
+    };
+    let summaries: Vec<_> = commits.iter().map(|c| c.summary.as_str()).collect();
+    assert_eq!(summaries, ["add c", "add b"]);
+    // A base that git would read as an option never reaches it.
+    for (id, base) in [(3, "--output=PWNED"), (4, "-p"), (5, "")] {
+        assert!(matches!(
+            s.call(id, &Request::Commits { root: repo.root.clone(), base: base.into() }),
+            Response::Commits(Err(e)) if e == "The comparison base is not valid."
+        ));
+    }
+    assert!(!repo.root.join("PWNED").exists());
+    assert!(matches!(
+        s.call(
+            6,
+            &Request::Commits {
+                root: repo.root.clone(),
+                base: "no-such-ref".into()
+            }
+        ),
+        Response::Commits(Err(_))
+    ));
+    assert!(matches!(
+        s.call(
+            7,
+            &Request::Session {
+                root: repo.root.join("gone"),
+                branch: "main".into(),
+                harness: Harness::Claude,
+            }
+        ),
+        Response::Session(Err(_))
+    ));
+    s.close().unwrap();
+}

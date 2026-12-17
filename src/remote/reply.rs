@@ -3,7 +3,9 @@
 //! one that doesn't is garbled and ends the connection.
 use crate::local::{Result, Snapshot};
 use crate::state::{FileDiff, FileStat};
+use slice_core::Commit;
 use slice_core::context::RepoContext;
+use slice_core::exec::{CommandOutput, OUTPUT_CAP};
 use slice_core::harness::HarnessStatus;
 use slice_core::inbox::Checkout;
 use slice_core::job::JobError;
@@ -46,6 +48,20 @@ pub fn check(request: &Request, response: Response) -> Option<Response> {
         })),
         (Q::Context { paths, .. }, A::Context(r)) => A::Context(valid(r, |c| context(c, paths))?),
         (Q::WorktreePatch { .. }, A::WorktreePatch(r)) => A::WorktreePatch(valid(r, |f| diffs(f))?),
+        (Q::Conversation { .. }, A::JobProgress(line)) if progress(&line) => A::JobProgress(line),
+        (Q::Conversation { .. }, A::Answer(output)) => A::Answer(output),
+        (Q::Conversation { .. }, A::Conversation(r)) => A::Conversation(r.map_err(|e| JobError {
+            message: bounded(e.message),
+            ..e
+        })),
+        (Q::Turn { .. }, A::Turn(r)) => A::Turn(valid(r, |_| true)?),
+        (Q::Close { .. }, A::Closed) => A::Closed,
+        (Q::RunCommand { .. }, A::RunCommand(r)) => A::RunCommand(valid(r, command)?),
+        // It goes on a connector's command line as one word.
+        (Q::Session { .. }, A::Session(r)) => A::Session(valid(r, |id| {
+            id.as_deref().is_none_or(slice_core::context::session_id)
+        })?),
+        (Q::Commits { .. }, A::Commits(r)) => A::Commits(valid(r, |c| commits(c))?),
         _ => return None,
     })
 }
@@ -111,6 +127,21 @@ fn context(c: &RepoContext, asked: &[String]) -> bool {
         && c.plan
             .as_ref()
             .is_none_or(|p| p.text.chars().count() <= 20_000)
+}
+
+/// Within what `slice_core::exec` keeps: each byte it read is at most one character.
+fn command(output: &CommandOutput) -> bool {
+    [&output.stdout, &output.stderr]
+        .iter()
+        .all(|s| s.chars().count() <= OUTPUT_CAP)
+}
+
+/// What `slice_core::read::commits` gives: at most 100 commits with real shas and no files.
+fn commits(commits: &[Commit]) -> bool {
+    commits.len() <= 100
+        && commits
+            .iter()
+            .all(|c| sha(&c.sha) && c.files.is_empty() && c.stats.is_none())
 }
 
 fn checkout(c: &Checkout) -> bool {

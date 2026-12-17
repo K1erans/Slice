@@ -489,6 +489,10 @@ pub struct PostedComment {
     /// update to that comment, never as a second copy of it.
     #[serde(default)]
     pub update: bool,
+    /// The GitHub node id of what it became: the review comment for a line comment, the
+    /// review whose summary carried it for a chapter or global comment. `None` until GitHub's
+    /// reply was read back (and in the demo).
+    pub github: Option<String>,
 }
 
 /// One review as it landed on the pull request. A pull request can get
@@ -725,7 +729,7 @@ impl Review {
                     PostMark::Edited => true,
                     PostMark::Posted => return None,
                 };
-                Some(PostedComment { id, kind, text: text.to_owned(), severity, update })
+                Some(PostedComment { id, kind, text: text.to_owned(), severity, update, github: None })
             })
             .collect()
     }

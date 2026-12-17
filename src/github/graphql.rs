@@ -68,6 +68,31 @@ mutation Reply($thread: ID!, $body: String!) {
   addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $thread, body: $body}) { comment { id } }
 }";
 
+/// The account's latest review on one PR, with its inline comments: what a post just became.
+pub(super) const LANDED: &str = "
+query PostedReview($owner: String!, $name: String!, $n: Int!, $login: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $n) {
+      reviews(last: 1, author: $login) { nodes { id comments(first: 100) { nodes { id path body } } } }
+    }
+  }
+}";
+
+pub(super) const REVIEW_BODY: &str = "
+query ReviewBody($id: ID!) {
+  node(id: $id) { ... on PullRequestReview { body } }
+}";
+
+pub(super) const UPDATE_COMMENT: &str = "
+mutation UpdateComment($id: ID!, $body: String!) {
+  updatePullRequestReviewComment(input: {pullRequestReviewCommentId: $id, body: $body}) { pullRequestReviewComment { id } }
+}";
+
+pub(super) const UPDATE_REVIEW: &str = "
+mutation UpdateReview($id: ID!, $body: String!) {
+  updatePullRequestReview(input: {pullRequestReviewId: $id, body: $body}) { pullRequestReview { id } }
+}";
+
 /// The request body `gh api graphql --input -` sends: one line, the fragment appended to
 /// the queries that use it.
 pub(super) fn body(query: &str, variables: Value) -> Value {
@@ -164,6 +189,37 @@ pub(super) fn detail(
     }
     pr.threads = nodes(&v["reviewThreads"]).filter_map(thread).collect();
     Ok((pr, sha, v["changedFiles"].as_u64()))
+}
+
+/// A [`LANDED`] reply. Comments without a usable id or path are left out: they can't be
+/// matched or updated.
+pub(super) fn landed(data: &Value) -> Result<super::Landed> {
+    let review = data["repository"]["pullRequest"]["reviews"]["nodes"]
+        .as_array()
+        .and_then(|n| n.last())
+        .ok_or("GitHub did not return the review.")?;
+    let id = text(review, "id")
+        .filter(|id| plain(id))
+        .ok_or("GitHub did not return the review.")?;
+    let comments = nodes(&review["comments"])
+        .filter_map(|c| {
+            let id = text(c, "id").filter(|id| plain(id))?;
+            let path = text(c, "path").filter(|p| !p.chars().any(char::is_control))?;
+            Some((id, path, c["body"].as_str().unwrap_or("").to_owned()))
+        })
+        .collect();
+    Ok(super::Landed {
+        review: id,
+        comments,
+    })
+}
+
+/// A [`REVIEW_BODY`] reply: the review's summary as GitHub has it now.
+pub(super) fn review_body(data: &Value) -> Result<String> {
+    data["node"]["body"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "GitHub did not return the review.".into())
 }
 
 fn summary(v: &Value, login: &str) -> Result<PullRequest> {

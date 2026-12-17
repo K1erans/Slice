@@ -16,6 +16,7 @@ mod mock;
 mod mock_context;
 mod mock_guide;
 mod mock_autowiki;
+mod private_file;
 mod remote;
 mod state;
 mod theme;

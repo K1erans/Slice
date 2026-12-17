@@ -75,7 +75,7 @@ impl Fake {
         }
     }
 
-    fn touch(&self, name: &str) {
+    pub(crate) fn touch(&self, name: &str) {
         fs::write(self.dir.join(name), "").unwrap();
     }
 
@@ -535,4 +535,260 @@ fn a_remote_repository_writes_its_guide_on_the_host() {
         root,
         "the job ran in the host's checkout"
     );
+}
+
+fn refresh(rt: &mut Runtime<State>) {
+    rt.update(crate::local::refresh);
+    settle(rt);
+}
+
+fn idle_card(rt: &mut Runtime<State>) {
+    rt.update(|s, tx| job::open(s, ReviewTarget::LocalChanges, tx));
+    wait(rt, "the summary card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+}
+
+fn card(s: &State) -> &job::Gathered {
+    match &s.review_ui.real.as_ref().unwrap().phase {
+        Phase::Idle(g) => g,
+        _ => panic!("not on the summary card"),
+    }
+}
+
+fn wait_dead(pid: &str, what: &str) {
+    let start = Instant::now();
+    while alive(pid) {
+        assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn settled(s: &State) -> bool {
+    !phase_is(s, |p| matches!(p, Phase::Gathering(_) | Phase::Running(_)))
+}
+
+#[test]
+fn a_checkout_change_during_a_run_cancels_it_and_never_shows_its_guide() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "b.rs"]));
+    fake.touch("slow");
+    let mut rt = open_with(&repo, &fake);
+    idle_card(&mut rt);
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the job", |_| !fake.read("pid").is_empty());
+    let pid = fake.read("pid").trim().to_owned();
+
+    // The edits go to the stash; the untracked new.rs stays.
+    repo.git(&["stash"]);
+    repo.git(&["switch", "-c", "other"]);
+    refresh(&mut rt);
+    wait(&mut rt, "the change read again", settled);
+    wait_dead(&pid, "the job for the old checkout still runs");
+    let paths: Vec<&str> = card(&rt.state)
+        .outgoing
+        .files
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    assert_eq!(paths, ["new.rs"], "the card is for the new checkout");
+    fake.remove("slow");
+    for _ in 0..20 {
+        rt.frame(0.05);
+    }
+    assert!(!job::ready_shown(&rt.state));
+    assert!(rt.state.review.is_none(), "no guide for the old checkout");
+    assert_eq!(fake.runs(), 1);
+}
+
+#[test]
+fn an_edit_during_a_run_brings_back_the_card_with_the_new_patch() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "b.rs", "c.rs", "new.rs"]));
+    fake.touch("slow");
+    let mut rt = open_with(&repo, &fake);
+    idle_card(&mut rt);
+    let before = card(&rt.state).revision.clone();
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the job", |_| !fake.read("pid").is_empty());
+    let pid = fake.read("pid").trim().to_owned();
+
+    fs::write(repo.root.join("c.rs"), "fn c() {}\n").unwrap();
+    fs::write(repo.root.join("a.rs"), "fn a() { retry(); retry(); }\n").unwrap();
+    refresh(&mut rt);
+    wait(&mut rt, "the card for the new patch", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+    wait_dead(&pid, "the job for the old patch still runs");
+    let g = card(&rt.state);
+    assert_ne!(g.revision, before);
+    assert!(g.outgoing.files.iter().any(|f| f.path == "c.rs"));
+
+    fake.remove("slow");
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+    let r = rt.state.review.as_ref().unwrap();
+    assert_ne!(r.real.as_ref().unwrap().revision, before);
+    assert!(
+        r.files
+            .iter()
+            .any(|f| f.path == "a.rs" && f.unified.contains("retry(); retry();"))
+    );
+    assert!(
+        r.guide.as_ref().unwrap().unplaced.is_empty(),
+        "c.rs is placed"
+    );
+}
+
+#[test]
+fn a_ready_guide_says_when_its_change_moved_on_and_regenerate_reads_it_again() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    idle_card(&mut rt);
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+    let before = rt
+        .state
+        .review
+        .as_ref()
+        .unwrap()
+        .real
+        .as_ref()
+        .unwrap()
+        .revision
+        .clone();
+    assert!(rt.find("review/out-of-date").is_none());
+
+    fs::write(repo.root.join("a.rs"), "fn a() { retry(); backoff(); }\n").unwrap();
+    refresh(&mut rt);
+    for _ in 0..5 {
+        rt.frame(0.05);
+    }
+    assert!(job::ready_shown(&rt.state), "the guide stays");
+    assert!(rt.find("review/out-of-date").is_some());
+    assert!(shows(
+        &rt,
+        "The changes have moved on since this guide was written."
+    ));
+
+    click(&mut rt, "review/out-of-date/regenerate");
+    click(&mut rt, "review/regenerate/confirm");
+    wait(&mut rt, "the new guide", |s| {
+        fake.runs() == 2 && job::ready_shown(s)
+    });
+    let r = rt.state.review.as_ref().unwrap();
+    assert_ne!(r.real.as_ref().unwrap().revision, before);
+    assert!(
+        r.files
+            .iter()
+            .any(|f| f.path == "a.rs" && f.unified.contains("backoff()"))
+    );
+    assert!(rt.find("review/out-of-date").is_none(), "up to date again");
+}
+
+#[test]
+fn regenerate_never_writes_for_the_old_patch() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    idle_card(&mut rt);
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+
+    // Slice hasn't noticed the edit yet: reading the change says so instead of reusing the patch.
+    fs::write(repo.root.join("b.rs"), "fn b() { log(); flush(); }\n").unwrap();
+    rt.update(job::regenerate);
+    wait(&mut rt, "the change read", settled);
+    assert!(shows(&rt, "The checkout changed"));
+    assert_eq!(fake.runs(), 1, "nothing ran on the old patch");
+
+    // Once it has, the card is for the edit, and Generate writes the guide for it.
+    refresh(&mut rt);
+    wait(&mut rt, "the card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the new guide", |s| {
+        fake.runs() == 2 && job::ready_shown(s)
+    });
+    let r = rt.state.review.as_ref().unwrap();
+    assert!(
+        r.files
+            .iter()
+            .any(|f| f.path == "b.rs" && f.unified.contains("flush()")),
+        "never the old patch"
+    );
+}
+
+#[test]
+fn standing_instructions_and_read_my_plan_refresh_the_card() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs"]));
+    fake.touch("slow");
+    let mut rt = open_with(&repo, &fake);
+    idle_card(&mut rt);
+    assert!(
+        !card(&rt.state)
+            .outgoing
+            .prompt
+            .contains("ZZZ-STANDING-RULE")
+    );
+
+    rt.update(|s, _| s.settings.guide.instructions = "  ZZZ-STANDING-RULE  ".into());
+    rt.frame(0.05);
+    let g = card(&rt.state);
+    assert!(
+        g.outgoing.prompt.contains("ZZZ-STANDING-RULE"),
+        "the card shows what will be sent"
+    );
+    let key = g.outgoing.prompt.clone();
+
+    // "Read my plan" changes the context: the change is read again, once.
+    rt.update(|s, _| s.settings.guide.read_plan = true);
+    rt.frame(0.05);
+    assert!(phase_is(&rt.state, |p| matches!(p, Phase::Gathering(_))));
+    wait(&mut rt, "the card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+    for _ in 0..10 {
+        rt.frame(0.05);
+        assert!(
+            phase_is(&rt.state, |p| matches!(p, Phase::Idle(_))),
+            "read once"
+        );
+    }
+    assert_eq!(card(&rt.state).outgoing.prompt, key);
+
+    // Emptied instructions leave the prompt too, and the job gets what the card shows.
+    rt.update(|s, _| s.settings.guide.instructions.clear());
+    rt.frame(0.05);
+    let shown = card(&rt.state).outgoing.prompt.clone();
+    assert!(!shown.contains("ZZZ-STANDING-RULE"));
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the job", |s| {
+        phase_is(s, |p| matches!(p, Phase::Running(_)))
+    });
+    let Phase::Running(r) = &rt.state.review_ui.real.as_ref().unwrap().phase else {
+        unreachable!()
+    };
+    assert_eq!(r.gathered.outgoing.prompt, shown);
+}
+
+#[test]
+fn cancel_with_nothing_running_changes_nothing() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    rt.update(|s, _| job::cancel(s));
+    assert!(rt.state.review_ui.real.is_none());
+    idle_card(&mut rt);
+    rt.update(|s, _| job::cancel(s));
+    rt.update(|s, _| job::cancel(s));
+    assert!(phase_is(&rt.state, |p| matches!(p, Phase::Idle(_))));
+    assert!(rt.find("review/guide/generate").is_some(), "still the card");
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+    rt.update(|s, _| job::cancel(s));
+    assert!(job::ready_shown(&rt.state), "the guide stays");
 }

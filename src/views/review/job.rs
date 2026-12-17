@@ -3,7 +3,11 @@
 //!
 //! Gathering (files and repository context, off the UI thread) → Idle (the summary card) →
 //! Running (the preferred harness, read-only, on the machine that holds the repository) →
-//! Ready (the guided frame), or Failed with Try again. Cancel goes back to Idle.
+//! Ready (the guided frame), or Failed with Try again. Cancel goes back to Idle. Generate,
+//! Try again and Regenerate read the change again first, so a job never gets an old patch.
+//!
+//! When the checkout or the pull request moves on, an idle card reads it again, a running job
+//! for the old revision is cancelled, and a Ready guide says it is out of date.
 //!
 //! One [`Session`] at a time, so there is at most one guide job. A phase owns its worker's
 //! channel: replacing the phase (cancel, a new target, Regenerate) drops the receiver, so
@@ -22,14 +26,20 @@ use slice_core::harness::{self, Harness, HarnessStatus};
 use slice_core::job::{JobError, JobErrorKind, JobOutput, JobRequest, Policy};
 
 use crate::accounts::{HostStatus, Provider, Status};
-use crate::guide::send::{self, Inputs, Outgoing, Subject};
+use crate::guide::send::Outgoing;
 use crate::guide::{
-    DoorKind, Guide, PlanSource, RealGuide, Review, ReviewStatus, ReviewTarget, doors, format,
+    DoorKind, Guide, PlanSource, RealGuide, Review, ReviewStatus, ReviewTarget, format,
 };
-use crate::jobs::{self, JobKind, JobRecord, JobStatus, Revision, Store, Trigger};
-use crate::local::{Entry, Location, Target};
+use crate::jobs::{JobKind, JobRecord, JobStatus, Revision, Store, Trigger};
+use crate::local::{Location, Target};
 use crate::remote::Host;
 use crate::state::*;
+
+mod gather;
+mod scenes;
+
+use gather::{StoreAt, begin_gathering, empty_gathered, refreshed};
+pub use scenes::*;
 
 /// A guide job's hard limit. The job module stops the harness and says so.
 pub const LIMIT_SECS: u64 = 20 * 60;
@@ -56,7 +66,7 @@ pub struct Session {
 
 pub enum Phase {
     /// Reading the patch and the repository context.
-    Gathering(JoinHandle<Result<Gathered, String>>),
+    Gathering(Reading),
     /// The patch or the context could not be read.
     Unreadable(String),
     /// The summary card: what will be sent, and Generate guide.
@@ -67,6 +77,12 @@ pub enum Phase {
     Ready(Box<Gathered>),
 }
 
+pub struct Reading {
+    job: JoinHandle<Result<Gathered, String>>,
+    /// Generate, Try again or Regenerate: start the job once the change is read.
+    then_run: bool,
+}
+
 /// What a guide job will be given: the real patch at one revision, and what will be sent.
 pub struct Gathered {
     /// The real patch the guide is written for, and the frame shows.
@@ -75,6 +91,8 @@ pub struct Gathered {
     pub subject: Owned,
     context: RepoContext,
     instructions: String,
+    /// The context was read with the coding tool's plan ("Read my plan").
+    read_plan: bool,
     /// What the card shows, which is what is sent.
     pub outgoing: Outgoing,
     /// The guide cache key of `outgoing`.
@@ -102,6 +120,8 @@ pub enum Owned {
         body: String,
         head: String,
         base: String,
+        /// The door the body's Merge Danger section declares, read once from `body`.
+        declared: Option<DoorKind>,
     },
 }
 
@@ -151,7 +171,9 @@ enum Event {
     Done(Result<JobOutput, JobError>),
 }
 
-/// Test seam: the harness tools, the harness taken as signed in, and the store folder.
+/// Test seam (`ReviewUi.engine`): the harness tools, the harness taken as signed in, and the
+/// store folder. The app has none: it uses this computer's tools and the config folder.
+#[cfg(test)]
 #[derive(Clone)]
 pub struct Engine {
     pub tools: harness::Tools,
@@ -163,10 +185,11 @@ pub struct Engine {
 // Who runs it
 
 fn this_computer_tools(s: &State) -> harness::Tools {
-    match &s.review_ui.engine {
-        Some(e) => e.tools.clone(),
-        None => s.accounts.harness_tools().clone(),
+    #[cfg(test)]
+    if let Some(e) = &s.review_ui.engine {
+        return e.tools.clone();
     }
+    s.accounts.harness_tools().clone()
 }
 
 /// The repository a target's guide reads and runs in: a connected pull request's checkout is
@@ -190,12 +213,14 @@ pub fn runner(s: &State) -> Runner {
             blocked,
         }
     };
+    #[cfg(test)]
+    if let Some(e) = &s.review_ui.engine {
+        let place = s.local.remote().map_or(HERE.into(), |(h, _)| h.as_str().to_owned());
+        return with(e.harness, place, None);
+    }
     let preferred = s.accounts.preferred.and_then(Provider::harness);
     if let Some((host, _)) = s.local.remote() {
         let place = host.as_str().to_owned();
-        if let Some(e) = &s.review_ui.engine {
-            return with(e.harness, place, None);
-        }
         let order = [preferred, Some(Harness::Codex), Some(Harness::Claude)];
         let status = |h: Harness| s.accounts.host_status(host, h);
         if let Some(h) = order.into_iter().flatten().find(|h| {
@@ -221,9 +246,6 @@ pub fn runner(s: &State) -> Runner {
         };
         return with(harness, place, Some(blocked));
     }
-    if let Some(e) = &s.review_ui.engine {
-        return with(e.harness, HERE.into(), None);
-    }
     let Some(provider) = s.accounts.preferred.filter(|p| p.harness().is_some()) else {
         return with(Harness::Claude, HERE.into(), Some(Blocked::NotConnected));
     };
@@ -241,14 +263,16 @@ pub fn engine_label(harness: Harness, model: Option<&str>) -> String {
     format!("{} · {}", harness.name(), model.unwrap_or("default model"))
 }
 
-fn store(s: &State) -> Option<Store> {
-    match &s.review_ui.engine {
-        Some(e) => Some(Store::at(e.store.clone())),
-        None => {
-            let target = &s.review_ui.real.as_ref()?.target;
-            location_of(s, target).as_ref().and_then(Store::open)
-        }
+fn store_at(s: &State, target: &ReviewTarget) -> Option<StoreAt> {
+    #[cfg(test)]
+    if let Some(e) = &s.review_ui.engine {
+        return Some(StoreAt::Dir(e.store.clone()));
     }
+    location_of(s, target).map(StoreAt::Location)
+}
+
+fn store(s: &State) -> Option<Store> {
+    store_at(s, &s.review_ui.real.as_ref()?.target)?.open()
 }
 
 fn unix_now() -> u64 {
@@ -287,20 +311,15 @@ pub fn open(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
     if s.review.as_ref().is_some_and(|r| r.real.is_some()) {
         s.review = None;
     }
-    let runner = runner(s);
-    let phase = match begin_gathering(s, &target, &runner) {
-        Ok(handle) => Phase::Gathering(handle),
-        Err(e) => Phase::Unreadable(e),
-    };
     s.review_ui.real = Some(Session {
         target,
         shown: true,
-        runner,
+        runner: runner(s),
         now: tx.clock(),
-        snapshot: s.local.target.clone(),
-        phase,
+        snapshot: None,
+        phase: Phase::Unreadable(String::new()),
     });
-    tx.wake_at(tx.clock() + 0.05);
+    read(s, false, tx);
 }
 
 /// Back from the guide page: to the walkthrough, the changes or the pull request. A running
@@ -322,28 +341,18 @@ pub fn back(s: &mut State) {
     }
 }
 
-/// Generate guide on the summary card, Try again on the error page: run the job (no cache).
+/// Generate guide on the summary card, Try again on the error page: read the change again,
+/// then run the job (no cache).
 pub fn generate(s: &mut State, tx: &mut Tx) {
-    let runner = runner(s);
-    if runner.blocked.is_some() {
+    if runner(s).blocked.is_some() {
         return;
     }
-    let Some(x) = s.review_ui.real.as_mut() else {
+    let Some(x) = s.review_ui.real.as_ref() else {
         return;
     };
-    let gathered = match std::mem::replace(&mut x.phase, Phase::Unreadable(String::new())) {
-        Phase::Idle(g) | Phase::Failed(g, _) | Phase::Ready(g) => g,
-        other => {
-            x.phase = other;
-            return;
-        }
-    };
-    x.runner = runner;
-    // The request goes to the harness the card names now.
-    let gathered = refreshed(s, &gathered).map_or(gathered, Box::new);
-    let now = tx.clock();
-    s.review_ui.real.as_mut().expect("checked above").phase = Phase::Running(Box::new(run(s, gathered, now)));
-    tx.wake_at(now + 0.05);
+    if matches!(x.phase, Phase::Idle(_) | Phase::Failed(..) | Phase::Ready(_)) {
+        read(s, true, tx);
+    }
 }
 
 /// Regenerate (the dialog) on a Ready real guide: write it again, skipping the cache.
@@ -351,15 +360,19 @@ pub fn regenerate(s: &mut State, tx: &mut Tx) {
     generate(s, tx);
 }
 
-/// Cancel on the running page: back to the summary card, the harness stopped.
+/// Cancel on the running page: back to the summary card, the harness stopped. Anything else
+/// stays as it is.
 pub fn cancel(s: &mut State) {
     let Some(x) = s.review_ui.real.as_mut() else {
         return;
     };
+    if !matches!(x.phase, Phase::Running(_)) {
+        return;
+    }
     let Phase::Running(mut running) =
         std::mem::replace(&mut x.phase, Phase::Unreadable(String::new()))
     else {
-        return;
+        unreachable!("checked above")
     };
     running.cancel.store(true, Ordering::Release);
     let gathered = std::mem::replace(&mut running.gathered, Box::new(empty_gathered()));
@@ -375,347 +388,65 @@ pub fn cancel(s: &mut State) {
 
 /// Read the change again (an unreadable change's Try again).
 pub fn reread(s: &mut State, tx: &mut Tx) {
+    read(s, false, tx);
+}
+
+/// Read the session's change again, where it is shown now; `then_run` starts the job once read.
+fn read(s: &mut State, then_run: bool, tx: &mut Tx) {
     let Some(target) = s.review_ui.real.as_ref().map(|x| x.target.clone()) else {
         return;
     };
-    s.review_ui.real = None;
-    open(s, target, tx);
-}
-
-// ---------------------------------------------------------------------------
-// Gathering
-
-struct Ask {
-    target: ReviewTarget,
-    location: Location,
-    /// The checkout's state, for local changes and branches.
-    snapshot: Option<Target>,
-    /// The checkout root and branch the context is read for.
-    root: PathBuf,
-    branch: String,
-    entries: Vec<Entry>,
-    /// Branch: what the branch is compared with (label, reference), or its latest commit.
-    comparison: Option<(String, String)>,
-    tip: Option<Vec<FileDiff>>,
-    pr: Option<(Owned, Vec<FileDiff>)>,
-    read_plan: bool,
-    instructions: String,
-    runner: Runner,
-    store: StoreAt,
-}
-
-/// Where the store is, in a form a worker thread can open.
-#[derive(Clone)]
-enum StoreAt {
-    Dir(PathBuf),
-    Location(Location),
-}
-
-impl StoreAt {
-    fn open(&self) -> Option<Store> {
-        match self {
-            Self::Dir(d) => Some(Store::at(d.clone())),
-            Self::Location(l) => Store::open(l),
-        }
-    }
-}
-
-fn begin_gathering(
-    s: &State,
-    target: &ReviewTarget,
-    runner: &Runner,
-) -> Result<JoinHandle<Result<Gathered, String>>, String> {
-    let location = location_of(s, target).ok_or("Open a repository to write a guide.")?;
+    let runner = runner(s);
+    let phase = match begin_gathering(s, &target, &runner) {
+        Ok(job) => Phase::Gathering(Reading { job, then_run }),
+        Err(e) => Phase::Unreadable(e),
+    };
     let snapshot = s.local.target.clone();
-    let loading = || "The repository is still loading. Try again in a moment.".to_owned();
-    let (comparison, tip, pr) = match target {
-        ReviewTarget::LocalChanges => {
-            snapshot.as_ref().ok_or_else(loading)?;
-            (None, None, None)
-        }
-        ReviewTarget::Branch => {
-            let snapshot = snapshot.as_ref().ok_or_else(loading)?;
-            if snapshot.head.is_empty() {
-                return Err("There are no commits on this branch yet.".into());
+    let x = s.review_ui.real.as_mut().expect("checked above");
+    x.runner = runner;
+    x.snapshot = snapshot;
+    x.phase = phase;
+    tx.wake_at(tx.clock() + 0.05);
+}
+
+/// The checkout or the pull request has changed since the session read it: local changes on
+/// any edit, a branch on a new commit or checkout, a pull request on a new head.
+fn moved_on(s: &State, x: &Session) -> bool {
+    let now = s.local.target.as_ref();
+    match &x.target {
+        ReviewTarget::LocalChanges => now.is_some() && x.snapshot.as_ref() != now,
+        ReviewTarget::Branch => match (&x.snapshot, now) {
+            (Some(was), Some(now)) => {
+                (&was.root, &was.branch, &was.head) != (&now.root, &now.branch, &now.head)
             }
-            let comparison = super::checkout::comparison(s, snapshot);
-            let tip = comparison.is_none().then(|| {
-                s.commits
-                    .first()
-                    .map(|c| c.files.clone())
-                    .unwrap_or_default()
-            });
-            (comparison, tip, None)
-        }
+            (None, Some(_)) => true,
+            _ => false,
+        },
         ReviewTarget::PullRequest(n) => {
-            let live = s
-                .github
+            let read = match gathered(x).map(|g| &g.revision) {
+                Some(Revision::PullRequest { head, .. }) => head,
+                _ => return false,
+            };
+            s.github
                 .live
                 .as_ref()
-                .ok_or("Connect the pull request inbox to write a guide for a pull request.")?;
-            let p = live
-                .prs
-                .iter()
-                .find(|p| p.number == *n)
-                .ok_or("That pull request is no longer in the inbox.")?;
-            let head = live
-                .sha
-                .clone()
-                .filter(|_| live.selected == Some(*n))
-                .ok_or("The pull request is still loading. Try again in a moment.")?;
-            let owned = Owned::PullRequest {
-                number: *n,
-                title: p.title.clone(),
-                body: p.body.clone(),
-                head,
-                base: p.base.clone(),
-            };
-            (None, None, Some((owned, p.files.clone())))
+                .filter(|l| l.selected == Some(*n))
+                .and_then(|l| l.sha.as_ref())
+                .is_some_and(|head| head != read)
         }
-    };
-    let store = match &s.review_ui.engine {
-        Some(e) => StoreAt::Dir(e.store.clone()),
-        None => StoreAt::Location(location.clone()),
-    };
-    // A pull request's context is read in the inbox's checkout, for the PR's head branch.
-    let (root, branch) = match (target, &snapshot) {
-        (ReviewTarget::PullRequest(n), _) => {
-            let head = s.github.live.as_ref().and_then(|l| l.prs.iter().find(|p| p.number == *n));
-            (location.path().to_owned(), head.map(|p| p.head.clone()).unwrap_or_default())
-        }
-        (_, Some(t)) => (t.root.clone(), t.branch.clone()),
-        (_, None) => return Err(loading()),
-    };
-    let ask = Ask {
-        target: target.clone(),
-        location,
-        snapshot,
-        root,
-        branch,
-        entries: s.local.entries.clone(),
-        comparison,
-        tip,
-        pr,
-        read_plan: s.settings.guide.read_plan,
-        instructions: s.settings.guide.instructions.clone(),
-        runner: runner.clone(),
-        store,
-    };
-    Ok(thread::spawn(move || gather(ask)))
-}
-
-/// The real patch at this revision, the repository context, and what will be sent.
-fn gather(ask: Ask) -> Result<Gathered, String> {
-    let backend = ask.location.backend();
-    backend.connect()?;
-    let (files, revision, subject) = match &ask.target {
-        ReviewTarget::LocalChanges => {
-            let snapshot = ask.snapshot.as_ref().ok_or("The repository is still loading.")?;
-            let mut files = backend.worktree_patch(snapshot)?;
-            // `git diff HEAD` leaves out files Git doesn't track yet; the snapshot has them.
-            for entry in &ask.entries {
-                if files.iter().any(|f| f.path == entry.path) {
-                    continue;
-                }
-                if let Some(file) = entry.unstaged.as_ref().or(entry.staged.as_ref()) {
-                    files.push(file.clone());
-                }
-            }
-            if files.is_empty() {
-                return Err("There is nothing to review: the working tree is clean.".into());
-            }
-            let revision = Revision::LocalChanges {
-                hash: content_hash(&files),
-            };
-            (
-                files,
-                revision,
-                Owned::LocalChanges {
-                    branch: snapshot.branch.clone(),
-                },
-            )
-        }
-        ReviewTarget::Branch => {
-            let snapshot = ask.snapshot.as_ref().ok_or("The repository is still loading.")?;
-            let (files, base) = match &ask.comparison {
-                Some((label, reference)) => {
-                    (backend.branch_patch(snapshot, reference)?, label.clone())
-                }
-                None => (
-                    ask.tip.clone().unwrap_or_default(),
-                    "its latest commit".to_owned(),
-                ),
-            };
-            if files.is_empty() {
-                return Err(
-                    "There is nothing to review: the branch has no changes of its own.".into(),
-                );
-            }
-            let revision = Revision::Branch {
-                name: snapshot.branch.clone(),
-                head: snapshot.head.clone(),
-            };
-            (
-                files,
-                revision,
-                Owned::Branch {
-                    branch: snapshot.branch.clone(),
-                    base,
-                },
-            )
-        }
-        ReviewTarget::PullRequest(_) => {
-            let (owned, files) = ask.pr.clone().ok_or("The pull request is still loading.")?;
-            let Owned::PullRequest { number, head, .. } = &owned else {
-                unreachable!("a pull request subject")
-            };
-            let revision = Revision::PullRequest {
-                number: *number,
-                head: head.clone(),
-            };
-            (files, revision, owned)
-        }
-    };
-    let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
-    let context = backend.context(&ask.root, &ask.branch, &paths, ask.read_plan)?;
-    let outgoing = prepare(&subject, &files, &context, &ask.instructions, &ask.runner);
-    let key = key_of(&outgoing);
-    let cached = ask
-        .store
-        .open()
-        .and_then(|store| store.cached_guide(&revision, &key));
-    Ok(Gathered {
-        files,
-        revision,
-        subject,
-        context,
-        instructions: ask.instructions,
-        outgoing,
-        key,
-        cwd: ask.root,
-        cached,
-    })
-}
-
-fn prepare(
-    subject: &Owned,
-    files: &[FileDiff],
-    context: &RepoContext,
-    instructions: &str,
-    runner: &Runner,
-) -> Outgoing {
-    let subject = match subject {
-        Owned::LocalChanges { branch } => Subject::LocalChanges { branch },
-        Owned::Branch { branch, base } => Subject::Branch { branch, base },
-        Owned::PullRequest {
-            number,
-            title,
-            body,
-            head,
-            base,
-        } => Subject::PullRequest {
-            number: *number,
-            title,
-            body,
-            head,
-            base,
-            patch: files,
-        },
-    };
-    send::prepare(Inputs {
-        subject,
-        files,
-        context,
-        instructions,
-        harness: runner.harness,
-        model: runner.model.as_deref(),
-        effort: runner.effort.as_deref(),
-        place: &runner.place,
-    })
-}
-
-fn key_of(o: &Outgoing) -> String {
-    jobs::cache_key(
-        o.harness,
-        o.model.as_deref(),
-        o.effort.as_deref(),
-        &o.prompt,
-        format::SCHEMA_VERSION,
-    )
-}
-
-/// The local changes' revision: what the patch says, so the same edits are the same guide.
-fn content_hash(files: &[FileDiff]) -> String {
-    let mut h = blake3::Hasher::new();
-    for f in files {
-        h.update(f.path.as_bytes());
-        h.update(b"\0");
-        h.update(f.unified.as_bytes());
-        h.update(b"\0");
     }
-    h.finalize().to_hex().to_string()
 }
 
-/// `gathered` prepared again for the current runner, when the runner changed since.
-fn refreshed(s: &State, gathered: &Gathered) -> Option<Gathered> {
-    let runner = &s.review_ui.real.as_ref()?.runner;
-    let o = &gathered.outgoing;
-    if o.harness == runner.harness
-        && o.model == runner.model
-        && o.effort == runner.effort
-        && o.place == runner.place
-    {
-        return None;
-    }
-    let outgoing = prepare(
-        &gathered.subject,
-        &gathered.files,
-        &gathered.context,
-        &gathered.instructions,
-        runner,
-    );
-    Some(Gathered {
-        files: gathered.files.clone(),
-        revision: gathered.revision.clone(),
-        subject: gathered.subject.clone(),
-        context: gathered.context.clone(),
-        instructions: gathered.instructions.clone(),
-        key: key_of(&outgoing),
-        outgoing,
-        cwd: gathered.cwd.clone(),
-        cached: None,
-    })
+/// A Ready guide on the guide page whose change has moved on: it says so, with Regenerate.
+pub fn out_of_date(s: &State) -> bool {
+    shown(s).is_some_and(|x| matches!(x.phase, Phase::Ready(_)) && moved_on(s, x))
 }
 
-fn empty_gathered() -> Gathered {
-    let context = RepoContext {
-        glossary: None,
-        generated: Vec::new(),
-        plan: None,
-    };
-    let runner = Runner {
-        harness: Harness::Claude,
-        model: None,
-        effort: None,
-        place: HERE.into(),
-        blocked: None,
-    };
-    let subject = Owned::LocalChanges {
-        branch: String::new(),
-    };
-    let outgoing = prepare(&subject, &[], &context, "", &runner);
-    Gathered {
-        files: Vec::new(),
-        revision: Revision::LocalChanges {
-            hash: String::new(),
-        },
-        subject,
-        context,
-        instructions: String::new(),
-        key: key_of(&outgoing),
-        outgoing,
-        cwd: PathBuf::new(),
-        cached: None,
+fn gathered(x: &Session) -> Option<&Gathered> {
+    match &x.phase {
+        Phase::Idle(g) | Phase::Failed(g, _) | Phase::Ready(g) => Some(g),
+        Phase::Running(r) => Some(&r.gathered),
+        Phase::Gathering(_) | Phase::Unreadable(_) => None,
     }
 }
 
@@ -850,48 +581,69 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             x.runner = runner;
             changed = true;
         }
-        // An idle card for an older checkout reads the change again.
-        let stale = x.snapshot.as_ref() != s.local.target.as_ref();
-        if stale
-            && matches!(
-                x.phase,
-                Phase::Idle(_) | Phase::Unreadable(_) | Phase::Failed(..)
-            )
-        {
-            reread(s, tx);
+    }
+    let x = s.review_ui.real.as_ref().expect("checked above");
+    // What was read is for an older change: read it again. A running job for it is cancelled,
+    // so its result is never shown; a Ready guide stays, saying it is out of date.
+    if moved_on(s, x) {
+        match &x.phase {
+            Phase::Ready(_) => {}
+            Phase::Gathering(r) => {
+                let then_run = r.then_run;
+                read(s, then_run, tx);
+                return true;
+            }
+            Phase::Running(_) => {
+                cancel(s);
+                read(s, false, tx);
+                return true;
+            }
+            _ => {
+                read(s, false, tx);
+                return true;
+            }
+        }
+    }
+    // The card says what will be sent: "Read my plan" changes the context, so it is read
+    // again; another runner or new standing instructions change the request.
+    if let Phase::Idle(g) = &x.phase {
+        if g.read_plan != s.settings.guide.read_plan {
+            read(s, false, tx);
             return true;
         }
-        let fresh = match s.review_ui.real.as_ref().map(|x| &x.phase) {
-            Some(Phase::Idle(g)) => refreshed(s, g),
-            _ => None,
-        };
-        if let Some(fresh) = fresh {
+        if let Some(fresh) = refreshed(s, g) {
             s.review_ui.real.as_mut().expect("checked above").phase = Phase::Idle(Box::new(fresh));
             changed = true;
         }
     }
     let x = s.review_ui.real.as_mut().expect("checked above");
-    if let Phase::Gathering(handle) = &x.phase {
-        if !handle.is_finished() {
+    if let Phase::Gathering(r) = &x.phase {
+        if !r.job.is_finished() {
             tx.wake_at(now + 0.05);
             return changed;
         }
-        let Phase::Gathering(handle) =
-            std::mem::replace(&mut x.phase, Phase::Unreadable(String::new()))
+        let Phase::Gathering(r) = std::mem::replace(&mut x.phase, Phase::Unreadable(String::new()))
         else {
             unreachable!()
         };
-        x.phase = match handle.join() {
+        let blocked = x.runner.blocked.is_some();
+        let phase = match r.job.join() {
             Ok(Ok(mut g)) => match g.cached.take() {
-                Some(guide) => {
+                // Generate writes the guide again: no cache, and the change as read just now.
+                _ if r.then_run && !blocked => Phase::Running(Box::new(run(s, Box::new(g), now))),
+                Some(guide) if !r.then_run => {
                     ready(s, Box::new(g), guide, true);
                     return true;
                 }
-                None => Phase::Idle(Box::new(g)),
+                _ => Phase::Idle(Box::new(g)),
             },
             Ok(Err(e)) => Phase::Unreadable(e),
             Err(_) => Phase::Unreadable("Slice could not read the change.".into()),
         };
+        if let Some(x) = s.review_ui.real.as_mut() {
+            x.phase = phase;
+        }
+        tx.wake_at(now + 0.05);
         return true;
     }
     let Phase::Running(r) = &mut x.phase else {
@@ -976,7 +728,10 @@ fn finish(s: &mut State, result: Result<JobOutput, JobError>) {
             if let (
                 Some(store),
                 Owned::PullRequest {
-                    number, body, head, ..
+                    number,
+                    head,
+                    declared,
+                    ..
                 },
             ) = (&store, &gathered.subject)
             {
@@ -985,7 +740,7 @@ fn finish(s: &mut State, result: Result<JobOutput, JobError>) {
                     .iter()
                     .map(|c| c.door.as_ref().map(|d| d.kind))
                     .collect();
-                let _ = store.set_doors(*number, head, doors::declared(body), &assessed);
+                let _ = store.set_doors(*number, head, *declared, &assessed);
             }
             ready(s, gathered, guide, false);
         }
@@ -1020,7 +775,7 @@ fn ready(s: &mut State, gathered: Box<Gathered>, mut guide: Guide, cached: bool)
         messages: p.messages,
     });
     let declared = match &gathered.subject {
-        Owned::PullRequest { body, .. } => doors::declared(body),
+        Owned::PullRequest { declared, .. } => *declared,
         _ => None,
     };
     let mut r = Review::new(target.clone(), gathered.files.clone());
@@ -1115,178 +870,3 @@ pub fn source(s: &State, x: &Session) -> String {
     parts.join(" · ")
 }
 
-// ---------------------------------------------------------------------------
-// Scenes (no Tx, no repository: the state directly)
-
-fn scene_gathered(s: &State, runner: &Runner) -> Gathered {
-    let files: Vec<FileDiff> = s
-        .changes
-        .iter()
-        .map(|c| c.diff.clone())
-        .chain([FileDiff::new("Cargo.lock", "@@ -1 +1 @@\n-a\n+b\n")])
-        .collect();
-    let context = RepoContext {
-        glossary: Some("Ledger: the record of money moved.".into()),
-        generated: Vec::new(),
-        plan: None,
-    };
-    let subject = Owned::LocalChanges {
-        branch: s.branch().name.clone(),
-    };
-    let instructions = String::new();
-    let outgoing = prepare(&subject, &files, &context, &instructions, runner);
-    Gathered {
-        revision: Revision::LocalChanges {
-            hash: content_hash(&files),
-        },
-        key: key_of(&outgoing),
-        files,
-        subject,
-        context,
-        instructions,
-        outgoing,
-        cwd: PathBuf::from("/"),
-        cached: None,
-    }
-}
-
-fn scene(s: &mut State, runner: Runner, phase: impl FnOnce(&State, &Runner) -> Phase) {
-    s.route = Route::Review;
-    s.review = None;
-    let phase = phase(s, &runner);
-    s.review_ui.real = Some(Session {
-        target: ReviewTarget::LocalChanges,
-        shown: true,
-        runner,
-        now: 0.0,
-        snapshot: None,
-        phase,
-    });
-}
-
-fn claude_here() -> Runner {
-    Runner {
-        harness: Harness::Claude,
-        model: Some("sonnet".into()),
-        effort: None,
-        place: HERE.into(),
-        blocked: None,
-    }
-}
-
-pub fn scene_summary(s: &mut State) {
-    scene(s, claude_here(), |s, r| {
-        Phase::Idle(Box::new(scene_gathered(s, r)))
-    });
-}
-
-pub fn scene_running(s: &mut State) {
-    scene(s, claude_here(), |s, r| {
-        let (send, events) = mpsc::channel();
-        // A scene's job never answers: keep its channel open.
-        std::mem::forget(send);
-        Phase::Running(Box::new(Running {
-            gathered: Box::new(scene_gathered(s, r)),
-            started: -72.0,
-            last_step: -42.0,
-            progress: [
-                "Bash: git diff --stat",
-                "Read: src/ledger/refund.rs",
-                "Grep: RefundError",
-                "Read: src/http/routes.rs",
-                "Bash: git log --oneline -5",
-                "Read: tests/refund_test.rs",
-                "Read: src/ledger/mod.rs",
-            ]
-            .map(String::from)
-            .to_vec(),
-            runner: r.clone(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            events,
-            record: None,
-        }))
-    });
-}
-
-pub fn scene_error(s: &mut State) {
-    scene(s, claude_here(), |s, r| {
-        let e = JobError {
-            kind: JobErrorKind::Limited,
-            message: String::new(),
-        };
-        let message = explain(&e, &r.place, r.harness);
-        Phase::Failed(
-            Box::new(scene_gathered(s, r)),
-            JobError {
-                kind: e.kind,
-                message,
-            },
-        )
-    });
-}
-
-pub fn scene_host_signin(s: &mut State) {
-    let host = Host::parse("devbox").expect("a host name");
-    let runner = Runner {
-        harness: Harness::Codex,
-        model: None,
-        effort: None,
-        place: "devbox".into(),
-        blocked: Some(Blocked::HostSignedOut {
-            host,
-            harness: Harness::Codex,
-        }),
-    };
-    scene(s, runner, |s, r| {
-        Phase::Idle(Box::new(scene_gathered(s, r)))
-    });
-}
-
-/// A connected pull request's real guide, ready: the frame in the connected inbox's shell.
-pub fn scene_pr_ready(s: &mut State) {
-    crate::views::pull_requests::scene_live_list(s);
-    super::dialogs::ready_1482(s);
-    let Some((title, body, base)) = s
-        .github
-        .live
-        .as_ref()
-        .and_then(|l| l.prs.iter().find(|p| p.number == 1482))
-        .map(|p| (p.title.clone(), p.body.clone(), p.base.clone()))
-    else {
-        return;
-    };
-    let runner = claude_here();
-    let mut gathered = scene_gathered(s, &runner);
-    let head = "abc123".to_owned();
-    let declared = doors::declared(&body);
-    gathered.subject = Owned::PullRequest {
-        number: 1482,
-        title,
-        body,
-        head: head.clone(),
-        base,
-    };
-    gathered.revision = Revision::PullRequest { number: 1482, head };
-    let Some(r) = s.review.as_mut() else { return };
-    gathered.files = r.files.clone();
-    r.carry_over.clear();
-    r.round_at.clear();
-    r.stack = None;
-    r.engine = engine_label(runner.harness, runner.model.as_deref());
-    r.real = Some(RealGuide {
-        harness: runner.harness,
-        model: runner.model.clone(),
-        place: runner.place.clone(),
-        revision: gathered.revision.clone(),
-        skipped: Vec::new(),
-        declared,
-    });
-    s.review_ui.real = Some(Session {
-        target: ReviewTarget::PullRequest(1482),
-        shown: true,
-        runner,
-        now: 0.0,
-        snapshot: None,
-        phase: Phase::Ready(Box::new(gathered)),
-    });
-}

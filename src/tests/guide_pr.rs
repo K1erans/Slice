@@ -202,3 +202,69 @@ fn generate_and_post(opened: Opened) {
     assert!(job::session_for(&rt.state, &ReviewTarget::PullRequest(42)).is_some());
     assert_eq!(fake.runs(), 1);
 }
+
+#[test]
+fn a_connected_pr_whose_head_moves_is_read_again() {
+    variant(
+        module_path!(),
+        "a_connected_pr_whose_head_moves_is_read_again",
+        false,
+        head_moves,
+    );
+}
+
+fn head(s: &State) -> Option<String> {
+    let x = s.review_ui.real.as_ref()?;
+    let g = match &x.phase {
+        Phase::Idle(g) | Phase::Ready(g) => g,
+        _ => return None,
+    };
+    match &g.revision {
+        crate::jobs::Revision::PullRequest { head, .. } => Some(head.clone()),
+        _ => None,
+    }
+}
+
+fn head_moves(opened: Opened) {
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    let fake = Fake::new(&guide(&["test.rs"]));
+    rt.state.review_ui.engine = Some(fake.engine());
+    click(&mut rt, "prs/guided-review");
+    click(&mut rt, "prs/generate-guide");
+    wait(&mut rt, "the summary card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+    assert_eq!(head(&rt.state).as_deref(), Some("abc"));
+    assert!(rt.find("review/out-of-date").is_none());
+
+    // The inbox sees a new head: the guide stays, and says it is out of date.
+    rt.update(|s, _| s.github.live.as_mut().unwrap().sha = Some("def".into()));
+    settle(&mut rt);
+    assert!(job::ready_shown(&rt.state));
+    assert!(rt.find("review/out-of-date").is_some());
+    assert!(shows(&rt, "The pull request has new commits"));
+
+    // Regenerate writes it for the new head; a head that moves mid-run cancels that run.
+    fake.touch("slow");
+    rt.update(job::regenerate);
+    wait(&mut rt, "the second run", |s| {
+        fake.runs() == 2 && phase_is(s, |p| matches!(p, Phase::Running(_)))
+    });
+    let pid = fake.read("pid").trim().to_owned();
+    rt.update(|s, _| s.github.live.as_mut().unwrap().sha = Some("0123".into()));
+    wait(&mut rt, "the card for the newest head", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+    assert_eq!(head(&rt.state).as_deref(), Some("0123"));
+    let until = Instant::now() + Duration::from_secs(5);
+    while Path::new(&format!("/proc/{pid}")).exists() {
+        assert!(
+            Instant::now() < until,
+            "the run for the old head still runs"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

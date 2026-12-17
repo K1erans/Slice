@@ -14,6 +14,8 @@ enum Reply {
     Answer(fn(&str) -> f64),
     Status(u16, &'static str),
     Raw(&'static str),
+    /// A matching answer padded to this many bytes.
+    Padded(usize),
     Hang,
 }
 
@@ -103,6 +105,11 @@ fn serve(mut stream: TcpStream, reply: Reply, seen: &Mutex<Vec<Seen>>) {
         Reply::Answer(p) => (200, serde_json::json!({"model": MODEL, "answers": {"q0": {"type": "noul", "noul": p(&code)}}}).to_string()),
         Reply::Status(s, t) => (s, t.to_string()),
         Reply::Raw(t) => (200, t.to_string()),
+        Reply::Padded(n) => {
+            let answer = r#","answers":{"q0":{"type":"noul","noul":0.95}}}"#;
+            let pad = n.saturating_sub(answer.len() + r#"{"pad":""#.len());
+            (200, format!(r#"{{"pad":"{}"{answer}"#, "x".repeat(pad)))
+        }
         Reply::Hang => {
             std::thread::sleep(Duration::from_secs(4));
             return;
@@ -349,6 +356,25 @@ fn malformed_replies_are_errors() {
         assert!(e.contains("could not read"), "{raw}: {e}");
         assert_eq!(jev.seen.lock().unwrap().len(), 1, "{raw}: not retried");
     }
+}
+
+#[test]
+fn a_reply_up_to_a_mebibyte_is_read() {
+    let jev = fake(vec![Reply::Padded(MAX_REPLY - 64)]);
+    assert_eq!(fast(KEY, &ask("a", "b", ""), &jev.base), Ok(Grade::Match));
+}
+
+#[test]
+fn a_reply_over_a_mebibyte_is_refused_unread() {
+    let jev = fake(vec![
+        Reply::Padded(MAX_REPLY + 1),
+        Reply::Padded(8 * MAX_REPLY),
+    ]);
+    for _ in 0..2 {
+        let e = fast(KEY, &ask("a", "b", ""), &jev.base).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+    }
+    assert_eq!(jev.seen.lock().unwrap().len(), 2, "not retried");
 }
 
 #[test]

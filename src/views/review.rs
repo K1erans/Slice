@@ -29,6 +29,7 @@ mod checkout_tests;
 pub mod deep_read;
 pub mod dialogs;
 pub mod frame;
+pub mod job;
 pub mod memory;
 pub mod whiteboard;
 
@@ -42,6 +43,10 @@ pub(crate) use shell_header::ARROW_RIGHT;
 #[derive(Default)]
 pub struct ReviewUi {
     checkout: Option<checkout::Walk>,
+    /// The guide of a real target (local changes, a branch, a connected pull request).
+    pub real: Option<job::Session>,
+    /// Tests: the harness tools and store a real guide uses instead of this computer's.
+    pub engine: Option<job::Engine>,
     pub shell: ShellUi,
     pub chapters: chapters::ChaptersUi,
     pub deep: deep_read::DeepReadUi,
@@ -49,6 +54,13 @@ pub struct ReviewUi {
     pub dialogs: dialogs::DialogsUi,
     pub memory: memory::MemoryUi,
     pub frame: frame::FrameUi,
+}
+
+impl ReviewUi {
+    /// The real-repository walkthrough is open (Back from a guide returns to it).
+    pub fn checkout_open(&self) -> bool {
+        self.checkout.is_some()
+    }
 }
 
 /// Retain the reading position alongside each guide when switching PRs.
@@ -102,7 +114,10 @@ const ERROR_TEXT: &str = "claude exited with code 1\n\nAPI Error: 529 {\"type\":
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let m = colors();
-    if s.is_local() {
+    if let Some(x) = job::shown(s).filter(|_| !job::ready_shown(s)) {
+        return shell_pages::real(s, x, k, layer);
+    }
+    if s.is_local() && !job::ready_shown(s) {
         return checkout::view(s, k);
     }
     let review = s.review.as_ref();
@@ -189,6 +204,9 @@ pub fn set_active_chapter(s: &mut State, i: usize) {
 /// Write the guide again for the open review (Regenerate dialog, Try again).
 /// Comments stay; the guide and its progress log start over.
 pub fn regenerate(s: &mut State, tx: &mut Tx) {
+    if s.review.as_ref().is_some_and(|r| r.real.is_some()) {
+        return job::regenerate(s, tx);
+    }
     let Some(r) = s.review.as_mut() else { return };
     r.guide = None;
     r.cached = false;
@@ -220,6 +238,10 @@ pub fn local_sources(s: &mut State) {
 /// Open a guided review of `target` and navigate to it (fetch → generate → ready).
 pub fn start(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
     if s.is_local() {
+        // The walkthrough takes the page; a guide being written keeps going.
+        if let Some(x) = s.review_ui.real.as_mut() {
+            x.shown = false;
+        }
         return checkout::start(s, target, tx);
     }
     s.navigate(Route::Review);
@@ -278,13 +300,17 @@ pub fn start(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
 
 /// Called from `state::poll` every wake: advances fetching/generating.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = job::poll(s, now, tx);
     if s.is_local() {
-        return checkout::poll(s, now, tx);
+        changed |= checkout::poll(s, now, tx);
+        if !job::ready_shown(s) {
+            return changed;
+        }
     }
     watch_overlays(s, now);
     let moved = whiteboard::track_reveal(s);
     let advanced = poll_guide(s, now, tx);
-    moved || advanced
+    changed || moved || advanced
 }
 
 /// Advances fetching and generating.
@@ -369,7 +395,15 @@ fn frame_keys_free(s: &State) -> bool {
 /// kept), then, in one column, the guide tab back to the work, and only then
 /// goes to the Briefing. An Esc right after something closed does nothing more.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.is_local() {
+    if job::shown(s).is_some() && !job::ready_shown(s) {
+        let plain = !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.shift);
+        if ev.key == Key::Escape && plain && !tx.text_focused() {
+            job::back(s);
+            return true;
+        }
+        return false;
+    }
+    if s.is_local() && !job::ready_shown(s) {
         return !tx.text_focused() && checkout::on_key(s, ev, tx);
     }
     if tx.text_focused() || !frame_keys_free(s) {
@@ -876,6 +910,10 @@ fn save_stack_progress(s: &mut State) -> Option<Vec<StackLayer>> {
 
 /// Keep the open review's guide for next time (a "cached guide").
 fn stash_current(s: &mut State) {
+    // A real guide stays with its session (`job`), not in the demo's cache.
+    if s.review.as_ref().is_some_and(|r| r.real.is_some()) {
+        return;
+    }
     let Some(mut r) = s.review.take() else { return };
     if r.guide.is_none() {
         return;
@@ -926,6 +964,9 @@ fn finish_stack(s: &mut State) {
 
 /// Done screen "Back to pull requests" / "Back to changes".
 fn leave(s: &mut State) {
+    if s.review.as_ref().is_some_and(|r| r.real.is_some()) {
+        return job::back(s);
+    }
     save_stack_progress(s);
     match s.review.as_ref().and_then(pr_number) {
         Some(n) if s.pull_requests.iter().any(|p| p.number == n) => crate::views::pull_requests::guided::back(s),
@@ -937,7 +978,11 @@ fn leave(s: &mut State) {
 
 /// Error page "Try again".
 fn retry(s: &mut State, tx: &mut Tx) {
-    regenerate(s, tx);
+    match job::shown(s).map(|x| &x.phase) {
+        Some(job::Phase::Unreadable(_)) => job::reread(s, tx),
+        Some(_) => job::generate(s, tx),
+        None => regenerate(s, tx),
+    }
 }
 
 /// The review as Markdown: decision, summary comments, chapter comments, line comments.

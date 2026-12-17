@@ -26,7 +26,7 @@ pub static ARROW_RIGHT: Icon = Icon { name: "slice-shell-arrow-right", view: 24.
 /// The pull request behind a review, when it is one.
 fn pr_of<'a>(s: &'a State, r: &Review) -> Option<&'a PullRequest> {
     let n = pr_number(r)?;
-    s.pull_requests.iter().find(|p| p.number == n)
+    s.github.live.as_ref().map_or(&s.pull_requests, |l| &l.prs).iter().find(|p| p.number == n)
 }
 
 /// Header title: the PR or guide title.
@@ -51,6 +51,11 @@ fn title_of(s: &State, r: &Review) -> String {
 
 /// "acme/payments-api#1482 · priya/ledger-refunds → main · cached guide".
 pub fn source_line(s: &State, r: &Review) -> String {
+    if r.real.is_some()
+        && let Some(x) = s.review_ui.real.as_ref()
+    {
+        return super::job::source(s, x);
+    }
     let repo = s.repo().full_name();
     let mut parts: Vec<String> = match r.target {
         ReviewTarget::PullRequest(n) => {
@@ -128,6 +133,9 @@ pub fn header(s: &State, k: &Kit, minimal: bool) -> El {
         bar = bar.child(brand_mark().ml(4.0).mr(4.0));
     }
 
+    if let Some(x) = super::job::shown(s) {
+        return real_header(bar, s, x, k, minimal);
+    }
     if s.is_local() {
         return super::checkout::header(bar, s, k);
     }
@@ -209,6 +217,54 @@ pub fn header(s: &State, k: &Kit, minimal: bool) -> El {
         bar = bar.child(submit_buttons(s, r, ready, k).ml(4.0));
     }
     bar
+}
+
+/// The header of a real target's guide page: back, the title and source, and once the guide is
+/// ready the chapter pips, the diff toggle, Regenerate and the submit buttons.
+fn real_header(mut bar: El, s: &State, x: &super::job::Session, k: &Kit, minimal: bool) -> El {
+    let m = colors();
+    let back = match x.target {
+        ReviewTarget::PullRequest(_) => "Back to the pull request",
+        ReviewTarget::Branch => "Back to the branch",
+        ReviewTarget::LocalChanges => "Back to changes",
+    };
+    bar = bar.child(
+        IconButton::new(&CHEVRON_LEFT)
+            .variant(IconButtonVariant::GhostMuted)
+            .label(back)
+            .on_press(super::job::back)
+            .build(k)
+            .key("prs/back"),
+    );
+    let review = s.review.as_ref().filter(|r| super::job::ready_shown(s) && r.status == ReviewStatus::Ready && r.guide.is_some());
+    let title = review.map_or_else(|| super::job::title(s, &x.target), |r| title_of(s, r));
+    bar = bar
+        .child(
+            col()
+                .key("review/heading")
+                .min_w(160.0)
+                .shrink()
+                .child(text(title).font(ty::LABEL_SEMIBOLD).color(m.fg).truncate())
+                .child(text(super::job::source(s, x)).key("review/source").font(ty::META_MONO).color(m.fg_muted).truncate()),
+        )
+        .child(spacer());
+    let Some(r) = review.filter(|_| !minimal) else { return bar };
+    if let Some(p) = progress(s, r).filter(|_| !super::frame::is_compact(s)) {
+        bar = bar.child(p);
+    }
+    bar.child(diff_toggle(s, k))
+        .child(divider())
+        .child(
+            IconButton::new(&icons::REFRESH_CW)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Large)
+                .label("Regenerate")
+                .help("Regenerate: write the guide again")
+                .on_press(|s: &mut State| dialogs::open_regenerate(s))
+                .build(k)
+                .key("review/regenerate"),
+        )
+        .child(submit_buttons(s, r, true, k).ml(4.0))
 }
 
 /// The Slice logo.

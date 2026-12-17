@@ -274,6 +274,19 @@ pub(super) fn files(s: &State, p: &PullRequest, k: &Kit) -> El {
         .child(text(format!("File {} of {total}", i + 1)).font(ty::LABEL_SEMIBOLD).color(m.fg))
         .child(spacer())
         .child(
+            Button::new(if crate::views::review::job::session_for(s, &ReviewTarget::PullRequest(n)).is_some() {
+                "Open guide"
+            } else {
+                "Generate guide"
+            })
+            .icon(&icons::SPARKLES)
+            .variant(ButtonVariant::Ghost)
+            .help("Write a guide to this pull request with your coding tool")
+            .on_press(move |s: &mut State, tx: &mut Tx| crate::views::review::job::open(s, ReviewTarget::PullRequest(n), tx))
+            .build(k)
+            .key("prs/generate-guide"),
+        )
+        .child(
             Button::new("Previous")
                 .variant(ButtonVariant::Ghost)
                 .disabled(prev.is_none())

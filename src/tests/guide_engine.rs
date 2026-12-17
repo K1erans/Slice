@@ -1,0 +1,485 @@
+//! Real guides end to end, headless: a fixture repository, a fake `claude` that speaks the
+//! stream-json protocol, and the review page from Generate guide to the guided frame.
+use crate::guide::{CodeRef, ReviewStatus, ReviewTarget};
+use crate::jobs::Revision;
+use crate::local::fixture::Repo;
+use crate::local::tests::{click, open_local, settle};
+use crate::state::{Route, State};
+use crate::views::review::frame::{self, Stop};
+use crate::views::review::job::{self, Blocked, Engine, Phase};
+use crate::views::review::whiteboard;
+use rune::Runtime;
+use serde_json::{Value, json};
+use slice_core::harness::{self, Harness};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+static ID: AtomicUsize = AtomicUsize::new(0);
+
+/// A fake Claude Code in its own folder, which is also its HOME. It records its argv, working
+/// directory, pid and each run, then answers every turn with `guide.json`. A file `slow` makes
+/// it hang mid-turn; `overload` makes it fail the way an overloaded API does.
+struct Fake {
+    dir: PathBuf,
+}
+
+const CLAUDE: &str = r#"#!/bin/sh
+printf '%s\n' "$@" > "$HOME/argv"
+pwd > "$HOME/cwd"
+echo $$ > "$HOME/pid"
+echo run >> "$HOME/runs"
+echo '{"type":"system","subtype":"init"}'
+while IFS= read -r line; do
+  case "$line" in
+    *'"control_request"'*)
+      echo '{"type":"control_response","response":{"subtype":"success","request_id":"slice-interrupt"}}'
+      echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":""}'
+      ;;
+    *)
+      echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"git diff --stat"}}]}}'
+      if test -f "$HOME/slow"; then sleep 30; fi
+      if test -f "$HOME/overload"; then
+        echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 529 Overloaded"}'
+        exit 1
+      fi
+      printf '{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":%s}\n' "$(cat "$HOME/guide.json")"
+      ;;
+  esac
+done
+"#;
+
+impl Fake {
+    fn new(guide: &Value) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "slice-guide-engine-{}-{}",
+            std::process::id(),
+            ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let claude = dir.join("claude");
+        fs::write(&claude, CLAUDE).unwrap();
+        fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(dir.join("guide.json"), guide.to_string()).unwrap();
+        Self { dir }
+    }
+
+    fn engine(&self) -> Engine {
+        Engine {
+            tools: harness::Tools::fixture(&self.dir),
+            harness: Harness::Claude,
+            store: self.dir.join("store"),
+        }
+    }
+
+    fn touch(&self, name: &str) {
+        fs::write(self.dir.join(name), "").unwrap();
+    }
+
+    fn remove(&self, name: &str) {
+        fs::remove_file(self.dir.join(name)).unwrap();
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.dir.join(name)).unwrap_or_default()
+    }
+
+    fn runs(&self) -> usize {
+        self.read("runs").lines().count()
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        // A hung fake must not outlive the test.
+        if let Ok(pid) = self.read("pid").trim().parse::<i32>() {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A guide that places `placed` in one one-way chapter and nothing else.
+fn guide(placed: &[&str]) -> Value {
+    let diffs: Vec<Value> = placed
+        .iter()
+        .map(|f| json!({"file": f, "summary": "What changed here."}))
+        .collect();
+    json!({
+        "title": "Retry the ledger client",
+        "intent": "Retries failed ledger calls once.",
+        "unplacedFiles": [],
+        "sections": [{
+            "title": "The retry itself",
+            "overview": "The client retries once on a timeout.",
+            "diffs": diffs,
+            "door": {"kind": "one-way", "reason": "Retries can double-charge.", "blastRadius": "Every refund.", "ramifications": "Needs idempotency."},
+        }],
+    })
+}
+
+fn wait(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
+    let start = Instant::now();
+    while !done(&rt.state) {
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "timed out waiting for {what}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        rt.frame(0.05);
+    }
+    settle(rt);
+}
+
+fn phase_is(s: &State, f: fn(&Phase) -> bool) -> bool {
+    s.review_ui.real.as_ref().is_some_and(|x| f(&x.phase))
+}
+
+fn shows(rt: &Runtime<State>, label: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(label)))
+}
+
+fn alive(pid: &str) -> bool {
+    !pid.is_empty() && std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// A repository with a.rs, b.rs and Cargo.lock committed, then all three edited and new.rs added.
+fn changed_repo() -> Repo {
+    let repo = Repo::new();
+    for (file, body) in [
+        ("a.rs", "fn a() {}\n"),
+        ("b.rs", "fn b() {}\n"),
+        ("Cargo.lock", "version = 3\n"),
+    ] {
+        fs::write(repo.root.join(file), body).unwrap();
+    }
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+    for (file, body) in [
+        ("a.rs", "fn a() { retry(); }\n"),
+        ("b.rs", "fn b() { log(); }\n"),
+        ("Cargo.lock", "version = 4\n"),
+        ("new.rs", "fn new() {}\n"),
+    ] {
+        fs::write(repo.root.join(file), body).unwrap();
+    }
+    repo
+}
+
+fn open_with(repo: &Repo, fake: &Fake) -> Runtime<State> {
+    let mut rt = open_local(repo);
+    rt.state.review_ui.engine = Some(fake.engine());
+    rt
+}
+
+#[test]
+fn local_changes_get_a_real_guide_in_the_frame_and_reopen_from_the_cache() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    click(&mut rt, "changes/review");
+    click(&mut rt, "review/generate-guide");
+    wait(&mut rt, "the summary card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+
+    // The card shows what will be sent: the files with counts, the lock file left out.
+    let Phase::Idle(g) = &rt.state.review_ui.real.as_ref().unwrap().phase else {
+        unreachable!()
+    };
+    let sent: Vec<&str> = g.outgoing.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        sent,
+        ["a.rs", "b.rs", "new.rs"],
+        "tracked edits and the untracked file"
+    );
+    assert_eq!(g.outgoing.skipped, ["Cargo.lock"]);
+    assert!(
+        !g.outgoing.prompt.contains("version = 4"),
+        "a skipped file's content is never sent"
+    );
+    assert!(rt.find("review/guide/skip/0").is_some() && shows(&rt, "Cargo.lock"));
+    assert!(shows(&rt, "This computer"));
+    assert_eq!(fake.runs(), 0, "nothing runs before Generate guide");
+
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+    let r = rt.state.review.as_ref().unwrap();
+    assert_eq!(r.status, ReviewStatus::Ready);
+    assert_eq!(r.engine, "Claude Code · sonnet");
+    assert!(!r.cached);
+    let g = r.guide.as_ref().unwrap();
+    assert_eq!(g.sections[0].title, "The retry itself");
+    assert_eq!(
+        g.unplaced,
+        ["b.rs"],
+        "the file no chapter placed is missed, the lock file is not"
+    );
+    let real = r.real.as_ref().unwrap();
+    assert_eq!(real.skipped, ["Cargo.lock"]);
+    assert!(matches!(real.revision, Revision::LocalChanges { .. }));
+    assert!(
+        r.files
+            .iter()
+            .any(|f| f.path == "a.rs" && f.unified.contains("retry()")),
+        "the frame reads the real patch"
+    );
+    assert!(
+        shows(&rt, "The retry itself"),
+        "the frame shows the real chapter"
+    );
+    assert_eq!(
+        PathBuf::from(fake.read("cwd").trim()),
+        repo.root.canonicalize().unwrap(),
+        "the job runs in the checkout"
+    );
+    let argv = fake.read("argv");
+    assert!(
+        argv.contains("--json-schema") && !argv.contains("gh pr view"),
+        "read-only, no PR tools: {argv}"
+    );
+
+    // A ref opens its file's chapter.
+    rt.update(|s, tx| {
+        whiteboard::reveal(
+            s,
+            &CodeRef {
+                file: "a.rs".into(),
+                start: 1,
+                end: 1,
+            },
+            tx,
+        )
+    });
+    settle(&mut rt);
+    assert_eq!(frame::current(&rt.state).0, Stop::Card(0));
+
+    // Back goes to the walkthrough; Open guide comes back to the same guide.
+    click(&mut rt, "prs/back");
+    assert!(
+        rt.find("review/next").is_some() || rt.find("review/mark").is_some(),
+        "the walkthrough"
+    );
+    assert!(shows(&rt, "Open guide"));
+    click(&mut rt, "review/generate-guide");
+    assert!(job::ready_shown(&rt.state));
+
+    // A new session for the same revision reads the saved guide instead of running again.
+    rt.update(|s, _| {
+        s.review_ui.real = None;
+        s.review = None;
+    });
+    rt.update(|s, tx| job::open(s, ReviewTarget::LocalChanges, tx));
+    wait(&mut rt, "the cached guide", job::ready_shown);
+    let r = rt.state.review.as_ref().unwrap();
+    assert!(r.cached);
+    assert!(shows(&rt, "cached guide"));
+    assert_eq!(fake.runs(), 1, "no second run");
+}
+
+#[test]
+fn cancel_stops_the_harness_and_returns_to_the_card() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs"]));
+    fake.touch("slow");
+    let mut rt = open_with(&repo, &fake);
+    rt.update(|s, tx| job::open(s, ReviewTarget::LocalChanges, tx));
+    wait(&mut rt, "the summary card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "a progress line", |s| {
+        s.review_ui
+            .real
+            .as_ref()
+            .is_some_and(|x| matches!(&x.phase, Phase::Running(r) if !r.progress.is_empty()))
+    });
+    assert!(shows(&rt, "Bash: git diff --stat"), "live progress");
+    let pid = fake.read("pid").trim().to_owned();
+    assert!(alive(&pid));
+
+    // Quiet for 30 s: the heartbeat says so.
+    for _ in 0..40 {
+        rt.frame(1.0);
+    }
+    assert!(
+        shows(&rt, "Still thinking…"),
+        "the heartbeat after a quiet spell"
+    );
+
+    click(&mut rt, "review/guide/cancel");
+    assert!(
+        phase_is(&rt.state, |p| matches!(p, Phase::Idle(_))),
+        "back to the card"
+    );
+    let start = Instant::now();
+    while alive(&pid) {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the fake claude is still running"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Nothing late lands on the card.
+    for _ in 0..20 {
+        rt.frame(0.05);
+    }
+    assert!(phase_is(&rt.state, |p| matches!(p, Phase::Idle(_))));
+    assert!(rt.state.review.is_none());
+}
+
+#[test]
+fn an_overloaded_harness_shows_why_and_try_again_works() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs"]));
+    fake.touch("overload");
+    let mut rt = open_with(&repo, &fake);
+    rt.update(|s, tx| job::open(s, ReviewTarget::LocalChanges, tx));
+    wait(&mut rt, "the summary card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the error", |s| {
+        phase_is(s, |p| matches!(p, Phase::Failed(..)))
+    });
+    assert!(shows(&rt, "The guide could not be written"));
+    assert!(
+        shows(&rt, "busy or over its usage limit"),
+        "the overload in plain words"
+    );
+    fake.remove("overload");
+    click(&mut rt, "review/try-again");
+    wait(&mut rt, "the guide", job::ready_shown);
+    assert_eq!(fake.runs(), 2);
+}
+
+#[test]
+fn output_that_is_not_a_guide_is_an_error_naming_the_tool() {
+    let repo = changed_repo();
+    let fake = Fake::new(&json!({"title": "No chapters", "sections": []}));
+    let mut rt = open_with(&repo, &fake);
+    rt.update(|s, tx| job::open(s, ReviewTarget::LocalChanges, tx));
+    wait(&mut rt, "the summary card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the error", |s| {
+        phase_is(s, |p| matches!(p, Phase::Failed(..)))
+    });
+    assert!(shows(&rt, "Claude Code did not return a usable guide"));
+}
+
+#[test]
+fn a_branch_guide_reads_the_branch_against_main() {
+    let repo = Repo::new();
+    fs::write(repo.root.join("base.rs"), "fn base() {}\n").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+    repo.git(&["switch", "-c", "topic"]);
+    fs::write(repo.root.join("a.rs"), "fn a() {}\n").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "a"]);
+    let fake = Fake::new(&guide(&["a.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    rt.update(|s, tx| job::open(s, ReviewTarget::Branch, tx));
+    wait(&mut rt, "the summary card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+    assert!(shows(&rt, "topic vs main"));
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+    let r = rt.state.review.as_ref().unwrap();
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    assert_eq!(
+        r.real.as_ref().unwrap().revision,
+        Revision::Branch {
+            name: "topic".into(),
+            head
+        }
+    );
+    assert_eq!(r.files.len(), 1);
+    assert!(r.guide.as_ref().unwrap().unplaced.is_empty());
+    click(&mut rt, "prs/back");
+    assert_eq!(rt.state.route, Route::Branch(rt.state.current_branch));
+}
+
+#[test]
+fn a_clean_tree_has_nothing_to_send() {
+    let repo = Repo::new();
+    fs::write(repo.root.join("a.rs"), "fn a() {}\n").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+    let fake = Fake::new(&guide(&["a.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    rt.update(|s, tx| job::open(s, ReviewTarget::LocalChanges, tx));
+    wait(&mut rt, "the answer", |s| {
+        !phase_is(s, |p| matches!(p, Phase::Gathering(_)))
+    });
+    assert!(phase_is(&rt.state, |p| matches!(p, Phase::Unreadable(_))));
+    assert!(shows(&rt, "nothing to review"));
+    assert!(rt.find("review/try-again").is_some());
+    assert_eq!(fake.runs(), 0);
+}
+
+#[test]
+fn without_a_connected_coding_tool_the_card_says_where_to_connect() {
+    let repo = changed_repo();
+    let mut rt = open_local(&repo);
+    click(&mut rt, "changes/review");
+    click(&mut rt, "review/generate-guide");
+    wait(&mut rt, "the summary card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+    let x = rt.state.review_ui.real.as_ref().unwrap();
+    assert_eq!(x.runner.blocked, Some(Blocked::NotConnected));
+    assert!(rt.find("review/guide/not-connected").is_some());
+    assert!(
+        rt.find("review/guide/generate").is_none(),
+        "nothing to start"
+    );
+    // Generate can't be forced either, and the walkthrough is still there.
+    rt.update(job::generate);
+    assert!(phase_is(&rt.state, |p| matches!(p, Phase::Idle(_))));
+    click(&mut rt, "prs/back");
+    assert!(
+        rt.find("review/mark").is_some(),
+        "the plain walkthrough still works"
+    );
+}
+
+#[test]
+fn a_new_target_cancels_the_running_job() {
+    let repo = changed_repo();
+    repo.git(&["switch", "-c", "topic"]);
+    let fake = Fake::new(&guide(&["a.rs"]));
+    fake.touch("slow");
+    let mut rt = open_with(&repo, &fake);
+    rt.update(|s, tx| job::open(s, ReviewTarget::LocalChanges, tx));
+    wait(&mut rt, "the summary card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the job", |_| !fake.read("pid").is_empty());
+    let pid = fake.read("pid").trim().to_owned();
+    rt.update(|s, tx| job::open(s, ReviewTarget::Branch, tx));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.review_ui.real.as_ref().unwrap().target,
+        ReviewTarget::Branch
+    );
+    let start = Instant::now();
+    while alive(&pid) {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "the old job still runs"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

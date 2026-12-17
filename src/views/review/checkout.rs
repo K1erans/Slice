@@ -45,7 +45,7 @@ fn committed(files: Vec<FileDiff>) -> Patches {
     Patches::Ready(files.into_iter().map(|file| Step::new(file, "Committed")).collect())
 }
 
-fn comparison(s: &State, target: &Target) -> Option<(String, String)> {
+pub(super) fn comparison(s: &State, target: &Target) -> Option<(String, String)> {
     let exists = |name: &str| s.branches.iter().any(|b| b.name == name);
     let candidates = [s.settings.default_branch.as_str(), "main", "master", "trunk"];
     let default = candidates.into_iter().find(|name| exists(name));
@@ -207,8 +207,18 @@ pub(super) fn header(bar: El, s: &State, k: &Kit) -> El {
                         .truncate()
                 })),
         );
-    if walk.is_some() {
+    if let Some(w) = walk {
+        let source = w.source.clone();
+        let label = if super::job::session_for(s, &source).is_some() { "Open guide" } else { "Generate guide" };
         bar = bar
+            .child(
+                Button::new(label)
+                    .icon(&icons::SPARKLES)
+                    .help("Write a guide to these changes with your coding tool")
+                    .on_press(move |s: &mut State, tx: &mut Tx| super::job::open(s, source.clone(), tx))
+                    .build(k)
+                    .key("review/generate-guide"),
+            )
             .child(
                 Button::new("Change source")
                     .variant(ButtonVariant::Ghost)

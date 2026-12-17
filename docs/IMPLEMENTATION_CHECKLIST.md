@@ -70,6 +70,7 @@ The [existing queue and rule editor](../src/views/pull_requests/auto_merge.rs) a
 - [ ] Run the full Rust suite on pull requests and pushes. The [Mac workflow](../.github/workflows/macos.yml) currently runs only updater tests on pushes to main.
 - [ ] Make the [GitHub inbox](../src/github.rs) find Homebrew’s GitHub CLI when launched from Finder, as [sign-in](../src/accounts/cli/process.rs) already does. Test with a minimal PATH.
 - [ ] If distributing beyond private builds, add Apple Developer ID signing and notarization. Current builds use ad-hoc signing.
+- [ ] If distributing beyond private builds, add API-key sign-in for Claude Code and Codex, or get written approval from Anthropic and OpenAI. Their terms allow a user's own subscription sign-in for individual use only, and AI jobs and automations run through it today.
 
 ### Verify existing functionality
 

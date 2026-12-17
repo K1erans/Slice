@@ -14,7 +14,7 @@ mod markdown;
 pub mod run;
 mod store;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -143,6 +143,24 @@ impl Item {
     }
 }
 
+/// An AI review or Custom review finding as an item.
+pub fn finding_item(f: &crate::ai::Finding) -> Item {
+    Item {
+        key: String::new(),
+        file: Some(f.file.clone()),
+        lines: Some((f.start, f.end)),
+        severity: Some(f.severity),
+        source: Some(format!(
+            "{} ({})",
+            f.source.reviewer,
+            crate::views::review::job::engine_label(f.source.harness, f.source.model.as_deref())
+        )),
+        chapter: None,
+        text: format!("{}\n\n{}", f.title, f.body),
+    }
+    .keyed()
+}
+
 /// Where feedback is about: the repository, and the branch and pull request it is on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
@@ -237,6 +255,13 @@ impl Connectors {
         }
     }
 
+    /// The log as saved: an automation may have sent something since it was read.
+    fn reload_log(&mut self) {
+        if let Some(dir) = &self.dir {
+            self.log = store::load_log(dir);
+        }
+    }
+
     /// Adds `c` and saves.
     pub fn add(&mut self, c: Connector) -> Result<(), String> {
         self.list.push(c);
@@ -304,6 +329,7 @@ pub fn pick(s: &mut State, id: &str) {
 
 /// Send: asks first when some of the items already reached the picked connector.
 pub fn send(s: &mut State) {
+    s.connectors.reload_log();
     let c = &s.connectors;
     let Some(x) = c.send.as_ref().filter(|x| matches!(x.phase, Phase::Ready)) else {
         return;
@@ -428,6 +454,26 @@ pub fn deliver(
     }
 }
 
+/// The send log saved in `dir`, for a send made off the UI thread.
+pub fn load_log(dir: &Path) -> Log {
+    store::load_log(dir)
+}
+
+/// Records a send made off the UI thread (an automation's) in the log saved in `dir`.
+pub fn record_sent(dir: &Path, c: &Connector, items: &[Item], outcome: Outcome) {
+    let mut log = store::load_log(dir);
+    log.record(Entry {
+        connector: c.id.clone(),
+        command: c.command.clone(),
+        keys: items.iter().map(|i| i.key.clone()).collect(),
+        at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+        outcome,
+    });
+    let _ = store::save_log(dir, &log);
+}
+
 /// Cancel: stops a background send in flight, else closes the dialog.
 pub fn cancel(s: &mut State) {
     match s.connectors.send.as_ref().map(|x| &x.phase) {
@@ -464,6 +510,10 @@ pub fn poll(s: &mut State) -> bool {
             reason: "The send stopped unexpectedly.".into(),
             output: None,
         },
+    };
+    c.reload_log();
+    let Some(x) = c.send.as_mut() else {
+        return false;
     };
     let id = x.connector.clone().unwrap_or_default();
     let known = c.list.iter().find(|k| k.id == id);

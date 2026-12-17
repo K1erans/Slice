@@ -46,6 +46,7 @@ fn scene_gathered(s: &State, runner: &Runner) -> Gathered {
         outgoing,
         cwd: PathBuf::from("/"),
         cached: None,
+        by: None,
     }
 }
 

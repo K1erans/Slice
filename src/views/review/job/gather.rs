@@ -29,7 +29,48 @@ struct Ask {
     read_plan: bool,
     instructions: String,
     runner: Runner,
-    store: StoreAt,
+    store: Option<Store>,
+}
+
+/// A pull request's change at one head commit, as GitHub returned it: what a guide or a review
+/// tool is given for it.
+pub(crate) struct PrChange {
+    pub number: u32,
+    pub title: String,
+    pub body: String,
+    /// The head commit.
+    pub head: String,
+    pub base: String,
+    /// The head branch, which the repository context is read for.
+    pub branch: String,
+    pub files: Vec<FileDiff>,
+}
+
+impl PrChange {
+    pub(crate) fn of(pr: &PullRequest, head: String) -> PrChange {
+        PrChange {
+            number: pr.number,
+            title: pr.title.clone(),
+            body: pr.body.clone(),
+            head,
+            base: pr.base.clone(),
+            branch: pr.head.clone(),
+            files: pr.files.clone(),
+        }
+    }
+
+    fn subject(self) -> (Owned, Vec<FileDiff>) {
+        let declared = doors::declared(&self.body);
+        let owned = Owned::PullRequest {
+            number: self.number,
+            title: self.title,
+            body: self.body,
+            head: self.head,
+            base: self.base,
+            declared,
+        };
+        (owned, self.files)
+    }
 }
 
 /// Where the store is, in a form a worker thread can open.
@@ -94,33 +135,17 @@ pub(super) fn begin_gathering(
                 .clone()
                 .filter(|_| live.selected == Some(*n))
                 .ok_or("The pull request is still loading. Try again in a moment.")?;
-            let owned = Owned::PullRequest {
-                number: *n,
-                title: p.title.clone(),
-                body: p.body.clone(),
-                head,
-                base: p.base.clone(),
-                declared: doors::declared(&p.body),
-            };
-            (None, None, Some((owned, p.files.clone())))
+            (None, None, Some(PrChange::of(p, head)))
         }
     };
-    let store = super::store_at(s, target).ok_or("Open a repository to write a guide.")?;
+    let store = super::store_at(s, target)
+        .ok_or("Open a repository to write a guide.")?
+        .open();
     // A pull request's context is read in the inbox's checkout, for the PR's head branch.
-    let (root, branch) = match (target, &snapshot) {
-        (ReviewTarget::PullRequest(n), _) => {
-            let head = s
-                .github
-                .live
-                .as_ref()
-                .and_then(|l| l.prs.iter().find(|p| p.number == *n));
-            (
-                location.path().to_owned(),
-                head.map(|p| p.head.clone()).unwrap_or_default(),
-            )
-        }
-        (_, Some(t)) => (t.root.clone(), t.branch.clone()),
-        (_, None) => return Err(loading()),
+    let (root, branch) = match (&pr, &snapshot) {
+        (Some(pr), _) => (location.path().to_owned(), pr.branch.clone()),
+        (None, Some(t)) => (t.root.clone(), t.branch.clone()),
+        (None, None) => return Err(loading()),
     };
     let ask = Ask {
         target: target.clone(),
@@ -131,13 +156,43 @@ pub(super) fn begin_gathering(
         entries: s.local.entries.clone(),
         comparison,
         tip,
-        pr,
+        pr: pr.map(PrChange::subject),
         read_plan: s.settings.guide.read_plan,
         instructions: s.settings.guide.instructions.clone(),
         runner: runner.clone(),
         store,
     };
     Ok(thread::spawn(move || gather(ask)))
+}
+
+/// What a guide job on pull request `change` will be given, read on this thread: the change
+/// as GitHub returned it, and the repository context of its head branch in `location`'s
+/// checkout. No UI state: an automation reads a pull request this way.
+pub(super) fn gather_pr(
+    location: Location,
+    change: PrChange,
+    read_plan: bool,
+    instructions: String,
+    runner: Runner,
+    store: Option<Store>,
+) -> Result<Gathered, String> {
+    let target = ReviewTarget::PullRequest(change.number);
+    let (root, branch) = (location.path().to_owned(), change.branch.clone());
+    gather(Ask {
+        target,
+        location,
+        snapshot: None,
+        root,
+        branch,
+        entries: Vec::new(),
+        comparison: None,
+        tip: None,
+        pr: Some(change.subject()),
+        read_plan,
+        instructions,
+        runner,
+        store,
+    })
 }
 
 /// The real patch at this revision, the repository context, and what will be sent.
@@ -224,8 +279,15 @@ fn gather(ask: Ask) -> Result<Gathered, String> {
     let key = key_of(&outgoing);
     let cached = ask
         .store
-        .open()
+        .as_ref()
         .and_then(|store| store.cached_guide(&revision, &key));
+    // Who wrote the cached guide, when an automation did.
+    let by = ask
+        .store
+        .as_ref()
+        .filter(|_| cached.is_some())
+        .and_then(|store| store.get(&revision, jobs::JobKind::Guide))
+        .and_then(|record| crate::automations::engine::label(&record.trigger));
     Ok(Gathered {
         files,
         revision,
@@ -237,6 +299,7 @@ fn gather(ask: Ask) -> Result<Gathered, String> {
         key,
         cwd: ask.root,
         cached,
+        by,
     })
 }
 
@@ -332,6 +395,7 @@ pub(super) fn refreshed(s: &State, gathered: &Gathered) -> Option<Gathered> {
         outgoing,
         cwd: gathered.cwd.clone(),
         cached: None,
+        by: None,
     })
 }
 
@@ -365,5 +429,6 @@ pub(super) fn empty_gathered() -> Gathered {
         outgoing,
         cwd: PathBuf::new(),
         cached: None,
+        by: None,
     }
 }

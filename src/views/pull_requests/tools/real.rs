@@ -66,6 +66,8 @@ pub(super) struct Slot {
     pub(super) phase: Phase,
     /// The latest stored result on this target, and the revision it was for.
     pub(super) result: Option<(Revision, Outcome)>,
+    /// Who started the job `result` came from, when an automation did ("Started by automation “…”").
+    pub(super) by: Option<String>,
     /// Show the summary card even though there is a result (Run again).
     pub(super) summary: bool,
     /// What Run will send, prepared once the change is read.
@@ -443,24 +445,6 @@ fn target_label(s: &State, target: &ReviewTarget, branch: &str) -> String {
     }
 }
 
-/// A finding as a connector item.
-fn item(f: &ai::Finding) -> crate::connectors::Item {
-    crate::connectors::Item {
-        key: String::new(),
-        file: Some(f.file.clone()),
-        lines: Some((f.start, f.end)),
-        severity: Some(f.severity),
-        source: Some(format!(
-            "{} ({})",
-            f.source.reviewer,
-            job::engine_label(f.source.harness, f.source.model.as_deref())
-        )),
-        chapter: None,
-        text: format!("{}\n\n{}", f.title, f.body),
-    }
-    .keyed()
-}
-
 /// Send to…: findings `ids` of `tool` to one of the reviewer's connectors.
 pub(super) fn send(s: &mut State, target: &ReviewTarget, tool: Tool, ids: &[String]) {
     let Some(report) = panel(s, target).and_then(|p| p.report(tool)) else {
@@ -470,7 +454,7 @@ pub(super) fn send(s: &mut State, target: &ReviewTarget, tool: Tool, ids: &[Stri
         .findings
         .iter()
         .filter(|f| ids.contains(&f.id))
-        .map(item)
+        .map(crate::connectors::finding_item)
         .collect();
     if items.is_empty() {
         return;
@@ -631,6 +615,10 @@ fn poll_one(s: &mut State, i: usize, now: f64, tx: &mut Tx) -> bool {
                 for (slot, tool) in p.slots.iter_mut().zip(SLOTS) {
                     if !matches!(slot.phase, Phase::Running(_)) {
                         slot.result = ai::last(store, &setup.revision, tool);
+                        slot.by = tool
+                            .kind()
+                            .and_then(|kind| store.latest(&setup.revision, kind))
+                            .and_then(|record| crate::automations::engine::label(&record.trigger));
                     }
                 }
             }
@@ -711,6 +699,7 @@ fn poll_runs(p: &mut Panel, now: f64, tx: &mut Tx) -> bool {
         match done {
             Some(Ok(outcome)) => {
                 slot.result = revision.clone().map(|rev| (rev, outcome));
+                slot.by = None;
                 slot.phase = Phase::Idle;
                 slot.plan = None;
                 slot.expanded = None;

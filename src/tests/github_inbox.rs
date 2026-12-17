@@ -45,6 +45,7 @@ mod ai_ui_pr;
 mod guide_pr;
 mod open;
 mod threads;
+#[path = "automations_work.rs"] mod automations_work;
 
 fn script(path: &Path, body: &str) {
     fs::write(path, body).unwrap();

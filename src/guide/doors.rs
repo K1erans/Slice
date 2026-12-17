@@ -19,9 +19,11 @@ pub fn kind(s: &str) -> Option<DoorKind> {
 
 /// The first `**Door:**` label in the body's `## Merge Danger` section.
 /// `None` is "not declared": no section, no label in it, or a value that is
-/// not a door kind.
+/// not a door kind. Code blocks and HTML comments are not the body's own
+/// words (a template's comment often shows the label), so neither counts.
 pub fn declared(pr_body: &str) -> Option<DoorKind> {
-    let mut lines = pr_body.lines().map(str::trim);
+    let visible = visible_lines(pr_body);
+    let mut lines = visible.iter().map(|l| l.trim());
     lines.find(|line| {
         line.strip_prefix("## ")
             .is_some_and(|title| title.trim().eq_ignore_ascii_case("merge danger"))
@@ -37,6 +39,60 @@ pub fn declared(pr_body: &str) -> Option<DoorKind> {
         }
     }
     None
+}
+
+/// The body's lines outside fenced code blocks, with HTML comments cut out.
+fn visible_lines(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    // The open fence's character and length.
+    let mut fence: Option<(char, usize)> = None;
+    let mut comment = false;
+    for line in body.lines() {
+        if let Some((mark, len)) = fence {
+            let t = line.trim();
+            let run = t.chars().take_while(|&c| c == mark).count();
+            if run >= len && run == t.chars().count() {
+                fence = None;
+            }
+            continue;
+        }
+        let mut rest = line;
+        let mut shown = String::new();
+        loop {
+            if comment {
+                match rest.find("-->") {
+                    Some(end) => {
+                        rest = &rest[end + 3..];
+                        comment = false;
+                    }
+                    None => break,
+                }
+            } else {
+                match rest.find("<!--") {
+                    Some(start) => {
+                        shown.push_str(&rest[..start]);
+                        rest = &rest[start + 4..];
+                        comment = true;
+                    }
+                    None => {
+                        shown.push_str(rest);
+                        break;
+                    }
+                }
+            }
+        }
+        let t = shown.trim_start();
+        let mark = t.chars().next().filter(|&c| c == '`' || c == '~');
+        if let Some(mark) = mark {
+            let len = t.chars().take_while(|&c| c == mark).count();
+            if len >= 3 {
+                fence = Some((mark, len));
+                continue;
+            }
+        }
+        out.push(shown);
+    }
+    out
 }
 
 fn heading_level(line: &str) -> Option<usize> {
@@ -156,6 +212,42 @@ mod tests {
         // A deeper heading stays inside the section.
         assert_eq!(
             declared("## Merge Danger\n### Details\n**Door:** one-way\n"),
+            Some(OneWay)
+        );
+    }
+
+    #[test]
+    fn a_label_in_a_code_block_or_comment_is_not_declared() {
+        for body in [
+            "<!--\n## Merge Danger\n**Door:** two-way\n-->",
+            "## Merge Danger\n<!-- **Door:** two-way -->\nSafe.\n",
+            "## Merge Danger\n<!--\n**Door:** two-way\n-->\nSafe.\n",
+            "```\n## Merge Danger\n**Door:** two-way\n```",
+            "## Merge Danger\n```md\n**Door:** two-way\n```\n",
+            "## Merge Danger\n~~~~\n```\n**Door:** two-way\n~~~~\n",
+            "## Merge Danger\n  ```\n**Door:** two-way\n",
+        ] {
+            assert_eq!(declared(body), None, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn a_label_after_a_closed_block_or_comment_counts() {
+        assert_eq!(
+            declared("## Merge Danger\n```\n**Door:** two-way\n```\n**Door:** one-way\n"),
+            Some(OneWay)
+        );
+        assert_eq!(
+            declared("## Merge Danger\n<!-- template: **Door:** two-way -->\n**Door:** one-way\n"),
+            Some(OneWay)
+        );
+        assert_eq!(
+            declared("<!-- a -->\n## Merge Danger\n<!--\nx\n-->\n**Door:** one-way\n"),
+            Some(OneWay)
+        );
+        // A heading in a code block ends nothing.
+        assert_eq!(
+            declared("## Merge Danger\n```\n## Notes\n```\n**Door:** one-way\n"),
             Some(OneWay)
         );
     }

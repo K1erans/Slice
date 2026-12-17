@@ -32,6 +32,27 @@ const ALLOWED: &[&str] = &[
 
 const ALLOWED_PR: &[&str] = &["Bash(gh pr view:*)", "Bash(gh pr diff:*)"];
 
+/// `gh pr view` and `gh pr diff` only for this repository's PRs, and never opening a browser: no `--web`/`-w` (or
+/// `-cw`), no `-R`/`--repo`, no URL. `--comments` stays; its short form `-c` goes with `-cw`.
+const DENIED_PR: &[&str] = &[
+    "Bash(gh pr view -w*)",
+    "Bash(gh pr view * -w*)",
+    "Bash(gh pr view -c*)",
+    "Bash(gh pr view * -c*)",
+    "Bash(gh pr view *--web*)",
+    "Bash(gh pr view -R*)",
+    "Bash(gh pr view * -R*)",
+    "Bash(gh pr view *--repo*)",
+    "Bash(gh pr view *://*)",
+    "Bash(gh pr diff -w*)",
+    "Bash(gh pr diff * -w*)",
+    "Bash(gh pr diff *--web*)",
+    "Bash(gh pr diff -R*)",
+    "Bash(gh pr diff * -R*)",
+    "Bash(gh pr diff *--repo*)",
+    "Bash(gh pr diff *://*)",
+];
+
 /// Denied even where a broader allow rule or a user setting would match. Anything not allowed
 /// is refused anyway in `dontAsk` mode; these close the gaps inside allowed prefixes.
 const DENIED: &[&str] = &[
@@ -65,6 +86,9 @@ const DENIED: &[&str] = &[
     "Bash(git --work-tree*)",
     "Bash(git * --work-tree*)",
     "Bash(gh api *)",
+    // `--contents <file>` blames any file as the working copy (Git takes any unique prefix of `--contents`).
+    "Bash(git blame --con*)",
+    "Bash(git blame *--con*)",
     // Credentials a prompt in the checkout could ask the agent to read into its answer.
     "Read(~/.claude/.credentials.json)",
     "Read(~/.claude.json)",
@@ -73,6 +97,13 @@ const DENIED: &[&str] = &[
     "Read(~/.config/gh/**)",
     "Read(~/.aws/**)",
     "Read(~/.netrc)",
+    "Read(~/.git-credentials)",
+    "Read(~/.gnupg/**)",
+    "Read(~/.config/gcloud/**)",
+    "Read(~/.docker/config.json)",
+    "Read(~/.kube/**)",
+    // Slice's own settings: its Jev key file, guide preferences and jobs.
+    "Read(~/.config/slice/**)",
 ];
 
 /// No user, project or local settings: their allow rules, hooks and plugins could widen the
@@ -80,7 +111,8 @@ const DENIED: &[&str] = &[
 const SETTINGS: &str = r#"{"disableAllHooks":true}"#;
 
 /// The argv for `request`. `env` is the child's environment: a credential folder moved by
-/// `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `GH_CONFIG_DIR` is denied where it is.
+/// `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GH_CONFIG_DIR`, `SLICE_CONFIG_DIR` or `XDG_CONFIG_HOME` is
+/// denied where it is.
 pub(super) fn args(request: &JobRequest, env: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
@@ -106,6 +138,9 @@ pub(super) fn args(request: &JobRequest, env: impl Fn(&str) -> Option<String>) -
         allowed.extend(ALLOWED_PR);
     }
     let mut denied: Vec<String> = DENIED.iter().map(|s| s.to_string()).collect();
+    if request.policy == Policy::ReadOnlyPr {
+        denied.extend(DENIED_PR.iter().map(|s| s.to_string()));
+    }
     for (var, files) in [
         (
             "CLAUDE_CONFIG_DIR",
@@ -113,6 +148,9 @@ pub(super) fn args(request: &JobRequest, env: impl Fn(&str) -> Option<String>) -
         ),
         ("CODEX_HOME", &["**"]),
         ("GH_CONFIG_DIR", &["**"]),
+        // Where Slice keeps its settings when the environment moves them (the app's `config_dir`).
+        ("SLICE_CONFIG_DIR", &["**"]),
+        ("XDG_CONFIG_HOME", &["slice/**"]),
     ] {
         // `//` starts an absolute path in a permission rule. A path with a comma or
         // parenthesis can't be written in one, and stays covered by the home rules only.

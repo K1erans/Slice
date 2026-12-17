@@ -27,6 +27,8 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 const MALFORMED: &str = "Guide generation returned empty or malformed output.";
 const NO_SECTIONS: &str = "Guide generation returned no usable sections.";
+/// The methodology's hard maximum: "Never more than 10."
+const MAX_CHAPTERS: usize = 10;
 
 /// The JSON schema passed to the harness for its final answer.
 pub fn schema() -> Value {
@@ -56,7 +58,8 @@ fn has_sections(raw: &Value) -> bool {
 
 /// Holds the answer to the coverage rule: a ref to a file outside the change
 /// is dropped, a file placed twice keeps its first placement, and a chapter
-/// that lost every file to that goes too.
+/// that lost every file to that goes too. Past ten chapters the rest go, their
+/// files listed as not placed.
 fn validate(raw: &Value, changed: &[String]) -> Result<Guide, String> {
     let changed_set: HashSet<&str> = changed.iter().map(String::as_str).collect();
     let mut placed: HashSet<String> = HashSet::new();
@@ -68,6 +71,9 @@ fn validate(raw: &Value, changed: &[String]) -> Result<Guide, String> {
         .into_iter()
         .flatten()
     {
+        if chapters.len() == MAX_CHAPTERS {
+            break;
+        }
         let Some(mut chapter) = parts::chapter(item, &changed_set) else {
             continue;
         };

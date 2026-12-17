@@ -376,7 +376,7 @@ fn control_and_bidi_characters_are_removed_from_prose() {
 }
 
 #[test]
-fn a_huge_guide_is_validated_whole() {
+fn a_huge_guide_keeps_ten_chapters_and_lists_every_other_file() {
     let paths: Vec<String> = (0..3000).map(|i| format!("src/f{i}.rs")).collect();
     let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
     let sections: Vec<Value> = refs
@@ -387,8 +387,10 @@ fn a_huge_guide_is_validated_whole() {
     let mut changed = refs.clone();
     changed.push("left/out.rs");
     let g = guide(one(sections), &changed);
-    assert_eq!(g.sections.len(), 1000);
-    assert_eq!(g.unplaced, ["left/out.rs"]);
+    assert_eq!(g.sections.len(), 10);
+    assert_eq!(g.unplaced.len(), 2971);
+    assert_eq!(g.unplaced[0], "src/f30.rs");
+    assert_eq!(g.unplaced.last().unwrap(), "left/out.rs");
 }
 
 // ---------------------------------------------------------------------------
@@ -895,4 +897,71 @@ fn empty_evidence_is_left_out() {
     let mut raw = one_way();
     raw["evidence"] = json!({ "before": " ", "after": "", "proof": "a test" });
     assert!(with_deep_read(raw).unwrap().evidence.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Hostile sizes
+
+#[test]
+fn a_huge_line_number_drops_the_ref_without_overflow() {
+    let mut board = raw_whiteboard();
+    board["decisions"][0]["refs"] = json!([
+        { "file": "a.ts", "start": i64::MAX - 1, "end": i64::MAX },
+        { "file": "a.ts", "start": "9223372036854775807", "end": "9223372036854775807" },
+        { "file": "a.ts", "start": 4_294_967_290_i64, "end": 4_294_967_295_i64 },
+        { "file": "a.ts", "start": 7, "end": 9 },
+    ]);
+    let w = with_whiteboard(board, &["a.ts"]).whiteboard.unwrap();
+    let refs: Vec<(u32, u32)> = w.decisions[0]
+        .refs
+        .iter()
+        .map(|r| (r.start, r.end))
+        .collect();
+    assert_eq!(refs, [(4_294_967_290, 4_294_967_295), (7, 9)]);
+}
+
+#[test]
+fn a_guide_keeps_at_most_ten_chapters() {
+    let paths: Vec<String> = (0..12).map(|i| format!("f{i}.ts")).collect();
+    let changed: Vec<&str> = paths.iter().map(String::as_str).collect();
+    let sections = changed
+        .iter()
+        .map(|p| section(&format!("S {p}"), &[p]))
+        .collect();
+    let g = guide(one(sections), &changed);
+    assert_eq!(g.sections.len(), 10);
+    assert_eq!(g.sections[9].title, "S f9.ts");
+    // The files of the chapters left out are listed as not placed.
+    assert_eq!(g.unplaced, ["f10.ts", "f11.ts"]);
+}
+
+#[test]
+fn free_text_is_capped_on_a_char_boundary() {
+    let long = "é".repeat(30_000);
+    let raw = json!({ "title": long, "intent": long, "sections": [
+        { "title": long, "overview": long, "diffs": [{ "file": "a.ts", "summary": long }] },
+    ], "unplacedFiles": [] });
+    let g = guide(raw, &["a.ts"]);
+    for (name, text) in [
+        ("title", &g.title),
+        ("intent", &g.intent),
+        ("chapter title", &g.sections[0].title),
+        ("overview", &g.sections[0].overview),
+        ("summary", &g.sections[0].diffs[0].summary),
+    ] {
+        assert_eq!(text.chars().count(), 20_000, "{name}");
+        assert!(text.chars().all(|c| c == 'é'), "{name}");
+    }
+}
+
+#[test]
+fn model_text_loses_invisible_characters() {
+    let raw = one(vec![json!({
+        "title": "A\u{e0041}\u{200b}B\u{ad}C\u{202e}D",
+        "overview": "line one\nline\ttwo\u{2066}",
+        "diffs": [{ "file": "a.ts", "summary": "s" }],
+    })]);
+    let g = guide(raw, &["a.ts"]);
+    assert_eq!(g.sections[0].title, "ABCD");
+    assert_eq!(g.sections[0].overview, "line one\nline\ttwo");
 }

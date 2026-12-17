@@ -1261,3 +1261,159 @@ fn a_process_in_its_own_session_holding_output_never_delays_finished() {
         start.elapsed()
     );
 }
+
+/// Claude Code's rule match as the deny list relies on it: `Bash(cmd:*)` is a prefix, `*` any run of characters.
+fn rule_matches(rule: &str, tool: &str, input: &str) -> bool {
+    let Some(pattern) = rule
+        .strip_prefix(tool)
+        .and_then(|r| r.strip_prefix('('))
+        .and_then(|r| r.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let pattern = pattern
+        .strip_suffix(":*")
+        .map_or(pattern.to_owned(), |p| format!("{p}*"));
+    fn glob(p: &[u8], s: &[u8]) -> bool {
+        match p.split_first() {
+            None => s.is_empty(),
+            Some((b'*', rest)) => (0..=s.len()).any(|i| glob(rest, &s[i..])),
+            Some((c, rest)) => s.first() == Some(c) && glob(rest, &s[1..]),
+        }
+    }
+    glob(pattern.as_bytes(), input.as_bytes())
+}
+
+fn policy_rules(policy: Policy, flag: &str) -> Vec<String> {
+    let mut r = request(Harness::Claude, Path::new("/repo"));
+    r.policy = policy;
+    let args = claude::args(&r, |_| None);
+    let at = args.iter().position(|a| a == flag).unwrap();
+    args[at + 1].split(',').map(String::from).collect()
+}
+
+fn refused(policy: Policy, tool: &str, input: &str) -> bool {
+    policy_rules(policy, "--disallowedTools")
+        .iter()
+        .any(|rule| rule_matches(rule, tool, input))
+}
+
+fn allowed(policy: Policy, tool: &str, input: &str) -> bool {
+    policy_rules(policy, "--allowedTools")
+        .iter()
+        .any(|rule| rule == tool || rule_matches(rule, tool, input))
+        && !refused(policy, tool, input)
+}
+
+#[test]
+fn claude_refuses_git_and_gh_that_read_or_reach_outside_the_checkout() {
+    for command in [
+        "git blame -L1,1 --contents /etc/passwd -- README.md",
+        "git blame --contents=/etc/passwd README.md",
+        "git blame --contents /etc/hostname README.md",
+        "git blame README.md --contents /etc/passwd",
+        // Git takes any unique prefix of a long option.
+        "git blame --cont /etc/passwd README.md",
+    ] {
+        assert!(!allowed(Policy::ReadOnlyPr, "Bash", command), "{command}");
+    }
+    for command in [
+        "gh pr view --web 1",
+        "gh pr view 1 --web",
+        "gh pr view -w 1",
+        "gh pr view 1 -w",
+        "gh pr view 1 -cw",
+        "gh pr view -R other/repo 1",
+        "gh pr view 1 --repo other/repo",
+        "gh pr view 1 --repo=other/repo",
+        "gh pr view https://github.com/other/repo/pull/1",
+        "gh pr view 1 https://evil.example/x",
+        "gh pr diff --web 1",
+        "gh pr diff 1 -w",
+        "gh pr diff -R other/repo 1",
+        "gh pr diff https://github.com/other/repo/pull/1",
+    ] {
+        assert!(!allowed(Policy::ReadOnlyPr, "Bash", command), "{command}");
+    }
+    // What a guide needs still runs.
+    for command in [
+        "git blame -L10,20 src/web-view.rs",
+        "git diff HEAD",
+        "git log --oneline -n 20",
+        "git show HEAD:src/a.rs",
+        "gh pr view 12",
+        "gh pr view 12 --comments",
+        "gh pr view 12 --json title,body",
+        "gh pr diff 12",
+        "gh pr diff 12 --name-only",
+        "gh pr view fix-workflow",
+    ] {
+        assert!(allowed(Policy::ReadOnlyPr, "Bash", command), "{command}");
+    }
+}
+
+#[test]
+fn claude_refuses_reading_more_credentials_and_slices_own_settings() {
+    for path in [
+        "~/.config/slice/jev-key",
+        "~/.config/slice/guide.json",
+        "~/.git-credentials",
+        "~/.gnupg/private-keys-v1.d/a.key",
+        "~/.config/gcloud/credentials.db",
+        "~/.docker/config.json",
+        "~/.kube/config",
+    ] {
+        assert!(refused(Policy::ReadOnly, "Read", path), "{path}");
+    }
+    assert!(!refused(Policy::ReadOnly, "Read", "src/a.rs"));
+}
+
+#[test]
+fn claude_denies_slices_settings_where_the_environment_moves_them() {
+    let r = request(Harness::Claude, Path::new("/repo"));
+    let args = claude::args(&r, |var| match var {
+        "SLICE_CONFIG_DIR" => Some("/srv/slice".into()),
+        "XDG_CONFIG_HOME" => Some("/home/u/cfg/".into()),
+        _ => None,
+    });
+    let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
+    let denied: Vec<&str> = args[at + 1].split(',').collect();
+    for rule in ["Read(//srv/slice/**)", "Read(//home/u/cfg/slice/**)"] {
+        assert!(denied.contains(&rule), "{rule} in {denied:?}");
+    }
+}
+
+#[test]
+fn codex_answers_with_a_null_error_are_no_failure() {
+    let scripts = Scripts::new();
+    codex(&scripts, &codex_answer(r#"{"title":"T"}"#));
+    let path = scripts.dir.join("codex");
+    let script = fs::read_to_string(&path).unwrap();
+    let with_null = script.replace(r#"\"result\":"#, r#"\"error\":null,\"result\":"#);
+    assert_ne!(script, with_null);
+    fs::write(&path, with_null).unwrap();
+    let output = scripts
+        .tools()
+        .run_job(
+            request(Harness::Codex, &scripts.dir),
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(output.structured, Some(json!({"title": "T"})));
+}
+
+#[test]
+fn progress_lines_drop_invisible_characters() {
+    assert_eq!(
+        progress(
+            "Read",
+            Some(
+                "a\u{e0041}\u{e0042}b\u{ad}c\u{180e}d\u{34f}e\u{fe0f}f\u{2064}g\u{3164}h\u{1d173}i\u{e0001}j"
+            ),
+            "/repo"
+        ),
+        "Read: abcdefghij"
+    );
+    assert_eq!(clean("a\u{2028}b\u{2029}c", 120), "abc");
+}

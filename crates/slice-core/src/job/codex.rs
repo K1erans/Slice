@@ -268,7 +268,7 @@ impl Protocol for Codex {
             if let Some(method) = method {
                 return vec![self.answer_request(id, method)];
             }
-            if message.get("error").is_some() {
+            if message.get("error").is_some_and(|e| !e.is_null()) {
                 if id.as_u64().is_some_and(|n| Some(n) == self.interrupt_id) {
                     return Vec::new();
                 }

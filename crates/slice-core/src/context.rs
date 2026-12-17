@@ -42,6 +42,8 @@ const GLOSSARY_MAX_CHARS: usize = 4_000;
 const MARKER_LINES: usize = 5;
 /// Enough bytes for five lines of any header worth reading.
 const MARKER_BYTES: u64 = 16 * 1024;
+/// Enough bytes for 4,000 chars of any script.
+const GLOSSARY_BYTES: u64 = 16 * 1024;
 
 /// Reads the context for `root` with the user's own home folder and Codex folder (`$CODEX_HOME`).
 pub fn read(root: &Path, branch: &str, paths: &[String], plan: bool) -> crate::Result<RepoContext> {
@@ -100,7 +102,7 @@ fn read_with(
 }
 
 fn glossary(root: &Path) -> Option<String> {
-    let bytes = fs::read(root.join("GLOSSARY.md")).ok()?;
+    let bytes = read_head(&root.join("GLOSSARY.md"), GLOSSARY_BYTES)?;
     let text = String::from_utf8_lossy(&bytes);
     let text = text.trim();
     (!text.is_empty()).then(|| text.chars().take(GLOSSARY_MAX_CHARS).collect())
@@ -120,21 +122,43 @@ fn is_generated(root: &Path, path: &str) -> bool {
     {
         return false;
     }
-    let full = root.join(rel);
-    if !fs::symlink_metadata(&full).is_ok_and(|m| m.is_file()) {
-        return false;
+    // A folder on the way may be a link out of the checkout too.
+    let mut full = root.to_path_buf();
+    for dir in rel.parent().into_iter().flat_map(Path::iter) {
+        full.push(dir);
+        if !fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
     }
-    let mut head = Vec::new();
-    if fs::File::open(&full)
-        .and_then(|f| f.take(MARKER_BYTES).read_to_end(&mut head))
-        .is_err()
-        || head.contains(&0)
-    {
+    full.push(rel.file_name().unwrap_or_default());
+    let Some(head) = read_head(&full, MARKER_BYTES) else {
+        return false;
+    };
+    if head.contains(&0) {
         return false;
     }
     head.split(|&b| b == b'\n')
         .take(MARKER_LINES)
         .any(|line| line.windows(10).any(|w| w == b"@generated"))
+}
+
+/// The regular file at `path`, never through a symlink: a link, FIFO, device or folder is None. Checked again on the
+/// open file, so one swapped in between is never read either.
+fn open_regular(path: &Path) -> Option<fs::File> {
+    use std::os::unix::fs::MetadataExt;
+    let before = fs::symlink_metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_file)?;
+    let file = fs::File::open(path).ok()?;
+    let after = file.metadata().ok()?;
+    (after.is_file() && after.dev() == before.dev() && after.ino() == before.ino()).then_some(file)
+}
+
+/// At most the first `max` bytes of the regular file at `path`.
+fn read_head(path: &Path, max: u64) -> Option<Vec<u8>> {
+    let mut head = Vec::new();
+    open_regular(path)?.take(max).read_to_end(&mut head).ok()?;
+    Some(head)
 }
 
 #[cfg(test)]

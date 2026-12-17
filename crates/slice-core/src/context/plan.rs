@@ -10,8 +10,8 @@ use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 
-use super::Plan;
 use super::words::Words;
+use super::{Plan, open_regular};
 use crate::harness::Harness;
 
 const MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
@@ -21,6 +21,8 @@ const MAX_CHECKED: usize = 12;
 const CODEX_DEPTH: usize = 4;
 /// A `session_meta` line can carry the tool's whole base instructions.
 const META_BYTES: u64 = 1024 * 1024;
+/// A longer record is a tool's output or a pasted file, never words worth keeping: it is skipped unread.
+const LINE_BYTES: usize = 4 * 1024 * 1024;
 
 struct Session {
     harness: Harness,
@@ -39,19 +41,33 @@ pub(super) fn latest(
     branch: &str,
     now: u64,
 ) -> Option<Plan> {
+    let real_root = fs::canonicalize(root).ok();
+    let in_root = |cwd: &Path| {
+        cwd.starts_with(root)
+            || real_root
+                .as_deref()
+                .is_some_and(|real| fs::canonicalize(cwd).is_ok_and(|c| c.starts_with(real)))
+    };
     let mut sessions = claude_sessions(home, root);
-    sessions.extend(codex_sessions(codex, root, now));
+    sessions.extend(codex_sessions(codex, root, real_root.as_deref(), now));
     sessions.retain(|s| now.saturating_sub(s.modified) < MAX_AGE_SECS);
     sessions.sort_by_key(|s| std::cmp::Reverse(s.modified));
     let mut fallback = None;
     for session in sessions.into_iter().take(MAX_CHECKED) {
-        let Ok(bytes) = fs::read(&session.path) else {
+        let Some(file) = open_regular(&session.path) else {
             continue;
         };
-        let text = String::from_utf8_lossy(&bytes);
+        let records = lines(file);
         let (words, on_branch) = match session.harness {
-            Harness::Claude => claude_words(&text, branch),
-            Harness::Codex => (codex_words(&text), false),
+            Harness::Claude => {
+                let (words, on_branch, cwd) = claude_words(records, branch);
+                // Two checkouts can share a slug (`a-b` and `a/b`): the session must have run in this one.
+                if !cwd.is_some_and(|cwd| in_root(&cwd)) {
+                    continue;
+                }
+                (words, on_branch)
+            }
+            Harness::Codex => (codex_words(records), false),
         };
         if words.is_empty() {
             continue;
@@ -114,14 +130,22 @@ fn claude_sessions(home: &Path, root: &Path) -> Vec<Session> {
         .collect()
 }
 
-fn claude_words(transcript: &str, branch: &str) -> (Words, bool) {
+/// The reviewer's words, whether a record names `branch`, and the folder the session started in (its first `cwd`).
+fn claude_words(
+    transcript: impl Iterator<Item = String>,
+    branch: &str,
+) -> (Words, bool, Option<PathBuf>) {
     let mut words = Words::default();
     let mut on_branch = false;
-    for line in transcript.lines() {
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
+    let mut cwd = None;
+    for line in transcript {
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
         on_branch |= record["gitBranch"].as_str() == Some(branch);
+        if cwd.is_none() {
+            cwd = record["cwd"].as_str().map(PathBuf::from);
+        }
         // A subagent's turns: its "user" is the main agent.
         if record["isSidechain"].as_bool() == Some(true) {
             continue;
@@ -156,7 +180,7 @@ fn claude_words(transcript: &str, branch: &str) -> (Words, bool) {
             _ => {}
         }
     }
-    (words, on_branch)
+    (words, on_branch, cwd)
 }
 
 fn tool_text(content: &Value) -> String {
@@ -173,8 +197,7 @@ fn tool_text(content: &Value) -> String {
 
 /// Codex rollouts from the last two weeks whose session ran in `root`, leaving out subagents (their "user" is another
 /// agent).
-fn codex_sessions(codex: &Path, root: &Path, now: u64) -> Vec<Session> {
-    let real_root = fs::canonicalize(root).ok();
+fn codex_sessions(codex: &Path, root: &Path, real_root: Option<&Path>, now: u64) -> Vec<Session> {
     let mut found = Vec::new();
     let mut dirs = vec![(codex.join("sessions"), 0)];
     while let Some((dir, depth)) = dirs.pop() {
@@ -192,8 +215,7 @@ fn codex_sessions(codex: &Path, root: &Path, now: u64) -> Vec<Session> {
                 && path.extension().is_some_and(|x| x == "jsonl")
                 && let Some(modified) = modified(&path)
                 && now.saturating_sub(modified) < MAX_AGE_SECS
-                && let Some(meta) =
-                    codex_meta(&path).filter(|meta| ran_in(meta, root, real_root.as_deref()))
+                && let Some(meta) = codex_meta(&path).filter(|meta| ran_in(meta, root, real_root))
             {
                 let branch = meta["git"]["branch"].as_str().map(str::to_owned);
                 found.push(Session {
@@ -211,7 +233,7 @@ fn codex_sessions(codex: &Path, root: &Path, now: u64) -> Vec<Session> {
 /// The `session_meta` payload a rollout opens with.
 fn codex_meta(path: &Path) -> Option<Value> {
     let mut first = String::new();
-    BufReader::new(fs::File::open(path).ok()?.take(META_BYTES))
+    BufReader::new(open_regular(path)?.take(META_BYTES))
         .read_line(&mut first)
         .ok()?;
     let record: Value = serde_json::from_str(&first).ok()?;
@@ -228,10 +250,10 @@ fn ran_in(meta: &Value, root: &Path, real_root: Option<&Path>) -> bool {
     cwd == root || real_root.is_some_and(|real| fs::canonicalize(cwd).is_ok_and(|c| c == real))
 }
 
-fn codex_words(rollout: &str) -> Words {
+fn codex_words(rollout: impl Iterator<Item = String>) -> Words {
     let mut words = Words::default();
-    for line in rollout.lines() {
-        let Ok(record) = serde_json::from_str::<Value>(line) else {
+    for line in rollout {
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
         let payload = &record["payload"];
@@ -267,4 +289,44 @@ fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
     let start = text.find(open)? + open.len();
     let end = text[start..].find(close)? + start;
     Some(&text[start..end])
+}
+
+/// The file's lines, each read up to [`LINE_BYTES`]: a longer one is skipped, a read error ends them.
+fn lines(file: fs::File) -> impl Iterator<Item = String> {
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    std::iter::from_fn(move || {
+        loop {
+            line.clear();
+            let read = (&mut reader)
+                .take(LINE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .ok()?;
+            if read == 0 {
+                return None;
+            }
+            if line.len() > LINE_BYTES && line.last() != Some(&b'\n') {
+                skip_line(&mut reader)?;
+                continue;
+            }
+            let text = String::from_utf8_lossy(&line);
+            return Some(text.trim_end_matches(['\n', '\r']).to_owned());
+        }
+    })
+}
+
+/// Reads past the rest of the current line.
+fn skip_line(reader: &mut impl BufRead) -> Option<()> {
+    loop {
+        let buf = reader.fill_buf().ok()?;
+        if buf.is_empty() {
+            return Some(());
+        }
+        if let Some(at) = buf.iter().position(|&b| b == b'\n') {
+            reader.consume(at + 1);
+            return Some(());
+        }
+        let len = buf.len();
+        reader.consume(len);
+    }
 }

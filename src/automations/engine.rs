@@ -3,8 +3,9 @@
 //!
 //! The connected repository's rules and ledger load when its inbox connects. After every inbox list is applied,
 //! [`refreshed`] diffs it against the ledger's `seen`, cancels runs on heads that moved, and evaluates each enabled
-//! rule whose event happened. A rule needing changed files waits here for one read per head; a rule needing a guide's
-//! doors waits in the ledger (`pending`) until doors for that head appear. Only this module writes the ledger.
+//! rule whose event happened. A rule needing changed files or a guide's doors waits in the ledger (`pending`) until
+//! they arrive for that head. A run ended by new commits waits there too, on its old head. When a wait's head moves,
+//! its rule is considered again on the new head with the same event. Only this module writes the ledger.
 
 mod runs;
 
@@ -12,6 +13,7 @@ use super::eval::{self, Facts, Need, Verdict};
 use super::store::{self, Ledger, LogEntry, Outcome, Pending};
 use super::work::{self, Ctx, Target};
 use super::{Action, Changed, Event, Rule};
+use crate::connectors::Connector;
 use crate::jobs::{Store, Trigger};
 use crate::state::{PullRequest, State};
 use rune::Tx;
@@ -30,6 +32,9 @@ const DOORS_EVERY: f64 = 2.0;
 /// Seconds between looks at running jobs.
 const RUNS_EVERY: f64 = 0.5;
 
+/// Why a run stopped because its pull request's head moved.
+const NEW_COMMITS: &str = "New commits on the pull request";
+
 #[derive(Default)]
 pub struct Runtime {
     rules: store::Rules,
@@ -38,8 +43,6 @@ pub struct Runtime {
     /// Changed files per (pull request, head). An entry without files is being read.
     files: HashMap<(u32, String), Option<Vec<Changed>>>,
     reads: Vec<mpsc::Receiver<FilesRead>>,
-    /// Rules waiting for a head's changed files. In memory only: a read takes moments.
-    awaiting: Vec<Pending>,
     runs: runs::Runs,
     /// When waiting rules next look for doors in the job store.
     next_doors: f64,
@@ -97,6 +100,96 @@ impl Runtime {
     fn enabled(&self, id: &str) -> Option<&Rule> {
         self.rules.rules.iter().find(|r| r.id == id && r.enabled)
     }
+
+    /// The waits still looking for files or doors: not on a head their rule already fired on.
+    fn open_waits(&self) -> Vec<Pending> {
+        self.repo.as_ref().map_or_else(Vec::new, |r| {
+            r.ledger
+                .pending
+                .iter()
+                .filter(|w| {
+                    !r.ledger
+                        .fired
+                        .contains(&store::fired_key(&w.rule, w.pr, &w.head))
+                })
+                .cloned()
+                .collect()
+        })
+    }
+
+    /// Finishes `run`'s entries that are still queued or running as Cancelled(`why`).
+    fn cancel(&mut self, run: &runs::Run, why: &str) {
+        let open: Vec<u64> = self
+            .repo
+            .as_ref()
+            .filter(|r| r.name == run.repo)
+            .map_or_else(Vec::new, |r| {
+                r.ledger
+                    .log
+                    .iter()
+                    .filter(|e| run.entries.contains(&e.id))
+                    .filter(|e| matches!(e.outcome, Outcome::Queued | Outcome::Running))
+                    .map(|e| e.id)
+                    .collect()
+            });
+        for id in open {
+            self.finish(&run.repo, id, Outcome::Cancelled(why.into()));
+        }
+    }
+
+    /// Entry `id` was cancelled by new commits the worker saw first: its rule waits on that head for the next one.
+    fn wait_for_new_head(&mut self, repo: &str, id: u64) {
+        let Some(r) = self.repo.as_mut().filter(|r| r.name == repo) else {
+            return;
+        };
+        let Some(e) = r.ledger.log.iter().find(|e| e.id == id) else {
+            return;
+        };
+        let wait = Pending {
+            rule: e.rule.clone(),
+            pr: e.pr,
+            head: e.head.clone(),
+            event: e.event,
+            since: unix_now(),
+        };
+        if !r.ledger.pending.iter().any(|w| same(w, &wait)) {
+            r.ledger.pending.push(wait);
+            self.dirty = true;
+        }
+    }
+}
+
+/// The same rule waiting on the same pull request head.
+fn same(a: &Pending, b: &Pending) -> bool {
+    a.rule == b.rule && a.pr == b.pr && a.head == b.head
+}
+
+/// Why a run of `old` stops when the rules become `new`, and whether a running one stops too. `None`: it goes on.
+fn stopped(new: &[Rule], old: &Rule) -> Option<(&'static str, bool)> {
+    match new.iter().find(|r| r.id == old.id) {
+        None => Some(("Rule deleted", true)),
+        Some(r) if !r.enabled => Some(("Rule turned off", true)),
+        Some(r) if r != old => Some(("Rule changed", false)),
+        Some(_) => None,
+    }
+}
+
+/// `work::context`, counted in tests.
+fn context(s: &State) -> Result<Ctx, String> {
+    #[cfg(test)]
+    CONTEXTS.with(|c| c.set(c.get() + 1));
+    work::context(s)
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONTEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many action contexts the engine built on this thread.
+#[cfg(test)]
+pub fn contexts() -> usize {
+    CONTEXTS.with(|c| c.get())
 }
 
 /// The connected repository's rules and sensitive globs. The defaults when no inbox is connected.
@@ -113,14 +206,27 @@ pub fn save_rules(s: &mut State, rules: store::Rules) -> Result<(), String> {
         store::save_rules(dir, &rules)
             .map_err(|e| format!("Couldn't save the automations. {e}"))?;
     }
-    rt.rules = rules;
-    // A rule turned off or deleted stops waiting.
-    let rules = &rt.rules;
-    let on = |p: &Pending| rules.rules.iter().any(|r| r.id == p.rule && r.enabled);
-    rt.awaiting.retain(on);
+    let old = std::mem::replace(&mut rt.rules, rules);
+    // A rule turned off, deleted or changed stops waiting and its queued runs are cancelled; a running one stops
+    // too unless the rule only changed.
+    let new = &rt.rules.rules;
     let before = repo.ledger.pending.len();
-    repo.ledger.pending.retain(on);
+    repo.ledger.pending.retain(|w| {
+        old.rules
+            .iter()
+            .find(|r| r.id == w.rule)
+            .is_some_and(|r| stopped(new, r).is_none())
+    });
     rt.dirty |= repo.ledger.pending.len() != before;
+    let name = repo.name.clone();
+    let gone = rt.runs.take(|run, running| {
+        run.repo == name && stopped(new, &run.rule).is_some_and(|(_, all)| all || !running)
+    });
+    for run in gone {
+        if let Some((why, _)) = stopped(&rt.rules.rules, &run.rule) {
+            rt.cancel(&run, why);
+        }
+    }
     rt.save();
     Ok(())
 }
@@ -130,12 +236,9 @@ pub fn log(s: &State) -> &[LogEntry] {
     s.automations.repo.as_ref().map_or(&[], |r| &r.ledger.log)
 }
 
-/// Rules of the connected repository waiting for a guide's doors, oldest first.
-pub fn waiting(s: &State) -> &[Pending] {
-    s.automations
-        .repo
-        .as_ref()
-        .map_or(&[], |r| &r.ledger.pending)
+/// Rules of the connected repository waiting for a head's changed files or a guide's doors, oldest first.
+pub fn waiting(s: &State) -> Vec<Pending> {
+    s.automations.open_waits()
 }
 
 /// `rule`'s conditions (not its event) against each pull request in the inbox, in inbox order. Files come from the
@@ -144,7 +247,7 @@ pub fn preview(s: &State, rule: &Rule) -> Vec<(u32, Verdict)> {
     let Some(live) = s.github.live.as_ref() else {
         return Vec::new();
     };
-    let store = work::context(s).ok().and_then(|c| c.store);
+    let store = crate::views::review::job::pr_store(s);
     live.prs
         .iter()
         .map(|pr| {
@@ -175,34 +278,30 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let (updates, finished) = s.automations.runs.poll(&s.automations.worker());
     let changed = !arrived.is_empty() || !updates.is_empty();
     for u in updates {
+        let moved = u.outcome == Outcome::Cancelled(NEW_COMMITS.into());
         s.automations.finish(&u.repo, u.entry, u.outcome);
+        if moved {
+            s.automations.wait_for_new_head(&u.repo, u.entry);
+        }
     }
     let check_doors = finished || now >= s.automations.next_doors;
-    if (!arrived.is_empty() || check_doors)
-        && let Ok(ctx) = work::context(s)
+    let waits = s.automations.open_waits();
+    let due: Vec<&Pending> = waits
+        .iter()
+        .filter(|w| check_doors || arrived.contains(&(w.pr, w.head.clone())))
+        .collect();
+    if !due.is_empty()
+        && let Ok(ctx) = context(s)
     {
-        let awaiting: Vec<Pending> = s.automations.awaiting.clone();
-        for wait in awaiting
-            .iter()
-            .filter(|w| arrived.contains(&(w.pr, w.head.clone())))
-        {
-            reconsider(s, &ctx, wait, tx);
-        }
-        if check_doors {
-            for wait in waiting(s).to_vec() {
-                reconsider(s, &ctx, &wait, tx);
-            }
+        for wait in due {
+            reconsider(s, &ctx, wait, false, tx);
         }
     }
     let rt = &mut s.automations;
     if check_doors {
         rt.next_doors = now + DOORS_EVERY;
     }
-    if rt
-        .repo
-        .as_ref()
-        .is_some_and(|r| !r.ledger.pending.is_empty())
-    {
+    if !waits.is_empty() {
         tx.wake_at(rt.next_doors);
     }
     // Files reads are short and a rule waits on them; runs take minutes, and their log can lag a moment. What the
@@ -237,33 +336,40 @@ pub fn active(s: &State) -> bool {
 /// moved heads cancelled, matching rules evaluated, waiting rules checked again.
 pub fn refreshed(s: &mut State, tx: &mut Tx) {
     sync(s);
-    let (Some(live), Ok(ctx)) = (&s.github.live, work::context(s)) else {
+    let (Some(live), Ok(ctx)) = (&s.github.live, context(s)) else {
         return;
     };
     let prs = live.prs.clone();
     let rt = &mut s.automations;
     let Some(repo) = rt.repo.as_mut() else { return };
     let events = super::events::events(repo.ledger.seen.as_ref(), &prs);
-    repo.ledger.seen = Some(super::events::snapshot(repo.ledger.seen.as_ref(), &prs));
-    rt.dirty = true;
+    let seen = super::events::snapshot(repo.ledger.seen.as_ref(), &prs);
+    if repo.ledger.seen.as_ref() != Some(&seen) {
+        repo.ledger.seen = Some(seen);
+        rt.dirty = true;
+    }
     let name = repo.name.clone();
-    // A wait ends when its head moves or its pull request leaves the inbox. An unknown head keeps it.
-    let current = |w: &Pending| {
-        prs.iter()
-            .any(|p| p.number == w.pr && (p.head_sha == w.head || p.head_sha.is_empty()))
-    };
-    repo.ledger.pending.retain(current);
-    rt.awaiting.retain(current);
+    // A wait ends when its pull request leaves the inbox; when its head moves, its rule is considered again on the
+    // new head. An unknown head keeps it.
     let mut again = Vec::new();
-    for pr in prs.iter().filter(|p| !p.head_sha.is_empty()) {
-        for run in rt.runs.cancel_moved(&name, pr.number, &pr.head_sha) {
-            for &entry in &run.entries {
-                rt.finish(
-                    &name,
-                    entry,
-                    Outcome::Cancelled("New commits on the pull request".into()),
-                );
+    let before = repo.ledger.pending.len();
+    repo.ledger
+        .pending
+        .retain(|w| match prs.iter().find(|p| p.number == w.pr) {
+            None => false,
+            Some(p) if p.head_sha.is_empty() || p.head_sha == w.head => true,
+            Some(_) => {
+                again.push((w.rule.clone(), w.pr, w.event));
+                false
             }
+        });
+    rt.dirty |= repo.ledger.pending.len() != before;
+    for pr in prs.iter().filter(|p| !p.head_sha.is_empty()) {
+        let moved = |r: &runs::Run, _: bool| {
+            r.repo == name && r.target.pr == pr.number && r.target.head != pr.head_sha
+        };
+        for run in rt.runs.take(moved) {
+            rt.cancel(&run, NEW_COMMITS);
             again.push((run.rule.id, pr.number, run.event));
         }
     }
@@ -279,17 +385,11 @@ pub fn refreshed(s: &mut State, tx: &mut Tx) {
             s.automations.enabled(&id).cloned(),
             prs.iter().find(|p| p.number == n),
         ) {
-            consider(s, &ctx, &rule, pr, event, tx);
+            consider(s, &ctx, &rule, pr, event, true, tx);
         }
     }
-    for wait in s
-        .automations
-        .awaiting
-        .clone()
-        .into_iter()
-        .chain(waiting(s).to_vec())
-    {
-        reconsider(s, &ctx, &wait, tx);
+    for wait in waiting(s) {
+        reconsider(s, &ctx, &wait, true, tx);
     }
     s.automations.save();
     tx.wake_at(tx.clock() + 0.05);
@@ -304,7 +404,6 @@ fn sync(s: &mut State) {
         return;
     }
     rt.files.clear();
-    rt.awaiting.clear();
     let Some(name) = name.cloned() else {
         rt.repo = None;
         rt.rules = Default::default();
@@ -327,8 +426,9 @@ fn sync(s: &mut State) {
     rt.save();
 }
 
-/// Evaluates a waiting rule again if it still applies to its pull request's head.
-fn reconsider(s: &mut State, ctx: &Ctx, wait: &Pending, tx: &mut Tx) {
+/// Evaluates a waiting rule again if it still applies to its pull request's head. `read`: start reading files it
+/// still needs.
+fn reconsider(s: &mut State, ctx: &Ctx, wait: &Pending, read: bool, tx: &mut Tx) {
     let Some(live) = &s.github.live else { return };
     let (Some(rule), Some(pr)) = (
         s.automations.enabled(&wait.rule).cloned(),
@@ -339,13 +439,22 @@ fn reconsider(s: &mut State, ctx: &Ctx, wait: &Pending, tx: &mut Tx) {
     ) else {
         return;
     };
-    consider(s, ctx, &rule, &pr, wait.event, tx);
+    consider(s, ctx, &rule, &pr, wait.event, read, tx);
 }
 
 /// One enabled rule whose event happened to `pr` at its head: fires on a match unless already fired there, waits for
-/// files or doors, or does nothing on a miss.
-fn consider(s: &mut State, ctx: &Ctx, rule: &Rule, pr: &PullRequest, event: Event, tx: &mut Tx) {
+/// files or doors, or does nothing on a miss. `read`: start reading the files it waits for.
+fn consider(
+    s: &mut State,
+    ctx: &Ctx,
+    rule: &Rule,
+    pr: &PullRequest,
+    event: Event,
+    read: bool,
+    tx: &mut Tx,
+) {
     let Some(live) = &s.github.live else { return };
+    let connectors = &s.connectors.list;
     let rt = &mut s.automations;
     let head = pr.head_sha.clone();
     let key = store::fired_key(&rule.id, pr.number, &head);
@@ -357,7 +466,6 @@ fn consider(s: &mut State, ctx: &Ctx, rule: &Rule, pr: &PullRequest, event: Even
         return;
     }
     let verdict = rt.evaluate(rule, pr, &live.repo.login, ctx.store.as_ref());
-    let same = |w: &Pending| w.rule == rule.id && w.pr == pr.number && w.head == head;
     let wait = Pending {
         rule: rule.id.clone(),
         pr: pr.number,
@@ -365,21 +473,21 @@ fn consider(s: &mut State, ctx: &Ctx, rule: &Rule, pr: &PullRequest, event: Even
         event,
         since: unix_now(),
     };
-    rt.awaiting.retain(|w| !same(w));
     let repo = rt.repo.as_mut().unwrap();
     let pending = &mut repo.ledger.pending;
-    match (&verdict, pending.iter().position(same)) {
-        (Verdict::Waiting(Need::Doors), Some(_)) => return,
-        (Verdict::Waiting(Need::Doors), None) => {
+    match (
+        matches!(verdict, Verdict::Waiting(_)),
+        pending.iter().position(|w| same(w, &wait)),
+    ) {
+        (true, None) => {
             pending.push(wait);
             rt.dirty = true;
-            return;
         }
-        (_, Some(i)) => {
+        (false, Some(i)) => {
             pending.remove(i);
             rt.dirty = true;
         }
-        (_, None) => {}
+        _ => {}
     }
     match verdict {
         Verdict::Match(matched) => {
@@ -393,13 +501,13 @@ fn consider(s: &mut State, ctx: &Ctx, rule: &Rule, pr: &PullRequest, event: Even
                 },
                 event,
                 matched,
+                connectors,
             );
         }
-        Verdict::Waiting(Need::Files) => {
-            rt.awaiting.push(wait);
+        Verdict::Waiting(Need::Files) if read => {
             rt.read(&live.repo, vec![(pr.number, head)], tx);
         }
-        Verdict::Miss(_) | Verdict::Waiting(Need::Doors) => {}
+        Verdict::Miss(_) | Verdict::Waiting(_) => {}
     }
 }
 
@@ -475,7 +583,15 @@ impl Runtime {
     }
 
     /// Logs one Queued entry per action of `rule` on `target` and queues the run.
-    fn fire(&mut self, ctx: &Ctx, rule: &Rule, target: Target, event: Event, matched: Vec<String>) {
+    fn fire(
+        &mut self,
+        ctx: &Ctx,
+        rule: &Rule,
+        target: Target,
+        event: Event,
+        matched: Vec<String>,
+        connectors: &[Connector],
+    ) {
         let Some(repo) = self.repo.as_mut() else {
             return;
         };
@@ -496,7 +612,7 @@ impl Runtime {
                 head: target.head.clone(),
                 event,
                 matched: matched.clone(),
-                action: describe(action),
+                action: describe(action, connectors),
                 outcome: Outcome::Queued,
                 at: unix_now(),
             });
@@ -538,10 +654,17 @@ impl Runtime {
     }
 }
 
-fn describe(action: &Action) -> String {
+/// An action as the run log names it. A connector goes by its name, or by its id once it is gone.
+fn describe(action: &Action, connectors: &[Connector]) -> String {
     match action {
         Action::Run { job, .. } => job.name().into(),
-        Action::SendFindings { connector } => format!("Send findings to {connector}"),
+        Action::SendFindings { connector } => {
+            let name = connectors
+                .iter()
+                .find(|c| &c.id == connector)
+                .map_or(connector, |c| &c.name);
+            format!("Send findings to {name}")
+        }
         Action::PublishDoor => "Publish door status".into(),
     }
 }
@@ -570,5 +693,6 @@ pub fn queue_for_test(s: &mut State, rule: &Rule, n: u32, event: Event) {
         pr: n,
         head: pr.head_sha.clone(),
     };
-    s.automations.fire(&ctx, rule, target, event, Vec::new());
+    s.automations
+        .fire(&ctx, rule, target, event, Vec::new(), &s.connectors.list);
 }

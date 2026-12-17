@@ -84,19 +84,18 @@ impl Runs {
             .collect()
     }
 
-    /// Takes every queued run and stops every running one of `repo` on pull request `pr` whose head isn't `head`.
-    /// Their entries are the caller's to finish; their threads keep their slots until they return.
-    pub fn cancel_moved(&mut self, repo: &str, pr: u32, head: &str) -> Vec<Run> {
-        let moved = |r: &Run| r.repo == repo && r.target.pr == pr && r.target.head != head;
+    /// Takes every queued run and stops every running one for which `cancel(run, running)` holds. Their entries are
+    /// the caller's to finish; their threads keep their slots until they return.
+    pub fn take(&mut self, cancel: impl Fn(&Run, bool) -> bool) -> Vec<Run> {
         let (gone, kept): (VecDeque<Run>, _) = std::mem::take(&mut self.queue)
             .into_iter()
-            .partition(|r| moved(r));
+            .partition(|r| cancel(r, false));
         self.queue = kept;
         let mut gone = Vec::from(gone);
         for a in self
             .active
             .iter_mut()
-            .filter(|a| !a.stopped && moved(&a.run))
+            .filter(|a| !a.stopped && cancel(&a.run, true))
         {
             a.cancel.store(true, Ordering::Release);
             a.stopped = true;

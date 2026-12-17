@@ -1,8 +1,8 @@
 //! AI tools end to end against a fake Claude Code: AI review (specialists and judge), re-review, Custom review,
 //! Code tour, Semantic changes and Ask AI, with malformed answers, lines outside the patch, a failing pass and cancel.
 use crate::ai::{
-    self, Ask, AskEvent, Outcome, Plan, Report, Rules, Run, Runner, Selection, Setup, Side, State,
-    Subject, Tool, Turn, Update,
+    self, Ask, AskEvent, Outcome, Plan, Report, Rules, Run, Runner, Selection, Setup, Side,
+    Specialist, State, Subject, Tool, Turn, Update,
 };
 use crate::guide::Severity;
 use crate::jobs::{JobKind, JobStatus, Revision, Store};
@@ -378,16 +378,35 @@ fn ai_review_runs_specialists_then_the_judge_and_keeps_findings_inside_the_patch
 }
 
 #[test]
-fn ai_review_adds_performance_and_documentation_on_a_larger_change() {
-    let fake = Fake::new();
-    let body: String = (0..101).map(|i| format!("+line {i}\n")).collect();
-    let big = vec![FileDiff::new(
-        "big.rs",
-        &format!("@@ -0,0 +1,101 @@\n{body}"),
-    )];
-    let plan = ai::prepare(&fake.setup(branch(), big), Tool::Review, &[]);
+fn ai_review_passes_come_from_the_risk_tier() {
+    use crate::automations::risk::Tier;
     assert_eq!(
-        plan.passes,
+        ai::specialists(Tier::Trivial),
+        [Specialist::Quality, Specialist::Security]
+    );
+    let all = [
+        Specialist::Quality,
+        Specialist::Security,
+        Specialist::Performance,
+        Specialist::Documentation,
+    ];
+    assert_eq!(ai::specialists(Tier::Lite), all);
+    assert_eq!(ai::specialists(Tier::Full), all);
+
+    let fake = Fake::new();
+    let passes =
+        |files: Vec<FileDiff>| ai::prepare(&fake.setup(branch(), files), Tool::Review, &[]).passes;
+    let lines = |path: &str, n: usize| {
+        let body: String = (0..n).map(|i| format!("+line {i}\n")).collect();
+        FileDiff::new(path, &format!("@@ -0,0 +1,{n} @@\n{body}"))
+    };
+    // Ten lines is trivial, eleven is lite; noise doesn't count.
+    assert_eq!(
+        passes(vec![lines("a.rs", 10), lines("package-lock.json", 500)]),
+        ["Code quality", "Security", "Judge"]
+    );
+    assert_eq!(
+        passes(vec![lines("a.rs", 11)]),
         [
             "Code quality",
             "Security",
@@ -396,30 +415,11 @@ fn ai_review_adds_performance_and_documentation_on_a_larger_change() {
             "Judge"
         ]
     );
-
-    let many: Vec<FileDiff> = (0..21)
-        .map(|i| FileDiff::new(&format!("f{i}.rs"), "@@ -0,0 +1 @@\n+x\n"))
-        .collect();
-    assert_eq!(
-        ai::prepare(&fake.setup(branch(), many), Tool::Review, &[])
-            .passes
-            .len(),
-        5
-    );
-    // Exactly 100 lines in 20 files is still small; noise doesn't count.
-    let mut edge: Vec<FileDiff> = (0..20)
-        .map(|i| FileDiff::new(&format!("f{i}.rs"), "@@ -0,0 +1,5 @@\n+a\n+b\n+c\n+d\n+e\n"))
-        .collect();
-    edge.push(FileDiff::new(
-        "package-lock.json",
-        &format!("@@ -0,0 +1,101 @@\n{body}"),
-    ));
-    assert_eq!(
-        ai::prepare(&fake.setup(branch(), edge), Tool::Review, &[])
-            .passes
-            .len(),
-        3
-    );
+    // A tiny change on a sensitive path is full.
+    assert_eq!(passes(vec![lines("src/auth/key.rs", 1)]).len(), 5);
+    // More than 20 files is past trivial however small.
+    let many: Vec<FileDiff> = (0..21).map(|i| lines(&format!("f{i}.rs"), 1)).collect();
+    assert_eq!(passes(many).len(), 5);
 }
 
 #[test]

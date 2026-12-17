@@ -257,7 +257,7 @@ fn review(
 ) -> Result<Outcome, JobError> {
     let context = &plan.outgoing.prompt;
     let lines = lines(setup, plan);
-    let specialists = super::specialists(&plan.outgoing);
+    let specialists = super::review_specialists(setup, &plan.outgoing);
     let answers: Vec<(Specialist, Result<JobOutput, JobError>)> = thread::scope(|scope| {
         let running: Vec<_> = specialists
             .iter()

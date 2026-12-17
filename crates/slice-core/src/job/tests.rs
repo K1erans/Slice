@@ -148,16 +148,43 @@ fn gone(pid: &str) -> bool {
     true
 }
 
-/// Whether `pid` still runs (a zombie has finished).
+/// Whether `pid` still runs (a zombie has finished), through `ps`: macOS has no /proc.
 fn alive(pid: &str) -> bool {
-    fs::read_to_string(format!("/proc/{}/stat", pid.trim())).is_ok_and(|stat| {
-        !stat
-            .rsplit(')')
-            .next()
-            .unwrap_or("")
-            .trim_start()
-            .starts_with('Z')
-    })
+    let pid = pid.trim();
+    pid.parse::<u32>().is_ok_and(|pid| pid > 0)
+        && std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .is_ok_and(|out| {
+                let stat = String::from_utf8_lossy(&out.stdout);
+                out.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+            })
+}
+
+#[test]
+fn alive_sees_a_running_process_and_not_a_finished_one() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    assert!(alive(&pid), "a running process is alive");
+    child.kill().unwrap();
+    // Killed but not yet reaped: a zombie, which has finished.
+    let start = Instant::now();
+    while alive(&pid) {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "a zombie is not alive"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child.wait().unwrap();
+    assert!(!alive(&pid), "a reaped process is gone");
+    assert!(
+        !alive("") && !alive("0") && !alive("-1"),
+        "no pid is no process"
+    );
 }
 
 fn kind(events: &[JobEvent]) -> Option<JobErrorKind> {

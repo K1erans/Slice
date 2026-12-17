@@ -47,7 +47,7 @@ pub(super) fn request(g: &Gathered) -> JobRequest {
     }
 }
 
-/// A Running record of `g`'s guide job, started by `trigger`.
+/// A Running record of `g`'s guide job, started by `trigger`: stored by [`close`] once it ends.
 pub(super) fn record(g: &Gathered, trigger: Trigger) -> JobRecord {
     JobRecord {
         revision: g.revision.clone(),
@@ -78,8 +78,17 @@ pub(super) fn parse(g: &Gathered, result: Result<JobOutput, JobError>) -> Result
     })
 }
 
-/// Records how the job ended: Done with the guide, Cancelled or Failed.
+/// Records how the job ended: Done with the guide, Cancelled or Failed. A run that wrote no
+/// guide never replaces one the revision already has, so a cancelled or failed Regenerate
+/// keeps the last guide.
 pub(super) fn close(store: &Store, mut record: JobRecord, outcome: &Result<Guide, JobError>) {
+    if outcome.is_err()
+        && store
+            .get(&record.revision, JobKind::Guide)
+            .is_some_and(|r| r.status == JobStatus::Done)
+    {
+        return;
+    }
     record.finished = Some(unix_now());
     match outcome {
         Ok(guide) => {
@@ -150,9 +159,6 @@ pub(crate) fn guide(
         });
     }
     let record = record(&g, trigger.clone());
-    if let Some(store) = &i.store {
-        let _ = store.put(&record);
-    }
     let result = backend
         .connect()
         .map_err(failed)

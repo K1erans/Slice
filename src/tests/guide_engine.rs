@@ -820,3 +820,50 @@ fn cancel_with_nothing_running_changes_nothing() {
     rt.update(|s, _| job::cancel(s));
     assert!(job::ready_shown(&rt.state), "the guide stays");
 }
+
+#[test]
+fn a_regenerate_that_is_cancelled_dropped_or_fails_keeps_the_guide() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    idle_card(&mut rt);
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+    let running = |s: &State| phase_is(s, |p| matches!(p, Phase::Running(_)));
+    let reopen = |rt: &mut Runtime<State>| {
+        rt.update(|s, _| {
+            s.review_ui.real = None;
+            s.review = None;
+        });
+        rt.update(|s, tx| job::open(s, ReviewTarget::LocalChanges, tx));
+        wait(rt, "the saved guide", job::ready_shown);
+        assert!(rt.state.review.as_ref().unwrap().cached, "from the cache");
+    };
+
+    // Cancel: back to the guide Regenerate was replacing.
+    fake.touch("slow");
+    rt.update(job::regenerate);
+    wait(&mut rt, "the second run", |s| {
+        fake.runs() == 2 && running(s)
+    });
+    click(&mut rt, "review/guide/cancel");
+    assert!(job::ready_shown(&rt.state), "the guide, not the card");
+    let guide = rt.state.review.as_ref().unwrap().guide.as_ref();
+    assert_eq!(guide.unwrap().title, "Retry the ledger client");
+    reopen(&mut rt);
+
+    // The session dropped mid-run (another target, or Slice quit): the saved guide stays.
+    rt.update(job::regenerate);
+    wait(&mut rt, "the third run", |s| fake.runs() == 3 && running(s));
+    reopen(&mut rt);
+
+    // A usage limit: the error page, and the saved guide for the next session.
+    fake.remove("slow");
+    fake.touch("overload");
+    rt.update(job::regenerate);
+    wait(&mut rt, "the failure", |s| {
+        phase_is(s, |p| matches!(p, Phase::Failed(..)))
+    });
+    reopen(&mut rt);
+    assert_eq!(fake.runs(), 4, "no run to get it back");
+}

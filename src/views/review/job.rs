@@ -3,7 +3,8 @@
 //!
 //! Gathering (files and repository context, off the UI thread) → Idle (the summary card) →
 //! Running (the preferred harness, read-only, on the machine that holds the repository) →
-//! Ready (the guided frame), or Failed with Try again. Cancel goes back to Idle. Generate,
+//! Ready (the guided frame), or Failed with Try again. Cancel goes back to Idle, or to the
+//! guide Regenerate was replacing. Generate,
 //! Try again and Regenerate read the change again first, so a job never gets an old patch.
 //!
 //! When the checkout or the pull request moves on, an idle card reads it again, a running job
@@ -30,7 +31,7 @@ use crate::guide::send::Outgoing;
 use crate::guide::{
     DoorKind, Guide, PlanSource, RealGuide, Review, ReviewStatus, ReviewTarget,
 };
-use crate::jobs::{JobRecord, JobStatus, Revision, Store, Trigger};
+use crate::jobs::{JobRecord, Revision, Store, Trigger};
 use crate::local::{Location, Target};
 use crate::remote::Host;
 use crate::state::*;
@@ -40,8 +41,8 @@ mod headless;
 pub mod remember;
 mod scenes;
 
-use gather::{StoreAt, begin_gathering, empty_gathered, refreshed};
 pub(crate) use gather::PrChange;
+use gather::{StoreAt, begin_gathering, empty_gathered, refreshed};
 pub(crate) use headless::{Inputs, guide as headless_guide, tools_setup};
 pub use scenes::*;
 
@@ -419,8 +420,8 @@ pub fn regenerate(s: &mut State, tx: &mut Tx) {
     generate(s, tx);
 }
 
-/// Cancel on the running page: back to the summary card, the harness stopped. Anything else
-/// stays as it is.
+/// Cancel on the running page: back to the summary card, or to the guide Regenerate was
+/// replacing, the harness stopped. Anything else stays as it is.
 pub fn cancel(s: &mut State) {
     let Some(x) = s.review_ui.real.as_mut() else {
         return;
@@ -434,11 +435,18 @@ pub fn cancel(s: &mut State) {
         unreachable!("checked above")
     };
     running.cancel.store(true, Ordering::Release);
-    let gathered = std::mem::replace(&mut running.gathered, Box::new(empty_gathered()));
-    if let (Some(store), Some(mut record)) = (store(s), running.record.take()) {
-        record.status = JobStatus::Cancelled;
-        record.finished = Some(unix_now());
-        let _ = store.put(&record);
+    let mut gathered = std::mem::replace(&mut running.gathered, Box::new(empty_gathered()));
+    if let (Some(store), Some(record)) = (store(s), running.record.take()) {
+        let cancelled = JobError {
+            kind: JobErrorKind::Cancelled,
+            message: "The guide was cancelled.".into(),
+        };
+        headless::close(&store, record, &Err(cancelled));
+    }
+    // A cancelled Regenerate goes back to the guide it was writing again.
+    if let Some(guide) = gathered.cached.take() {
+        let now = s.review_ui.real.as_ref().map_or(0.0, |x| x.now);
+        return ready(s, gathered, guide, true, None, now);
     }
     if let Some(x) = s.review_ui.real.as_mut() {
         x.phase = Phase::Idle(gathered);
@@ -612,7 +620,7 @@ fn refreshed_change(s: &mut State, refresh: Refresh, tx: &mut Tx) {
         return;
     };
     s.review_ui.real.as_mut().expect("checked above").snapshot = snapshot;
-    ready(s, read, guide, true, written_for, tx);
+    ready(s, read, guide, true, written_for, tx.clock());
 }
 
 /// The latest guide Slice has for the target, written for an earlier revision (D1): the
@@ -648,11 +656,9 @@ fn gathered(x: &Session) -> Option<&Gathered> {
 fn run(s: &State, gathered: Box<Gathered>, now: f64) -> Running {
     let o = &gathered.outgoing;
     let request = headless::request(&gathered);
+    // Recorded when the job ends: until then the revision's last guide stays the cached one.
     let record = headless::record(&gathered, Trigger::Manual);
     let store = store(s);
-    if let Some(store) = &store {
-        let _ = store.put(&record);
-    }
     let cancel = Arc::new(AtomicBool::new(false));
     let (send, events) = mpsc::channel();
     let tools = this_computer_tools(s);
@@ -876,7 +882,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 };
                 match chosen {
                     Some((guide, written_for)) => {
-                        ready(s, g, guide, true, written_for, tx);
+                        ready(s, g, guide, true, written_for, tx.clock());
                         return true;
                     }
                     None => Phase::Idle(g),
@@ -957,7 +963,7 @@ fn finish(s: &mut State, result: Result<JobOutput, JobError>, tx: &mut Tx) {
             if let Some(store) = &store {
                 headless::store_doors(store, &gathered.subject, &guide);
             }
-            ready(s, gathered, guide, false, None, tx);
+            ready(s, gathered, guide, false, None, tx.clock());
         }
         Err(e) => {
             let message = explain(&e, &runner.place, runner.harness);
@@ -983,7 +989,7 @@ fn ready(
     mut guide: Guide,
     cached: bool,
     written_for: Option<Revision>,
-    tx: &mut Tx,
+    clock: f64,
 ) {
     let Some(x) = s.review_ui.real.as_ref() else {
         return;
@@ -1050,7 +1056,6 @@ fn ready(
         }
     };
     // The posted log's app clock starts again with Slice: "Posted 2 days ago" reads the wall clock.
-    let clock = tx.clock();
     for p in r.posted.iter_mut().filter(|p| p.unix > 0) {
         p.at = clock - unix_now().saturating_sub(p.unix) as f64;
     }

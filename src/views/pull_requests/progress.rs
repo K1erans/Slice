@@ -3,6 +3,7 @@
 use super::{LineDraft, PrTab, PullRequestsUi, ReviewKind};
 use crate::github::{Inline, Repo};
 use crate::guide::Side;
+use crate::guide::memory::{Memory, fingerprint};
 use crate::state::{FileDiff, PullRequest, State};
 use crate::theme::store::config_dir;
 use rune::{TextEdit, Tx};
@@ -32,6 +33,12 @@ pub(super) struct Record {
     /// What a guide of this PR last put in it (see [`super::pending::mirror`]).
     #[serde(default, skip_serializing_if = "Mirror::is_empty")]
     pub guide: Mirror,
+    /// What a guided review of this target remembers (see [`crate::guide::memory`]).
+    #[serde(default, skip_serializing_if = "Memory::is_empty")]
+    pub memory: Memory,
+    /// Fields a newer Slice wrote: kept as they are, so going back a version loses nothing.
+    #[serde(flatten)]
+    other: BTreeMap<String, serde_json::Value>,
 }
 
 /// A guide's comments as last mirrored into the pending review: its line comments by id and
@@ -211,14 +218,6 @@ impl Drafts {
     }
 }
 
-fn fingerprint(f: &FileDiff) -> String {
-    let mut hash = blake3::Hasher::new();
-    hash.update(f.blob.as_deref().unwrap_or("").as_bytes());
-    hash.update(&[0]);
-    hash.update(f.unified.as_bytes());
-    hash.finalize().to_hex().to_string()
-}
-
 impl Record {
     fn reconcile(&mut self, files: &[FileDiff]) {
         let hashes: BTreeMap<_, _> = files
@@ -283,8 +282,13 @@ pub(super) fn toggle(s: &mut State, n: u32, i: usize) {
 }
 
 fn path_for(dir: &Path, repo: &Repo, n: u32) -> PathBuf {
+    pr_file(&dir.join("reviews"), repo, n)
+}
+
+/// A pull request's record in the reviews folder `reviews`.
+pub(super) fn pr_file(reviews: &Path, repo: &Repo, n: u32) -> PathBuf {
     let key = format!("github.com/{}/{}/{}", repo.login, repo.name, n).to_lowercase();
-    dir.join("reviews").join(format!("{}.json", blake3::hash(key.as_bytes())))
+    reviews.join(format!("{}.json", blake3::hash(key.as_bytes())))
 }
 
 /// Read the pending list on the inbox worker so unopened PRs can appear after a restart.
@@ -298,7 +302,7 @@ pub(super) fn pending_index(repo: &Repo, prs: &[PullRequest]) -> std::collection
         .collect()
 }
 
-fn read(path: &Path) -> io::Result<Record> {
+pub(super) fn read(path: &Path) -> io::Result<Record> {
     match fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Record::default()),
@@ -306,8 +310,14 @@ fn read(path: &Path) -> io::Result<Record> {
     }
 }
 
-fn write(path: &Path, data: &Record) -> io::Result<()> {
-    if data.notes.is_empty() && data.viewed.is_empty() && data.drafts.is_empty() && data.guide.is_empty() {
+pub(super) fn write(path: &Path, data: &Record) -> io::Result<()> {
+    if data.notes.is_empty()
+        && data.viewed.is_empty()
+        && data.drafts.is_empty()
+        && data.guide.is_empty()
+        && data.memory.is_empty()
+        && data.other.is_empty()
+    {
         return match fs::remove_file(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             r => r,

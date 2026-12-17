@@ -165,6 +165,9 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("review-guide-host-signin", views::review::job::scene_host_signin),
     ("review-guide-settings", views::settings::scene_guide_real),
     ("review-guide-settings-jev", views::settings::scene_guide_jev),
+    ("review-guide-doors", views::review::briefing::scene_guide_doors),
+    ("review-guide-jev-off", views::review::deep_read::scene_guide_jev_off),
+    ("review-guide-jev-graded", views::review::deep_read::scene_guide_jev_graded),
     // --- stashes / tags / conflicts ---
     ("stashes", |s| s.route = Route::Stashes),
     ("tags", |s| s.route = Route::Tags),

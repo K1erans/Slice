@@ -483,6 +483,7 @@ mod guided_button;
 mod auto_merge;
 mod scenes;
 mod guide_engine;
+mod guide_frame;
 
 #[test]
 fn history_rows_open_a_diff_focused_commit_that_steps_and_returns() {

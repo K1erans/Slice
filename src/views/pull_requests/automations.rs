@@ -87,13 +87,17 @@ fn save(s: &mut State, rules: store::Rules, tx: &mut Tx) -> bool {
 
 fn set_enabled(s: &mut State, id: &str, on: bool, tx: &mut Tx) {
     let mut rules = engine::rules(s).clone();
-    let Some(rule) = rules.rules.iter_mut().find(|r| r.id == id) else { return };
+    let Some(rule) = rules.rules.iter_mut().find(|r| r.id == id) else {
+        return;
+    };
     rule.enabled = on;
     save(s, rules, tx);
 }
 
 fn delete(s: &mut State, tx: &mut Tx) {
-    let Some(id) = ui_mut(s).deleting.take() else { return };
+    let Some(id) = ui_mut(s).deleting.take() else {
+        return;
+    };
     let mut rules = engine::rules(s).clone();
     rules.rules.retain(|r| r.id != id);
     if save(s, rules, tx) {
@@ -102,7 +106,14 @@ fn delete(s: &mut State, tx: &mut Tx) {
 }
 
 fn sensitive_lines(s: &State) -> Vec<String> {
-    ui(s).sensitive.text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    ui(s)
+        .sensitive
+        .text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn save_sensitive(s: &mut State, globs: Vec<String>, tx: &mut Tx) {
@@ -135,27 +146,41 @@ fn section(key: &str, title: &str, hint: &str, trailing: Option<El>, content: El
                 .child(text(hint).font(ty::LABEL).color(m.fg_muted).wrap().w_full()),
         )
         .children(trailing);
-    col().key(key.to_owned()).w_full().gap(12.0).child(head).child(content)
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .gap(12.0)
+        .child(head)
+        .child(content)
 }
 
 /// The bordered card rows sit in, a hairline between each.
 fn card(rows: Vec<El>) -> El {
     let m = colors();
-    let mut body = col().w_full().radius(size::RADIUS_LG).fill(m.surface).border(1.0, m.border);
+    let mut body = col()
+        .w_full()
+        .radius(size::RADIUS_LG)
+        .fill(m.surface)
+        .border(1.0, m.border);
     for (i, r) in rows.into_iter().enumerate() {
-        body = body.child(if i == 0 { r } else { r.border_sides([1.0, 0.0, 0.0, 0.0], m.border) });
+        body = body.child(if i == 0 {
+            r
+        } else {
+            r.border_sides([1.0, 0.0, 0.0, 0.0], m.border)
+        });
     }
     body
 }
 
 /// A muted line standing in for an empty card.
 fn empty_row(key: &str, message: &str) -> El {
-    row()
-        .key(key.to_owned())
-        .w_full()
-        .px(16.0)
-        .py(14.0)
-        .child(text(message).font(ty::LABEL).color(colors().fg_muted).wrap().w_full())
+    row().key(key.to_owned()).w_full().px(16.0).py(14.0).child(
+        text(message)
+            .font(ty::LABEL)
+            .color(colors().fg_muted)
+            .wrap()
+            .w_full(),
+    )
 }
 
 fn rule_row(s: &State, rule: &crate::automations::Rule, k: &Kit) -> El {
@@ -163,14 +188,22 @@ fn rule_row(s: &State, rule: &crate::automations::Rule, k: &Kit) -> El {
     let key = format!("automations/rule/{}", rule.id);
     let (on, id) = (rule.enabled, rule.id.clone());
     let (edit_id, delete_id) = (rule.id.clone(), rule.id.clone());
-    let name = if rule.name.is_empty() { "Untitled automation".to_owned() } else { rule.name.clone() };
+    let name = if rule.name.is_empty() {
+        "Untitled automation".to_owned()
+    } else {
+        rule.name.clone()
+    };
     let toggle = Switch::new(on)
         .label(format!("Run {name}"))
         .hide_label()
         .on_toggle_tx(move |s: &mut State, tx: &mut Tx| set_enabled(s, &id, !on, tx))
         .build(k)
         .key(format!("{key}/switch"));
-    let status = if on { ("On", m.fg_muted) } else { ("Off", m.fg_faint) };
+    let status = if on {
+        ("On", m.fg_muted)
+    } else {
+        ("Off", m.fg_faint)
+    };
     row()
         .key(key.clone())
         .w_full()
@@ -190,9 +223,21 @@ fn rule_row(s: &State, rule: &crate::automations::Rule, k: &Kit) -> El {
                         .gap(6.0)
                         .center_y()
                         .min_w(0.0)
-                        .child(text(name).font(ty::LABEL_MEDIUM).color(m.fg).truncate().shrink().min_w(0.0))
+                        .child(
+                            text(name)
+                                .font(ty::LABEL_MEDIUM)
+                                .color(m.fg)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        )
                         .child(ui::meta_dot())
-                        .child(text(status.0).font(ty::META).color(status.1).key(format!("{key}/status"))),
+                        .child(
+                            text(status.0)
+                                .font(ty::META)
+                                .color(status.1)
+                                .key(format!("{key}/status")),
+                        ),
                 )
                 .child(
                     text(describe::summary(rule, connector_name(s)))
@@ -230,7 +275,9 @@ fn rules(s: &State, repo: &str, k: &Kit) -> El {
     } else {
         list.iter().map(|r| rule_row(s, r, k)).collect()
     };
-    let new = Button::new("New automation").icon(&icons::PLUS).on_press(|s: &mut State, tx: &mut Tx| editor::open(s, None, tx));
+    let new = Button::new("New automation")
+        .icon(&icons::PLUS)
+        .on_press(|s: &mut State, tx: &mut Tx| editor::open(s, None, tx));
     // With no rules yet, making one is the page's next action.
     let new = ui::primary_when_actionable(new, list.is_empty(), k).key("automations/new");
     section(
@@ -288,7 +335,13 @@ fn sensitive(s: &State, k: &Kit) -> El {
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(text("One glob per line, like **/auth/**.").font(ty::META).color(m.fg_muted).shrink().min_w(0.0))
+                .child(
+                    text("One glob per line, like **/auth/**.")
+                        .font(ty::META)
+                        .color(m.fg_muted)
+                        .shrink()
+                        .min_w(0.0),
+                )
                 .child(spacer())
                 .child(reset)
                 .child(apply),
@@ -305,11 +358,22 @@ fn sensitive(s: &State, k: &Kit) -> El {
 /// Asks before deleting a rule.
 fn delete_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let Some(id) = &ui(s).deleting else { return };
-    let name = engine::rules(s).rules.iter().find(|r| &r.id == id).map_or_else(String::new, |r| r.name.clone());
-    ui::confirm_dialog("automations/delete", "Delete automation?", "Delete", ui::ConfirmTone::Danger)
-        .description(format!("“{name}” stops running and is removed. Its runs stay in the run log."))
-        .on_confirm(delete)
-        .build(|s| ui_mut(s).deleting = None, k, layer);
+    let name = engine::rules(s)
+        .rules
+        .iter()
+        .find(|r| &r.id == id)
+        .map_or_else(String::new, |r| r.name.clone());
+    ui::confirm_dialog(
+        "automations/delete",
+        "Delete automation?",
+        "Delete",
+        ui::ConfirmTone::Danger,
+    )
+    .description(format!(
+        "“{name}” stops running and is removed. Its runs stay in the run log."
+    ))
+    .on_confirm(delete)
+    .build(|s| ui_mut(s).deleting = None, k, layer);
 }
 
 /// Without a connected inbox there is nothing to automate yet.

@@ -11,9 +11,9 @@ pub mod risk;
 pub mod store;
 pub mod work;
 
+use crate::guide::DoorKind;
 /// One changed file with its line counts, as counted for size and risk.
 pub use crate::guide::send::Changed;
-use crate::guide::DoorKind;
 use serde::{Deserialize, Serialize};
 use slice_core::harness::Harness;
 
@@ -115,7 +115,12 @@ impl Job {
 }
 
 impl Event {
-    pub const ALL: [Event; 4] = [Self::Opened, Self::Pushed, Self::ReviewRequested, Self::ReadyForReview];
+    pub const ALL: [Event; 4] = [
+        Self::Opened,
+        Self::Pushed,
+        Self::ReviewRequested,
+        Self::ReadyForReview,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {

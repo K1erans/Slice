@@ -1073,3 +1073,64 @@ fn off_page_list(opened: Opened) {
     fs::remove_file("changed").unwrap();
     fs::rename("gh-real", "gh").unwrap();
 }
+
+/// Merged PR #9, served by number but absent from the open list.
+fn serve_merged_9() {
+    let mut pr = row(9, "@SHA@", |p| {
+        p["state"] = json!("MERGED");
+        p["headRefName"] = json!("old-fix");
+    });
+    pr["changedFiles"] = json!(1);
+    pr["latestOpinionatedReviews"] = json!({"nodes": []});
+    pr["commits"] = json!({"nodes": [{"commit": {"statusCheckRollup": null}}]});
+    pr["reviewThreads"] = json!({"nodes": []});
+    gql(
+        "PullRequest",
+        json!({"data": {"repository": {"pullRequest": pr}}}),
+    );
+    fs::create_dir_all("rest").unwrap();
+    fs::write(
+        "rest/repos_test_project_pulls_9.json",
+        json!({"number": 9, "state": "closed", "head": {"ref": "old-fix", "sha": "@SHA@"}, "base": {"ref": "main"}})
+            .to_string(),
+    )
+    .unwrap();
+}
+
+one!(a_merged_pr_opened_by_number_starts_nothing, opened_merged);
+
+/// Opening an old merged PR by number lists it while selected, but it never opened in the inbox: an Opened rule
+/// (also one asking for "Ready for review") doesn't run on it, and the preview doesn't match it.
+fn opened_merged(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = Fake::install(&mut rt);
+    connect(&mut rt);
+    let ready = rule("ready", Event::Opened, vec![Condition::Draft(false)]);
+    save(
+        &mut rt,
+        vec![rule("open", Event::Opened, vec![]), ready.clone()],
+    );
+    tick(&mut rt);
+    serve_merged_9();
+    settle(&mut rt);
+    rt.update(|s, _| s.github.search.replace_text("#9"));
+    settle(&mut rt);
+    assert!(rt.find("prs/open-number").is_some(), "Open #9 is offered");
+    rt.click("prs/open-number");
+    settle(&mut rt);
+    assert_eq!(rt.state.github.error, None);
+    assert_eq!(rt.state.github.live.as_ref().unwrap().selected, Some(9));
+    tick(&mut rt);
+    tick(&mut rt);
+    run(&mut rt, 0.3);
+    assert!(fake.calls().is_empty(), "{:?}", fake.heads());
+    assert!(engine::log(&rt.state).is_empty());
+    assert!(engine::waiting(&rt.state).is_empty());
+    let preview = engine::preview(&rt.state, &ready);
+    assert!(
+        preview
+            .iter()
+            .any(|(n, v)| *n == 9 && matches!(v, Verdict::Miss(_))),
+        "{preview:?}"
+    );
+}

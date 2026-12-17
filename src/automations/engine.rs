@@ -15,7 +15,7 @@ use super::work::{self, Ctx, Target};
 use super::{Action, Changed, Event, Rule};
 use crate::connectors::Connector;
 use crate::jobs::{Store, Trigger};
-use crate::state::{PullRequest, State};
+use crate::state::{PrState, PullRequest, State};
 use rune::Tx;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -339,7 +339,14 @@ pub fn refreshed(s: &mut State, tx: &mut Tx) {
     let (Some(live), Ok(ctx)) = (&s.github.live, context(s)) else {
         return;
     };
-    let prs = live.prs.clone();
+    // A merged or closed PR stays listed while selected (opened by number, or merged while open): it is not in the
+    // inbox, so it starts nothing.
+    let prs: Vec<PullRequest> = live
+        .prs
+        .iter()
+        .filter(|p| matches!(p.state, PrState::Open | PrState::Draft))
+        .cloned()
+        .collect();
     let rt = &mut s.automations;
     let Some(repo) = rt.repo.as_mut() else { return };
     let events = super::events::events(repo.ledger.seen.as_ref(), &prs);

@@ -403,3 +403,13 @@ fn files_are_waited_for_before_doors() {
         "files known: the size miss wins over waiting for doors"
     );
 }
+
+#[test]
+fn a_merged_or_closed_pull_request_is_neither_draft_nor_ready() {
+    let mut k = Known::new();
+    for (state, word) in [(PrState::Merged, "Merged"), (PrState::Closed, "Closed")] {
+        k.pr.state = state;
+        assert_eq!(k.check(vec![Condition::Draft(false)]), miss(word));
+        assert_eq!(k.check(vec![Condition::Draft(true)]), miss(word));
+    }
+}

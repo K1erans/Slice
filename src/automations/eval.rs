@@ -112,15 +112,14 @@ fn check(condition: &Condition, facts: &Facts) -> Check {
                 format!("Branch is {branch}, not {}", pattern.trim()),
             )
         }
-        Condition::Draft(want) => {
-            let draft = pr.state == PrState::Draft;
-            match (want, draft) {
-                (true, true) => Check::Holds("Draft".into()),
-                (false, false) => Check::Holds("Ready for review".into()),
-                (true, false) => Check::Fails("Ready for review, not a draft".into()),
-                (false, true) => Check::Fails("Draft, not ready for review".into()),
-            }
-        }
+        Condition::Draft(want) => match (want, pr.state) {
+            (true, PrState::Draft) => Check::Holds("Draft".into()),
+            (false, PrState::Open) => Check::Holds("Ready for review".into()),
+            (true, PrState::Open) => Check::Fails("Ready for review, not a draft".into()),
+            (false, PrState::Draft) => Check::Fails("Draft, not ready for review".into()),
+            (_, PrState::Merged) => Check::Fails("Merged".into()),
+            (_, PrState::Closed) => Check::Fails("Closed".into()),
+        },
         Condition::Label(label) => {
             let want = label.trim();
             holds(

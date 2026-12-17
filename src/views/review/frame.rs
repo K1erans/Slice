@@ -93,8 +93,8 @@ pub struct FrameUi {
     pub card_w: f32,
     /// The forward button took focus when this review's frame first showed.
     pub ready_focused: bool,
-    /// Keep the choice of chapter exercises or full diff with this guide. Unset: the demo opens
-    /// on the full diff, a real guide on its chapter steps (its Briefing lists the chapters).
+    /// Keep the choice of chapter exercises or full diff with this guide. Unset: the full
+    /// diff, for the demo and a real guide alike.
     pub show_steps: Option<bool>,
 }
 
@@ -183,8 +183,7 @@ pub(super) fn showing_full_diff(s: &State) -> bool {
 
 /// The work column shows the chapter steps (when the full diff is offered beside the guide).
 pub(super) fn shows_steps(s: &State) -> bool {
-    let real = s.review.as_ref().is_some_and(|r| r.real.is_some());
-    s.review_ui.frame.show_steps.unwrap_or(real)
+    s.review_ui.frame.show_steps.unwrap_or(false)
 }
 
 /// The guide tabs this stop has.

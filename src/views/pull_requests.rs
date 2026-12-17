@@ -86,6 +86,12 @@ impl ReviewKind {
     }
 }
 
+/// PR `n`'s pending review can't go out as `kind` for want of a summary: Comment and Request
+/// changes need one, unless line comments go out with them (they say what the review is).
+pub(crate) fn summary_missing(s: &State, n: u32, kind: ReviewKind) -> bool {
+    kind.needs_summary() && s.prs_ui.notes(n).is_empty() && s.prs_ui.review.text.trim().is_empty()
+}
+
 /// View-local state for this area (embedded in `State`).
 #[derive(Default)]
 pub struct PullRequestsUi {
@@ -248,7 +254,7 @@ fn can_submit(s: &State, p: &PullRequest) -> bool {
     can_review(s, p)
         && !s.github.busy()
         && !s.prs_ui.notes(p.number).iter().any(|note| note.outdated)
-        && (!s.prs_ui.review_kind.needs_summary() || !s.prs_ui.review.text.trim().is_empty())
+        && !summary_missing(s, p.number, s.prs_ui.review_kind)
 }
 
 fn submit_review(s: &mut State, number: u32, tx: &mut Tx) {
@@ -1302,9 +1308,10 @@ fn review_bar(s: &State, p: &PullRequest, k: &Kit) -> El {
     }
 
     let blocked = !can_submit(s, p);
-    let placeholder = match ui.review_kind {
-        ReviewKind::Approve => "Summary (optional)",
-        _ => "Summary (required)",
+    let placeholder = if ui.review_kind.needs_summary() && ui.notes(number).is_empty() {
+        "Summary (required)"
+    } else {
+        "Summary (optional)"
     };
     // Use the accent only once it can be submitted (rule: a disabled primary is never accented).
     let submit = Button::new("Submit review")

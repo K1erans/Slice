@@ -262,7 +262,7 @@ pub(super) fn dialog(s: &State, n: u32, k: &Kit, layer: &mut Vec<El>) {
             .label("Review summary")
             .width(None)
             .rows(2)
-            .placeholder(if kind.needs_summary() {
+            .placeholder(if kind.needs_summary() && notes.is_empty() {
                 "Summary required"
             } else {
                 "Optional summary"
@@ -445,7 +445,7 @@ pub(crate) fn blocked(s: &State, n: u32, kind: ReviewKind) -> Option<&'static st
     if s.prs_ui.notes(n).iter().any(|note| note.outdated) {
         return Some("A pending comment is outdated: redo it in Pull requests first");
     }
-    if kind.needs_summary() && s.prs_ui.review.text.trim().is_empty() {
+    if super::summary_missing(s, n, kind) {
         return Some("Add a summary first");
     }
     None

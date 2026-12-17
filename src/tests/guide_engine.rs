@@ -232,6 +232,11 @@ fn local_changes_get_a_real_guide_in_the_frame_and_reopen_from_the_cache() {
             .any(|f| f.path == "a.rs" && f.unified.contains("retry()")),
         "the frame reads the real patch"
     );
+    // In Paired, a real guide opens on the full diff like the demo; its chapter steps are a
+    // toggle away.
+    assert!(rt.find("review/full-diff").is_some(), "the full diff first");
+    click(&mut rt, "review/work-mode/segment1");
+    assert!(rt.find("review/full-diff").is_none());
     assert!(
         shows(&rt, "The retry itself"),
         "the frame shows the real chapter"

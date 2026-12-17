@@ -84,10 +84,8 @@ pub fn posted_ago(s: &State, r: &Review) -> Option<String> {
 
 /// Keep "4 min ago" true while a posted review is open: remember the clock,
 /// and wake at each whole minute since the last post. Returns true when the
-/// minute turned (the age reads differently now). Also keeps a real post's worker
-/// polled ([`super::github::wake`]).
+/// minute turned (the age reads differently now).
 pub(super) fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    super::github::wake(now, tx);
     let at = s.review.as_ref().and_then(|r| r.last_post()).map(|p| p.at);
     let ui = &mut s.review_ui.dialogs;
     ui.now = now;

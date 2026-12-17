@@ -58,6 +58,8 @@ pub struct DialogsUi {
     /// A real guide's review on its way to GitHub: its decision and how many inline
     /// comments it carries (see [`github::poll`]).
     pub sending: Option<(ReviewAction, usize)>,
+    /// That post's worker and what it records once through (see [`github::poll`]).
+    flight: Option<github::Flight>,
     /// Clock at the last poll: "posted 4 min ago" is read against it.
     pub now: f64,
     /// When that age next reads differently (see [`posted::tick`]).
@@ -144,7 +146,7 @@ pub fn close(s: &mut State) {
 /// Completes the mock "Posting…" when due. The lead wires this into
 /// `state::poll` (or `review::poll`). Returns true when it changed state.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let aged = posted::tick(s, now, tx) | github::poll(s, now);
+    let aged = posted::tick(s, now, tx) | github::poll(s, now, tx);
     match s.review_ui.dialogs.posting {
         Some(due) if now >= due => {
             submit::finish_post(s, tx);

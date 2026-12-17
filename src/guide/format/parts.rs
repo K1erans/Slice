@@ -9,9 +9,12 @@ use super::questions::Tagged;
 use crate::guide::{
     CallFrame, ChangeEvidence, CodeRef, Decision, Deviation, DiffRef, Door, Provenance, QuizKind,
     QuizQuestion, Section, Sketch, SketchFormat, Whiteboard, WrittenPrompt, doors,
+    prompt::invisible,
 };
 
 const NO_CAP: usize = usize::MAX;
+/// No one field of model text is longer: the frame has to lay it out.
+const TEXT_MAX_CHARS: usize = 20_000;
 
 /// A section as parsed, its deep read's questions still tagged with the
 /// decision they test.
@@ -34,16 +37,14 @@ pub(super) struct Board {
     pub quiz: Vec<Tagged<QuizQuestion>>,
 }
 
-/// Model text is shown in the app: control characters (but newline and tab)
-/// and bidi overrides could disguise what it says.
+/// Model text is shown in the app: control characters (but newline and tab),
+/// bidi overrides and other invisible characters could disguise what it says.
+/// At most 20,000 characters.
 pub(super) fn clean(s: &str) -> String {
     s.chars()
-        .filter(|&c| !(c.is_control() && c != '\n' && c != '\t') && !is_bidi(c))
+        .filter(|&c| !(c.is_control() && c != '\n' && c != '\t') && !invisible(c))
+        .take(TEXT_MAX_CHARS)
         .collect()
-}
-
-fn is_bidi(c: char) -> bool {
-    matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Cleaned and trimmed, at most `max` characters; "" when not a string.
@@ -194,7 +195,7 @@ fn refs(raw: Option<&Value>, changed: &HashSet<&str>) -> Vec<CodeRef> {
             let start = int(r.get("start")).filter(|&s| s >= 1)?;
             let end = int(r.get("end"))
                 .filter(|&e| e >= start)
-                .map_or(start, |e| e.min(start + 200));
+                .map_or(start, |e| e.min(start.saturating_add(200)));
             Some(CodeRef {
                 file,
                 start: u32::try_from(start).ok()?,

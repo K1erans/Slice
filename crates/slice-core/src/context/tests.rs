@@ -81,7 +81,14 @@ impl Rig {
         fs::write(path, body).unwrap();
     }
 
+    /// A Claude Code transcript that ran in the checkout, as every real one names its `cwd`.
     fn claude(&self, name: &str, body: &str, hours_ago: u64) {
+        let cwd = line(serde_json::json!({"type": "system", "cwd": self.root}));
+        self.claude_raw(name, &format!("{cwd}\n{body}"), hours_ago);
+    }
+
+    /// A transcript in the checkout's Claude Code folder, exactly as given.
+    fn claude_raw(&self, name: &str, body: &str, hours_ago: u64) {
         let slug: String = self
             .root
             .to_string_lossy()
@@ -286,7 +293,154 @@ fn context_lists_a_generated_file_once() {
     );
 }
 
+// --- Files the checkout controls ----------------------------------------------------
+
+/// Runs `f` on another thread: None when it takes longer than two seconds.
+fn within_two_seconds<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(2)).ok()
+}
+
+fn glossary_of(rig: &Rig) -> Option<Option<String>> {
+    let (home, root) = (rig.home(), rig.root.clone());
+    within_two_seconds(move || {
+        read_in(&home, &root, "main", &[], false, now())
+            .unwrap()
+            .glossary
+    })
+}
+
+#[test]
+fn context_never_reads_a_glossary_through_a_symlink() {
+    let rig = Rig::new();
+    let secret = rig.temp.write(
+        "home/.ssh/id_rsa",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRET",
+    );
+    std::os::unix::fs::symlink(&secret, rig.root.join("GLOSSARY.md")).unwrap();
+    assert_eq!(glossary_of(&rig), Some(None));
+    // Even a link to a file inside the checkout: only the file itself counts.
+    fs::remove_file(rig.root.join("GLOSSARY.md")).unwrap();
+    rig.file("docs/terms.md", "**Guide**: chapters.");
+    std::os::unix::fs::symlink("docs/terms.md", rig.root.join("GLOSSARY.md")).unwrap();
+    assert_eq!(glossary_of(&rig), Some(None));
+}
+
+#[test]
+fn context_never_blocks_or_floods_on_a_special_glossary() {
+    let rig = Rig::new();
+    std::os::unix::fs::symlink("/dev/zero", rig.root.join("GLOSSARY.md")).unwrap();
+    assert_eq!(glossary_of(&rig), Some(None), "/dev/zero");
+    fs::remove_file(rig.root.join("GLOSSARY.md")).unwrap();
+    let fifo = rig.temp.0.join("fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::os::unix::fs::symlink(&fifo, rig.root.join("GLOSSARY.md")).unwrap();
+    assert_eq!(glossary_of(&rig), Some(None), "a link to a FIFO");
+    fs::remove_file(rig.root.join("GLOSSARY.md")).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(rig.root.join("GLOSSARY.md"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(glossary_of(&rig), Some(None), "a FIFO");
+    fs::remove_file(rig.root.join("GLOSSARY.md")).unwrap();
+    fs::create_dir(rig.root.join("GLOSSARY.md")).unwrap();
+    assert_eq!(glossary_of(&rig), Some(None), "a folder");
+}
+
+#[test]
+fn context_reads_only_the_head_of_a_huge_glossary() {
+    let rig = Rig::new();
+    // 64 MiB of one line: only the first 16 KiB is read, then 4,000 chars kept.
+    let file = fs::File::create(rig.root.join("GLOSSARY.md")).unwrap();
+    file.set_len(64 * 1024 * 1024).unwrap();
+    drop(file);
+    let mut head = fs::File::options()
+        .write(true)
+        .open(rig.root.join("GLOSSARY.md"))
+        .unwrap();
+    std::io::Write::write_all(&mut head, "word ".repeat(4_000).as_bytes()).unwrap();
+    let glossary = glossary_of(&rig).unwrap().unwrap();
+    assert_eq!(glossary.chars().count(), 4_000);
+    assert!(glossary.starts_with("word word"));
+}
+
+#[test]
+fn context_never_follows_a_symlinked_folder_to_a_generated_marker() {
+    let rig = Rig::new();
+    let outside = rig.temp.0.join("outside");
+    rig.temp.write("outside/schema.rs", "// @generated\n");
+    std::os::unix::fs::symlink(&outside, rig.root.join("gen")).unwrap();
+    std::os::unix::fs::symlink(outside.join("schema.rs"), rig.root.join("link.rs")).unwrap();
+    let found = rig
+        .read("main", &["gen/schema.rs", "link.rs"], false)
+        .generated;
+    assert!(found.is_empty(), "{found:?}");
+}
+
 // --- Plan: Claude Code sessions -------------------------------------------------
+
+#[test]
+fn plan_never_takes_a_session_of_another_checkout_with_the_same_folder_name() {
+    use serde_json::json;
+    let rig = Rig::new();
+    // `dev/my.app` and `dev/my/app` share Claude Code's folder `-…-dev-my-app`.
+    let other = rig.temp.0.join("dev").join("my").join("app");
+    let words = |cwd: &Path, text: &str| {
+        line(json!({"type": "user", "cwd": cwd, "gitBranch": "main", "message": {"content": text}}))
+    };
+    rig.claude_raw(
+        "other.jsonl",
+        &words(&other, "Plan for the OTHER checkout"),
+        1,
+    );
+    assert_eq!(rig.plan("main"), None);
+    rig.claude_raw("none.jsonl", &line(json!({"type": "user", "gitBranch": "main", "message": {"content": "A session naming no folder"}})), 1);
+    assert_eq!(rig.plan("main"), None);
+    // A session started in a folder inside the checkout is the checkout's.
+    rig.claude_raw(
+        "sub.jsonl",
+        &words(&rig.root.join("src"), "Plan from a subfolder"),
+        3,
+    );
+    assert_eq!(rig.plan("main").unwrap().text, "- Plan from a subfolder");
+    rig.claude_raw("mine.jsonl", &words(&rig.root, "Plan for this checkout"), 2);
+    assert_eq!(rig.plan("main").unwrap().text, "- Plan for this checkout");
+}
+
+#[test]
+fn plan_skips_a_huge_line_and_keeps_reading() {
+    use serde_json::json;
+    let rig = Rig::new();
+    let huge = line(json!({"type": "user", "message": {"content": "x".repeat(9 * 1024 * 1024)}}));
+    let after =
+        line(json!({"type": "user", "message": {"content": "The plan after the huge line"}}));
+    rig.claude("a.jsonl", &format!("{huge}\n{after}"), 1);
+    let plan = rig.plan("main").unwrap();
+    assert_eq!(plan.text, "- The plan after the huge line");
+}
+
+#[test]
+fn plan_never_reads_a_session_through_a_symlink() {
+    let rig = Rig::new();
+    rig.claude("real.jsonl", &transcript("main", "Linked plan", "x"), 1);
+    let dir = rig.home().join(".claude/projects");
+    let dir = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+    fs::rename(dir.join("real.jsonl"), rig.temp.0.join("real.jsonl")).unwrap();
+    std::os::unix::fs::symlink(rig.temp.0.join("real.jsonl"), dir.join("link.jsonl")).unwrap();
+    assert_eq!(rig.plan("main"), None);
+}
 
 #[test]
 fn plan_keeps_the_reviewers_messages_answers_and_approved_plan_only() {

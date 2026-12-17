@@ -255,13 +255,10 @@ pub(crate) fn classify(text: &str) -> Option<JobErrorKind> {
     }
 }
 
-/// Untrusted text as one line: control, bidi and zero-width characters dropped, whitespace
+/// Untrusted text as one line: control, bidi and other invisible characters dropped, whitespace
 /// runs collapsed to one space, at most `max` characters.
 pub(crate) fn clean(text: &str, max: usize) -> String {
-    let hidden = |c: char| {
-        matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}')
-            || matches!(c, '\u{2060}'..='\u{2069}' | '\u{feff}')
-    };
+    let hidden = |c: char| invisible(c) || matches!(c, '\u{2028}' | '\u{2029}');
     let mut out = String::new();
     let mut space = false;
     for c in text.chars() {
@@ -282,6 +279,31 @@ pub(crate) fn clean(text: &str, max: usize) -> String {
         out.push(c);
     }
     out
+}
+
+/// Unicode's default-ignorable code points (bidi controls, zero-width and joiner characters,
+/// variation selectors, tag characters …): drawn as nothing, so they can hide what text says.
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fff8}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
 }
 
 /// A progress line: `"<Tool>: <detail>"`, a path inside the checkout shown relative to it.

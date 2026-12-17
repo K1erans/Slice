@@ -620,13 +620,13 @@ fn try_again(k: &Kit) -> El {
 }
 
 /// "0:42", "12:05".
-fn minutes(sec: f64) -> String {
+pub(crate) fn minutes(sec: f64) -> String {
     let sec = sec.max(0.0).floor() as u64;
     format!("{}:{:02}", sec / 60, sec % 60)
 }
 
 /// "About 14 KB".
-fn approx_size(bytes: usize) -> String {
+pub(crate) fn approx_size(bytes: usize) -> String {
     match bytes {
         0..1024 => format!("About {bytes} bytes"),
         1024..1_048_576 => format!("About {} KB", bytes.div_ceil(1024)),
@@ -635,7 +635,7 @@ fn approx_size(bytes: usize) -> String {
 }
 
 /// One fact on the summary card: a muted label, then its value.
-fn fact(key: &str, label: &str, value: String, mono: bool) -> El {
+pub(crate) fn fact(key: &str, label: &str, value: String, mono: bool) -> El {
     let m = colors();
     row()
         .key(key.to_owned())
@@ -743,9 +743,30 @@ fn summary(s: &State, x: &Session, g: &Gathered, k: &Kit) -> El {
     frame_shell(s, "review/page", content, false, k)
 }
 
+/// What a blocked AI tool is for, in [`blocked`]'s keys and copy.
+pub(crate) struct Aim {
+    /// Key prefix: "review/guide", "tools".
+    pub key: &'static str,
+    /// "write a guide".
+    pub to: &'static str,
+    /// "write the guide there".
+    pub there: &'static str,
+    /// Diff works without it (the guide).
+    pub diff: bool,
+}
+
+const GUIDE: Aim = Aim { key: "review/guide", to: "write a guide", there: "write the guide there", diff: true };
+
 /// Why no guide can be written now, and the way to fix it. Diff keeps working either way.
 fn blocker(s: &State, blocked: &Blocked, k: &Kit) -> El {
-    let mut out = col().key("review/guide/blocked").w_full().gap(12.0);
+    self::blocked(s, blocked, &GUIDE, k)
+}
+
+/// Why no AI tool can run now, and the way to fix it.
+pub(crate) fn blocked(s: &State, blocked: &Blocked, aim: &Aim, k: &Kit) -> El {
+    let key = |name: &str| format!("{}/{name}", aim.key);
+    let (one, it) = if aim.diff { (" Diff works without one.", " Diff works without it.") } else { ("", "") };
+    let mut out = col().key(key("blocked")).w_full().gap(12.0);
     match blocked {
         Blocked::Checking => {
             out = out.child(
@@ -761,25 +782,25 @@ fn blocker(s: &State, blocked: &Blocked, k: &Kit) -> El {
                 .child(
                     Callout::warning()
                         .title("No coding tool is connected")
-                        .description("Connect Codex or Claude Code and choose your preferred one in Settings → Account to write a guide. Diff works without one.")
+                        .description(format!("Connect Codex or Claude Code and choose your preferred one in Settings → Account to {}.{one}", aim.to))
                         .build(k)
-                        .key("review/guide/not-connected"),
+                        .key(key("not-connected")),
                 )
                 .child(
                     Button::new("Open Settings")
                         .icon(&icons::SETTINGS)
                         .on_press(|s: &mut State| crate::views::settings::open(s, SettingsTab::Account))
                         .build(k)
-                        .key("review/guide/settings")
+                        .key(key("settings"))
                         .self_start(),
                 );
         }
         Blocked::HostSignedOut { host, harness } => {
             let (host_name, name, harness) = (host.as_str().to_owned(), harness.name(), *harness);
             let how = if harness.device_sign_in().is_some() {
-                format!("Sign in to {name} on {host_name} to write the guide there, next to the code. Diff works without it.")
+                format!("Sign in to {name} on {host_name} to {}, next to the code.{it}", aim.there)
             } else {
-                format!("Run `{}` on {host_name} in a terminal, then refresh. Diff works without it.", harness.terminal_command())
+                format!("Run `{}` on {host_name} in a terminal, then refresh.{it}", harness.terminal_command())
             };
             out = out
                 .child(
@@ -787,14 +808,14 @@ fn blocker(s: &State, blocked: &Blocked, k: &Kit) -> El {
                         .title(format!("No coding tool is signed in on {host_name}"))
                         .description(how)
                         .build(k)
-                        .key("review/guide/host-signed-out"),
+                        .key(key("host-signed-out")),
                 )
                 .child(
                     Button::new(format!("Sign in on {host_name}"))
                         .icon(&icons::LOG_IN)
                         .on_press(move |s: &mut State, tx: &mut Tx| crate::accounts::sign_in_host(s, harness, tx))
                         .build(k)
-                        .key("review/guide/host-sign-in")
+                        .key(key("host-sign-in"))
                         .self_start(),
                 );
             if let Some(panel) = crate::views::welcome::pending(s, k) {

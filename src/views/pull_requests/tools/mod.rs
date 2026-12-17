@@ -8,7 +8,7 @@ mod results;
 pub(crate) mod history;
 mod reviewers;
 mod sample;
-pub(super) mod scenes;
+pub(crate) mod scenes;
 
 
 use super::{LineDraft, PrTab};

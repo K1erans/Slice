@@ -45,10 +45,6 @@ pub(super) fn snippet(file: &FileDiff, start: u32, end: u32) -> El {
     code
 }
 
-fn snippet_at(file: &FileDiff, at: u32) -> El {
-    snippet(file, at, at)
-}
-
 pub(super) fn tour(p: &PullRequest, t: &Tools, k: &Kit) -> El {
     let n = p.number;
     let m = colors();
@@ -59,6 +55,16 @@ pub(super) fn tour(p: &PullRequest, t: &Tools, k: &Kit) -> El {
     };
     let file = step.file;
     let i = t.tour;
+    let at = if n == 1482 {
+        [18, 30, 10, 7][i]
+    } else {
+        parsed(&p.files[file])
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .find_map(|l| l.new)
+            .unwrap_or(1)
+    };
     let mut track = actions().gap(4.0);
     for j in 0..total {
         let selected = j == i;
@@ -113,19 +119,7 @@ pub(super) fn tour(p: &PullRequest, t: &Tools, k: &Kit) -> El {
                         .key("prs/tools/open"),
                 ),
         )
-        .child(snippet_at(
-            &p.files[file],
-            if n == 1482 {
-                [18, 30, 10, 7][i]
-            } else {
-                parsed(&p.files[file])
-                    .hunks
-                    .iter()
-                    .flat_map(|h| &h.lines)
-                    .find_map(|l| l.new)
-                    .unwrap_or(1)
-            },
-        ));
+        .child(snippet(&p.files[file], at, at));
     let check = card()
         .child(ui::eyebrow("Checkpoint"))
         .child(note(step.question))

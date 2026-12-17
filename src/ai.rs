@@ -22,7 +22,7 @@ use slice_core::job::Policy;
 
 use crate::guide::Severity;
 use crate::guide::send::{self, Inputs, Outgoing, Task};
-use crate::jobs::{JobKind, JobStatus, Revision, Store};
+use crate::jobs::{JobKind, JobRecord, JobStatus, Revision, Store};
 use crate::local::Backend;
 use crate::state::FileDiff;
 
@@ -327,16 +327,23 @@ pub fn specialists(outgoing: &Outgoing) -> Vec<Specialist> {
 /// An open finding comes back when it is found again and goes when it isn't (fixed). A dismissed one stays
 /// dismissed while the code at its lines is unchanged, and comes back open when it is found again on changed code.
 /// A queued one stays queued: it is in the pending review. Anything found for the first time is open.
-/// A finding is the same as an earlier one when its id matches, or its file and title do.
+/// A finding is the same as an earlier one when its id matches, or else its file and title do.
 pub fn rereview(previous: &[Finding], fresh: Vec<Finding>, files: &[FileDiff]) -> Vec<Finding> {
     let lines = patch::Lines::new(files, &[]);
     let mut fresh: Vec<Option<Finding>> = fresh.into_iter().map(Some).collect();
+    // Exact ids first, so two findings that share a file and title each find their own; then file and title among
+    // what is left.
+    let mut matches: Vec<Option<Finding>> = previous
+        .iter()
+        .map(|p| take(&mut fresh, |f| f.id == p.id))
+        .collect();
+    for (p, m) in previous.iter().zip(&mut matches) {
+        if m.is_none() {
+            *m = take(&mut fresh, |f| same_place(p, f));
+        }
+    }
     let mut out: Vec<Finding> = Vec::new();
-    for p in previous {
-        let matched = fresh
-            .iter()
-            .position(|f| f.as_ref().is_some_and(|f| same(p, f)))
-            .and_then(|i| fresh[i].take());
+    for (p, matched) in previous.iter().zip(matches) {
         // Where the earlier finding's code is now, if it is still there unchanged.
         let relocated = || {
             lines.find(&p.file, &p.anchor).map(|(start, end)| Finding {
@@ -369,9 +376,14 @@ pub fn rereview(previous: &[Finding], fresh: Vec<Finding>, files: &[FileDiff]) -
     out
 }
 
-fn same(a: &Finding, b: &Finding) -> bool {
+/// The first finding left in `fresh` that `hit` picks, taken out.
+fn take(fresh: &mut [Option<Finding>], hit: impl Fn(&Finding) -> bool) -> Option<Finding> {
+    fresh.iter_mut().find(|f| f.as_ref().is_some_and(&hit))?.take()
+}
+
+fn same_place(a: &Finding, b: &Finding) -> bool {
     let title = |f: &Finding| f.title.trim().to_lowercase();
-    a.id == b.id || (a.file == b.file && title(a) == title(b))
+    a.file == b.file && title(a) == title(b)
 }
 
 /// A finding's id: its file, title and code.
@@ -392,7 +404,9 @@ pub fn last(store: &Store, revision: &Revision, tool: Tool) -> Option<(Revision,
     Some((record.revision, outcome))
 }
 
-/// Saves the reviewer's decision on finding `id` in the stored report of `revision`. `Ok(false)`: no such finding.
+/// Saves the reviewer's decision on finding `id` in the stored report of `revision`: in the target's latest round
+/// when it is of `revision` (what a reload shows, even after a failed or cancelled re-run at the same revision), and
+/// in `revision`'s own record when that holds the report. `Ok(false)`: no such finding.
 pub fn set_state(
     store: &Store,
     revision: &Revision,
@@ -403,31 +417,40 @@ pub fn set_state(
     let Some(kind) = tool.kind() else {
         return Ok(false);
     };
-    let Some(mut record) = store.get(revision, kind) else {
-        return Ok(false);
-    };
+    let own = store.get(revision, kind);
+    let mut saved = false;
+    if let Some(mut latest) = store.latest(revision, kind).filter(|l| l.revision == *revision)
+        && decide(&mut latest, id, state)
+    {
+        // This also writes `revision`'s own record; it is put back right after.
+        store.put_latest(&latest)?;
+        saved = true;
+    }
+    if let Some(mut record) = own {
+        let holds = decide(&mut record, id, state);
+        if holds || saved {
+            store.put(&record)?;
+        }
+        saved |= holds;
+    }
+    Ok(saved)
+}
+
+/// Sets finding `id`'s state in `record`'s report. `false`: the record holds no such finding.
+fn decide(record: &mut JobRecord, id: &str, state: State) -> bool {
     let Some(Outcome::Report(mut report)) = record
         .result
         .clone()
         .and_then(|v| serde_json::from_value(v).ok())
     else {
-        return Ok(false);
+        return false;
     };
     let Some(finding) = report.findings.iter_mut().find(|f| f.id == id) else {
-        return Ok(false);
+        return false;
     };
     finding.state = state;
     record.result = serde_json::to_value(Outcome::Report(report)).ok();
-    // The latest round keeps the decision too, unless a later revision has run since.
-    let latest = store
-        .latest(revision, kind)
-        .is_some_and(|l| l.revision == *revision && l.started == record.started);
-    if latest {
-        store.put_latest(&record)?;
-    } else {
-        store.put(&record)?;
-    }
-    Ok(true)
+    true
 }
 
 /// `guide::Severity` in a stored report: critical, warning, suggestion.

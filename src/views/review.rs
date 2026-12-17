@@ -35,7 +35,7 @@ pub mod whiteboard;
 
 pub(crate) mod shell_guide;
 pub(crate) mod shell_header;
-mod shell_pages;
+pub(crate) mod shell_pages;
 
 pub(crate) use shell_header::ARROW_RIGHT;
 

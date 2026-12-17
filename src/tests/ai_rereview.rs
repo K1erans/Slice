@@ -37,6 +37,7 @@ fn now() -> Vec<FileDiff> {
 const KEY: &str = "    let key = amount;\n    send(key);";
 const CHECK: &str = "fn check() {}";
 const VERIFY: &str = "fn verify() {}";
+const DONE: &str = "    done();";
 
 #[test]
 fn ai_rereview_transitions() {
@@ -97,6 +98,18 @@ fn ai_rereview_transitions() {
             vec![finding("b.rs", 2, 2, "Unchecked", CHECK, Queued)],
             vec![],
             vec![("Unchecked", Queued, 2)],
+        ),
+        (
+            "two findings with one title each keep their own decision",
+            vec![
+                finding("a.rs", 2, 3, "Twice", KEY, Open),
+                finding("a.rs", 4, 4, "Twice", DONE, Dismissed),
+            ],
+            vec![
+                finding("a.rs", 5, 5, "Twice", DONE, Open),
+                finding("a.rs", 3, 4, "Twice", KEY, Open),
+            ],
+            vec![("Twice", Open, 3), ("Twice", Dismissed, 5)],
         ),
         (
             "new findings are open, once each, after the earlier ones",

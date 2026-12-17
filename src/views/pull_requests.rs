@@ -25,6 +25,7 @@ pub(crate) use progress::flush;
 pub use tools::history::{scene_real_commits, scene_real_stack};
 #[cfg(test)]
 pub(crate) use tools::history;
+pub(crate) use tools::scenes as tools_scenes;
 pub use open::{scene_checkout_warning, scene_merged, scene_open_row};
 #[cfg(test)]
 pub(crate) use workspace::send;
@@ -1486,32 +1487,6 @@ pub fn scene_suggestion(s: &mut State) {
 
 pub fn scene_tools(s: &mut State) {
     tools::scene(s, tools::Method::Ai);
-}
-
-/// Review tools on a connected pull request: the summary card, running, findings, an error, Ask
-/// AI; and on the review page of local changes.
-pub fn scene_tools_real_summary(s: &mut State) {
-    tools::scenes::summary(s);
-}
-
-pub fn scene_tools_real_running(s: &mut State) {
-    tools::scenes::running(s);
-}
-
-pub fn scene_tools_real_findings(s: &mut State) {
-    tools::scenes::findings(s);
-}
-
-pub fn scene_tools_real_error(s: &mut State) {
-    tools::scenes::error(s);
-}
-
-pub fn scene_tools_real_ask(s: &mut State) {
-    tools::scenes::ask(s);
-}
-
-pub fn scene_tools_real_local(s: &mut State) {
-    tools::scenes::local(s);
 }
 
 pub fn scene_custom(s: &mut State) {

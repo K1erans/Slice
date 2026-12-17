@@ -2,7 +2,7 @@
 //! each pass from files, and the review page's Review tools tab from the summary card to the
 //! findings, re-runs, cancel, errors and Ask AI.
 use crate::ai::{self, Tool};
-use crate::jobs::{Revision, Store};
+use crate::jobs::{JobKind, Revision, Store};
 use crate::local::fixture::Repo;
 use crate::local::tests::{click, open_local, settle};
 use crate::state::State;
@@ -300,6 +300,39 @@ fn ai_review_on_local_changes_keeps_decisions_across_a_rerun() {
     assert!(rt.find("tools/finding/0").is_none(), "still dismissed");
     assert!(shows(&rt, "Queued"), "still queued");
     assert_eq!(fake.runs(), 6, "two rounds of three passes");
+}
+
+#[test]
+fn ai_out_of_date_results_offer_send_but_not_add_to_review() {
+    let repo = changed_repo();
+    let fake = Fake::new();
+    fake.review(["a.rs", "b.rs"]);
+    let mut rt = tools_tab(&repo, &fake);
+    press(&mut rt, "tools/run");
+    wait(&mut rt, "the findings", drawn("tools/findings"));
+    assert!(rt.find("tools/queue/0").is_some());
+    drop(rt);
+
+    // The change has moved on since: the stored round is of an older revision.
+    let store = fake.store();
+    let any = Revision::LocalChanges {
+        hash: String::new(),
+    };
+    let mut record = store.latest(&any, JobKind::Review).expect("a stored review");
+    record.revision = Revision::LocalChanges {
+        hash: "older".into(),
+    };
+    store.put_latest(&record).unwrap();
+    let mut rt = open_local(&repo);
+    rt.state.review_ui.engine = Some(fake.engine());
+    click(&mut rt, "changes/review");
+    click(&mut rt, "review/tab/tools");
+    wait(&mut rt, "the older findings", drawn("tools/findings"));
+    assert!(rt.find("tools/send/0").is_some(), "Send to… stays");
+    assert!(
+        rt.find("tools/queue/0").is_none() && rt.find("tools/queue/1").is_none(),
+        "its lines may name other code now"
+    );
 }
 
 /// The newest stored AI review of local changes, whatever its revision.

@@ -291,6 +291,9 @@ fn picker_list(r: &Review, g: &Guide, stop: Stop, k: &Kit) -> El {
         if reviewed {
             trail = trail.child(rune::icon(&icons::CHECK, 13.0).color(m.success).label("Reviewed"));
         }
+        if r.changed.contains(&ci) {
+            trail = trail.child(changed_badge(k));
+        }
         if door_of(g, ci) == Some(DoorKind::OneWay) {
             trail = trail.child(Badge::new("One-way").variant(BadgeVariant::Danger).icon(&kinds::ARROW_RIGHT).build(k));
         }
@@ -387,6 +390,14 @@ fn picker_row(key: String, lead: El, title: String, trail: El, active: bool, don
     crate::ui::pages_list_option(r.radius(0.0), k, active).press_on_return()
 }
 
+/// A chapter read or ticked before its files changed: read it again.
+pub fn changed_badge(k: &Kit) -> El {
+    Badge::new("Changed").variant(BadgeVariant::Warning).build(k).help(CHANGED)
+}
+
+/// What a changed chapter's flag says.
+pub const CHANGED: &str = "Changed since you read it";
+
 // ---------------------------------------------------------------------------
 // Ticks
 
@@ -407,12 +418,21 @@ fn tick_color(s: &State, r: &Review, g: &Guide, cur: (Stop, usize), stop: Stop, 
     match stop {
         Stop::Card(ci) if ci < g.sections.len() && r.reviewed.get(ci).copied().unwrap_or(false) => m.success,
         Stop::Card(ci) if acts_of(g, ci) > 1 && super::act_visited(s, ci, act) => m.success.alpha(0.6),
+        Stop::Card(ci) if r.changed.contains(&ci) => m.warning,
         // `fg_faint`, not a border colour: the ticks carry meaning (4.6:1 on the bar).
         _ => m.fg_faint,
     }
 }
 
-fn tick_help(g: &Guide, stop: Stop, act: usize) -> String {
+fn tick_help(r: &Review, g: &Guide, stop: Stop, act: usize) -> String {
+    let help = tick_place(g, stop, act);
+    match stop {
+        Stop::Card(ci) if r.changed.contains(&ci) => format!("{help} · {CHANGED}"),
+        _ => help,
+    }
+}
+
+fn tick_place(g: &Guide, stop: Stop, act: usize) -> String {
     let (num, title) = position(g, stop);
     match stop {
         Stop::Card(ci) if acts_of(g, ci) > 1 => format!("{num} {title} · {}", super::act_label(act, false).0),
@@ -468,7 +488,7 @@ fn ticks(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
                     format!("review/tick/{ci}/{a}"),
                     ACT_W,
                     tick_color(s, r, g, cur, Stop::Card(ci), a),
-                    tick_help(g, Stop::Card(ci), a),
+                    tick_help(r, g, Stop::Card(ci), a),
                     move |s: &mut State| go(s, Stop::Card(ci), a),
                     k,
                 ));
@@ -479,7 +499,7 @@ fn ticks(s: &State, r: &Review, g: &Guide, k: &Kit) -> El {
                 format!("review/tick/{ci}"),
                 22.0,
                 tick_color(s, r, g, cur, Stop::Card(ci), 0),
-                tick_help(g, Stop::Card(ci), 0),
+                tick_help(r, g, Stop::Card(ci), 0),
                 move |s: &mut State| go(s, Stop::Card(ci), 0),
                 k,
             ));

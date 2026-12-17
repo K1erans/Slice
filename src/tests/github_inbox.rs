@@ -35,6 +35,8 @@ macro_rules! pair {
 
 mod checks;
 mod drafts;
+#[path = "guide_memory.rs"]
+mod guide_memory;
 #[path = "guide_post.rs"]
 mod guide_post;
 #[path = "guide_pr.rs"]

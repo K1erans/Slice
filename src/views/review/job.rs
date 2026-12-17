@@ -23,22 +23,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rune::Tx;
 use slice_core::context::RepoContext;
 use slice_core::harness::{self, Harness, HarnessStatus};
-use slice_core::job::{JobError, JobErrorKind, JobOutput, JobRequest, Policy};
+use slice_core::job::{JobError, JobErrorKind, JobOutput};
 
 use crate::accounts::{HostStatus, Provider, Status};
 use crate::guide::send::Outgoing;
 use crate::guide::{
-    DoorKind, Guide, PlanSource, RealGuide, Review, ReviewStatus, ReviewTarget, format,
+    DoorKind, Guide, PlanSource, RealGuide, Review, ReviewStatus, ReviewTarget,
 };
-use crate::jobs::{JobKind, JobRecord, JobStatus, Revision, Store, Trigger};
+use crate::jobs::{JobRecord, JobStatus, Revision, Store, Trigger};
 use crate::local::{Location, Target};
 use crate::remote::Host;
 use crate::state::*;
 
 mod gather;
+mod headless;
 mod scenes;
 
 use gather::{StoreAt, begin_gathering, empty_gathered, refreshed};
+pub(crate) use gather::PrChange;
+pub(crate) use headless::{Inputs, guide as headless_guide, tools_setup};
 pub use scenes::*;
 
 /// A guide job's hard limit. The job module stops the harness and says so.
@@ -101,6 +104,9 @@ pub struct Gathered {
     cwd: PathBuf,
     /// A cached guide for this revision and request, found while gathering.
     cached: Option<Guide>,
+    /// Who wrote the guide shown from the cache, when an automation did ("Started by
+    /// automation “…”").
+    by: Option<String>,
 }
 
 /// [`Subject`] with its own strings.
@@ -184,7 +190,7 @@ pub struct Engine {
 // ---------------------------------------------------------------------------
 // Who runs it
 
-fn this_computer_tools(s: &State) -> harness::Tools {
+pub(crate) fn this_computer_tools(s: &State) -> harness::Tools {
     #[cfg(test)]
     if let Some(e) = &s.review_ui.engine {
         return e.tools.clone();
@@ -273,6 +279,11 @@ fn store_at(s: &State, target: &ReviewTarget) -> Option<StoreAt> {
 
 fn store(s: &State) -> Option<Store> {
     store_at(s, &s.review_ui.real.as_ref()?.target)?.open()
+}
+
+/// The job results store of the connected inbox's pull requests.
+pub(crate) fn pr_store(s: &State) -> Option<Store> {
+    store_at(s, &ReviewTarget::PullRequest(0))?.open()
 }
 
 fn unix_now() -> u64 {
@@ -456,31 +467,8 @@ fn gathered(x: &Session) -> Option<&Gathered> {
 
 fn run(s: &State, gathered: Box<Gathered>, now: f64) -> Running {
     let o = &gathered.outgoing;
-    let policy = if matches!(gathered.subject, Owned::PullRequest { .. }) {
-        Policy::ReadOnlyPr
-    } else {
-        Policy::ReadOnly
-    };
-    let request = JobRequest {
-        harness: o.harness,
-        model: o.model.clone(),
-        effort: o.effort.clone(),
-        cwd: gathered.cwd.clone(),
-        prompt: o.prompt.clone(),
-        schema: Some(format::schema()),
-        policy,
-        limit_secs: LIMIT_SECS,
-    };
-    let record = JobRecord {
-        revision: gathered.revision.clone(),
-        kind: JobKind::Guide,
-        trigger: Trigger::Manual,
-        status: JobStatus::Running,
-        started: unix_now(),
-        finished: None,
-        key: gathered.key.clone(),
-        result: None,
-    };
+    let request = headless::request(&gathered);
+    let record = headless::record(&gathered, Trigger::Manual);
     let store = store(s);
     if let Some(store) = &store {
         let _ = store.put(&record);
@@ -604,41 +592,13 @@ pub(crate) fn read_for_tools(
         .map(|l| l.backend())
         .ok_or("Open a repository to use the review tools.")?;
     let store = store_at(s, target);
+    let sensitive = crate::automations::engine::rules(s).sensitive.clone();
     Ok(thread::spawn(move || {
         let g = reading
             .join()
             .map_err(|_| "Slice could not read the change.".to_owned())??;
-        let subject = match g.subject {
-            Owned::LocalChanges { branch } => crate::ai::Subject::LocalChanges { branch },
-            Owned::Branch { branch, base } => crate::ai::Subject::Branch { branch, base },
-            Owned::PullRequest {
-                number,
-                title,
-                body,
-                head,
-                base,
-                ..
-            } => crate::ai::Subject::PullRequest {
-                number,
-                title,
-                body,
-                head,
-                base,
-            },
-        };
-        Ok(crate::ai::Setup {
-            backend,
-            tools,
-            cwd: g.cwd,
-            revision: g.revision,
-            subject,
-            files: g.files,
-            context: g.context,
-            instructions: g.instructions,
-            runner: tools_runner(&runner),
-            store: store.and_then(|at| at.open()),
-            sensitive: crate::automations::risk::defaults(),
-        })
+        let store = store.and_then(|at| at.open());
+        Ok(headless::setup_of(g, backend, tools, &runner, store, sensitive))
     }))
 }
 
@@ -786,50 +746,15 @@ fn finish(s: &mut State, result: Result<JobOutput, JobError>) {
     let runner = running.runner.clone();
     let record = running.record.take();
     drop(running);
-    let o = &gathered.outgoing;
-    let valid: Vec<String> = o
-        .changed
-        .iter()
-        .filter(|p| !o.skipped.contains(p))
-        .cloned()
-        .collect();
-    let outcome = result.and_then(|out| {
-        format::parse(out.structured.as_ref(), &out.text, &valid).map_err(|message| JobError {
-            kind: JobErrorKind::InvalidOutput,
-            message,
-        })
-    });
+    let outcome = headless::parse(&gathered, result);
     let store = store(s);
-    if let (Some(store), Some(mut record)) = (&store, record) {
-        record.finished = Some(unix_now());
-        match &outcome {
-            Ok(guide) => {
-                record.status = JobStatus::Done;
-                record.result = serde_json::to_value(guide).ok();
-            }
-            Err(e) if e.kind == JobErrorKind::Cancelled => record.status = JobStatus::Cancelled,
-            Err(e) => record.status = JobStatus::Failed(e.message.clone()),
-        }
-        let _ = store.put(&record);
+    if let (Some(store), Some(record)) = (&store, record) {
+        headless::close(store, record, &outcome);
     }
     match outcome {
         Ok(guide) => {
-            if let (
-                Some(store),
-                Owned::PullRequest {
-                    number,
-                    head,
-                    declared,
-                    ..
-                },
-            ) = (&store, &gathered.subject)
-            {
-                let assessed: Vec<Option<DoorKind>> = guide
-                    .sections
-                    .iter()
-                    .map(|c| c.door.as_ref().map(|d| d.kind))
-                    .collect();
-                let _ = store.set_doors(*number, head, *declared, &assessed);
+            if let Some(store) = &store {
+                headless::store_doors(store, &gathered.subject, &guide);
             }
             ready(s, gathered, guide, false);
         }
@@ -849,10 +774,13 @@ fn finish(s: &mut State, result: Result<JobOutput, JobError>) {
 }
 
 /// Fill `s.review` with a real guide and show it in the frame.
-fn ready(s: &mut State, gathered: Box<Gathered>, mut guide: Guide, cached: bool) {
+fn ready(s: &mut State, mut gathered: Box<Gathered>, mut guide: Guide, cached: bool) {
     let Some(x) = s.review_ui.real.as_mut() else {
         return;
     };
+    if !cached {
+        gathered.by = None;
+    }
     let target = x.target.clone();
     let o = &gathered.outgoing;
     guide.plan = o.plan.as_ref().map(|p| PlanSource {
@@ -950,11 +878,12 @@ pub fn source(s: &State, x: &Session) -> String {
         }
         None => vec![title(s, &x.target)],
     };
-    if let (Phase::Ready(_), Some(r)) = (&x.phase, s.review.as_ref()) {
+    if let (Phase::Ready(g), Some(r)) = (&x.phase, s.review.as_ref()) {
         parts.push(r.engine.clone());
         if r.cached {
             parts.push("cached guide".into());
         }
+        parts.extend(g.by.clone());
     }
     parts.join(" · ")
 }

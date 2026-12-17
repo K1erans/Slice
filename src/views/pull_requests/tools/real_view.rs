@@ -520,6 +520,9 @@ pub(super) fn results_head(p: &Panel, tool: Tool, old: bool, k: &Kit) -> El {
             .child(spacer())
             .children((!old).then(|| again.build(k).key("tools/again"))),
     );
+    if let Some(by) = p.slot(tool).by.clone() {
+        head = head.child(hint(by).key("tools/started-by"));
+    }
     if old {
         let t = p.target.clone();
         head = head.child(

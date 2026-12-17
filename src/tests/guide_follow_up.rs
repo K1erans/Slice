@@ -731,3 +731,73 @@ fn reopen_posted(opened: Opened) {
         "{told:?}"
     );
 }
+
+#[test]
+fn a_chapter_edit_never_rewrites_the_same_words_elsewhere_in_the_summary() {
+    variant(
+        module_path!(),
+        "a_chapter_edit_never_rewrites_the_same_words_elsewhere_in_the_summary",
+        false,
+        same_words,
+    );
+}
+
+fn same_words(opened: Opened) {
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    open_guide(&mut rt);
+    // The reader's summary says the same as the chapter comment.
+    rt.update(|s, _| s.prs_ui.review.replace_text("Add tests."));
+    review(&mut rt, |r| {
+        r.section_comments.push(SectionComment {
+            id: 2,
+            section: 0,
+            text: "Add tests.".into(),
+            severity: Severity::ShouldFix,
+        })
+    });
+    landed("PRR_1", &[]);
+    post_as(&mut rt, ReviewAction::Comment);
+    let first = take_review().expect("the first review");
+    let summary = "Add tests.\n\n**The new line**\nAdd tests.";
+    assert_eq!(first["body"], summary);
+    assert_eq!(github_ids(&rt, 0), [(2, Some("PRR_1".into()))]);
+
+    // Edited: Slice can't tell which "Add tests." is the comment, so nothing is rewritten on
+    // GitHub, the edit stays to send, and one sentence says so.
+    gql("ReviewBody", json!({"data": {"node": {"body": summary}}}));
+    review(&mut rt, |r| {
+        r.section_comments[0].text = "Add tests for refunds.".into()
+    });
+    assert_eq!(unsent(&rt), Unsent { new: 0, edited: 1 });
+    post_as(&mut rt, ReviewAction::Comment);
+    assert_eq!(rt.state.github.error, None);
+    assert!(take_review().is_none(), "an edit alone is no new review");
+    assert!(
+        !graphql_log().contains(&"GRAPHQL updatePullRequestReview".to_owned()),
+        "the summary is left as it is: {:?}",
+        graphql_log()
+    );
+    assert_eq!(
+        rt.state.review_ui.dialogs.held.as_deref(),
+        Some(
+            "Slice couldn’t find one edited comment on GitHub, so that edit wasn’t sent. Edit it on GitHub."
+        )
+    );
+    assert_eq!(unsent(&rt), Unsent { new: 0, edited: 1 });
+
+    // Once it is there only once (the reader changed their own words on GitHub), the edit goes.
+    gql(
+        "ReviewBody",
+        json!({"data": {"node": {"body": "Looks good.\n\n**The new line**\nAdd tests."}}}),
+    );
+    rt.update(|s, _| s.review_ui.dialogs.held = None);
+    post_as(&mut rt, ReviewAction::Comment);
+    assert_eq!(rt.state.review_ui.dialogs.held, None);
+    assert_eq!(graphql_log(), ["GRAPHQL updatePullRequestReview"]);
+    assert_eq!(
+        last_graphql()["variables"]["body"],
+        "Looks good.\n\n**The new line**\nAdd tests for refunds."
+    );
+    assert!(unsent(&rt).is_empty());
+}

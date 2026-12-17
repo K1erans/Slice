@@ -417,40 +417,82 @@ impl Repo {
     }
 
     /// Apply `edits` in order. Each is safe to repeat: a summary whose old text is gone and
-    /// whose new text is there is left alone, and a comment gets the same body again.
-    pub fn edit(&self, edits: &[Edit]) -> Result<()> {
+    /// whose new text is there is left alone, and a comment gets the same body again. Returns
+    /// the indexes of the summary edits not sent because their old text is in the summary more
+    /// than once: Slice can't tell which is the comment.
+    pub fn edit(&self, edits: &[Edit]) -> Result<Vec<usize>> {
         if edits.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         if login()? != self.login {
             return Err("GitHub account changed. Refresh first.".into());
         }
-        for edit in edits {
+        let mut unsure = Vec::new();
+        for (i, edit) in edits.iter().enumerate() {
             match edit {
                 Edit::Comment { id, body } => {
                     graphql(graphql::UPDATE_COMMENT, json!({"id":id,"body":body}))?;
                 }
                 Edit::Summary { id, old, new } => {
                     let body = graphql::review_body(&read(graphql::REVIEW_BODY, json!({"id":id}))?)?;
-                    if let Some(body) = replace_once(&body, old, new) {
-                        graphql(graphql::UPDATE_REVIEW, json!({"id":id,"body":body}))?;
+                    match replace_once(&body, old, new) {
+                        Replaced::Body(body) => {
+                            graphql(graphql::UPDATE_REVIEW, json!({"id":id,"body":body}))?;
+                        }
+                        Replaced::Unchanged => {}
+                        Replaced::Unsure => unsure.push(i),
                     }
                 }
             }
         }
-        Ok(())
+        Ok(unsure)
     }
 }
 
-/// `body` with `old` replaced by `new`, or `None` when there is nothing to change: `new` is
-/// already there in its place, or `old` is gone (rewritten on GitHub, so left as it is).
-fn replace_once(body: &str, old: &str, new: &str) -> Option<String> {
-    // A rerun after `old` grew into `new` would find `old` again inside `new`.
-    if old.is_empty() || old == new || (new.contains(old) && body.contains(new)) {
-        return None;
+/// A summary edit's outcome ([`replace_once`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Replaced {
+    Body(String),
+    /// Nothing to change: `new` is already there in its place, or `old` is gone (rewritten on
+    /// GitHub, so left as it is).
+    Unchanged,
+    /// `old` is there more than once: the comment can't be told from the rest.
+    Unsure,
+}
+
+/// `body` with `old` replaced by `new`. `old` counts only as whole lines (a chapter or global
+/// comment is its own lines of the summary), and only when it is there once: the same words in
+/// another chapter, the reader's own text, or a longer comment are never rewritten.
+fn replace_once(body: &str, old: &str, new: &str) -> Replaced {
+    if old.is_empty() || old == new {
+        return Replaced::Unchanged;
     }
-    let at = body.find(old)?;
-    Some(format!("{}{new}{}", &body[..at], &body[at + old.len()..]))
+    // `old` inside a `new` already there (a rerun after `old` grew into `new`) isn't another copy.
+    let news = lines_at(body, new);
+    let olds: Vec<usize> = lines_at(body, old)
+        .into_iter()
+        .filter(|&at| !news.iter().any(|&n| (n..n + new.len()).contains(&at)))
+        .collect();
+    match (&olds[..], news.is_empty()) {
+        ([], _) => Replaced::Unchanged,
+        // `new` is there too (written on GitHub by hand, or the reader's own words): either could
+        // be the comment.
+        ([_], false) => Replaced::Unsure,
+        ([at], true) => Replaced::Body(format!("{}{new}{}", &body[..*at], &body[at + old.len()..])),
+        _ => Replaced::Unsure,
+    }
+}
+
+/// Where `text` is in `body` as whole lines: from a line's start to a line's end.
+fn lines_at(body: &str, text: &str) -> Vec<usize> {
+    body.match_indices(text)
+        .map(|(at, _)| at)
+        .filter(|&at| {
+            let end = at + text.len();
+            (at == 0 || body[..at].ends_with('\n'))
+                && (end == body.len() || body[end..].starts_with(['\n', '\r']))
+        })
+        .collect()
 }
 
 fn encode(name: &str) -> String {
@@ -621,19 +663,91 @@ mod tests {
 
     #[test]
     fn a_summary_edit_replaces_only_the_old_text_once() {
-        let body = "Mine.\n\n**Chapter**\nSplit it.\n\nSplit it.";
+        let body = "Mine.\n\n**Chapter**\nSplit it.";
         assert_eq!(
-            replace_once(body, "Split it.", "Split it in two.").as_deref(),
-            Some("Mine.\n\n**Chapter**\nSplit it in two.\n\nSplit it.")
+            replace_once(body, "Split it.", "Split it in two."),
+            Replaced::Body("Mine.\n\n**Chapter**\nSplit it in two.".into())
         );
-        assert_eq!(replace_once("Rewritten on GitHub", "Split it.", "Two."), None, "gone: left alone");
-        assert_eq!(replace_once("Same", "Same", "Same"), None);
-        let grown = replace_once("A\n\nSplit it.", "Split it.", "Split it. Also here.").unwrap();
+        assert_eq!(
+            replace_once("Rewritten on GitHub", "Split it.", "Two."),
+            Replaced::Unchanged,
+            "gone: left alone"
+        );
+        assert_eq!(replace_once("Same", "Same", "Same"), Replaced::Unchanged);
+        let Replaced::Body(grown) =
+            replace_once("A\n\nSplit it.", "Split it.", "Split it. Also here.")
+        else {
+            panic!()
+        };
         assert_eq!(grown, "A\n\nSplit it. Also here.");
-        assert_eq!(replace_once(&grown, "Split it.", "Split it. Also here."), None, "a rerun changes nothing");
-        assert_eq!(replace_once("Split it.", "Split it.", "Split"), Some("Split".into()));
-        assert_eq!(replace_once("Split", "Split it.", "Split"), None);
-        assert_eq!(replace_once("x", "", "y"), None);
+        assert_eq!(
+            replace_once(&grown, "Split it.", "Split it. Also here."),
+            Replaced::Unchanged,
+            "a rerun changes nothing"
+        );
+        let Replaced::Body(longer) =
+            replace_once("A\n\nSplit it.", "Split it.", "Split it.\nAnd test it.")
+        else {
+            panic!()
+        };
+        assert_eq!(
+            replace_once(&longer, "Split it.", "Split it.\nAnd test it."),
+            Replaced::Unchanged,
+            "nor when it grew a line"
+        );
+        assert_eq!(
+            replace_once("Split it.", "Split it.", "Split"),
+            Replaced::Body("Split".into())
+        );
+        assert_eq!(
+            replace_once("Split", "Split it.", "Split"),
+            Replaced::Unchanged
+        );
+        assert_eq!(replace_once("x", "", "y"), Replaced::Unchanged);
+        assert_eq!(
+            replace_once("A\r\n\r\nSplit it.\r\n", "Split it.", "Two."),
+            Replaced::Body("A\r\n\r\nTwo.\r\n".into())
+        );
+    }
+
+    #[test]
+    fn a_summary_edit_never_rewrites_text_it_cant_tell_is_the_comment() {
+        // The same words in another chapter, or in the reader's own text: not sent.
+        let twice = "Add tests.\n\n**First**\nAdd tests.\n\n**Second**\nAdd tests.";
+        assert_eq!(
+            replace_once(twice, "Add tests.", "Add tests for refunds."),
+            Replaced::Unsure
+        );
+        assert_eq!(
+            replace_once(
+                "Add tests.\n\n**Chapter**\nAdd tests.",
+                "Add tests.",
+                "Cover it."
+            ),
+            Replaced::Unsure
+        );
+        // Inside a longer comment or line: not the comment, so only the whole line is.
+        let inside =
+            "Mine: Add tests. Please.\n\n**First**\nAdd tests. And docs.\n\n**Second**\nAdd tests.";
+        assert_eq!(
+            replace_once(inside, "Add tests.", "Cover it."),
+            Replaced::Body("Mine: Add tests. Please.\n\n**First**\nAdd tests. And docs.\n\n**Second**\nCover it.".into())
+        );
+        assert_eq!(
+            replace_once("**Nit:** Add tests. Now.", "Add tests.", "Cover it."),
+            Replaced::Unchanged,
+            "only part of a line"
+        );
+        // The chapter line already rewritten to `new` on GitHub by hand: the one `old` left is
+        // the reader's own text, so it stays.
+        assert_eq!(
+            replace_once(
+                "Add tests.\n\n**Chapter**\nCover refunds.",
+                "Add tests.",
+                "Cover refunds."
+            ),
+            Replaced::Unsure
+        );
     }
 
     #[test]

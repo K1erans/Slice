@@ -127,7 +127,8 @@ enum Stage {
 
 struct Work {
     landed: Option<crate::github::Result<Landed>>,
-    edited: crate::github::Result<()>,
+    /// The indexes of the edits not sent: where their text is in the summary is unclear.
+    edited: crate::github::Result<Vec<usize>>,
 }
 
 /// Mirror the open real guide's unsent comments into its connected PR's pending review, after
@@ -559,11 +560,22 @@ fn finish(s: &mut State, now: f64, mut flight: Flight, index: Option<usize>, job
         let paths = std::mem::take(&mut flight.paths);
         change_log(s, &flight, |posted| posted.get_mut(i).map(|p| learn(p, &paths, landed)));
     }
-    if let Err(e) = work.edited {
-        s.github.error = Some(e);
-        return;
-    }
-    let edits = std::mem::take(&mut flight.edits);
+    let unsure = match work.edited {
+        Ok(unsure) => unsure,
+        Err(e) => {
+            s.github.error = Some(e);
+            return;
+        }
+    };
+    // An edit not sent stays unsent, as one whose id is unknown.
+    let edits: Vec<PostedComment> = std::mem::take(&mut flight.edits)
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !unsure.contains(i))
+        .map(|(_, c)| c)
+        .collect();
+    flight.unknown += unsure.len();
+    let edits_sent = edits.len();
     if !edits.is_empty() {
         match index {
             Some(i) => {
@@ -582,7 +594,7 @@ fn finish(s: &mut State, now: f64, mut flight: Flight, index: Option<usize>, job
     s.review_ui.dialogs.open = Open::None;
     // Updates alone are no new review: the guide stays, its header back to Posted ✓.
     if index.is_none() {
-        let n = flight.changes.len();
+        let n = edits_sent;
         let what = if n == 1 { "1 comment".to_owned() } else { format!("{n} comments") };
         s.toast(format!("{what} updated on GitHub"), false, tx);
         return;

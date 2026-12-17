@@ -470,6 +470,7 @@ pub fn scene(s: &mut State, editing: bool) {
             connector: "claude".into(),
             command: String::new(),
             keys: vec!["a".into(), "b".into()],
+            scope: String::new(),
             at,
             outcome,
         };

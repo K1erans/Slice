@@ -661,6 +661,7 @@ fn entry(connector: &str, keys: &[&str], outcome: Outcome) -> Entry {
     Entry {
         connector: connector.into(),
         command: format!("{connector} {{prompt}}"),
+        scope: String::new(),
         keys: keys.iter().map(|k| k.to_string()).collect(),
         at: 1,
         outcome,
@@ -691,16 +692,16 @@ fn the_log_counts_only_what_reached_that_connector() {
         },
     ));
     assert_eq!(
-        log.already_sent("t3", "t3 {prompt}", &items),
+        log.already_sent("t3", "t3 {prompt}", "", &items),
         1,
         "a failed send didn't reach it; another connector's doesn't count"
     );
-    assert_eq!(log.already_sent("claude", "claude {prompt}", &items), 1);
-    assert_eq!(log.already_sent("codex", "codex {prompt}", &items), 0);
+    assert_eq!(log.already_sent("claude", "claude {prompt}", "", &items), 1);
+    assert_eq!(log.already_sent("codex", "codex {prompt}", "", &items), 0);
     assert_eq!(log.of("t3").count(), 2);
     // Deleted and added again with the same command: a new id, the same history.
-    assert_eq!(log.already_sent("new-id", "t3 {prompt}", &items), 1);
-    assert_eq!(log.already_sent("new-id", "other {prompt}", &items), 0);
+    assert_eq!(log.already_sent("new-id", "t3 {prompt}", "", &items), 1);
+    assert_eq!(log.already_sent("new-id", "other {prompt}", "", &items), 0);
     for _ in 0..500 {
         log.record(entry("x", &["k"], Outcome::Opened));
     }
@@ -948,5 +949,56 @@ fn terminal_values_with_arguments_and_xdg_terminal_exec_open_the_right_way() {
     assert_eq!(
         connectors::terminal_argv(&kitty, vec!["sh".into(), "-c".into(), "x".into()]),
         ["kitty", "--single-instance", "-e", "sh", "-c", "x"]
+    );
+}
+
+#[test]
+fn a_comment_sent_from_one_place_is_new_everywhere_else() {
+    let items = vec![item(None, None, None, "Add a test.")];
+    let pr12 = place(Path::new("/a"));
+    let pr13 = Place {
+        pr: Some(13),
+        ..pr12.clone()
+    };
+    let other_repo = place(Path::new("/b"));
+    let branch = |name: &str| Place {
+        branch: name.into(),
+        pr: None,
+        ..pr12.clone()
+    };
+    let mut log = Log::default();
+    log.record(Entry {
+        scope: pr12.scope(),
+        ..entry("t3", &[&items[0].key], Outcome::Opened)
+    });
+    log.record(Entry {
+        scope: branch("kk/one").scope(),
+        ..entry("t3", &[&items[0].key], Outcome::Opened)
+    });
+    let sent = |p: &Place| log.already_sent("t3", "t3 {prompt}", &p.scope(), &items);
+    assert_eq!(sent(&pr12), 1, "the pull request that got it asks again");
+    assert_eq!(sent(&pr13), 0, "another pull request in the repository");
+    assert_eq!(
+        sent(&other_repo),
+        0,
+        "the same pull request number in another repository"
+    );
+    assert_eq!(sent(&branch("kk/one")), 1);
+    assert_eq!(sent(&branch("kk/two")), 0, "another branch");
+    // A connector deleted and added again with the same command still knows, in that place.
+    assert_eq!(
+        log.already_sent("new-id", "t3 {prompt}", &pr12.scope(), &items),
+        1
+    );
+
+    // An entry from a log written before Slice kept the place counts everywhere, as it did.
+    let old: Log = serde_json::from_str(&format!(
+        r#"{{"entries":[{{"connector":"t3","command":"t3 {{prompt}}","keys":["{}"],"at":1,"outcome":"opened"}}]}}"#,
+        items[0].key
+    ))
+    .unwrap();
+    assert_eq!(
+        old.already_sent("t3", "t3 {prompt}", &pr13.scope(), &items),
+        1
     );
 }

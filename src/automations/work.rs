@@ -273,18 +273,19 @@ fn send(
         .as_deref()
         .map(connectors::load_log)
         .unwrap_or_default();
-    let fresh: Vec<connectors::Item> = items
-        .into_iter()
-        .filter(|item| log.already_sent(&c.id, &c.command, std::slice::from_ref(item)) == 0)
-        .collect();
-    if fresh.is_empty() {
-        return Outcome::Skipped(format!("Already sent to {}", c.name));
-    }
     let place = Place {
         location: ctx.repo.location.clone(),
         branch: pr.head_ref.clone(),
         pr: Some(target.pr),
     };
+    let scope = place.scope();
+    let fresh: Vec<connectors::Item> = items
+        .into_iter()
+        .filter(|item| log.already_sent(&c.id, &c.command, &scope, std::slice::from_ref(item)) == 0)
+        .collect();
+    if fresh.is_empty() {
+        return Outcome::Skipped(format!("Already sent to {}", c.name));
+    }
     let feedback = Feedback {
         title: format!("{} findings", tool.name()),
         target: format!("Pull request #{} in {}", target.pr, ctx.repo.name),
@@ -295,7 +296,7 @@ fn send(
     let backend = place.location.backend();
     let outcome = connectors::deliver(c, &place, &prompt, &ctx.opener, &backend, cancel);
     if let Some(dir) = &ctx.connectors_dir {
-        connectors::record_sent(dir, c, &feedback.items, outcome.clone());
+        connectors::record_sent(dir, c, &feedback, outcome.clone());
     }
     match outcome {
         connectors::Outcome::Sent { .. } => Outcome::Done(format!("Sent to {}", c.name)),

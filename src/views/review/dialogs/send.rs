@@ -327,6 +327,7 @@ pub fn scene_send_again(s: &mut State) {
     s.connectors.log.record(connectors::Entry {
         command: String::new(),
         connector: "t3".into(),
+        scope: String::new(),
         keys,
         at: 0,
         outcome: Outcome::Opened,

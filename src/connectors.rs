@@ -169,6 +169,17 @@ pub struct Place {
     pub pr: Option<u32>,
 }
 
+impl Place {
+    /// The place as the send log keeps it: the repository and its pull request, or its branch.
+    pub fn scope(&self) -> String {
+        let target = match self.pr {
+            Some(n) => serde_json::json!(n),
+            None => serde_json::json!(self.branch),
+        };
+        serde_json::json!([self.location, target]).to_string()
+    }
+}
+
 /// What a send carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Feedback {
@@ -337,7 +348,12 @@ pub fn send(s: &mut State) {
     let Some(connector) = x.connector.as_deref().and_then(|id| c.get(id)) else {
         return;
     };
-    let already = c.log.already_sent(&connector.id, &connector.command, &x.feedback.items);
+    let already = c.log.already_sent(
+        &connector.id,
+        &connector.command,
+        &x.feedback.place.scope(),
+        &x.feedback.items,
+    );
     if already > 0 {
         if let Some(x) = s.connectors.send.as_mut() {
             x.phase = Phase::Confirm { already };
@@ -460,12 +476,13 @@ pub fn load_log(dir: &Path) -> Log {
 }
 
 /// Records a send made off the UI thread (an automation's) in the log saved in `dir`.
-pub fn record_sent(dir: &Path, c: &Connector, items: &[Item], outcome: Outcome) {
+pub fn record_sent(dir: &Path, c: &Connector, feedback: &Feedback, outcome: Outcome) {
     let mut log = store::load_log(dir);
     log.record(Entry {
         connector: c.id.clone(),
         command: c.command.clone(),
-        keys: items.iter().map(|i| i.key.clone()).collect(),
+        scope: feedback.place.scope(),
+        keys: feedback.items.iter().map(|i| i.key.clone()).collect(),
         at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs()),
@@ -525,6 +542,7 @@ pub fn poll(s: &mut State) -> bool {
     c.log.record(Entry {
         connector: id,
         command,
+        scope: x.feedback.place.scope(),
         keys: x.feedback.items.iter().map(|i| i.key.clone()).collect(),
         at,
         outcome: outcome.clone(),

@@ -70,6 +70,11 @@ pub struct Entry {
     /// still knows what reached it.
     #[serde(default)]
     pub command: String,
+    /// Where the feedback was about ([`super::Place::scope`]): the same comment about another
+    /// pull request, branch or repository is new there. Empty in entries written before Slice
+    /// kept it; those count everywhere.
+    #[serde(default)]
+    pub scope: String,
     /// The items' keys ([`Item::key`]).
     pub keys: Vec<String>,
     /// Seconds since the Unix epoch.
@@ -84,11 +89,18 @@ pub struct Log {
 }
 
 impl Log {
-    /// Of `items`, how many already reached the connector with this id, or one with the same
-    /// command.
-    pub fn already_sent(&self, connector: &str, command: &str, items: &[Item]) -> usize {
+    /// Of `items`, about `scope`, how many already reached the connector with this id, or one
+    /// with the same command.
+    pub fn already_sent(
+        &self,
+        connector: &str,
+        command: &str,
+        scope: &str,
+        items: &[Item],
+    ) -> usize {
         let same = |e: &Entry| {
-            e.connector == connector || (!e.command.is_empty() && e.command == command)
+            (e.connector == connector || (!e.command.is_empty() && e.command == command))
+                && (e.scope.is_empty() || e.scope == scope)
         };
         let sent = |key: &str| {
             self.entries.iter().any(|e| {

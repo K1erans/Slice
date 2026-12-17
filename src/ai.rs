@@ -20,6 +20,7 @@ use slice_core::context::RepoContext;
 use slice_core::harness::{self, Harness};
 use slice_core::job::Policy;
 
+use crate::automations::risk::{self, Tier};
 use crate::guide::Severity;
 use crate::guide::send::{self, Inputs, Outgoing, Task};
 use crate::jobs::{JobKind, JobRecord, JobStatus, Revision, Store};
@@ -265,7 +266,7 @@ pub fn prepare(setup: &Setup, tool: Tool, rules: &[String]) -> Plan {
     );
     let passes = match tool {
         Tool::Review => {
-            let mut passes: Vec<String> = specialists(&outgoing)
+            let mut passes: Vec<String> = review_specialists(setup, &outgoing)
                 .iter()
                 .map(|s| s.name().to_owned())
                 .collect();
@@ -315,16 +316,20 @@ impl Specialist {
     }
 }
 
-/// Which specialists review this change: code quality and security always; performance and documentation too when
-/// the change is larger (more than 100 changed lines or more than 20 files, noise left out). Run D may replace this
-/// tier with its own risk tier.
-pub fn specialists(outgoing: &Outgoing) -> Vec<Specialist> {
-    let lines: usize = outgoing.files.iter().map(|f| f.added + f.removed).sum();
+/// Which specialists review a change of this risk tier: code quality and security always; performance and
+/// documentation too on a lite or full change.
+pub fn specialists(tier: Tier) -> Vec<Specialist> {
     let mut out = vec![Specialist::Quality, Specialist::Security];
-    if lines > 100 || outgoing.files.len() > 20 {
+    if tier != Tier::Trivial {
         out.extend([Specialist::Performance, Specialist::Documentation]);
     }
     out
+}
+
+/// The specialists for what `setup` sends: the risk tier of the files sent (noise and generated files are not)
+/// against the repository's sensitive paths.
+fn review_specialists(setup: &Setup, outgoing: &Outgoing) -> Vec<Specialist> {
+    specialists(risk::tier(&outgoing.files, &setup.sensitive))
 }
 
 /// The next round's findings from the last round's and this round's. Pure.

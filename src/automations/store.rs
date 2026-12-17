@@ -4,11 +4,15 @@
 //! file reads as the default (no rules, no ledger), and an unreadable one is renamed to `.bad` first, as `jobs.rs` does.
 
 use super::events::Seen;
-use super::{Event, Rule};
+use super::{Action, Event, Job, Rule};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Run log entries kept per repository, newest last.
 pub const LOG_KEEP: usize = 200;
@@ -88,8 +92,8 @@ pub enum Outcome {
 
 /// `<dir>/<blake3 of "github.com/<owner/name>" lowercased>`, `dir` being `<config>/automations`.
 pub fn repo_dir(dir: &Path, repo: &str) -> PathBuf {
-    let _ = (dir, repo);
-    todo!("lane model")
+    let id = format!("github.com/{repo}").to_lowercase();
+    dir.join(blake3::hash(id.as_bytes()).to_hex().as_str())
 }
 
 /// `<rule id>|<pr>|<head>`.
@@ -98,28 +102,78 @@ pub fn fired_key(rule: &str, pr: u32, head: &str) -> String {
 }
 
 pub fn load_rules(repo_dir: &Path) -> Rules {
-    let _ = repo_dir;
-    todo!("lane model")
+    read(&repo_dir.join(RULES)).unwrap_or_default()
 }
 
 pub fn save_rules(repo_dir: &Path, rules: &Rules) -> io::Result<()> {
-    let _ = (repo_dir, rules);
-    todo!("lane model")
+    write(&repo_dir.join(RULES), rules)
 }
 
 pub fn load_ledger(repo_dir: &Path) -> Ledger {
-    let _ = repo_dir;
-    todo!("lane model")
+    read(&repo_dir.join(LEDGER)).unwrap_or_default()
 }
 
 /// Trims `log` to the newest `LOG_KEEP` before writing.
 pub fn save_ledger(repo_dir: &Path, ledger: &Ledger) -> io::Result<()> {
-    let _ = (repo_dir, ledger);
-    todo!("lane model")
+    let path = repo_dir.join(LEDGER);
+    let extra = ledger.log.len().saturating_sub(LOG_KEEP);
+    if extra == 0 {
+        return write(&path, ledger);
+    }
+    let trimmed = Ledger {
+        log: ledger.log[extra..].to_vec(),
+        ..ledger.clone()
+    };
+    write(&path, &trimmed)
 }
 
 /// A new rule: off, a fresh unique id, When Pushed, no conditions, Then Guided review with the preferred engine.
 pub fn new_rule(name: &str) -> Rule {
-    let _ = name;
-    todo!("lane model")
+    Rule {
+        id: new_id(),
+        name: name.to_owned(),
+        enabled: false,
+        when: Event::Pushed,
+        conditions: Vec::new(),
+        actions: vec![Action::Run {
+            job: Job::Guide,
+            engine: None,
+        }],
+    }
 }
+
+const RULES: &str = "rules.json";
+const LEDGER: &str = "ledger.json";
+
+/// The time in nanoseconds, the process and a counter: unique across fast calls, threads and restarts.
+fn new_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos:x}-{:x}-{n:x}", std::process::id())
+}
+
+/// `None` when missing or unreadable; an unreadable file is renamed to `.bad` so it is kept, not overwritten.
+fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
+    let parsed = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::from),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => Err(e),
+    };
+    match parsed {
+        Ok(value) => Some(value),
+        Err(_) => {
+            let _ = fs::rename(path, path.with_extension("json.bad"));
+            None
+        }
+    }
+}
+
+fn write(path: &Path, data: &impl Serialize) -> io::Result<()> {
+    crate::private_file::write(path, &serde_json::to_vec_pretty(data)?)
+}
+
+#[cfg(test)]
+mod tests;

@@ -130,6 +130,34 @@ fn a_finding_whose_note_leaves_the_pending_review_can_be_added_again() {
     );
 }
 
+#[test]
+fn a_submitted_finding_stays_added_before_its_thread_arrives() {
+    variant(
+        module_path!(),
+        "a_submitted_finding_stays_added_before_its_thread_arrives",
+        false,
+        submit_then_look,
+    );
+}
+
+/// Submitting the pending review takes its notes out before the next refresh brings their threads.
+/// The finding stays added in between, so it can't be queued and posted a second time.
+fn submit_then_look(opened: Opened) {
+    let mut rt = opened.rt;
+    let _fake = findings(&mut rt);
+    press(&mut rt, "tools/queue/0");
+    assert_eq!(rt.state.prs_ui.queued(42).len(), 1);
+    press(&mut rt, "prs/finish");
+    press(&mut rt, "prs/pending/confirm");
+    assert!(rt.state.prs_ui.queued(42).is_empty(), "the review went out");
+    press(&mut rt, "prs/tools-tab");
+    if rt.find("tools/method/ai").is_some() {
+        press(&mut rt, "tools/method/ai");
+    }
+    assert!(shows(&rt, "Queued"), "still added");
+    assert!(rt.find("tools/queue/0").is_none(), "not offered again");
+}
+
 fn remove_note(rt: &mut Runtime<State>) {
     press(rt, "prs/finish");
     press(rt, "prs/remove/0");

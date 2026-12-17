@@ -329,7 +329,7 @@ fn submit_review(s: &mut State, number: u32, tx: &mut Tx) {
         },
     );
     s.github.dialog = None;
-    s.prs_ui.records.entry(number).or_default().notes.clear();
+    s.prs_ui.records.entry(number).or_default().submit();
     s.prs_ui.review.clear();
     s.prs_ui.review_kind = ReviewKind::default();
     s.prs_ui.tab = PrTab::Conversation;

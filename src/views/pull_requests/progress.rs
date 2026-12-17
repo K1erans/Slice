@@ -24,6 +24,10 @@ pub(super) struct Record {
     pub viewed: BTreeMap<String, String>,
     #[serde(default)]
     pub notes: Vec<Note>,
+    /// AI findings whose notes went out in a submitted review. Their threads reach the inbox at
+    /// its next refresh; until then, and after, they stay added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub submitted: Vec<String>,
     /// Unsent text as last written.
     #[serde(default, skip_serializing_if = "Drafts::is_empty")]
     drafts: Drafts,
@@ -118,6 +122,23 @@ pub(super) struct Note {
     /// The guide line comment this note mirrors; `None` for the reader's own notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide: Option<u64>,
+    /// The AI finding Add to review made this note from, so the finding stays added however
+    /// the note's text is edited, and opens again only when the note is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding: Option<String>,
+}
+
+impl Record {
+    /// The pending review went out: its notes leave, and the findings they came from stay added.
+    pub fn submit(&mut self) {
+        for note in self.notes.drain(..) {
+            if let Some(id) = note.finding
+                && !self.submitted.contains(&id)
+            {
+                self.submitted.push(id);
+            }
+        }
+    }
 }
 
 impl Note {
@@ -135,6 +156,7 @@ impl Note {
             fingerprint: fingerprint(f),
             outdated: false,
             guide: None,
+            finding: None,
         }
     }
 }

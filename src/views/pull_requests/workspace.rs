@@ -321,7 +321,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 Sent::Review => {
                     if let Some(n) = s.github.live.as_ref().and_then(|l| l.selected) {
-                        s.prs_ui.records.entry(n).or_default().notes.clear();
+                        s.prs_ui.records.entry(n).or_default().submit();
                         super::progress::save(s, n);
                     }
                     s.prs_ui.review.clear();

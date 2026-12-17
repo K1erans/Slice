@@ -464,15 +464,16 @@ fn note_body(f: &ai::Finding) -> String {
     format!("{}\n\n{}", f.title, f.body)
 }
 
-/// Whether finding `f`'s comment is in pull request `n`'s pending review, or on the pull request (submitted). A
-/// queued finding that is in neither had its note removed from the pending review: it is open again.
+/// Whether finding `f`'s comment is in pull request `n`'s pending review, went out in a submitted
+/// review, or is on the pull request. A queued finding that is in none had its note removed from
+/// the pending review: it is open again. Notes made before notes named their finding match by text.
 pub(super) fn in_review(s: &State, n: u32, f: &ai::Finding) -> bool {
     let body = note_body(f);
-    let pending = s
-        .prs_ui
-        .notes(n)
-        .iter()
-        .any(|note| note.line.path == f.file && note.line.body == body);
+    let pending = s.prs_ui.notes(n).iter().any(|note| match &note.finding {
+        Some(id) => *id == f.id,
+        None => note.line.path == f.file && note.line.body == body,
+    });
+    let submitted = s.prs_ui.records.get(&n).is_some_and(|r| r.submitted.contains(&f.id));
     let posted = super::super::progress::pr(s, n).is_some_and(|p| {
         p.threads.iter().any(|t| {
             t.path == f.file
@@ -481,7 +482,7 @@ pub(super) fn in_review(s: &State, n: u32, f: &ai::Finding) -> bool {
                     .is_some_and(|c| c.body.trim() == body.trim())
         })
     });
-    pending || posted
+    pending || submitted || posted
 }
 
 /// Add to review: on a connected pull request, a comment in its pending review (nothing is sent
@@ -518,7 +519,9 @@ pub(super) fn queue(s: &mut State, target: &ReviewTarget, tool: Tool, id: &str, 
             left: false,
             body: note_body(&f),
         };
-        super::super::pending::append(s, n, super::super::progress::Note::new(line, &file), tx);
+        let mut note = super::super::progress::Note::new(line, &file);
+        note.finding = Some(f.id.clone());
+        super::super::pending::append(s, n, note, tx);
     }
     set_state(s, target, tool, id, ai::State::Queued);
 }

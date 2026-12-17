@@ -450,7 +450,8 @@ fn reconsider(s: &mut State, ctx: &Ctx, wait: &Pending, read: bool, tx: &mut Tx)
 }
 
 /// One enabled rule whose event happened to `pr` at its head: fires on a match unless already fired there, waits for
-/// files or doors, or does nothing on a miss. `read`: start reading the files it waits for.
+/// files or doors, or does nothing on a miss or when the rule's When is no longer `event` (edited while its run ran).
+/// `read`: start reading the files it waits for.
 fn consider(
     s: &mut State,
     ctx: &Ctx,
@@ -460,6 +461,9 @@ fn consider(
     read: bool,
     tx: &mut Tx,
 ) {
+    if rule.when != event {
+        return;
+    }
     let Some(live) = &s.github.live else { return };
     let connectors = &s.connectors.list;
     let rt = &mut s.automations;

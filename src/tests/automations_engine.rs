@@ -1134,3 +1134,43 @@ fn opened_merged(opened: Opened) {
         "{preview:?}"
     );
 }
+
+one!(
+    a_rule_whose_when_changed_while_running_does_not_restart_on_a_push,
+    when_changed
+);
+
+/// Editing a rule's When lets its running run finish. New commits then stop that run, and the rule doesn't start
+/// again on the new head for the event it no longer has.
+fn when_changed(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = Fake::held(&mut rt);
+    connect(&mut rt);
+    let mut open = rule("open", Event::Opened, vec![]);
+    save(&mut rt, vec![open.clone()]);
+    tick(&mut rt);
+    list(vec![row(7, "s7", |_| {})]);
+    tick(&mut rt);
+    wait(&mut rt, "the run", |s| count(s, &Outcome::Running) == 1);
+    fake.settled(1);
+    open.when = Event::ReadyForReview;
+    save(&mut rt, vec![open]);
+    assert_eq!(
+        count(&rt.state, &Outcome::Running),
+        1,
+        "an edit lets it run"
+    );
+    list(vec![row(7, "t7", |_| {})]);
+    tick(&mut rt);
+    fake.release();
+    run(&mut rt, 0.5);
+    tick(&mut rt);
+    run(&mut rt, 0.3);
+    assert_eq!(
+        fake.heads(),
+        [(7, "s7".into())],
+        "{:?}",
+        outcomes(&rt.state)
+    );
+    assert!(engine::waiting(&rt.state).is_empty());
+}

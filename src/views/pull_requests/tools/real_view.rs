@@ -114,8 +114,9 @@ pub(super) fn body(s: &State, target: &ReviewTarget, k: &Kit) -> El {
             let tool = real::tool_of(method).expect("an AI tool");
             match &p.change {
                 Change::Unread | Change::Reading(_) => reading(tool, k),
+                // Try again only reads the change: Run on the summary card still starts the tool.
                 Change::Failed(e) => {
-                    failure(target, tool, "The change could not be read", e.clone(), k)
+                    failure(p, tool, "The change could not be read", e.clone(), false, k)
                 }
                 Change::Ready(_) => tool_page(s, p, tool, k),
             }
@@ -143,10 +144,11 @@ fn tool_page(s: &State, p: &Panel, tool: Tool, k: &Kit) -> El {
     match &slot.phase {
         Phase::Running(r) => running(p, tool, r, k),
         Phase::Failed(message) => failure(
-            &p.target,
+            p,
             tool,
             &format!("{} could not finish", tool.name()),
             message.clone(),
+            true,
             k,
         ),
         Phase::Idle => match p.result(tool) {
@@ -478,10 +480,11 @@ fn running(p: &Panel, tool: Tool, r: &real::Running, k: &Kit) -> El {
         )
 }
 
-/// An error with Try again, which reads the change again first.
-fn failure(target: &ReviewTarget, tool: Tool, heading: &str, message: String, k: &Kit) -> El {
+/// An error with Try again, which reads the change again first, then runs `tool` (`run_now`)
+/// or shows its summary card.
+fn failure(p: &Panel, tool: Tool, heading: &str, message: String, run_now: bool, k: &Kit) -> El {
     let m = colors();
-    let t = target.clone();
+    let t = p.target.clone();
     col()
         .key("tools/error")
         .w_full()
@@ -501,7 +504,7 @@ fn failure(target: &ReviewTarget, tool: Tool, heading: &str, message: String, k:
             Button::new("Try again")
                 .icon(&icons::REFRESH_CW)
                 .variant(ButtonVariant::Contrast)
-                .on_press(move |s: &mut State| real::again(s, &t, tool, tool != Tool::Ask))
+                .on_press(move |s: &mut State| real::again(s, &t, tool, run_now))
                 .build(&primary_kit(k))
                 .key("tools/try-again")
                 .self_start(),

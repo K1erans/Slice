@@ -426,3 +426,47 @@ fn the_tabs_switch_between_the_walkthrough_and_the_tools() {
         "the tools kept their state"
     );
 }
+
+/// a.rs edited on disk after Slice last looked: reading the change fails ("The checkout changed")
+/// until the edit is undone or the repository is refreshed.
+fn edit_unseen(repo: &Repo) {
+    fs::write(repo.root.join("a.rs"), "fn a() { backoff(); }\n").unwrap();
+}
+
+fn undo_edit(repo: &Repo) {
+    fs::write(repo.root.join("a.rs"), "fn a() { retry(); }\n").unwrap();
+}
+
+/// A run of AI review, then Run again with the change unreadable: the error page.
+fn review_then_fail_to_read(repo: &Repo, fake: &Fake) -> Runtime<State> {
+    fake.review(["a.rs", "b.rs"]);
+    let mut rt = tools_tab(repo, fake);
+    press(&mut rt, "tools/run");
+    wait(&mut rt, "the findings", drawn("tools/findings"));
+    edit_unseen(repo);
+    press(&mut rt, "tools/again");
+    wait(&mut rt, "the read error", drawn("tools/error"));
+    assert!(shows(&rt, "The change could not be read"));
+    rt
+}
+
+#[test]
+fn try_again_after_a_failed_read_shows_the_summary_card_and_sends_nothing() {
+    let repo = changed_repo();
+    let fake = Fake::new();
+    let mut rt = review_then_fail_to_read(&repo, &fake);
+    let runs = fake.runs();
+    undo_edit(&repo);
+    press(&mut rt, "tools/try-again");
+    wait(&mut rt, "the change read", |rt| {
+        ["tools/summary", "tools/running", "tools/findings"]
+            .iter()
+            .any(|k| rt.find(k).is_some())
+    });
+    assert!(
+        rt.find("tools/summary").is_some(),
+        "what will be sent, before anything is"
+    );
+    assert_eq!(fake.runs(), runs, "nothing runs until Run");
+}
+

@@ -9,7 +9,7 @@ use rune_kit::{
 use slice_core::harness::Harness;
 
 use super::describe::{action, action_kinds};
-use super::editor::{Editor, change, heading, pick, toggle_open};
+use super::editor::{Editor, Pick, change, heading, pick, toggle_open};
 use super::{ui, ui_mut};
 use crate::automations::{Action, Engine};
 use crate::guide::prefs::{CLAUDE_EFFORTS, CODEX_EFFORTS};
@@ -88,10 +88,12 @@ fn engine(s: &State, i: usize, current: &Option<Engine>, k: &Kit, layer: &mut Ve
             s,
             k,
             layer,
-            format!("{key}/engine"),
-            "Engine",
-            &engines,
-            Some(id),
+            Pick {
+                key: format!("{key}/engine"),
+                label: "Engine",
+                options: &engines,
+                current: Some(id),
+            },
             move |s, v| {
                 let harness = match v {
                     "claude" => Some(Harness::Claude),
@@ -121,10 +123,12 @@ fn engine(s: &State, i: usize, current: &Option<Engine>, k: &Kit, layer: &mut Ve
             s,
             k,
             layer,
-            format!("{key}/model"),
-            "Model",
-            &models,
-            Some(e.model.as_deref().unwrap_or(SAVED)),
+            Pick {
+                key: format!("{key}/model"),
+                label: "Model",
+                options: &models,
+                current: Some(e.model.as_deref().unwrap_or(SAVED)),
+            },
             move |s, v| {
                 let v = (v != SAVED).then(|| v.to_owned());
                 set_engine(s, i, |e| {
@@ -150,10 +154,12 @@ fn engine(s: &State, i: usize, current: &Option<Engine>, k: &Kit, layer: &mut Ve
         s,
         k,
         layer,
-        format!("{key}/effort"),
-        "Effort",
-        &efforts,
-        Some(e.effort.as_deref().unwrap_or(SAVED)),
+        Pick {
+            key: format!("{key}/effort"),
+            label: "Effort",
+            options: &efforts,
+            current: Some(e.effort.as_deref().unwrap_or(SAVED)),
+        },
         move |s, v| {
             let v = (v != SAVED).then(|| v.to_owned());
             set_engine(s, i, |e| {
@@ -203,10 +209,12 @@ fn settings(s: &State, i: usize, a: &Action, k: &Kit, layer: &mut Vec<El>) -> El
                     s,
                     k,
                     layer,
-                    format!("automations/editor/action/{i}/connector"),
-                    "Choose a connector",
-                    &list,
-                    Some(connector.as_str()).filter(|c| !c.is_empty()),
+                    Pick {
+                        key: format!("automations/editor/action/{i}/connector"),
+                        label: "Choose a connector",
+                        options: &list,
+                        current: Some(connector.as_str()).filter(|c| !c.is_empty()),
+                    },
                     move |s, v| {
                         let v = v.to_owned();
                         set(s, i, |a| *a = Action::SendFindings { connector: v });

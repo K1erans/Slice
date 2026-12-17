@@ -137,7 +137,6 @@ impl Store {
         write(&self.doors_path(number, head), &doors)
     }
 
-    #[allow(dead_code)] // Read by run D's merge rules; written by every PR guide now.
     pub fn assessed_doors(&self, number: u32, head: &str) -> Option<Vec<Option<DoorKind>>> {
         self.doors(number, head).map(|d| d.assessed)
     }

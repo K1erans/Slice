@@ -60,7 +60,7 @@ fn destination(s: &State, route: Route, icons_only: bool, tabs: bool) -> El {
             (key, icon, f.label(), pull_requests::count(s, f))
         }
         Route::AutoMerge => ("auto-merge", &icons::LIST_CHECKS, "Auto-merge", 0),
-        Route::Automations => ("automations", &icons::LIST_CHECKS, "Automations", 0),
+        Route::Automations => ("automations", &icons::SPARKLES, "Automations", 0),
         Route::AutoWiki => ("autowiki", &icons::BOOK_TEXT, "AutoWiki", 0),
         Route::ApiBot => ("api-bot", &icons::BOT, "API Bot", 0),
         Route::Conflicts => (

@@ -221,7 +221,7 @@ fn check(condition: &Condition, facts: &Facts) -> Check {
 }
 
 /// One-way if any chapter is; two-way if some chapter has a door and none is one-way; none otherwise.
-fn overall(assessed: &[Option<DoorKind>]) -> Option<DoorKind> {
+pub(crate) fn overall(assessed: &[Option<DoorKind>]) -> Option<DoorKind> {
     let doors = || assessed.iter().flatten();
     if doors().any(|d| *d == DoorKind::OneWay) {
         Some(DoorKind::OneWay)

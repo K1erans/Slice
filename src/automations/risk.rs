@@ -29,6 +29,7 @@ pub fn defaults() -> Vec<String> {
 pub fn tier(files: &[Changed], sensitive: &[String]) -> Tier {
     let (lines, count) = size(files);
     let touches_sensitive = counted(files).any(|f| sensitive.iter().any(|g| glob(g, &f.path)));
+    // The spec's 50-file rule can never decide the tier: over 20 files is already Full below.
     if count > 50 || touches_sensitive {
         Tier::Full
     } else if lines <= 10 && count <= 20 {
@@ -69,31 +70,49 @@ pub fn glob(pattern: &str, path: &str) -> bool {
 
 /// Whole segments against whole segments. `**` takes zero or more of them, except last, where it takes at least
 /// one (what is below a folder, not the folder itself); a pattern that is only `**` takes everything.
+///
+/// Dynamic programming over (pattern segment, path segment), from the end: `ok[i][j]` is whether `pattern[i..]`
+/// matches `path[j..]`. Polynomial however many `**` a pattern stacks; a hostile glob must not freeze the UI.
 fn segments(pattern: &[&str], path: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => path.is_empty(),
-        Some((&"**", [])) => !path.is_empty(),
-        Some((&"**", rest)) => (0..=path.len()).any(|skip| segments(rest, &path[skip..])),
-        Some((first, rest)) => match path.split_first() {
-            Some((name, below)) => {
-                let chars = |s: &str| s.chars().collect::<Vec<char>>();
-                segment(&chars(first), &chars(name)) && segments(rest, below)
-            }
-            None => false,
-        },
+    let (p, n) = (pattern.len(), path.len());
+    let mut ok = vec![vec![false; n + 1]; p + 1];
+    ok[p][n] = true;
+    for i in (0..p).rev() {
+        for j in (0..=n).rev() {
+            ok[i][j] = match pattern[i] {
+                "**" if i == p - 1 => j < n,
+                "**" => ok[i + 1][j] || (j < n && ok[i][j + 1]),
+                one => j < n && ok[i + 1][j + 1] && segment(one, path[j]),
+            };
+        }
     }
+    ok[0][0]
 }
 
-/// One segment: `*` any run of characters, `?` exactly one.
-fn segment(pattern: &[char], name: &[char]) -> bool {
-    match pattern.split_first() {
-        None => name.is_empty(),
-        Some(('*', rest)) => (0..=name.len()).any(|skip| segment(rest, &name[skip..])),
-        Some((c, rest)) => match name.split_first() {
-            Some((n, after)) => (*c == '?' || c == n) && segment(rest, after),
-            None => false,
-        },
+/// One segment: `*` any run of characters, `?` exactly one. The greedy two-pointer match: on a mismatch, the last
+/// `*` takes one more character and matching resumes after it. At most pattern × name steps.
+fn segment(pattern: &str, name: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let name: Vec<char> = name.chars().collect();
+    let (mut p, mut n) = (0, 0);
+    // The last `*` seen and the name position it was tried at.
+    let mut star: Option<(usize, usize)> = None;
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == '*' {
+            star = Some((p, n));
+            p += 1;
+        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
+            p += 1;
+            n += 1;
+        } else if let Some((sp, sn)) = star {
+            star = Some((sp, sn + 1));
+            p = sp + 1;
+            n = sn + 1;
+        } else {
+            return false;
+        }
     }
+    pattern[p..].iter().all(|&c| c == '*')
 }
 
 impl Tier {

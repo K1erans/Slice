@@ -1,7 +1,8 @@
 //! Automations on disk, per GitHub repository: `<config>/automations/<key>/rules.json` (what the reviewer built; only
 //! the editor writes it) and `<config>/automations/<key>/ledger.json` (what the engine saw and did; only the engine
 //! writes it). Two files so the two writers never share one. Written with `private_file::write`. A missing or unreadable
-//! file reads as the default (no rules, no ledger), and an unreadable one is renamed to `.bad` first, as `jobs.rs` does.
+//! file reads as the default (no rules, no ledger), and one that doesn't parse is renamed to `.bad` first, as `jobs.rs`
+//! does.
 
 use super::events::Seen;
 use super::{Action, Event, Job, Rule};
@@ -155,14 +156,11 @@ fn new_id() -> String {
     format!("{nanos:x}-{:x}-{n:x}", std::process::id())
 }
 
-/// `None` when missing or unreadable; an unreadable file is renamed to `.bad` so it is kept, not overwritten.
+/// `None` when missing or unreadable. A file that reads but doesn't parse is renamed to `.bad` so it is kept, not
+/// overwritten; any other I/O error (permissions, a disk error) leaves the file alone, so good rules never vanish.
 fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let parsed = match fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::from),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
-        Err(e) => Err(e),
-    };
-    match parsed {
+    let bytes = fs::read(path).ok()?;
+    match serde_json::from_slice(&bytes) {
         Ok(value) => Some(value),
         Err(_) => {
             let _ = fs::rename(path, path.with_extension("json.bad"));

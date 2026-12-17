@@ -215,16 +215,25 @@ fn save(s: &mut State, tx: &mut Tx) {
     }
 }
 
-/// A dropdown in the editor: `options` as (id, label), `current` an id. Only one is open at a time.
-#[allow(clippy::too_many_arguments)]
+/// What a dropdown in the editor shows: `options` as (id, label), `current` an id.
+pub(super) struct Pick<'a> {
+    pub key: String,
+    pub label: &'a str,
+    pub options: &'a [(String, String)],
+    pub current: Option<&'a str>,
+}
+
+/// A dropdown in the editor. Only one is open at a time.
 pub(super) fn pick(
     s: &State,
     k: &Kit,
     layer: &mut Vec<El>,
-    key: String,
-    label: &str,
-    options: &[(String, String)],
-    current: Option<&str>,
+    Pick {
+        key,
+        label,
+        options,
+        current,
+    }: Pick,
     on: impl Fn(&mut State, &str) + Clone + 'static,
 ) -> El {
     let open = ui(s).open.as_deref() == Some(key.as_str());
@@ -298,10 +307,12 @@ fn when(s: &State, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
         s,
         k,
         layer,
-        "automations/editor/when".into(),
-        "When",
-        &options,
-        current.as_deref(),
+        Pick {
+            key: "automations/editor/when".into(),
+            label: "When",
+            options: &options,
+            current: current.as_deref(),
+        },
         |s, v| {
             if let Ok(i) = v.parse::<usize>() {
                 change(s, |ed| ed.draft.when = Event::ALL[i]);

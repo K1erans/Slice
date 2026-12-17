@@ -124,6 +124,17 @@ fn a_corrupt_file_reads_as_the_default_and_is_kept_aside() {
 }
 
 #[test]
+fn a_file_that_cannot_be_read_is_left_where_it_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    // A folder where the file should be: reading fails with an I/O error, not a parse error.
+    fs::create_dir(dir.join("rules.json")).unwrap();
+    assert_eq!(load_rules(dir), Rules::default());
+    assert!(dir.join("rules.json").is_dir());
+    assert!(!dir.join("rules.json.bad").exists());
+}
+
+#[test]
 fn saving_keeps_only_the_newest_log_entries() {
     let tmp = tempfile::tempdir().unwrap();
     let mut l = ledger();

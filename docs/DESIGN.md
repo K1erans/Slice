@@ -393,7 +393,9 @@ the diff gets nearly the whole window.
   check, **Behind main**, **Conflicts with main**, **Draft, mark ready first**,
   **Checking…**).
 - While Pull requests shows, the connected inbox re-reads the open list and the
-  selected PR every 60 seconds on a worker thread. A refresh never shows
+  selected PR every 60 seconds on a worker thread. On other pages it keeps
+  refreshing on the same schedule while the connected repository has an
+  enabled automation, so rules see new pushes and review requests. A refresh never shows
   progress or moves the selection, tab, scroll or drafts, and never changes the
   head under an open confirmation. A push that leaves an open line comment's
   lines alone keeps the composer; one that changes them keeps the text and
@@ -424,6 +426,35 @@ the diff gets nearly the whole window.
   a description and an editable base. Push, close and merge require confirmation.
 - Live operations run on worker threads. GitHub request bodies go over stdin.
   Demo actions never call GitHub. The connected inbox has no mock sync actions.
+
+### Automations (Route::Automations)
+
+Per-repository rules for the connected inbox: **When** one event, **If** every
+condition holds, **Then** actions run in order (Guided review, AI review, Send
+findings, Publish door status). Each rule runs at most once per pull request
+and head commit. Code: `views/pull_requests/automations.rs` (+ `editor`,
+`preview`, `conditions`, `actions`, `log`, `describe` submodules); the engine
+lives in `src/automations/`. Keys are `automations/…`.
+- Entry points: the **Automations** tab in the Collaboration row and the
+  sidebar item under Collaboration, both shown only while a GitHub inbox is
+  connected. Without one the page shows **Connect the pull request inbox**
+  with **Open pull requests**.
+- The page lists the rules, each with an on / off switch, a one-line summary,
+  Edit and Delete… (confirm). **New automation** opens the editor; with no
+  rules an empty state says what an automation does. The run log follows,
+  then **Sensitive paths**, the globs that make a change Full risk (Save paths,
+  Reset to defaults).
+- The editor is a dialog: a live preview on the left runs the draft's
+  conditions against every open PR in the inbox and shows what matched, why one
+  doesn't, or what it waits for (a guide's doors, changed files). The rule sits
+  on the right: name, When, If (one row per condition, Add condition menu),
+  Then (actions with their own engine or connector, move up, down or remove,
+  Add action).
+  A rule that can't be saved keeps the dialog open with the reason.
+- The run log shows each action a rule started, newest first: when, the rule,
+  the PR and commit, the conditions it matched and how it ended (Queued,
+  Running, Done, Failed, Cancelled, Skipped).
+- Scenes: `automations`, `automations-editor`, `automations-empty`.
 
 ### Review tools prototype
 

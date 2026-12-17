@@ -446,6 +446,66 @@ fn a_branch_review_comes_back_after_a_restart() {
     assert_eq!(frame::current(&rt.state), (Stop::Card(1), 1));
 }
 
+/// A save that fails (a full disk) is not taken for saved: once storage is back, quitting
+/// writes what was done before the failure, and so does the next try without quitting.
+#[test]
+fn a_failed_save_is_written_once_storage_is_back() {
+    let repo = edited_repo();
+    let fake = Fake::new(&two_chapters("a.rs", "b.rs", &[]));
+    let dir = Dir::new();
+    let mut rt = local(&repo, &fake, &dir);
+    open_ready(&mut rt, ReviewTarget::LocalChanges);
+    quiet(&mut rt);
+    // A file stands where the reviews folder's parent should be: nothing can be written.
+    let blocked = dir.0.join("blocked");
+    fs::write(&blocked, "").unwrap();
+    let saved_lines = |dir: &Dir| -> Vec<String> {
+        let record = dir
+            .records()
+            .into_iter()
+            .find(|p| p.extension().is_some_and(|e| e == "json"))
+            .expect("a record");
+        let saved: Value = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+        saved["memory"]["comments"]["lines"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|l| l["comment"]["text"].as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let failed = |rt: &Runtime<State>| {
+        rt.state
+            .toasts
+            .iter()
+            .filter(|t| t.is_error && t.message.starts_with("Could not save review progress."))
+            .count()
+    };
+
+    rt.state.review_ui.memory_dir = Some(blocked.join("reviews"));
+    comment(&mut rt, "a.rs", 2, 3, "Two tries is arbitrary.");
+    quiet(&mut rt);
+    for _ in 0..20 {
+        rt.frame(0.05);
+    }
+    assert_eq!(failed(&rt), 1, "said once, not every second");
+    // Storage is back, and the reviewer quits without touching the review.
+    rt.state.review_ui.memory_dir = Some(dir.0.clone());
+    rt.update(|s, _| job::remember::flush(s));
+    assert_eq!(saved_lines(&dir), ["Two tries is arbitrary."]);
+
+    // Fails again, then storage comes back while the review stays open: tried again.
+    rt.state.review_ui.memory_dir = Some(blocked.join("reviews"));
+    comment(&mut rt, "a.rs", 1, 1, "Name the retry.");
+    quiet(&mut rt);
+    rt.state.review_ui.memory_dir = Some(dir.0.clone());
+    for _ in 0..140 {
+        rt.frame(0.05);
+    }
+    assert_eq!(saved_lines(&dir).len(), 2, "written on the next try");
+}
+
 #[test]
 fn an_unreadable_memory_is_set_aside_and_the_review_starts_clean() {
     let repo = edited_repo();

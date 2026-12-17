@@ -31,6 +31,8 @@ use crate::views::review::frame::Stop;
 
 /// Quiet this long after a change and the memory is written (like the PR reader's drafts).
 const SAVE_AFTER: f64 = 1.0;
+/// A write failed: tried again this long after, so the error isn't said every second.
+const RETRY_AFTER: f64 = 5.0;
 
 /// Whose memory: the same for every revision of one target.
 #[derive(Clone, Debug)]
@@ -76,6 +78,8 @@ pub struct Remembered {
     saved: Option<Snap>,
     /// A change not written yet, and since when it has read like this.
     typed: Option<(Snap, f64)>,
+    /// When the last write failed: `saved` stays as it was, so it is tried again.
+    failed_at: Option<f64>,
     /// A sentence for the reviewer: the memory could not be read or written.
     error: Option<String>,
     /// The saved memory could not be read: nothing is written until the review changes, so
@@ -214,6 +218,7 @@ pub(super) fn ensure(s: &mut State, home: Home) {
             memory,
             saved: None,
             typed: None,
+            failed_at: None,
             unread: error.is_some(),
             error,
             last_stop: None,
@@ -283,9 +288,10 @@ fn snap(s: &State) -> Option<Snap> {
     })
 }
 
-/// Capture the review into the session's memory and write it.
-fn save(s: &mut State) {
-    let Some(now) = snap(s) else { return };
+/// Capture the review into the session's memory and write it. False when the write failed:
+/// the review is not taken for saved.
+fn save(s: &mut State) -> bool {
+    let Some(now) = snap(s) else { return true };
     let State {
         review, review_ui, ..
     } = s;
@@ -293,18 +299,24 @@ fn save(s: &mut State) {
         review.as_ref(),
         review_ui.real.as_mut().and_then(|x| x.memory.as_mut()),
     ) else {
-        return;
+        return true;
     };
     let p = &now.place;
     m.memory.capture(r, p.stop, p.act, &p.visited);
-    m.saved = Some(now);
     m.typed = None;
     m.unread = false;
     let (home, memory) = (m.home.clone(), m.memory.clone());
-    write(s, &home, &memory);
+    let ok = write(s, &home, &memory);
+    if let Some(m) = s.review_ui.real.as_mut().and_then(|x| x.memory.as_mut())
+        && ok
+    {
+        m.saved = Some(now);
+    }
+    ok
 }
 
-fn write(s: &mut State, home: &Home, memory: &Memory) {
+/// Write `memory` to `home`; false (and the error kept to be said) when it couldn't be.
+fn write(s: &mut State, home: &Home, memory: &Memory) -> bool {
     let dir = dir(s);
     let result = match home {
         Home::PullRequest { repo, number } => {
@@ -316,12 +328,14 @@ fn write(s: &mut State, home: &Home, memory: &Memory) {
         },
     }
     .map_err(|e| format!("Could not save review progress. {e}"));
+    let ok = result.is_ok();
     if let (Err(e), Some(m)) = (
         result,
         s.review_ui.real.as_mut().and_then(|x| x.memory.as_mut()),
     ) {
         m.error = Some(e);
     }
+    ok
 }
 
 /// Write the memory about a second after the review last changed, and at once when the
@@ -345,6 +359,11 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     };
     if m.saved.as_ref() == Some(&cur) {
         m.typed = None;
+        m.failed_at = None;
+        return told;
+    }
+    if let Some(at) = m.failed_at.filter(|at| now < at + RETRY_AFTER) {
+        tx.wake_at(at + RETRY_AFTER);
         return told;
     }
     let since = match &m.typed {
@@ -358,7 +377,10 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.wake_at(since + SAVE_AFTER);
         return told;
     }
-    save(s);
+    let ok = save(s);
+    if let Some(m) = s.review_ui.real.as_mut().and_then(|x| x.memory.as_mut()) {
+        m.failed_at = (!ok).then_some(now);
+    }
     told
 }
 

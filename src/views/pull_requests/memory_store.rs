@@ -178,6 +178,7 @@ mod tests {
                     text: "Check it".into(),
                     severity: Severity::Blocking,
                     update: false,
+                    github: Some("PRRC_kwDOA1".into()),
                 }],
             }],
             last_round: Some(Round {

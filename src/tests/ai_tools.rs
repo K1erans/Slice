@@ -624,7 +624,11 @@ fn ai_every_tool_asks_for_plain_text() {
     let _ = run(&setup, Tool::Custom, &["A rule.".into()]);
     let _ = run(&setup, Tool::Tour, &[]);
     let _ = run(&setup, Tool::Semantic, &[]);
-    let mut ask = Ask::start(setup.clone(), ai::prepare(&setup, Tool::Ask, &[]));
+    let mut ask = Ask::start(
+        setup.clone(),
+        ai::prepare(&setup, Tool::Ask, &[]),
+        Vec::new(),
+    );
     ask.ask("Why?", None);
     answer(&mut ask);
     let prompts = fake.prompts();
@@ -778,7 +782,11 @@ fn answer(ask: &mut Ask) -> AskEvent {
 fn ai_ask_follow_ups_go_to_the_same_session() {
     let fake = Fake::new();
     let setup = fake.setup(branch(), files());
-    let mut ask = Ask::start(setup.clone(), ai::prepare(&setup, Tool::Ask, &[]));
+    let mut ask = Ask::start(
+        setup.clone(),
+        ai::prepare(&setup, Tool::Ask, &[]),
+        Vec::new(),
+    );
     assert!(!ask.ask("   ", None));
     let selection = Selection {
         file: "a.rs".into(),
@@ -817,7 +825,11 @@ fn ai_ask_starts_a_new_session_with_the_conversation_when_the_last_one_ended() {
     let fake = Fake::new();
     fake.touch("ask.once");
     let setup = fake.setup(branch(), files());
-    let mut ask = Ask::start(setup.clone(), ai::prepare(&setup, Tool::Ask, &[]));
+    let mut ask = Ask::start(
+        setup.clone(),
+        ai::prepare(&setup, Tool::Ask, &[]),
+        Vec::new(),
+    );
     ask.ask("Why this key?", None);
     assert_eq!(answer(&mut ask), AskEvent::Answer("Answer 1".into()));
     ask.ask("And retries?", None);
@@ -852,7 +864,11 @@ fn ai_ask_cancel_stops_the_turn_and_the_next_question_starts_again() {
     let fake = Fake::new();
     fake.touch("ask.slow");
     let setup = fake.setup(branch(), files());
-    let mut ask = Ask::start(setup.clone(), ai::prepare(&setup, Tool::Ask, &[]));
+    let mut ask = Ask::start(
+        setup.clone(),
+        ai::prepare(&setup, Tool::Ask, &[]),
+        Vec::new(),
+    );
     ask.ask("Slow?", None);
     wait_for("the session", || !fake.pids().is_empty());
     ask.cancel();
@@ -876,7 +892,7 @@ fn ai_ask_dropped_ends_its_session_busy_or_idle() {
     let setup = fake.setup(branch(), files());
     let plan = ai::prepare(&setup, Tool::Ask, &[]);
     // Idle: the session is closed after its last answer.
-    let mut ask = Ask::start(setup.clone(), plan.clone());
+    let mut ask = Ask::start(setup.clone(), plan.clone(), Vec::new());
     ask.ask("Why?", None);
     assert_eq!(answer(&mut ask), AskEvent::Answer("Answer 1".into()));
     let pid = fake.pids()[0].clone();
@@ -885,7 +901,7 @@ fn ai_ask_dropped_ends_its_session_busy_or_idle() {
 
     // Busy: the question being answered is stopped.
     fake.touch("ask.slow");
-    let mut ask = Ask::start(setup, plan);
+    let mut ask = Ask::start(setup, plan, Vec::new());
     ask.ask("Slow?", None);
     wait_for("the second session", || fake.pids().len() == 2);
     let pid = fake.pids()[1].clone();
@@ -931,7 +947,7 @@ fn ai_what_will_be_sent_lists_files_noise_and_instructions() {
             .prompt
             .contains("The change: uncommitted changes on branch 'topic'.")
     );
-    let mut ask = Ask::start(setup, plan);
+    let mut ask = Ask::start(setup, plan, Vec::new());
     let old = Selection {
         file: "a.rs".into(),
         side: Side::Old,

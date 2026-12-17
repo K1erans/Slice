@@ -1,10 +1,13 @@
 //! The panels' own bookkeeping, through the app on a fixture repository: Custom review's rules shared by every
-//! panel of one repository.
+//! panel of one repository, and Ask AI following the change it is about.
+use std::fs;
+use std::time::{Duration, Instant};
+
 use rune::Runtime;
 
 use super::*;
-use crate::local::tests::open_local;
-use crate::tests::ai_ui::changed_repo;
+use crate::local::tests::{open_local, settle};
+use crate::tests::ai_ui::{Fake, changed_repo, press, shows, tools_tab, wait};
 
 const LOCAL: ReviewTarget = ReviewTarget::LocalChanges;
 const BRANCH: ReviewTarget = ReviewTarget::Branch;
@@ -75,4 +78,63 @@ fn custom_review_rules_are_one_list_for_every_panel_of_a_repository() {
         rules(&rt, &BRANCH),
         (strings(&["Log no keys"]), "Log no keys".to_owned())
     );
+}
+
+/// The revision the local changes' panel read.
+fn revision(rt: &Runtime<State>) -> Option<Revision> {
+    panel(&rt.state, &LOCAL)
+        .and_then(Panel::setup)
+        .map(|s| s.revision.clone())
+}
+
+#[test]
+fn ask_ai_follow_ups_after_the_change_moves_on_start_a_session_on_the_new_change() {
+    let repo = changed_repo();
+    let fake = Fake::new();
+    let mut rt = tools_tab(&repo, &fake);
+    press(&mut rt, "tools/method/ask");
+    press(&mut rt, "tools/prompt/0");
+    wait(&mut rt, "the first answer", |rt| shows(rt, "Answer 1"));
+    let first = revision(&rt);
+    assert!(first.is_some());
+
+    // An edit: the panel reads the change again.
+    fs::write(repo.root.join("a.rs"), "fn a() { retry(3); }\n").unwrap();
+    rt.update(crate::local::refresh);
+    settle(&mut rt);
+    let start = Instant::now();
+    while revision(&rt) == first || revision(&rt).is_none() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the change is read again"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        rt.frame(0.05);
+    }
+
+    // The walkthrough reloads for the new change; back to the tools.
+    if rt.find("tools/ask").is_none() {
+        press(&mut rt, "review/tab/tools");
+    }
+    press(&mut rt, "tools/prompt/2");
+    wait(&mut rt, "the follow-up's answer", |rt| {
+        panel(&rt.state, &LOCAL).is_some_and(|p| p.turns.len() == 2 && p.turns[1].answer.is_some())
+    });
+    assert_eq!(fake.runs(), 2, "a new session for the new change");
+    let p = panel(&rt.state, &LOCAL).expect("the panel");
+    assert_eq!(
+        p.turns[0].answer.as_deref(),
+        Some("Answer 1"),
+        "the conversation is kept"
+    );
+    assert_eq!(
+        p.turns[1].answer.as_deref(),
+        Some("Answer 1"),
+        "the new session's first turn"
+    );
+    assert!(
+        fake.prompts().contains("The conversation so far"),
+        "the new session carries the earlier turns"
+    );
+    assert!(fake.prompts().contains("retry(3)"), "and the new change");
 }

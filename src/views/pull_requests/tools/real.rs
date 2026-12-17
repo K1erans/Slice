@@ -37,6 +37,8 @@ pub(crate) struct Panel {
     pub(super) rules_edit: TextEdit,
     pub(super) rules_error: Option<String>,
     pub(super) ask: Option<ai::Ask>,
+    /// The revision and runner `ask`'s session was started for.
+    ask_for: Option<(Revision, ai::Runner)>,
     /// The conversation so far (a copy of the session's turns).
     pub(super) turns: Vec<ai::Turn>,
     pub(super) question: TextEdit,
@@ -129,6 +131,7 @@ impl Panel {
             rules_edit: TextEdit::default(),
             rules_error: None,
             ask: None,
+            ask_for: None,
             turns: Vec::new(),
             question: TextEdit::default(),
             selection: None,
@@ -507,12 +510,16 @@ pub(super) fn ask(s: &mut State, target: &ReviewTarget, question: Option<&str>, 
     if q.is_empty() || p.asking.is_some() {
         return;
     }
-    if p.ask.is_none() {
+    // A new session when the change or who answers has moved on since the last one started: the old one knows
+    // only the old patch and runs on the old runner. It carries the conversation so far.
+    let now_for = p.setup().map(|s| (s.revision.clone(), s.runner.clone()));
+    if p.ask.is_none() || (now_for.is_some() && now_for != p.ask_for) {
         let Some(setup) = p.setup().cloned() else {
             return;
         };
         let plan = ai::prepare(&setup, Tool::Ask, &[]);
-        p.ask = Some(ai::Ask::start(setup, plan));
+        p.ask = Some(ai::Ask::start(setup, plan, p.turns.clone()));
+        p.ask_for = now_for;
     }
     let selection = p.selection.clone();
     let asked = p.ask.as_mut().is_some_and(|a| a.ask(&q, selection));

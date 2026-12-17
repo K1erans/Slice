@@ -38,6 +38,7 @@ while IFS= read -r line; do
       continue
       ;;
   esac
+  printf '%s\n' "$line" >> "$HOME/prompts"
   turn=$((turn+1))
   pass=ask
   case "$line" in
@@ -109,6 +110,11 @@ impl Fake {
 
     pub(crate) fn runs(&self) -> usize {
         self.read("runs").lines().count()
+    }
+
+    /// Every line the fake was sent (prompts and follow-ups), across its sessions.
+    pub(crate) fn prompts(&self) -> String {
+        self.read("prompts")
     }
 
     pub(crate) fn pids(&self) -> Vec<String> {
@@ -203,7 +209,7 @@ pub(crate) fn changed_repo() -> Repo {
 }
 
 /// The review page of the repository's local changes, on its Review tools tab.
-fn tools_tab(repo: &Repo, fake: &Fake) -> Runtime<State> {
+pub(crate) fn tools_tab(repo: &Repo, fake: &Fake) -> Runtime<State> {
     let mut rt = open_local(repo);
     rt.state.review_ui.engine = Some(fake.engine());
     click(&mut rt, "changes/review");
@@ -212,7 +218,7 @@ fn tools_tab(repo: &Repo, fake: &Fake) -> Runtime<State> {
     rt
 }
 
-fn press(rt: &mut Runtime<State>, key: &str) {
+pub(crate) fn press(rt: &mut Runtime<State>, key: &str) {
     assert!(rt.find(key).is_some(), "missing {key}");
     rt.click(key);
     settle(rt);

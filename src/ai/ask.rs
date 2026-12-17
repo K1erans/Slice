@@ -67,20 +67,25 @@ pub struct Ask {
 }
 
 impl Ask {
-    /// Ready for the first question; no session starts until it is asked.
-    pub fn start(setup: Setup, plan: Plan) -> Ask {
+    /// Ready for the next question after `turns` (none: the first); no session starts until it is asked. The first
+    /// session carries the earlier turns' questions and answers.
+    pub fn start(setup: Setup, plan: Plan, turns: Vec<Turn>) -> Ask {
         let (questions, inbox) = mpsc::channel();
         let (send, events) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let gone = Arc::new(AtomicBool::new(false));
         let (flag, ended) = (cancel.clone(), gone.clone());
-        thread::spawn(move || converse(&setup, &plan, &inbox, &send, &flag, &ended));
+        let history: Vec<(String, String)> = turns
+            .iter()
+            .filter_map(|t| Some((t.question.clone(), t.answer.clone()?)))
+            .collect();
+        thread::spawn(move || converse(&setup, &plan, history, &inbox, &send, &flag, &ended));
         Ask {
             questions,
             events,
             cancel,
             gone,
-            turns: Vec::new(),
+            turns,
             busy: false,
         }
     }
@@ -153,13 +158,13 @@ impl Drop for Ask {
 fn converse(
     setup: &Setup,
     plan: &Plan,
+    mut history: Vec<(String, String)>,
     inbox: &mpsc::Receiver<(String, Option<Selection>)>,
     send: &mpsc::Sender<AskEvent>,
     cancel: &AtomicBool,
     gone: &AtomicBool,
 ) {
     let mut session: Option<Conversation> = None;
-    let mut history: Vec<(String, String)> = Vec::new();
     // Ends when the Ask is dropped.
     while let Ok((question, selection)) = inbox.recv() {
         if gone.load(Ordering::Acquire) {

@@ -24,6 +24,19 @@ fn host(name: &str) -> Host {
     Host::parse(name).unwrap()
 }
 
+/// After [`kill_servers`], waits until the client sees its server die. Fails instead of
+/// hanging the run when no server was killed.
+fn wait_for_disconnect(client: &Client) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while client.connection().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the server connection did not end after kill_servers"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn installed(home: &Path, build: &BuildId) -> PathBuf {
     home.join(".local/share/slice/server").join(build.as_str())
 }
@@ -505,9 +518,7 @@ fn a_server_folder_others_can_write_is_refused() {
     );
     client.connect().unwrap();
     kill_servers(&ssh.home());
-    while client.connection().is_some() {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_disconnect(&client);
     let dir = installed(&ssh.home(), &build());
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o770)).unwrap();
     let before = ssh.commands().len();
@@ -1150,9 +1161,7 @@ fn a_parent_folder_others_can_write_is_refused() {
     ));
     client.connect().unwrap();
     kill_servers(&ssh.home());
-    while client.connection().is_some() {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_disconnect(&client);
     let slice = ssh.home().join(".local/share/slice");
     fs::set_permissions(&slice, fs::Permissions::from_mode(0o777)).unwrap();
     let err = client.connect().unwrap_err();

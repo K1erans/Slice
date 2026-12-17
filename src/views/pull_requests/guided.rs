@@ -162,7 +162,10 @@ fn open_guide(s: &mut State, n: u32, tx: &mut Tx) {
 
 pub(super) fn button(s: &State, p: &PullRequest, k: &Kit) -> El {
     let n = p.number;
-    let state = progress(s, p);
+    let state = match progress(s, p) {
+        Progress::Start if has_guide(s, n) => Progress::Resume(0, 0),
+        state => state,
+    };
     let (label, icon) = match state {
         Progress::Start if s.github.live.is_none() && s.settings.review_layout == ReviewLayout::SideBySide => {
             ("Guide + diff".into(), &PLAY)
@@ -191,6 +194,10 @@ pub fn open(s: &mut State, n: u32, tx: &mut Tx) {
     let Some(p) = super::progress::pr(s, n) else { return };
     if p.files.is_empty() || s.github.busy() {
         return;
+    }
+    // A connected PR's guide is where its review continues: the same session, not the stepper.
+    if has_guide(s, n) {
+        return open_guide(s, n, tx);
     }
     let changed = progress(s, p) == Progress::Changed;
     if let Some(live) = &s.github.live {

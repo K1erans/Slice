@@ -317,3 +317,75 @@ fn follow_up(opened: Opened) {
             .all(|c| c.kind != CommentKind::Line || c.github.is_some())
     );
 }
+
+#[test]
+fn line_comments_post_without_a_summary() {
+    variant(
+        module_path!(),
+        "line_comments_post_without_a_summary",
+        false,
+        no_summary,
+    );
+}
+
+fn no_summary(opened: Opened) {
+    use crate::views::pull_requests::{ReviewKind, pending};
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    open_guide(&mut rt);
+    let missing = |rt: &Runtime<State>, kind| pending::blocked(&rt.state, 42, kind);
+
+    // No line comment going out: Comment and Request changes still want a summary, and a
+    // blank one is no summary.
+    rt.update(|s, _| s.prs_ui.review.replace_text("  \n "));
+    for kind in [ReviewKind::Comment, ReviewKind::RequestChanges] {
+        assert_eq!(missing(&rt, kind), Some("Add a summary first"));
+    }
+    assert_eq!(missing(&rt, ReviewKind::Approve), None);
+    post_as(&mut rt, ReviewAction::RequestChanges);
+    assert!(take_review().is_none(), "nothing sent without a summary");
+    assert!(rt.state.review.as_ref().unwrap().posted.is_empty());
+
+    // A guide line comment: Request changes goes out with no summary, as a first post.
+    review(&mut rt, |r| {
+        r.line_comments.push(LineComment {
+            id: 1,
+            file: "test.rs".into(),
+            side: Side::Additions,
+            start: 1,
+            end: 1,
+            text: "Name it fresh".into(),
+            severity: Severity::Blocking,
+            from_last_round: false,
+        })
+    });
+    assert_eq!(missing(&rt, ReviewKind::RequestChanges), None);
+    landed("PRR_1", &[("PRRC_1", "**Blocking:** Name it fresh")]);
+    post_as(&mut rt, ReviewAction::RequestChanges);
+    assert_eq!(rt.state.github.error, None);
+    let first = take_review().expect("the review went out");
+    assert_eq!(first["event"], "REQUEST_CHANGES");
+    assert_eq!(first["body"].as_str().unwrap_or_default(), "");
+    assert_eq!(bodies(&first), ["**Blocking:** Name it fresh"]);
+    assert!(unsent(&rt).is_empty());
+
+    // A follow-up Comment with only a new note (written in Files) needs no summary either.
+    reader_note(&mut rt, "One more");
+    assert_eq!(missing(&rt, ReviewKind::Comment), None);
+    landed("PRR_2", &[("PRRC_2", "One more")]);
+    post_as(&mut rt, ReviewAction::Comment);
+    assert_eq!(rt.state.github.error, None);
+    let second = take_review().expect("the follow-up went out");
+    assert_eq!(second["event"], "COMMENT");
+    assert_eq!(second["body"].as_str().unwrap_or_default(), "");
+    assert_eq!(bodies(&second), ["One more"]);
+    let r = rt.state.review.as_ref().unwrap();
+    assert_eq!(r.posted.len(), 2);
+    assert!(r.unsent().is_empty());
+
+    // Nothing left to carry: the summary is required again.
+    assert_eq!(
+        missing(&rt, ReviewKind::Comment),
+        Some("Add a summary first")
+    );
+}

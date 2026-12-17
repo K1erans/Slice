@@ -9,7 +9,6 @@
 //! comment, or the summary of the review that carried it), never a second copy. The demo
 //! workspace (`Review::real` is `None`) keeps its mock post.
 
-use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::thread::JoinHandle;
 
@@ -95,9 +94,9 @@ fn body(r: &Review) -> String {
     parts.join("\n\n")
 }
 
-/// A post past the submit button: what it sends and how far it got. Held here rather than in
-/// `DialogsUi` (`sending` is its flag there) because it owns a worker thread.
-struct Flight {
+/// A post past the submit button: what it sends and how far it got (`DialogsUi::flight`;
+/// `sending` is what the dialog shows of it).
+pub(super) struct Flight {
     n: u32,
     action: ReviewAction,
     /// Comments the new review carries, recorded once it lands.
@@ -119,10 +118,6 @@ enum Stage {
 struct Work {
     landed: Option<crate::github::Result<Landed>>,
     edited: crate::github::Result<()>,
-}
-
-thread_local! {
-    static FLIGHT: RefCell<Option<Flight>> = const { RefCell::new(None) };
 }
 
 /// Mirror the open real guide's unsent comments into its connected PR's pending review, after
@@ -321,8 +316,7 @@ pub(super) fn post(s: &mut State, n: u32, tx: &mut Tx) {
         work(s, n, None, false, changes.clone())
     };
     s.review_ui.dialogs.sending = Some((action, inline));
-    let flight = Flight { n, action, news, edits, changes, stage };
-    FLIGHT.with(|f| *f.borrow_mut() = Some(flight));
+    s.review_ui.dialogs.flight = Some(Flight { n, action, news, edits, changes, stage });
 }
 
 /// The worker that reads back what the review became (`read`) and sends the edits.
@@ -336,14 +330,6 @@ fn work(s: &State, n: u32, index: Option<usize>, read: bool, changes: Vec<Edit>)
         Work { landed, edited: repo.edit(&changes) }
     });
     Stage::Work { index, job }
-}
-
-/// Keep the frame coming while a post's worker runs. `dialogs::poll` calls [`poll`] without
-/// the transaction, so the age clock's tick ([`super::posted::tick`]) asks for the wake.
-pub(super) fn wake(now: f64, tx: &mut Tx) {
-    if FLIGHT.with(|f| matches!(f.borrow().as_ref().map(|f| &f.stage), Some(Stage::Work { .. }))) {
-        tx.wake_at(now + 0.05);
-    }
 }
 
 /// Record on the open review that a post to PR `n` landed at `now` with `comments`. A plain
@@ -390,15 +376,19 @@ fn learn(r: &mut Review, index: usize, landed: Landed) {
 /// accepted, record it and read back what it became while the edits go out; once those are
 /// through, the done screen says what went out. Refused, the dialog stays with the reason and
 /// nothing refused is recorded.
-pub(super) fn poll(s: &mut State, now: f64) -> bool {
+pub(super) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     if s.review_ui.dialogs.sending.is_some()
-        && let Some(flight) = FLIGHT.with(|f| f.borrow_mut().take())
+        && let Some(flight) = s.review_ui.dialogs.flight.take()
     {
         changed = true;
         if let Some(flight) = advance(s, now, flight) {
             changed = false;
-            FLIGHT.with(|f| *f.borrow_mut() = Some(flight));
+            // Keep the frame coming while its worker runs.
+            if matches!(flight.stage, Stage::Work { .. }) {
+                tx.wake_at(now + 0.05);
+            }
+            s.review_ui.dialogs.flight = Some(flight);
         }
     }
     sync(s);

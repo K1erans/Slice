@@ -76,14 +76,12 @@ fn frame_draft(s: &State) -> Option<(String, String)> {
         .map(|d| (d.file.clone(), ui.draft_text.text.clone()))
 }
 
-/// Chapter steps → Full diff → Chapter steps → Full diff keeps the chapter and the open composer.
+/// Full diff → Chapter steps → Full diff keeps the chapter and the open composer.
 fn toggle_keeps_the_place(rt: &mut Runtime<State>, file: &str) {
     assert!(
-        rt.find("review/work").is_some() && rt.find("review/work-mode").is_some(),
-        "a real guide opens on its chapter steps, the full diff a toggle away"
+        rt.find("review/full-diff").is_some() && rt.find("review/work-mode").is_some(),
+        "a real guide opens on the full diff, like the demo, its chapter steps a toggle away"
     );
-    press(rt, "review/work-mode/segment0");
-    assert!(rt.find("review/full-diff").is_some());
     rt.update(|s, _| frame::go(s, Stop::Card(1), 0));
     run(rt, 0.2);
     draft(rt, file, "Name it fresh");

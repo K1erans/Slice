@@ -7,6 +7,7 @@
 mod accounts;
 mod ai;
 mod app;
+mod connectors;
 mod github;
 mod local;
 mod icons;

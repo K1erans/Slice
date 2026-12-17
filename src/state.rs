@@ -51,6 +51,7 @@ pub enum SettingsTab {
     Account,
     Git,
     GuidedReview,
+    Connectors,
     Appearance,
     Shortcuts,
     #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -515,6 +516,8 @@ pub struct State {
     /// Set while a merge has stopped on conflicts.
     pub merge: Option<MergeInProgress>,
     pub settings: Settings,
+    /// The reviewer's connectors, their send log, and a send in progress.
+    pub connectors: crate::connectors::Connectors,
 
     // View-local state, one per area. Each is owned by that area's file.
     pub sidebar_ui: views::sidebar::SidebarUi,
@@ -576,6 +579,7 @@ impl State {
                 }
                 st
             },
+            connectors: crate::connectors::Connectors::load(),
             sidebar_ui: Default::default(),
             toolbar_ui: Default::default(),
             changes_ui: Default::default(),

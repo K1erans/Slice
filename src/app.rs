@@ -241,6 +241,10 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("layout-rail", |s| s.settings.layout = Layout::Rail),
     ("layout-tabs", |s| s.settings.layout = Layout::Tabs),
     ("changes-compact", |s| s.settings.compact_files = true),
+    // --- automations (views/pull_requests/automations.rs) ---
+    ("automations", views::pull_requests::automations::scene_list),
+    ("automations-editor", views::pull_requests::automations::scene_editor),
+    ("automations-empty", views::pull_requests::automations::scene_empty),
 ];
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -259,6 +263,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         // A connected PR's guide takes the inbox's place until Back returns to the PR.
         let page = if pr_guide_shown(s) {
             views::review::view(s, &k, &mut layer)
+        } else if s.route == Route::Automations {
+            views::pull_requests::automations::view(s, &k, &mut layer)
         } else {
             views::pull_requests::view(s, live.filter, &k, &mut layer)
         };

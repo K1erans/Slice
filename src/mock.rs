@@ -338,6 +338,8 @@ pub fn pull_requests() -> Vec<PullRequest> {
             additions: 214,
             deletions: 97,
             review_requested: true,
+            head_sha: String::new(),
+            labels: vec![],
             mine: false,
             unread: true,
             comments: vec![PrComment {
@@ -371,6 +373,8 @@ pub fn pull_requests() -> Vec<PullRequest> {
             additions: 88,
             deletions: 3,
             review_requested: true,
+            head_sha: String::new(),
+            labels: vec![],
             mine: false,
             unread: false,
             comments: Vec::new(),
@@ -398,6 +402,8 @@ pub fn pull_requests() -> Vec<PullRequest> {
             additions: 12,
             deletions: 4,
             review_requested: false,
+            head_sha: String::new(),
+            labels: vec![],
             mine: true,
             unread: false,
             comments: vec![PrComment {
@@ -434,6 +440,8 @@ pub fn pull_requests() -> Vec<PullRequest> {
             additions: 1,
             deletions: 1,
             review_requested: false,
+            head_sha: String::new(),
+            labels: vec![],
             mine: false,
             unread: false,
             comments: Vec::new(),
@@ -576,7 +584,8 @@ pub fn settings() -> Settings {
         confirm_force_push: true,
         diff_font_size: 12,
         show_whitespace: false,
-        guide: crate::guide::GuideSettings::default(),
+        // Saved in `<config>/guide.json`; the defaults in tests and on a first launch.
+        guide: crate::guide::prefs::load(),
         theme_id: crate::theme::DEFAULT_ID.into(),
         custom_themes: Vec::new(),
     }

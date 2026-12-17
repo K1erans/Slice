@@ -1,5 +1,6 @@
 //! One ordered SSH byte stream. Only EOF between complete envelopes is clean.
 use serde::{Deserialize, Serialize};
+use slice_core::harness::Tools;
 use slice_core::protocol::{self, Request, VERSION};
 use std::io;
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World, serve_tests};
@@ -49,7 +50,8 @@ impl Host for Frames {
                 if ctx.bug.is_some() && offset == 0 {
                     wire.pop();
                 }
-                let result = protocol::serve(wire.as_slice(), io::sink(), "fixture");
+                let result =
+                    protocol::serve(wire.as_slice(), io::sink(), "fixture", Tools::system());
                 match (offset, result) {
                     (0, Ok(())) => {}
                     (0, Err(e)) => return Err(Failure::assert("complete-stream", e.to_string())),

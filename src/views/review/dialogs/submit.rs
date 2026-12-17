@@ -1,6 +1,7 @@
 //! "Post your review to GitHub" (pr.tsx `SubmitReviewDialog`): pick the
 //! decision, edit the summary (your global comments), see the suggestion,
-//! then post (mock "Posting…") or just print it.
+//! then post (mock "Posting…") or just print it. A real guide of a connected PR posts its
+//! pending review to GitHub instead (`github.rs`), with the summary being that review's.
 //!
 //! A pull request can be posted to more than once. After the first review the
 //! dialog is a **follow-up**: it sends only what is new or edited since
@@ -10,7 +11,7 @@
 use rune::{El, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit, RadioGroup, RadioItem, Spinner, TextArea};
 
-use super::{Open, POST_SECS, posted};
+use super::{Open, POST_SECS, github, posted};
 use crate::guide::{CommentKind, PostedComment, Review, ReviewAction, ReviewTarget, Severity, Submitted};
 use crate::state::*;
 use crate::icons;
@@ -51,6 +52,9 @@ fn pr_number(s: &State) -> Option<u32> {
 }
 
 fn is_own(s: &State) -> bool {
+    if let Some(n) = github::pr(s) {
+        return github::own(s, n);
+    }
     pr_number(s).is_some_and(|n| s.pull_requests.iter().any(|p| p.number == n && p.mine))
 }
 
@@ -64,7 +68,7 @@ fn verb(a: ReviewAction, follow_up: bool) -> &'static str {
 }
 
 fn set_action(s: &mut State, a: ReviewAction) {
-    if s.review_ui.dialogs.posting.is_some() || (is_own(s) && a != ReviewAction::Comment) {
+    if busy(s) || (is_own(s) && a != ReviewAction::Comment) {
         return;
     }
     s.review_ui.dialogs.action = Some(a);
@@ -76,6 +80,9 @@ fn set_action(s: &mut State, a: ReviewAction) {
 fn nothing_to_post(s: &State) -> Option<&'static str> {
     let Some(r) = s.review.as_ref() else { return Some("No review is open") };
     let a = s.review_ui.dialogs.action.unwrap_or(ReviewAction::Comment);
+    if let Some(n) = github::pr(s) {
+        return github::blocked(s, n, a);
+    }
     let has_content =
         r.outgoing().iter().any(|c| c.kind != CommentKind::Global) || !s.review_ui.dialogs.summary.text.trim().is_empty();
     if has_content {
@@ -95,9 +102,18 @@ fn empty_comment(s: &State) -> bool {
     nothing_to_post(s).is_some()
 }
 
-/// "Post review": starts the mock post; [`super::poll`] finishes it.
-fn post(s: &mut State, tx: &mut Tx) {
-    if s.review_ui.dialogs.posting.is_some() || empty_comment(s) {
+/// A post is in flight, mock or real.
+fn busy(s: &State) -> bool {
+    s.review_ui.dialogs.posting.is_some() || s.review_ui.dialogs.sending.is_some()
+}
+
+/// "Post review": starts the mock post; [`super::poll`] finishes it. A real guide's goes to GitHub.
+pub(super) fn post(s: &mut State, tx: &mut Tx) {
+    if busy(s) || empty_comment(s) {
+        return;
+    }
+    if let Some(n) = github::pr(s) {
+        github::post(s, n, tx);
         return;
     }
     let due = tx.clock() + POST_SECS;
@@ -132,6 +148,8 @@ pub(in crate::views::review) fn record_post(
     let ui = &mut s.review_ui.dialogs;
     ui.now = ui.now.max(at);
     ui.age_wake = None;
+    // A real guide's review landed: the next revision carries it over.
+    crate::views::review::job::remember::record_round(s, Some(action));
     Some((follow_up, sent))
 }
 
@@ -180,7 +198,7 @@ pub(super) fn finish_post(s: &mut State, tx: &mut Tx) {
 
 /// "Don't post, just print it".
 fn print_only(s: &mut State) {
-    if s.review_ui.dialogs.posting.is_some() {
+    if busy(s) {
         return;
     }
     let action = s.review_ui.dialogs.action.unwrap_or(ReviewAction::Comment);
@@ -303,10 +321,11 @@ pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let m = colors();
     let (Some(r), Some(n)) = (s.review.as_ref(), pr_number(s)) else { return };
     let ui = &s.review_ui.dialogs;
-    let pr = s.pull_requests.iter().find(|p| p.number == n);
+    let real = github::pr(s);
+    let pr = s.pull_requests.iter().find(|p| p.number == n).filter(|_| real.is_none());
     let own = is_own(s);
     let action = ui.action.unwrap_or(ReviewAction::Comment);
-    let busy = ui.posting.is_some();
+    let busy = busy(s);
     let (suggested, _) = r.suggested_action();
     let reason = suggestion_reason(r);
     let shows_suggestion = !(own && suggested != ReviewAction::Comment);
@@ -394,23 +413,29 @@ pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             .w_full()
             .gap(8.0)
             .child(text("Summary").font(ty::LABEL_MEDIUM).color(m.fg))
-            .child(
-                TextArea::new(&ui.summary)
+            .child({
+                // A real guide's summary is its pending review's, shared with the PR reader.
+                let area = TextArea::new(if real.is_some() { &s.prs_ui.review } else { &ui.summary })
                     .label("Summary")
                     .placeholder(placeholder)
                     .width(None)
                     .rows(if standing.is_some() { 3 } else { 4 })
                     .read_only(busy)
-                    .return_inserts_newline(true)
-                    .on_edit(|s: &mut State| &mut s.review_ui.dialogs.summary)
-                    .build(k)
-                    .key("review/submit/summary"),
-            ),
+                    .return_inserts_newline(true);
+                let area = if real.is_some() {
+                    area.on_edit(|s: &mut State| &mut s.prs_ui.review)
+                } else {
+                    area.on_edit(|s: &mut State| &mut s.review_ui.dialogs.summary)
+                };
+                area.build(k).key("review/submit/summary")
+            }),
     );
 
     // Counts: what goes out. In a follow-up, only the new and the edited.
     let count = |kind: CommentKind| outgoing.iter().filter(|c| c.kind == kind && !c.update).count();
     let (inline, chapter) = (count(CommentKind::Line), count(CommentKind::Chapter));
+    // A real post carries every inline comment of the pending review, the reader's too.
+    let inline = real.map_or(inline, |n| github::inline(s, n));
     let placement = match standing {
         // An edited global comment goes out in the summary, so it isn't counted here.
         Some(_) => follow_up_placement(inline, chapter, outgoing.iter().filter(|c| c.update && c.kind != CommentKind::Global).count()),
@@ -432,13 +457,16 @@ pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             counts = counts.child(text(format!("This PR is {c}.")).font(ty::LABEL).color(m.warning));
         }
     }
+    if let Some(message) = real.and(s.github.error.as_ref().or(s.review_ui.dialogs.held.as_ref())) {
+        counts = counts.child(text(message.clone()).font(ty::LABEL).color(m.warning).wrap());
+    }
     body = body.child(counts);
 
     // Footer.
     let blocked = nothing_to_post(s);
     let empty = blocked.is_some();
     let mut primary =
-        Button::new(if busy { "Posting…" } else { verb(action, standing.is_some()) }).disabled(busy || empty).on_press(post);
+        Button::new(if busy { "Posting…" } else { verb(action, standing.is_some()) }).disabled(busy || empty).on_press(super::post);
     if busy {
         primary = primary.leading(Spinner::new().size(14.0).color(m.fg_muted).build(k));
     }
@@ -473,10 +501,13 @@ pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         )
         .child(primary);
 
-    let title = pr.map_or(String::new(), |p| p.title.clone());
+    let (repo, title) = match real.and_then(|n| crate::views::pull_requests::pending::title(s, n)) {
+        Some((repo, title, _)) => (repo, title),
+        None => (s.repo().full_name(), pr.map_or(String::new(), |p| p.title.clone())),
+    };
     let heading = if standing.is_some() { "Post a follow-up review" } else { "Post your review to GitHub" };
     Dialog::new("review/submit", heading)
-        .description(format!("{}#{n} · {title}", s.repo().full_name()))
+        .description(format!("{repo}#{n} · {title}"))
         .width(640.0)
         .fit()
         .body_padded(true)

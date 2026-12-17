@@ -5,19 +5,29 @@
 //! An agent sorts a diff into chapters (the heart of the change first, then
 //! its effects, then the glue) and the reviewer reads it chapter by chapter:
 //! each chapter puts a short overview next to the real diff. Slice's PR review
-//! and "Review changes" both run through this model. All data is MOCK
-//! (`mock_guide.rs`); "generating" is a fake timed progress log.
+//! and "Review changes" both run through this model. A real guide comes from
+//! the reviewer's harness through `format::parse`; the demo guides and their
+//! timed progress log are in `mock_guide.rs`.
 
 #![allow(dead_code)]
+
+pub mod doors;
+pub mod format;
+pub mod memory;
+pub mod noise;
+pub mod prefs;
+pub mod prompt;
+pub mod send;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::state::FileDiff;
+use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
 // The guide (what the agent writes)
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DoorKind {
     /// Cheap and easy to reverse.
     TwoWay,
@@ -35,7 +45,7 @@ impl DoorKind {
 }
 
 /// Per-chapter "merge danger" call.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Door {
     pub kind: DoorKind,
     /// Why it is a one-way or two-way door.
@@ -46,7 +56,7 @@ pub struct Door {
     pub ramifications: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SketchFormat {
     /// +/- line tinting.
     Diff,
@@ -56,7 +66,7 @@ pub enum SketchFormat {
 }
 
 /// Collapsible "Shape" sketch: call tree, component tree, file layout…
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Sketch {
     pub format: SketchFormat,
     /// "Call tree", "File layout", "Control flow".
@@ -66,7 +76,7 @@ pub struct Sketch {
 }
 
 /// A file a chapter points at.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiffRef {
     /// Must match a `FileDiff::path` in `Review::files`.
     pub file: String,
@@ -75,7 +85,7 @@ pub struct DiffRef {
 }
 
 /// Lines `start..=end` of the NEW version of a changed file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodeRef {
     pub file: String,
     pub start: u32,
@@ -92,7 +102,7 @@ impl CodeRef {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuizKind {
     Why,
     Tradeoff,
@@ -114,7 +124,7 @@ impl QuizKind {
 }
 
 /// Multiple choice; exactly one option matches the code.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QuizQuestion {
     pub kind: QuizKind,
     pub question: String,
@@ -126,7 +136,7 @@ pub struct QuizQuestion {
     pub refs: Vec<CodeRef>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Provenance {
     /// A person asked for it in words (plan, PR description, commit message).
     Stated,
@@ -149,7 +159,7 @@ impl Provenance {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Decision {
     /// "Session storage", "Retry policy".
     pub area: String,
@@ -164,7 +174,7 @@ pub struct Decision {
 }
 
 /// Where the code drifted from the reviewer's plan.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Deviation {
     pub planned: String,
     pub built: String,
@@ -173,7 +183,7 @@ pub struct Deviation {
 
 /// The decisions behind the change ("whiteboard defense") and the
 /// "Defend it" quiz.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Whiteboard {
     /// The 60-second version.
     pub summary: String,
@@ -189,7 +199,7 @@ pub struct Whiteboard {
 }
 
 /// One step from where execution enters down to the changed code.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CallFrame {
     /// `POST /api/refunds`, `RefundService.refund`.
     pub func: String,
@@ -198,7 +208,7 @@ pub struct CallFrame {
     pub note: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChangeEvidence {
     pub before: String,
     pub after: String,
@@ -207,7 +217,7 @@ pub struct ChangeEvidence {
 }
 
 /// Answered in the reviewer's own words; `answer` is the guide's own.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WrittenPrompt {
     pub question: String,
     pub answer: String,
@@ -217,7 +227,7 @@ pub struct WrittenPrompt {
 /// Read by risk: two-way chapters get pseudocode + one multiple-choice check
 /// (code folded); one-way chapters get call stack, evidence, pseudocode, the
 /// code in full, then 1-2 written prompts.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeepRead {
     pub pseudocode: String,
     /// One-way only. Entry first, changed code last.
@@ -231,7 +241,7 @@ pub struct DeepRead {
 }
 
 /// One chapter.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Section {
     /// Concept-level title, never a filename paraphrase.
     pub title: String,
@@ -248,7 +258,7 @@ pub struct Section {
 
 /// The reviewer's plan a guide was written against: the latest Claude Code
 /// session on the branch ("Against your plan · Claude Code session, 2 h ago").
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlanSource {
     /// "Claude Code session, 2 h ago".
     pub source: String,
@@ -256,7 +266,7 @@ pub struct PlanSource {
     pub messages: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Guide {
     /// From the PR title when there is one.
     pub title: String,
@@ -280,7 +290,7 @@ pub struct Guide {
 // ---------------------------------------------------------------------------
 // Comments and review memory
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Severity {
     Blocking,
     #[default]
@@ -299,14 +309,14 @@ impl Severity {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
     Additions,
     Deletions,
 }
 
 /// On a line or a range of one file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LineComment {
     pub id: u64,
     pub file: String,
@@ -316,12 +326,13 @@ pub struct LineComment {
     pub text: String,
     pub severity: Severity,
     /// Kept from the last round with "Still applies".
+    #[serde(default)]
     pub from_last_round: bool,
 }
 
 /// "Comment on this chapter". `section` indexes `Guide::sections`;
 /// `sections.len()` is "Everything else", `sections.len() + 1` is "Tests".
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SectionComment {
     pub id: u64,
     pub section: usize,
@@ -330,7 +341,7 @@ pub struct SectionComment {
 }
 
 /// About the whole change.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GlobalComment {
     pub id: u64,
     pub text: String,
@@ -361,7 +372,7 @@ impl CarryStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CarryDecision {
     Pending,
     /// "Still applies": back on its line, marked "From last round".
@@ -387,7 +398,10 @@ pub struct CarryEntry {
     pub id: u64,
     /// Empty unless `place` is [`CarryPlace::Line`].
     pub file: String,
+    /// Its lines, `line..=end` on `side`.
     pub line: u32,
+    pub side: Side,
+    pub end: u32,
     /// The anchored line's text.
     pub anchor: String,
     pub text: String,
@@ -432,7 +446,7 @@ pub enum ReviewStatus {
     Error(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReviewAction {
     Comment,
     Approve,
@@ -460,7 +474,7 @@ pub enum Submitted {
 
 /// What a comment is written on. Ids are unique across the three kinds; the
 /// kind says how a post sends it (on its lines, under its chapter, in the summary).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CommentKind {
     Line,
     Chapter,
@@ -468,7 +482,7 @@ pub enum CommentKind {
 }
 
 /// A comment exactly as one posted review sent it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PostedComment {
     pub id: u64,
     pub kind: CommentKind,
@@ -476,18 +490,29 @@ pub struct PostedComment {
     pub severity: Severity,
     /// An edit of a comment an earlier review already posted: sent as an
     /// update to that comment, never as a second copy of it.
+    #[serde(default)]
     pub update: bool,
+    /// The GitHub node id of what it became: the review comment for a line comment, the
+    /// review whose summary carried it for a chapter or global comment. `None` until GitHub's
+    /// reply was read back (and in the demo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
 }
 
 /// One review as it landed on the pull request. A pull request can get
 /// several from the same reviewer: the first, then follow-ups that carry only
 /// what is new since ([`Review::outgoing`]).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PostedReview {
-    /// App clock (seconds) when it landed.
+    /// App clock (seconds) when it landed. Meaningless after a restart: see `unix`.
+    #[serde(default)]
     pub at: f64,
+    /// Wall clock (Unix seconds) when it landed, so a restart can still say "Posted 2 days ago".
+    #[serde(default)]
+    pub unix: u64,
     pub action: ReviewAction,
     /// What this review sent. Comments posted before it are not in here.
+    #[serde(default)]
     pub comments: Vec<PostedComment>,
 }
 
@@ -540,7 +565,7 @@ pub struct StackLayer {
 }
 
 /// Jev's grade of a written answer against the code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JevVerdict {
     Matches,
     Generic,
@@ -559,10 +584,27 @@ impl JevVerdict {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Attempt {
     pub text: String,
+    #[serde(default)]
     pub verdict: Option<JevVerdict>,
+}
+
+/// Where a guide for real code came from. A review without one is the demo workspace's.
+#[derive(Clone, Debug)]
+pub struct RealGuide {
+    pub harness: slice_core::harness::Harness,
+    /// The model asked for; `None` is the tool's own default.
+    pub model: Option<String>,
+    /// "This computer", or the repository host's name.
+    pub place: String,
+    pub revision: crate::jobs::Revision,
+    /// Changed files left out of what was sent (noise and generated files). Not missed by the guide.
+    pub skipped: Vec<String>,
+    /// A pull request's declared door (its Merge Danger section); `None` is "not declared".
+    /// Always `None` for local changes and branches.
+    pub declared: Option<DoorKind>,
 }
 
 /// One guided review (of a PR, or of local changes). Owned by `State::review`.
@@ -585,6 +627,9 @@ pub struct Review {
     pub section_comments: Vec<SectionComment>,
     pub global_comments: Vec<GlobalComment>,
     pub carry_over: Vec<CarryEntry>,
+    /// Chapters flagged "Changed since you read it": read or ticked against an earlier
+    /// revision whose files have changed since (see [`memory::Memory::restore`]).
+    pub changed: BTreeSet<usize>,
     /// When the last round was sent: "2 days ago".
     pub round_at: String,
 
@@ -603,6 +648,8 @@ pub struct Review {
     /// says which comments are already on the pull request, so a follow-up
     /// sends only what is new ([`Review::outgoing`]).
     pub posted: Vec<PostedReview>,
+    /// Set for a guide of real code; `None` in the demo workspace.
+    pub real: Option<RealGuide>,
 }
 
 impl Review {
@@ -620,6 +667,7 @@ impl Review {
             section_comments: Vec::new(),
             global_comments: Vec::new(),
             carry_over: Vec::new(),
+            changed: BTreeSet::new(),
             round_at: String::new(),
             quiz_answers: Vec::new(),
             check_answers: BTreeMap::new(),
@@ -628,6 +676,7 @@ impl Review {
             stack: None,
             submitted: None,
             posted: Vec::new(),
+            real: None,
         }
     }
 
@@ -684,7 +733,7 @@ impl Review {
                     PostMark::Edited => true,
                     PostMark::Posted => return None,
                 };
-                Some(PostedComment { id, kind, text: text.to_owned(), severity, update })
+                Some(PostedComment { id, kind, text: text.to_owned(), severity, update, github: None })
             })
             .collect()
     }
@@ -703,7 +752,8 @@ impl Review {
     pub fn record_post(&mut self, at: f64, action: ReviewAction, with_summary: bool) -> &PostedReview {
         let mut comments = self.outgoing();
         comments.retain(|c| with_summary || c.kind != CommentKind::Global);
-        self.posted.push(PostedReview { at, action, comments });
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        self.posted.push(PostedReview { at, unix, action, comments });
         self.posted.last().expect("just pushed")
     }
 
@@ -801,6 +851,31 @@ pub struct GuideSettings {
     pub jev: bool,
     /// Generated files start folded.
     pub fold_generated: bool,
+    /// Real repositories: read the reviewer's latest coding session on the branch (off by
+    /// default). `use_plan` above stays the demo's sample-plan switch.
+    pub read_plan: bool,
+    /// Real repositories: the model and effort asked of each harness.
+    pub claude: HarnessChoice,
+    pub codex: HarnessChoice,
+    /// Whether a Jev key is stored, and where; `None` when Jev isn't connected. The key itself
+    /// is never held in state.
+    pub jev_key: Option<crate::jev::KeyStore>,
+}
+
+/// The model and effort a guide job asks of one harness. `None` leaves it to the tool.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessChoice {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+impl GuideSettings {
+    pub fn choice(&self, harness: slice_core::harness::Harness) -> &HarnessChoice {
+        match harness {
+            slice_core::harness::Harness::Claude => &self.claude,
+            slice_core::harness::Harness::Codex => &self.codex,
+        }
+    }
 }
 
 impl Default for GuideSettings {
@@ -813,6 +888,13 @@ impl Default for GuideSettings {
             use_plan: true,
             jev: false,
             fold_generated: true,
+            read_plan: false,
+            claude: HarnessChoice {
+                model: Some("sonnet".into()),
+                effort: None,
+            },
+            codex: HarnessChoice::default(),
+            jev_key: None,
         }
     }
 }

@@ -38,6 +38,11 @@ impl Tools {
         self.provider(provider).is_ok()
     }
 
+    /// The harness rules these tools run Codex and Claude Code with, for AI jobs on this computer.
+    pub fn harness(&self) -> &harness::Tools {
+        &self.0
+    }
+
     #[cfg(test)]
     pub fn fixture(dir: &std::path::Path) -> Self {
         Self(harness::Tools::fixture(dir))

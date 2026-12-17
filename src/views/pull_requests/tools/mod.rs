@@ -1,8 +1,15 @@
-//! Interactive review prototypes, available only in the sample repository.
-//! No providers, processes, network requests or file writes.
+//! The Review tools panel. In the demo workspace it is an interactive prototype (`reviewers`,
+//! `explore`, `sample`: no providers, processes, network requests or file writes); on a connected
+//! pull request, local changes and a branch the tools are real AI jobs (`real`, `real_view`).
 mod explore;
+pub(super) mod real;
+pub(super) mod real_view;
+mod results;
+pub(crate) mod history;
 mod reviewers;
 mod sample;
+pub(crate) mod scenes;
+
 
 use super::{LineDraft, PrTab};
 use crate::{
@@ -77,10 +84,10 @@ fn get(s: &mut State, n: u32) -> &mut Tools {
 }
 
 pub(super) fn open(s: &mut State, n: u32) {
-    if s.github.live.is_some() {
-        return;
-    }
     s.prs_ui.tab = PrTab::Tools;
+    if s.github.live.is_some() {
+        return real::open(s, crate::guide::ReviewTarget::PullRequest(n));
+    }
     s.prs_ui.methods.entry(n).or_insert_with(|| {
         let mut t = Tools {
             codex: true,
@@ -95,6 +102,9 @@ pub(super) fn open(s: &mut State, n: u32) {
 
 pub(super) fn ask(s: &mut State, tx: &mut Tx) {
     let Some(d) = s.prs_ui.line_draft.clone() else { return };
+    if s.github.live.is_some() {
+        return real::ask_about(s, &d, tx);
+    }
     let n = d.number;
     open(s, n);
     let t = get(s, n);
@@ -104,10 +114,10 @@ pub(super) fn ask(s: &mut State, tx: &mut Tx) {
 }
 
 pub(super) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let mut changed = real::poll(s, now, tx);
     if s.github.live.is_some() {
-        return false;
+        return changed;
     }
-    let mut changed = false;
     for (&n, t) in &mut s.prs_ui.methods {
         let Some((method, until)) = t.running else { continue };
         if now < until {
@@ -131,6 +141,12 @@ fn show_file(s: &mut State, i: usize) {
 }
 
 pub(super) fn shows_diff(s: &State, n: u32) -> bool {
+    if s.github.live.is_some() {
+        return real::panel(s, &crate::guide::ReviewTarget::PullRequest(n)).is_some_and(|p| {
+            matches!(p.method, Method::Commits | Method::Stack)
+                || p.method == Method::Semantic && p.slot(crate::ai::Tool::Semantic).open_change.is_some()
+        });
+    }
     s.prs_ui
         .methods
         .get(&n)
@@ -146,6 +162,9 @@ pub(super) fn unchanged_suggestion(s: &State, d: &LineDraft) -> bool {
 }
 
 pub(super) fn body_key(s: &State, n: u32) -> String {
+    if s.github.live.is_some() {
+        return real::panel(s, &crate::guide::ReviewTarget::PullRequest(n)).map(real_view::body_key).unwrap_or_default();
+    }
     let Some(t) = s.prs_ui.methods.get(&n) else { return String::new() };
     format!("{}-{}-{}-{:?}", t.method.id(), t.tour, t.commit, t.layer)
 }
@@ -153,6 +172,9 @@ pub(super) fn body_key(s: &State, n: u32) -> String {
 pub(super) fn navigation(s: &State, p: &PullRequest, k: &Kit) -> El {
     let m = colors();
     let n = p.number;
+    if s.github.live.is_some() {
+        return real_view::navigation(s, &crate::guide::ReviewTarget::PullRequest(n), back(s, n, k), k);
+    }
     let Some(t) = s.prs_ui.methods.get(&n) else {
         return super::file_list::view(s, p, k);
     };
@@ -208,20 +230,7 @@ pub(super) fn navigation(s: &State, p: &PullRequest, k: &Kit) -> El {
         .min_h(0.0)
         .fill(m.pane)
         .border_sides([0.0, 1.0, 0.0, 0.0], m.border)
-        .child(
-            ui::list_header("prs/tools/header")
-                .px(8.0)
-                .child(
-                    Button::new(super::current_filter(s).unwrap_or(PrFilter::All).label())
-                        .variant(ButtonVariant::Ghost)
-                        .icon(&crate::views::review::shell_header::CHEVRON_LEFT)
-                        .on_press(|s: &mut State| s.prs_ui.tab = PrTab::Conversation)
-                        .build(k)
-                        .key("prs/back"),
-                )
-                .child(spacer())
-                .child(text(format!("#{n}")).font(ty::META_MONO).color(m.fg_muted).mr(8.0)),
-        )
+        .child(back(s, n, k))
         .child(list)
         .child(
             col()
@@ -233,6 +242,22 @@ pub(super) fn navigation(s: &State, p: &PullRequest, k: &Kit) -> El {
                 .child(text("Interactive prototype").font(ty::LABEL_MEDIUM).color(m.fg))
                 .child(hint("Sample results only. Nothing is sent to AI providers or GitHub.")),
         )
+}
+
+/// The method list's header: back to the conversation, and the PR's number.
+fn back(s: &State, n: u32, k: &Kit) -> El {
+    ui::list_header("prs/tools/header")
+        .px(8.0)
+        .child(
+            Button::new(super::current_filter(s).unwrap_or(PrFilter::All).label())
+                .variant(ButtonVariant::Ghost)
+                .icon(&crate::views::review::shell_header::CHEVRON_LEFT)
+                .on_press(|s: &mut State| s.prs_ui.tab = PrTab::Conversation)
+                .build(k)
+                .key("prs/back"),
+        )
+        .child(spacer())
+        .child(text(format!("#{n}")).font(ty::META_MONO).color(colors().fg_muted).mr(8.0))
 }
 
 fn hint(label: impl Into<String>) -> El {
@@ -259,15 +284,14 @@ fn title(label: impl Into<String>) -> El {
 }
 
 pub(super) fn view(s: &State, p: &PullRequest, k: &Kit) -> El {
-    let Some(t) = s.prs_ui.methods.get(&p.number) else {
+    let live = s.github.live.is_some();
+    let demo = s.prs_ui.methods.get(&p.number).filter(|_| !live);
+    let body = if live {
+        real_view::body(s, &crate::guide::ReviewTarget::PullRequest(p.number), k)
+    } else if let Some(t) = demo {
+        demo_body(s, p, t, k)
+    } else {
         return super::files(s, p, k);
-    };
-    let body = match t.method {
-        Method::Ai | Method::Custom => reviewers::view(s, p, t, k),
-        Method::Tour => explore::tour(p, t, k),
-        Method::Ask => explore::ask(p, t, k),
-        Method::Semantic => explore::semantic(s, p, t, k),
-        Method::Commits | Method::Stack => explore::history(s, p, t, k),
     };
     col()
         .key("prs/tools")
@@ -276,6 +300,16 @@ pub(super) fn view(s: &State, p: &PullRequest, k: &Kit) -> El {
         .px(if s.prs_ui.detail_width < 550.0 { 14.0 } else { size::DETAIL_PX })
         .py(18.0)
         .child(body)
+}
+
+fn demo_body(s: &State, p: &PullRequest, t: &Tools, k: &Kit) -> El {
+    match t.method {
+        Method::Ai | Method::Custom => reviewers::view(s, p, t, k),
+        Method::Tour => explore::tour(p, t, k),
+        Method::Ask => explore::ask(p, t, k),
+        Method::Semantic => explore::semantic(s, p, t, k),
+        Method::Commits | Method::Stack => explore::history(s, p, t, k),
+    }
 }
 
 pub(super) fn scene(s: &mut State, method: Method) {
@@ -305,7 +339,7 @@ fn on_new_side(file: &FileDiff, d: &LineDraft) -> bool {
     d.side == crate::guide::Side::Additions && (d.start..=d.end).all(|n| lines.contains(&n))
 }
 
-/// Ask AI and Suggest edit under picked lines. A connected PR offers Suggest edit only, on
+/// Ask AI and Suggest edit under picked lines. A connected PR offers Suggest edit only on
 /// new-side lines of a PR you can write to.
 pub(super) fn inline_tools(s: &State, d: &LineDraft, k: &Kit) -> Option<El> {
     let live = s.github.live.is_some();
@@ -316,22 +350,20 @@ pub(super) fn inline_tools(s: &State, d: &LineDraft, k: &Kit) -> Option<El> {
     } else {
         d.side == crate::guide::Side::Additions
     };
-    if live && !suggests {
-        return None;
-    }
+
     let original = file.map(|file| explore::excerpt(file, d)).unwrap_or_default();
     let edit = s.prs_ui.suggestion.as_ref();
     let initial = original.clone();
     let mut group = col().w_full().gap(6.0).child(
         actions()
-            .children((!live).then(|| {
+            .child({
                 Button::new("Ask AI")
                     .icon(&icons::SPARKLES)
                     .variant(ButtonVariant::Ghost)
                     .on_press(ask)
                     .build(k)
                     .key("prs/line-composer/ask")
-            }))
+            })
             .children(suggests.then(|| {
                 Button::new(if edit.is_some() { "Remove suggestion" } else { "Suggest edit" })
                     .icon(&icons::PENCIL)

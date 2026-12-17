@@ -8,6 +8,7 @@ use crate::local::Location;
 use crate::state::{FileDiff, PrComment, PullRequest, Verdict};
 use serde_json::{Value, json};
 
+mod commits;
 mod graphql;
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -49,7 +50,7 @@ impl Method {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Inline {
     pub body: String,
     pub path: String,
@@ -163,6 +164,18 @@ fn list(endpoint: &str) -> Result<Vec<Value>> {
     Ok(pages.into_iter().flatten().collect())
 }
 
+/// The changed files of the pull request at REST `endpoint` (`repos/<name>/pulls/<n>`).
+fn files(endpoint: &str) -> Result<Vec<FileDiff>> {
+    list(&format!("{endpoint}/files"))?
+        .iter()
+        .map(|f| {
+            let mut file = FileDiff::new(&required(f, "filename")?, f["patch"].as_str().unwrap_or(""));
+            file.blob = f["sha"].as_str().map(str::to_owned);
+            Ok(file)
+        })
+        .collect()
+}
+
 fn slug(url: &str) -> Result<String> {
     let error = "Choose a Git checkout with a github.com origin (HTTPS or SSH).";
     let rest = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
@@ -274,11 +287,7 @@ impl Repo {
         let data = read(graphql::DETAIL, self.variables(Some(n)))?;
         let (mut pr, sha, changed) = graphql::detail(&data, &self.login, n)?;
         let endpoint = format!("repos/{}/pulls/{n}", self.name);
-        for f in list(&format!("{endpoint}/files"))? {
-            let mut file = FileDiff::new(&required(&f, "filename")?, f["patch"].as_str().unwrap_or(""));
-            file.blob = f["sha"].as_str().map(str::to_owned);
-            pr.files.push(file);
-        }
+        pr.files = files(&endpoint)?;
         if changed.is_some_and(|count| count != pr.files.len() as u64) {
             return Err("GitHub returned an incomplete file list. Review this PR on GitHub.".into());
         }
@@ -292,6 +301,37 @@ impl Repo {
             return Err("This pull request changed while loading. Refresh to load the latest version.".into());
         }
         Ok((pr, sha))
+    }
+
+    /// PR `n`'s changed files with their patches, as [`Repo::detail`] reads them, at head commit `head`. REST GETs
+    /// only. Fails if the head is no longer `head`.
+    pub fn files_at(&self, n: u32, head: &str) -> Result<Vec<FileDiff>> {
+        let endpoint = format!("repos/{}/pulls/{n}", self.name);
+        let files = files(&endpoint)?;
+        if get(&endpoint)?["head"]["sha"] != head {
+            return Err("This pull request changed while loading. Refresh to load the latest version.".into());
+        }
+        Ok(files)
+    }
+
+    /// A PR's commits, newest first, at most 100, without files. REST GET only.
+    pub fn commits(&self, n: u32) -> Result<Vec<slice_core::Commit>> {
+        commits::list(api("GET", &format!("repos/{}/pulls/{n}/commits?per_page=100", self.name), None, true)?)
+    }
+
+    /// One commit's files with their patches, read like [`Repo::detail`] reads a PR's.
+    pub fn commit_files(&self, sha: &str) -> Result<Vec<FileDiff>> {
+        let sha = commits::commit_id(sha)?;
+        let pages = api("GET", &format!("repos/{}/commits/{sha}?per_page=100", self.name), None, true)?;
+        commits::files(pages, sha)
+    }
+
+    /// Publishes a commit status on `sha` (`POST repos/{name}/statuses/{sha}`): `state` success, pending, failure or
+    /// error. A write: never retried.
+    pub fn set_status(&self, sha: &str, context: &str, state: &str, description: &str) -> Result<()> {
+        let sha = commits::commit_id(sha)?;
+        let body = json!({"state": state, "context": context, "description": description});
+        api("POST", &format!("repos/{}/statuses/{sha}", self.name), Some(body), false).map(|_| ())
     }
 
     pub fn apply(&self, action: Action, n: u32, sha: &str, base: &str) -> Result<Option<u32>> {
@@ -347,6 +387,124 @@ impl Repo {
             _ => Ok(None),
         }
     }
+}
+
+/// A change to something a review already put on a pull request, by its GraphQL node id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Edit {
+    /// Replace an inline review comment's body.
+    Comment { id: String, body: String },
+    /// In review `id`'s summary, replace the text `old` with `new` (a chapter or global
+    /// comment it carried). The rest of the summary stays as GitHub has it.
+    Summary { id: String, old: String, new: String },
+}
+
+/// The reviewer's latest review on a pull request, as GitHub has it: its node id and its
+/// inline comments (node id, path, body) in GitHub's order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Landed {
+    pub review: String,
+    pub comments: Vec<(String, String, String)>,
+}
+
+impl Repo {
+    /// The review this account last left on PR `n`: read right after posting one, to learn
+    /// the ids of what it became.
+    pub fn landed(&self, n: u32) -> Result<Landed> {
+        let mut vars = self.variables(Some(n));
+        vars["login"] = json!(self.login);
+        graphql::landed(&read(graphql::LANDED, vars)?)
+    }
+
+    /// Apply `edits` in order. Each is safe to repeat: a summary whose old text is gone and
+    /// whose new text is there is left alone, and a comment gets the same body again. Returns
+    /// the indexes of the summary edits not sent because their old text is in the summary more
+    /// than once: Slice can't tell which is the comment.
+    pub fn edit(&self, edits: &[Edit]) -> Result<Vec<usize>> {
+        if edits.is_empty() {
+            return Ok(Vec::new());
+        }
+        if login()? != self.login {
+            return Err("GitHub account changed. Refresh first.".into());
+        }
+        let mut unsure = Vec::new();
+        for (i, edit) in edits.iter().enumerate() {
+            match edit {
+                Edit::Comment { id, body } => {
+                    graphql(graphql::UPDATE_COMMENT, json!({"id":id,"body":body}))?;
+                }
+                Edit::Summary { id, old, new } => {
+                    let body = graphql::review_body(&read(graphql::REVIEW_BODY, json!({"id":id}))?)?;
+                    match replace_once(&body, old, new) {
+                        Replaced::Body(body) => {
+                            graphql(graphql::UPDATE_REVIEW, json!({"id":id,"body":body}))?;
+                        }
+                        Replaced::Unchanged => {}
+                        Replaced::Unsure => unsure.push(i),
+                    }
+                }
+            }
+        }
+        Ok(unsure)
+    }
+}
+
+/// A summary edit's outcome ([`replace_once`]).
+#[derive(Debug, PartialEq, Eq)]
+enum Replaced {
+    Body(String),
+    /// Nothing to change: `new` is already there in its place, or `old` is gone (rewritten on
+    /// GitHub, so left as it is).
+    Unchanged,
+    /// `old` is there more than once: the comment can't be told from the rest.
+    Unsure,
+}
+
+/// `body` with `old` replaced by `new`. `old` counts only as whole lines (a chapter or global
+/// comment is its own lines of the summary), and only when it is there once: the same words in
+/// another chapter, the reader's own text, or a longer comment are never rewritten.
+fn replace_once(body: &str, old: &str, new: &str) -> Replaced {
+    if old.is_empty() || old == new {
+        return Replaced::Unchanged;
+    }
+    // A match lying wholly inside a match of the other text is part of it, not a copy: `old`
+    // inside a `new` already there (a rerun after `old` grew into `new`), and `new` inside the
+    // `old` it is cut down from ("Add tests." in "Add tests.\nCover refunds.").
+    let inside = |at: usize, len: usize, of: &[usize], of_len: usize| {
+        len < of_len && of.iter().any(|&o| o <= at && at + len <= o + of_len)
+    };
+    let all_news = lines_at(body, new);
+    let all_olds = lines_at(body, old);
+    let news: Vec<usize> = all_news
+        .iter()
+        .copied()
+        .filter(|&at| !inside(at, new.len(), &all_olds, old.len()))
+        .collect();
+    let olds: Vec<usize> = all_olds
+        .iter()
+        .copied()
+        .filter(|&at| !inside(at, old.len(), &all_news, new.len()))
+        .collect();
+    match (&olds[..], news.is_empty()) {
+        ([], _) => Replaced::Unchanged,
+        // `new` is there too (written on GitHub by hand, or the reader's own words): either could
+        // be the comment.
+        ([_], false) => Replaced::Unsure,
+        ([at], true) => Replaced::Body(format!("{}{new}{}", &body[..*at], &body[at + old.len()..])),
+        _ => Replaced::Unsure,
+    }
+}
+
+/// Where `text` is in `body` as whole lines: from a line's start to a line's end.
+fn lines_at(body: &str, text: &str) -> Vec<usize> {
+    body.match_indices(text)
+        .map(|(at, _)| at)
+        .filter(|&at| {
+            let end = at + text.len();
+            (at == 0 || body[..at].ends_with('\n'))
+                && (end == body.len() || body[end..].starts_with(['\n', '\r']))
+        })
+        .collect()
 }
 
 fn encode(name: &str) -> String {
@@ -513,6 +671,108 @@ mod tests {
         assert_eq!(ago_at("2026-12-12T09:10:00Z", now), "2 days ago");
         assert_eq!(ago_at("", now), "");
         assert_eq!(ago_at("yesterday", now), "");
+    }
+
+    #[test]
+    fn a_summary_edit_replaces_only_the_old_text_once() {
+        let body = "Mine.\n\n**Chapter**\nSplit it.";
+        assert_eq!(
+            replace_once(body, "Split it.", "Split it in two."),
+            Replaced::Body("Mine.\n\n**Chapter**\nSplit it in two.".into())
+        );
+        assert_eq!(
+            replace_once("Rewritten on GitHub", "Split it.", "Two."),
+            Replaced::Unchanged,
+            "gone: left alone"
+        );
+        assert_eq!(replace_once("Same", "Same", "Same"), Replaced::Unchanged);
+        let Replaced::Body(grown) =
+            replace_once("A\n\nSplit it.", "Split it.", "Split it. Also here.")
+        else {
+            panic!()
+        };
+        assert_eq!(grown, "A\n\nSplit it. Also here.");
+        assert_eq!(
+            replace_once(&grown, "Split it.", "Split it. Also here."),
+            Replaced::Unchanged,
+            "a rerun changes nothing"
+        );
+        let Replaced::Body(longer) =
+            replace_once("A\n\nSplit it.", "Split it.", "Split it.\nAnd test it.")
+        else {
+            panic!()
+        };
+        assert_eq!(
+            replace_once(&longer, "Split it.", "Split it.\nAnd test it."),
+            Replaced::Unchanged,
+            "nor when it grew a line"
+        );
+        assert_eq!(
+            replace_once("Split it.", "Split it.", "Split"),
+            Replaced::Body("Split".into())
+        );
+        assert_eq!(
+            replace_once("Split", "Split it.", "Split"),
+            Replaced::Unchanged
+        );
+        // Cut down to its first line: the rest goes, and a rerun changes nothing.
+        let Replaced::Body(shorter) = replace_once(
+            "A\n\nAdd tests.\nCover refunds.",
+            "Add tests.\nCover refunds.",
+            "Add tests.",
+        ) else {
+            panic!("a shorter edit is sent")
+        };
+        assert_eq!(shorter, "A\n\nAdd tests.");
+        assert_eq!(
+            replace_once(&shorter, "Add tests.\nCover refunds.", "Add tests."),
+            Replaced::Unchanged
+        );
+        assert_eq!(replace_once("x", "", "y"), Replaced::Unchanged);
+        assert_eq!(
+            replace_once("A\r\n\r\nSplit it.\r\n", "Split it.", "Two."),
+            Replaced::Body("A\r\n\r\nTwo.\r\n".into())
+        );
+    }
+
+    #[test]
+    fn a_summary_edit_never_rewrites_text_it_cant_tell_is_the_comment() {
+        // The same words in another chapter, or in the reader's own text: not sent.
+        let twice = "Add tests.\n\n**First**\nAdd tests.\n\n**Second**\nAdd tests.";
+        assert_eq!(
+            replace_once(twice, "Add tests.", "Add tests for refunds."),
+            Replaced::Unsure
+        );
+        assert_eq!(
+            replace_once(
+                "Add tests.\n\n**Chapter**\nAdd tests.",
+                "Add tests.",
+                "Cover it."
+            ),
+            Replaced::Unsure
+        );
+        // Inside a longer comment or line: not the comment, so only the whole line is.
+        let inside =
+            "Mine: Add tests. Please.\n\n**First**\nAdd tests. And docs.\n\n**Second**\nAdd tests.";
+        assert_eq!(
+            replace_once(inside, "Add tests.", "Cover it."),
+            Replaced::Body("Mine: Add tests. Please.\n\n**First**\nAdd tests. And docs.\n\n**Second**\nCover it.".into())
+        );
+        assert_eq!(
+            replace_once("**Nit:** Add tests. Now.", "Add tests.", "Cover it."),
+            Replaced::Unchanged,
+            "only part of a line"
+        );
+        // The chapter line already rewritten to `new` on GitHub by hand: the one `old` left is
+        // the reader's own text, so it stays.
+        assert_eq!(
+            replace_once(
+                "Add tests.\n\n**Chapter**\nCover refunds.",
+                "Add tests.",
+                "Cover refunds."
+            ),
+            Replaced::Unsure
+        );
     }
 
     #[test]

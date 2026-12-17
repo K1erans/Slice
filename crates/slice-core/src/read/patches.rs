@@ -48,6 +48,15 @@ pub fn branch_patch(target: &crate::Target, base: &str) -> Result<Vec<FileDiff>>
     )
 }
 
+/// The checkout's uncommitted changes to tracked files, staged and unstaged together: HEAD against
+/// the working tree, so a line number is the line a reader sees in the file now.
+pub fn worktree_patch(target: &crate::Target) -> Result<Vec<FileDiff>> {
+    if &super::target(&target.root)? != target {
+        return Err("The checkout changed. Refresh the repository to review it.".into());
+    }
+    read(&target.root, &["diff"], &["HEAD", "--"])
+}
+
 /// One stash's files. The stash previews of a Snapshot share `budget`.
 pub(super) fn stash(root: &Path, sha: &str, budget: &mut usize) -> Result<Vec<FileDiff>> {
     actions::commit_id(sha)?;

@@ -35,8 +35,26 @@ macro_rules! pair {
 
 mod checks;
 mod drafts;
+mod history;
+mod history_ui;
+#[path = "guide_post.rs"]
+mod guide_post;
+#[path = "ai_ui_pr.rs"]
+mod ai_ui_pr;
+#[path = "guide_follow_up.rs"]
+mod guide_follow_up;
+#[path = "guide_memory.rs"]
+mod guide_memory;
+#[path = "guide_paired.rs"]
+mod guide_paired;
+#[path = "guide_pr.rs"]
+mod guide_pr;
 mod open;
 mod threads;
+#[path = "automations_work.rs"] mod automations_work;
+#[path = "automations_engine.rs"] mod automations_engine;
+#[path = "automations_ui.rs"]
+mod automations_ui;
 
 fn script(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
@@ -195,16 +213,18 @@ sha=abc
 if test -f changed; then sha=def; fi
 if test "$endpoint" = graphql; then
     test "$method $7 $8" = "POST --input -"
-    cat > graphql-body
-    if grep -q '"query":"mutation' graphql-body; then
-        field=$(sed -n 's/.*"query":"mutation[^{]*{ *\([A-Za-z]*\).*/\1/p' graphql-body)
+    # One body file per call: the app can have two GraphQL calls in flight at once.
+    body="graphql-body.$$"
+    cat > "$body"
+    trap 'rm -f "$body"' EXIT
+    if grep -q '"query":"mutation' "$body"; then
+        field=$(sed -n 's/.*"query":"mutation[^{]*{ *\([A-Za-z]*\).*/\1/p' "$body")
         echo "GRAPHQL $field" >> graphql-log
-        cat graphql-body >> graphql-bodies
-        echo >> graphql-bodies
+        printf '%s\n' "$(cat "$body")" >> graphql-bodies
         if test -f reject; then echo "Permission denied" >&2; exit 1; fi
         if test -f "gql/$field.json"; then cat "gql/$field.json"; else echo '{"data":{}}'; fi
     else
-        op=$(sed -n 's/.*"query":"query \([A-Za-z]*\).*/\1/p' graphql-body)
+        op=$(sed -n 's/.*"query":"query \([A-Za-z]*\).*/\1/p' "$body")
         if ! test -f "gql/$op.json"; then echo "No fixture reply gql/$op.json" >&2; exit 1; fi
         sed "s/@SHA@/$sha/g" "gql/$op.json"
     fi
@@ -214,6 +234,9 @@ if test "$method" != GET; then
     test "$7 $8" = "--input -"
     cat > last-body
     echo "$method $endpoint" > last-request
+    echo "$method $endpoint" >> requests
+    cat last-body >> request-bodies
+    echo >> request-bodies
     if test -f reject; then echo "Permission denied" >&2; exit 1; fi
     case "$endpoint" in
       */merge) echo '{"merged":true}' ;;
@@ -267,6 +290,7 @@ fn pr_42() -> Value {
         "headRefName": "feature", "headRefOid": "@SHA@", "baseRefName": "main",
         "additions": 1, "deletions": 1, "author": {"login": "sam"},
         "reviewRequests": {"nodes": [{"requestedReviewer": {"__typename": "User", "login": "tester"}}]},
+        "labels": {"nodes": [{"name": "backend"}]},
         "reviewDecision": "APPROVED", "mergeable": "MERGEABLE", "mergeStateStatus": "UNSTABLE",
     })
 }
@@ -399,7 +423,7 @@ fn exercise(opened: Opened) {
     assert_eq!(live.prs[0].comments[0].verdict, Some(crate::state::Verdict::Approved));
     assert!(rt.state.prs_ui.comment.text.is_empty());
     assert!(rt.find("sidebar").is_none());
-    assert!(rt.find("prs/tools-tab").is_none());
+    assert!(rt.find("prs/tools-tab").is_some(), "Review tools on a connected PR");
     assert!(rt.find("prs/auto-merge").is_none());
     let last = || serde_json::from_str::<serde_json::Value>(&fs::read_to_string("last-body").unwrap()).unwrap();
     let request = || fs::read_to_string("last-request").unwrap().trim().to_owned();

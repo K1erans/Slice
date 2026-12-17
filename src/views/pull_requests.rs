@@ -1,15 +1,21 @@
 //! Pull request inbox. The demo is local. Connecting a checkout opens a
 //! separate GitHub workspace with its own selected PR and action handlers.
 pub(crate) mod auto_merge;
+pub mod automations;
 mod controls;
 mod file_list;
+pub(crate) mod memory_store;
 pub mod guided;
 mod open;
-mod pending;
+pub(crate) mod pending;
 mod progress;
 mod threads;
 mod tools;
 mod workspace;
+
+/// Review tools on the review page of local changes and a branch.
+pub(crate) use tools::real_view::page as review_tools_page;
+pub(crate) use tools::real::open as open_review_tools;
 pub mod readiness;
 
 use crate::github::{self, Action};
@@ -18,6 +24,10 @@ pub use threads::{scene_live_threads, scene_live_threads_unresolved};
 pub use workspace::{Workspace, filter};
 pub use pending::{scene_live_outdated_note, scene_live_suggestion};
 pub(crate) use progress::flush;
+pub use tools::history::{scene_real_commits, scene_real_stack};
+#[cfg(test)]
+pub(crate) use tools::history;
+pub(crate) use tools::scenes as tools_scenes;
 pub use open::{scene_checkout_warning, scene_merged, scene_open_row};
 #[cfg(test)]
 pub(crate) use workspace::send;
@@ -46,7 +56,7 @@ fn host_place(host: &crate::remote::Host, path: &std::path::Path) -> String {
 }
 
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    workspace::poll(s, now, tx) | workspace::tick(s, now, tx) | tools::poll(s, now, tx) | auto_merge::poll(s, tx) | progress::poll(s, now, tx)
+    workspace::poll(s, now, tx) | workspace::tick(s, now, tx) | tools::poll(s, now, tx) | tools::history::poll(s, now, tx) | auto_merge::poll(s, tx) | progress::poll(s, now, tx)
 }
 
 /// Detail tab.
@@ -85,6 +95,12 @@ impl ReviewKind {
     }
 }
 
+/// PR `n`'s pending review can't go out as `kind` for want of a summary: Comment and Request
+/// changes need one, unless line comments go out with them (they say what the review is).
+pub(crate) fn summary_missing(s: &State, n: u32, kind: ReviewKind) -> bool {
+    kind.needs_summary() && s.prs_ui.notes(n).is_empty() && s.prs_ui.review.text.trim().is_empty()
+}
+
 /// View-local state for this area (embedded in `State`).
 #[derive(Default)]
 pub struct PullRequestsUi {
@@ -96,6 +112,10 @@ pub struct PullRequestsUi {
     guide_origin: Option<PrTab>,
     step: usize,
     methods: std::collections::BTreeMap<u32, tools::Tools>,
+    /// The review tools of real targets: connected pull requests, local changes, a branch.
+    real: Vec<tools::real::Panel>,
+    /// Commits and PR stack of a real target.
+    pub(crate) history: tools::history::HistoryUi,
     suggestion: Option<TextEdit>,
     records: std::collections::BTreeMap<u32, progress::Record>,
     file_search: TextEdit,
@@ -247,7 +267,7 @@ fn can_submit(s: &State, p: &PullRequest) -> bool {
     can_review(s, p)
         && !s.github.busy()
         && !s.prs_ui.notes(p.number).iter().any(|note| note.outdated)
-        && (!s.prs_ui.review_kind.needs_summary() || !s.prs_ui.review.text.trim().is_empty())
+        && !summary_missing(s, p.number, s.prs_ui.review_kind)
 }
 
 fn submit_review(s: &mut State, number: u32, tx: &mut Tx) {
@@ -309,7 +329,7 @@ fn submit_review(s: &mut State, number: u32, tx: &mut Tx) {
         },
     );
     s.github.dialog = None;
-    s.prs_ui.records.entry(number).or_default().notes.clear();
+    s.prs_ui.records.entry(number).or_default().submit();
     s.prs_ui.review.clear();
     s.prs_ui.review_kind = ReviewKind::default();
     s.prs_ui.tab = PrTab::Conversation;
@@ -759,7 +779,7 @@ fn detail(s: &State, p: &PullRequest, k: &Kit) -> El {
         s, p,
         ui.tab,
         ui.detail_width > 0.0 && ui.detail_width < 590.0,
-        s.github.live.is_none(),
+        true,
         k,
     );
 
@@ -871,7 +891,7 @@ fn header(s: &State, p: &PullRequest, k: &Kit) -> El {
             .gap(8.0)
             .child(text(p.title.clone()).font(ty::ROW_TITLE).color(m.fg).truncate().shrink().min_w(0.0))
             .child(spacer())
-            .children((!guided::paired(s)).then(|| guided::button(s, p, k)));
+            .children((!guided::button_in_tabs(s)).then(|| guided::button(s, p, k)));
     }
     let mono = |s: &str| {
         row()
@@ -956,7 +976,7 @@ fn header(s: &State, p: &PullRequest, k: &Kit) -> El {
         .px(if narrow { 14.0 } else { size::DETAIL_PX })
         .pt(if narrow { 12.0 } else { size::DETAIL_PT })
         .pb(if narrow { 8.0 } else { 16.0 })
-        .child(row().w_full().gap(12.0).center_y().child(title).children((!guided::paired(s)).then(|| guided::button(s, p, k))))
+        .child(row().w_full().gap(12.0).center_y().child(title).children((!guided::button_in_tabs(s)).then(|| guided::button(s, p, k))))
         .child(
             row()
                 .w_full()
@@ -1301,9 +1321,10 @@ fn review_bar(s: &State, p: &PullRequest, k: &Kit) -> El {
     }
 
     let blocked = !can_submit(s, p);
-    let placeholder = match ui.review_kind {
-        ReviewKind::Approve => "Summary (optional)",
-        _ => "Summary (required)",
+    let placeholder = if ui.review_kind.needs_summary() && ui.notes(number).is_empty() {
+        "Summary (required)"
+    } else {
+        "Summary (optional)"
     };
     // Use the accent only once it can be submitted (rule: a disabled primary is never accented).
     let submit = Button::new("Submit review")

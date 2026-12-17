@@ -29,6 +29,19 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("prs-semantic", views::pull_requests::scene_semantic),
     ("prs-ask", views::pull_requests::scene_ask),
     ("prs-commits", views::pull_requests::scene_commits),
+    ("settings-connectors", views::settings::scene_connectors),
+    ("settings-connectors-edit", views::settings::scene_connectors_edit),
+    ("prs-tools-send", views::review::dialogs::send::scene_send),
+    ("prs-tools-send-again", views::review::dialogs::send::scene_send_again),
+    ("prs-tools-send-failed", views::review::dialogs::send::scene_send_failed),
+    ("prs-tools-real-summary", views::pull_requests::tools_scenes::summary),
+    ("prs-tools-real-running", views::pull_requests::tools_scenes::running),
+    ("prs-tools-real-findings", views::pull_requests::tools_scenes::findings),
+    ("prs-tools-real-error", views::pull_requests::tools_scenes::error),
+    ("prs-tools-real-ask", views::pull_requests::tools_scenes::ask),
+    ("prs-tools-real-local", views::pull_requests::tools_scenes::local),
+    ("prs-tools-real-commits", views::pull_requests::scene_real_commits),
+    ("prs-tools-real-stack", views::pull_requests::scene_real_stack),
     ("auto-merge", |s| s.route = Route::AutoMerge),
     ("prs-all", |s| s.route = Route::PullRequests(PrFilter::All)),
     ("prs-collaboration", |s| {
@@ -159,6 +172,19 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("review-posted-nothing-new", views::review::dialogs::scene_posted_nothing_new),
     ("review-posted-followup", views::review::dialogs::scene_posted_followup),
     ("review-followup-dialog", views::review::dialogs::scene_followup_dialog),
+    ("review-guide-summary", views::review::job::scene_summary),
+    ("review-guide-running", views::review::job::scene_running),
+    ("review-guide-error", views::review::job::scene_error),
+    ("review-guide-host-signin", views::review::job::scene_host_signin),
+    ("review-guide-pr-ready", views::review::job::scene_pr_ready),
+    ("review-guide-settings", views::settings::scene_guide_real),
+    ("review-guide-settings-jev", views::settings::scene_guide_jev),
+    ("review-guide-doors", views::review::briefing::scene_guide_doors),
+    ("review-guide-jev-off", views::review::deep_read::scene_guide_jev_off),
+    ("review-guide-jev-graded", views::review::deep_read::scene_guide_jev_graded),
+    ("review-guide-local-paired", views::review::selection::scene_local_paired),
+    ("review-guide-pr-paired", views::review::selection::scene_pr_paired),
+    ("review-guide-remembered", views::review::job::scene_remembered),
     // --- stashes / tags / conflicts ---
     ("stashes", |s| s.route = Route::Stashes),
     ("tags", |s| s.route = Route::Tags),
@@ -218,6 +244,10 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("layout-rail", |s| s.settings.layout = Layout::Rail),
     ("layout-tabs", |s| s.settings.layout = Layout::Tabs),
     ("changes-compact", |s| s.settings.compact_files = true),
+    // --- automations (views/pull_requests/automations.rs) ---
+    ("automations", views::pull_requests::automations::scene_list),
+    ("automations-editor", views::pull_requests::automations::scene_editor),
+    ("automations-empty", views::pull_requests::automations::scene_empty),
 ];
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -233,7 +263,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     // The connected inbox has its own account, checkout and sync actions.
     if let Some(live) = &s.github.live {
-        let page = views::pull_requests::view(s, live.filter, &k, &mut layer);
+        // A connected PR's guide takes the inbox's place until Back returns to the PR.
+        let page = if pr_guide_shown(s) {
+            views::review::view(s, &k, &mut layer)
+        } else if s.route == Route::Automations {
+            views::pull_requests::automations::view(s, &k, &mut layer)
+        } else {
+            views::pull_requests::view(s, live.filter, &k, &mut layer)
+        };
         layer.push(views::overlays::toasts(s, &k));
         return rune_kit::root(col().key("shell").w_full().h_full().fill(m.bg).child(page), layer);
     }
@@ -252,6 +289,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Route::History => (views::history::view(s, &k, &mut layer), false),
         Route::Branch(i) => (views::branch::view(s, i, &k, &mut layer), false),
         Route::AutoMerge => (views::pull_requests::auto_merge::queue::view(s, &k, &mut layer), false),
+        Route::Automations => (views::pull_requests::automations::view(s, &k, &mut layer), false),
         Route::PullRequests(f) => (views::pull_requests::view(s, f, &k, &mut layer), false),
         Route::Stashes => (views::stashes::view(s, &k, &mut layer), false),
         Route::Tags => (views::tags::view(s, &k, &mut layer), false),
@@ -284,6 +322,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     rune_kit::root(shell, layer)
 }
 
+/// The guide page of a connected pull request is showing: it draws and takes keys in the
+/// connected inbox's shell.
+fn pr_guide_shown(s: &State) -> bool {
+    s.route == Route::Review
+        && views::review::job::shown(s)
+            .is_some_and(|x| matches!(x.target, crate::guide::ReviewTarget::PullRequest(_)))
+}
+
 fn chord(spec: &str) -> Chord {
     Chord::parse(spec).expect("valid chord")
 }
@@ -303,6 +349,12 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.github.live.is_some() || s.github.dialog.is_some() || s.github.busy() {
         if is("mod+q") {
             tx.quit();
+        } else if pr_guide_shown(s)
+            && s.github.dialog.is_none()
+            && !is("mod+shift+d")
+            && views::review::on_key(s, ev, tx)
+        {
+            // The guide page took it; keys it leaves go on to the inbox's shortcuts below.
         } else if s.github.live.is_some() && !s.github.busy() && s.github.dialog.is_none() {
             if is("mod+3") || is("mod+4") {
                 views::pull_requests::filter(s, if is("mod+3") { PrFilter::WaitingOnYou } else { PrFilter::Yours }, tx);

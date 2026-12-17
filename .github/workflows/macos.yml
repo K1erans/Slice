@@ -3,12 +3,14 @@ name: Slice for Mac
 on:
   push:
     branches: [main]
+  # Pull requests get the same build, so a change that breaks the Mac app shows before it merges.
+  pull_request:
 
 permissions:
   contents: read
 
 concurrency:
-  group: slice-mac-main
+  group: slice-mac-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:

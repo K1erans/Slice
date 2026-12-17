@@ -870,7 +870,7 @@ pub(crate) fn until(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -
 mod host_server {
     use super::*;
     use crate::remote::test_sshd::{FakeSsh, server_binary, servers};
-    use std::path::Path;
+    use crate::tests::guide_engine::alive;
 
     struct Rig {
         rt: Runtime<State>,
@@ -1042,13 +1042,12 @@ exit 1
             matches!(&s.accounts.flow, Flow::HostSignIn { code: Some(_), .. })
         });
         let pid = std::fs::read_to_string(r.fixture.path().join("pid")).unwrap();
-        let process = Path::new("/proc").join(pid.trim());
-        assert!(process.exists());
+        assert!(alive(&pid));
         r.rt.click("welcome/cancel");
         r.rt.frame(0.05);
         assert_eq!(r.rt.state.accounts.flow, Flow::Idle);
         let start = Instant::now();
-        while process.exists() {
+        while alive(&pid) {
             assert!(
                 start.elapsed() < Duration::from_secs(10),
                 "the sign-in still runs"

@@ -4,14 +4,16 @@ use super::{Action, Result, Snapshot, Target};
 use crate::remote::{Client, Host};
 use crate::state::{FileDiff, FileStat};
 use serde::{Deserialize, Serialize};
-use slice_core::harness::{Harness, HarnessStatus, Prompt};
+use slice_core::context::RepoContext;
+use slice_core::harness::{self, Harness, HarnessStatus, Prompt};
 use slice_core::inbox::{Checkout, PrHead};
+use slice_core::job::{JobError, JobErrorKind, JobOutput, JobRequest};
 use slice_core::protocol::{self, Request, Response};
 use slice_core::worktree::Open;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone)]
 pub enum Backend {
@@ -169,6 +171,134 @@ impl Backend {
     }
 }
 
+impl Backend {
+    /// Runs an AI job on the repository's machine: here with `tools`, or on its host with the
+    /// harness signed in there. Progress lines go to `on_progress`; setting `cancel` stops it.
+    pub fn job(
+        &self,
+        tools: &harness::Tools,
+        request: JobRequest,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(&str),
+    ) -> std::result::Result<JobOutput, JobError> {
+        let c = match self {
+            Self::Local => return tools.run_job(request, cancel, on_progress),
+            Self::Remote(c) => c,
+        };
+        let failed = |message: String| JobError {
+            kind: JobErrorKind::Failed,
+            message,
+        };
+        let reply = c.stream(Request::Job { request }, cancel, |interim| {
+            if let Response::JobProgress(line) = interim {
+                on_progress(&line);
+            }
+        });
+        match reply {
+            Ok(Response::Job(r)) => r,
+            Ok(_) => Err(failed(UNEXPECTED.into())),
+            Err(message) if cancel.load(Ordering::Acquire) => Err(JobError {
+                kind: JobErrorKind::Cancelled,
+                message,
+            }),
+            Err(message) => Err(failed(message)),
+        }
+    }
+
+    /// The glossary, generated-file markers and (when `plan`) the reviewer's plan session, read on
+    /// the repository's machine.
+    pub fn context(
+        &self,
+        root: &Path,
+        branch: &str,
+        paths: &[String],
+        plan: bool,
+    ) -> Result<RepoContext> {
+        let request = Request::Context {
+            path: root.to_owned(),
+            branch: branch.to_owned(),
+            paths: paths.to_vec(),
+            plan,
+        };
+        match self.call(request)? {
+            Response::Context(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    /// Starts a live AI job session on the repository's machine, for follow-up turns (Ask AI).
+    pub fn start_job(
+        &self,
+        tools: &harness::Tools,
+        request: JobRequest,
+    ) -> std::result::Result<Conversation, JobError> {
+        match self {
+            Self::Local => tools
+                .start_job(request)
+                .map(|job| Conversation(Live::Local(job))),
+            Self::Remote(c) => c
+                .converse(request)
+                .map(|session| Conversation(Live::Remote(Box::new(session))))
+                .map_err(|message| JobError {
+                    kind: JobErrorKind::Failed,
+                    message,
+                }),
+        }
+    }
+
+    /// The id of the reviewer's newest `harness` session in this checkout (on `branch` when one
+    /// exists), read on the repository's machine. `None`: there is none.
+    /// The id is one plain word (`slice_core::context::session_id`).
+    pub fn session(&self, root: &Path, branch: &str, harness: Harness) -> Result<Option<String>> {
+        match self.call(Request::Session {
+            root: root.to_owned(),
+            branch: branch.to_owned(),
+            harness,
+        })? {
+            Response::Session(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    /// Runs a connector's command on the repository's machine, in `run.cwd`.
+    pub fn run_command(
+        &self,
+        run: &slice_core::exec::CommandRun,
+        cancel: &AtomicBool,
+    ) -> Result<slice_core::exec::CommandOutput> {
+        match self {
+            Self::Local => slice_core::exec::run(run, cancel),
+            Self::Remote(c) => {
+                match c.stream(Request::RunCommand { run: run.clone() }, cancel, |_| {})? {
+                    Response::RunCommand(r) => r,
+                    _ => Err(UNEXPECTED.into()),
+                }
+            }
+        }
+    }
+
+    /// The commits on HEAD that `base` doesn't have, newest first, at most 100, without files.
+    pub fn commits(&self, root: &Path, base: &str) -> Result<Vec<slice_core::Commit>> {
+        match self.call(Request::Commits {
+            root: root.to_owned(),
+            base: base.to_owned(),
+        })? {
+            Response::Commits(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    /// Uncommitted changes to tracked files, HEAD against the working tree.
+    pub fn worktree_patch(&self, target: &Target) -> Result<Vec<FileDiff>> {
+        match self.call(Request::WorktreePatch {
+            target: target.clone(),
+        })? {
+            Response::WorktreePatch(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+}
+
 /// A reply to another request: `answer` never gives one, and `Client::request` ends the
 /// connection to a host that does.
 const UNEXPECTED: &str = "Slice got an answer to a different request.";
@@ -230,6 +360,50 @@ pub fn repositories_json<'a>(
     locations: impl IntoIterator<Item = &'a Location>,
 ) -> serde_json::Result<Vec<u8>> {
     serde_json::to_vec(&locations.into_iter().collect::<Vec<_>>())
+}
+
+/// A live AI job session on the repository's machine: progress, an answer per turn, another turn
+/// on request. Dropping it cancels the session.
+pub struct Conversation(Live);
+
+enum Live {
+    Local(slice_core::job::Job),
+    /// Boxed: the host's session carries its connection's bookkeeping.
+    Remote(Box<crate::remote::Conversation>),
+}
+
+impl Conversation {
+    /// The next event, waiting at most `wait`. `Finished` is always last, and repeats.
+    pub fn next(&self, wait: std::time::Duration) -> Option<slice_core::job::JobEvent> {
+        match &self.0 {
+            Live::Local(job) => job.next(wait),
+            Live::Remote(session) => session.next(wait),
+        }
+    }
+
+    /// Another turn, after a `Result`.
+    pub fn send(&self, prompt: &str) -> Result<()> {
+        match &self.0 {
+            Live::Local(job) => job.send(prompt),
+            Live::Remote(session) => session.send(prompt),
+        }
+    }
+
+    /// Ends the session after its last turn.
+    pub fn close(&self) {
+        match &self.0 {
+            Live::Local(job) => job.close(),
+            Live::Remote(session) => session.close(),
+        }
+    }
+
+    /// Stops it now; afterwards only `Finished`.
+    pub fn cancel(&self) {
+        match &self.0 {
+            Live::Local(job) => job.cancel(),
+            Live::Remote(session) => session.cancel(),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -253,6 +253,7 @@ fn run_group(
     drop(cmd);
 
     let start = Instant::now();
+    let mut reaped = false;
     let outcome = (|| {
         loop {
             aborted()?;
@@ -267,6 +268,7 @@ fn run_group(
             err.lines(&mut on_line);
             aborted()?;
             if let Some(status) = child.try_wait().map_err(|_| FAILED)? {
+                reaped = true;
                 // An exit between drain and try_wait can leave a final write.
                 out.drain()?;
                 err.drain()?;
@@ -286,19 +288,85 @@ fn run_group(
     // The child leads its own group. A wrapper can be waiting on its actual login process, and
     // a CLI that exits can leave background children behind, so the whole group goes after
     // every run, except a browser sign-in that ended by itself (see `run_opening_browser`).
-    // A child in a new session of its own (`setsid`) is out of reach.
+    // A descendant that moved to a new session of its own (`setsid`) left the group, so the
+    // child's descendants are listed first, while the unreaped child still parents them, and go
+    // too. Once the child is reaped its number may be another process's, so nothing is listed;
+    // and a descendant whose parent already exited has no tie left to find it by.
     unsafe extern "C" {
         fn killpg(group: i32, signal: i32) -> i32;
+        fn kill(pid: i32, signal: i32) -> i32;
     }
-    // SAFETY: the group is the child's: positive and ours. After a normal exit the leader is
-    // reaped. Its number stays reserved while any of its group still runs, and is otherwise
-    // reused only once process ids wrap around.
     if kill_after_exit || outcome.is_err() {
+        let group = child.id();
+        // SAFETY: each escaped process was listed just now under the child, which hasn't been
+        // reaped, and is still running, so its number is still its own. The group is the
+        // child's: positive and ours. After a normal exit the leader is reaped. Its number
+        // stays reserved while any of its group still runs, and is otherwise reused only once
+        // process ids wrap around.
         unsafe {
-            killpg(child.id() as i32, 9);
+            for pid in if reaped { Vec::new() } else { escaped(group) } {
+                kill(pid as i32, 9);
+            }
+            killpg(group as i32, 9);
         }
     }
     let _ = child.kill();
     let _ = child.wait();
     outcome
+}
+
+/// The child's descendants that left its process group, such as a `setsid` child. Only a
+/// process whose parent still runs can be found: an orphan's parent is no longer the tree's.
+fn escaped(group: u32) -> Vec<u32> {
+    let table = processes();
+    let mut found = Vec::new();
+    let mut parents = vec![group];
+    while let Some(parent) = parents.pop() {
+        for &(pid, ppid, pgid) in &table {
+            if ppid == parent && pid != group && !found.contains(&pid) {
+                parents.push(pid);
+                if pgid != group {
+                    found.push(pid);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Every process as `(pid, parent, group)`.
+#[cfg(target_os = "linux")]
+fn processes() -> Vec<(u32, u32, u32)> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|entry| {
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+            // `pid (comm) state ppid pgrp ...`, and comm may itself hold ") ".
+            let mut rest = stat.get(stat.rfind(')')? + 2..)?.split(' ').skip(1);
+            Some((pid, rest.next()?.parse().ok()?, rest.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+/// Every process as `(pid, parent, group)`.
+#[cfg(not(target_os = "linux"))]
+fn processes() -> Vec<(u32, u32, u32)> {
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut n = line.split_whitespace().map(|f| f.parse().ok());
+            Some((n.next()??, n.next()??, n.next()??))
+        })
+        .collect()
 }

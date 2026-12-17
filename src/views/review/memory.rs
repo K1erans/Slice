@@ -20,7 +20,10 @@ use super::chapters::severity_badge;
 use super::whiteboard::atoms::{chip, keyable};
 use rune_kit::{Badge, BadgeVariant};
 
-use crate::guide::{CarryDecision, CarryEntry, CarryPlace, CarryStatus, CodeRef, GlobalComment, LineComment, Review, SectionComment, Side};
+use crate::guide::{
+    CarryDecision, CarryEntry, CarryPlace, CarryStatus, CodeRef, GlobalComment, LineComment,
+    Review, SectionComment,
+};
 use crate::icons;
 use crate::state::*;
 use crate::theme::{colors, size, ty};
@@ -45,17 +48,6 @@ fn status_label(st: CarryStatus) -> (&'static str, &'static str) {
         CarryStatus::Changed => ("Code changed", "The lines it was on were rewritten or removed: probably addressed."),
         CarryStatus::Gone => ("No longer in the diff", "Its file or chapter isn’t part of this change any more."),
     }
-}
-
-fn next_id(r: &Review) -> u64 {
-    r.line_comments
-        .iter()
-        .map(|c| c.id)
-        .chain(r.section_comments.iter().map(|c| c.id))
-        .chain(r.global_comments.iter().map(|c| c.id))
-        .max()
-        .unwrap_or(0)
-        + 1
 }
 
 /// Comments whose code changed or left the diff: "probably addressed".
@@ -83,16 +75,28 @@ pub fn place_label(e: &CarryEntry) -> String {
 }
 
 /// "Still applies": back into this review.
-/// - On lines: on its line (marked "From last round") while the file is still
-///   in the diff; as a general comment when not.
+/// - On lines: on its lines, side and range as written (marked "From last
+///   round"), while the file is still in the diff; as a general comment when not.
 /// - On a chapter: on that chapter while a chapter of that title is in the
 ///   guide; as a general comment naming it when not.
 /// - On the whole change: a general comment again.
+///
+/// A comment already on the pull request keeps its posted text, so it isn't
+/// sent again as an edit (as [`crate::guide::memory`] restores it).
 pub fn keep(s: &mut State, id: u64) {
     let Some(r) = s.review.as_mut() else { return };
     let Some(i) = r.carry_over.iter().position(|e| e.id == id && e.decision == CarryDecision::Pending) else { return };
     let e = r.carry_over[i].clone();
-    let new_id = next_id(r);
+    // Its own id: a comment already on the pull request reads as posted, not as new.
+    let new_id = e.id;
+    let posted = r.last_sent(id).is_some();
+    let earlier = |place: String| {
+        if posted {
+            e.text.clone()
+        } else {
+            format!("Earlier, on {place}: {}", e.text.trim())
+        }
+    };
     let chapter = |title: &str| r.guide.as_ref().and_then(|g| g.sections.iter().position(|sec| sec.title == title));
     match &e.place {
         CarryPlace::Chapter(title) => {
@@ -100,7 +104,7 @@ pub fn keep(s: &mut State, id: u64) {
                 Some(section) => r.section_comments.push(SectionComment { id: new_id, section, text: e.text.clone(), severity: e.severity }),
                 None => r.global_comments.push(GlobalComment {
                     id: new_id,
-                    text: format!("Earlier, on the chapter “{title}”: {}", e.text.trim()),
+                    text: earlier(format!("the chapter “{title}”")),
                     severity: e.severity,
                 }),
             }
@@ -109,16 +113,16 @@ pub fn keep(s: &mut State, id: u64) {
         CarryPlace::Line if e.status == CarryStatus::Gone => {
             r.global_comments.push(GlobalComment {
                 id: new_id,
-                text: format!("Earlier, on `{}` line {}: {}", e.file, e.line, e.text.trim()),
+                text: earlier(format!("`{}` line {}", e.file, e.line)),
                 severity: e.severity,
             });
         }
         CarryPlace::Line => r.line_comments.push(LineComment {
             id: new_id,
             file: e.file.clone(),
-            side: Side::Additions,
+            side: e.side,
             start: e.line,
-            end: e.line,
+            end: e.end.max(e.line),
             text: e.text.clone(),
             severity: e.severity,
             from_last_round: true,
@@ -517,6 +521,110 @@ mod tests {
         let r = s.review.as_ref().unwrap();
         assert!(r.section_comments.is_empty());
         assert!(r.global_comments[0].text.starts_with("Earlier, on the chapter “Refunds are queued”"));
+    }
+
+    /// `ids` as posted on the pull request, each with its carried text.
+    fn post(s: &mut State, ids: &[(u64, crate::guide::CommentKind)]) {
+        let r = s.review.as_mut().unwrap();
+        let comments = ids
+            .iter()
+            .map(|&(id, kind)| {
+                let e = r.carry_over.iter().find(|e| e.id == id).unwrap();
+                crate::guide::PostedComment {
+                    id,
+                    kind,
+                    text: e.text.clone(),
+                    severity: e.severity,
+                    update: false,
+                    github: None,
+                }
+            })
+            .collect();
+        r.posted.push(crate::guide::PostedReview {
+            at: 0.0,
+            unix: 0,
+            action: crate::guide::ReviewAction::Comment,
+            comments,
+        });
+    }
+
+    #[test]
+    fn still_applies_on_a_posted_comment_keeps_its_posted_text() {
+        use crate::guide::{CommentKind, PostMark};
+        let mut s = State::new();
+        super::super::dialogs::ready_1482(&mut s);
+        // A chapter that left the guide, and a file that left the diff.
+        let e = s
+            .review
+            .as_mut()
+            .unwrap()
+            .carry_over
+            .iter_mut()
+            .find(|e| e.id == 9005)
+            .unwrap();
+        e.place = CarryPlace::Chapter("Refunds are queued".into());
+        e.status = CarryStatus::Gone;
+        post(
+            &mut s,
+            &[(9005, CommentKind::Chapter), (9004, CommentKind::Line)],
+        );
+        keep(&mut s, 9005);
+        keep(&mut s, 9004);
+        let r = s.review.as_ref().unwrap();
+        assert_eq!(r.global_comments.len(), 2);
+        for c in &r.global_comments {
+            assert!(
+                !c.text.starts_with("Earlier, on"),
+                "posted text kept: {}",
+                c.text
+            );
+            assert_eq!(
+                r.post_mark(c.id, &c.text, c.severity),
+                PostMark::Posted,
+                "not sent again as an edit"
+            );
+        }
+        assert!(
+            r.outgoing().iter().all(|o| o.id != 9004 && o.id != 9005),
+            "a post doesn't touch them"
+        );
+
+        // Never posted: still named where it was.
+        let mut s = State::new();
+        super::super::dialogs::ready_1482(&mut s);
+        keep(&mut s, 9004);
+        let r = s.review.as_ref().unwrap();
+        assert!(
+            r.global_comments[0]
+                .text
+                .starts_with("Earlier, on `src/refunds/status.ts` line 12: ")
+        );
+    }
+
+    #[test]
+    fn still_applies_keeps_an_unsent_comments_side_and_range() {
+        use crate::guide::Side;
+        let mut s = State::new();
+        scene_carry_over_unsent(&mut s);
+        let e = s
+            .review
+            .as_mut()
+            .unwrap()
+            .carry_over
+            .iter_mut()
+            .find(|e| e.id == 9011)
+            .unwrap();
+        // Written on removed lines 35..=37, which have changed since.
+        e.side = Side::Deletions;
+        e.end = 37;
+        keep(&mut s, 9011);
+        let r = s.review.as_ref().unwrap();
+        let c = r
+            .line_comments
+            .iter()
+            .find(|c| c.id == 9011)
+            .expect("back on its lines");
+        assert_eq!((c.side, c.start, c.end), (Side::Deletions, 35, 37));
     }
 
     #[test]

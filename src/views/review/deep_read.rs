@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rune::{El, TextEdit, Tx, col, row, spacer, text};
-use rune_kit::{Badge, BadgeVariant, Button, ControlSize, Kit, Spinner, TextArea};
+use rune_kit::{Badge, BadgeVariant, Button, ControlSize, Kit, Link, LinkUnderline, Spinner, TextArea};
 
 use super::whiteboard::atoms::*;
 use super::whiteboard::reveal;
@@ -23,6 +23,10 @@ use crate::guide::{
 use crate::icons;
 use crate::state::*;
 use crate::theme::{colors, size, ty};
+
+mod jev;
+
+use jev::{Grading, grading, regrade, start_grade};
 
 /// At most this many tries: the first, then one more after re-reading.
 pub const MAX_ATTEMPTS: usize = 2;
@@ -45,6 +49,7 @@ pub struct PendingGrade {
     pub due: f64,
 }
 
+
 #[derive(Default)]
 pub struct DeepReadUi {
     /// Written-prompt drafts: (chapter, prompt) -> text.
@@ -54,6 +59,13 @@ pub struct DeepReadUi {
     pub opened: BTreeSet<String>,
     /// Answers Jev is "checking".
     pub pending: Vec<PendingGrade>,
+    /// A real guide's answers Jev is grading, off the UI thread.
+    pub grading: Vec<Grading>,
+    /// A real grade that failed: (chapter, prompt, attempt) -> why, in a sentence.
+    pub failed: BTreeMap<(usize, usize, usize), String>,
+    /// Tests: the key and server a real grade uses instead of the keychain and `crate::jev::BASE`.
+    #[cfg(test)]
+    pub jev_test: Option<(String, String)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -148,8 +160,14 @@ pub fn needs_retry(attempts: &[Attempt]) -> bool {
     matches!(attempts.last().and_then(|a| a.verdict), Some(JevVerdict::Contradicts | JevVerdict::Generic))
 }
 
-/// Resolve every pending grade due by `now`. Returns true if any changed.
+/// Resolve every pending grade due by `now`, and every real grade Jev has
+/// answered. Returns true if any changed.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let graded = jev::poll(s, now, tx);
+    poll_mock(s, now, tx) || graded
+}
+
+fn poll_mock(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let (due, keep): (Vec<PendingGrade>, Vec<PendingGrade>) = s.review_ui.deep.pending.drain(..).partition(|p| p.due <= now);
     s.review_ui.deep.pending = keep;
     if due.is_empty() {
@@ -242,7 +260,10 @@ pub fn submit_attempt(s: &mut State, chapter: usize, p: usize, tx: &mut Tx) {
     if draft.is_empty() {
         return;
     }
-    let jev = s.settings.guide.jev;
+    let real = s.review.as_ref().is_some_and(|r| r.real.is_some());
+    // The demo grades with its simulated Jev; a real guide with Jev when it is connected.
+    let jev = !real && s.settings.guide.jev;
+    let real_jev = real && s.settings.guide.jev_key.is_some();
     let Some(r) = s.review.as_mut() else { return };
     let per_prompt = r.attempts.entry(chapter).or_insert_with(|| vec![Vec::new(); n_prompts]);
     if per_prompt.len() < n_prompts {
@@ -255,6 +276,9 @@ pub fn submit_attempt(s: &mut State, chapter: usize, p: usize, tx: &mut Tx) {
         let due = tx.clock() + JEV_DELAY;
         s.review_ui.deep.pending.push(PendingGrade { chapter, prompt: p, attempt, due });
         tx.wake_at(due);
+    }
+    if real_jev {
+        start_grade(s, chapter, p, attempt, jev::endpoint(s), tx);
     }
     // The locked answer and the guide's answer open where the box was.
     tx.scroll_into_view(format!("review/dr/{chapter}/written/{p}/attempt/{attempt}"));
@@ -875,7 +899,22 @@ fn answer_box(s: &State, chapter_i: usize, pi: usize, key: String, placeholder: 
 
 fn grade_line(s: &State, chapter_i: usize, pi: usize, ai: usize, a: &Attempt, k: &Kit) -> Option<El> {
     let m = colors();
+    let real = s.review.as_ref().is_some_and(|r| r.real.is_some());
+    let key = format!("review/dr/{chapter_i}/written/{pi}/attempt/{ai}");
     match a.verdict {
+        // Jev's real answer is the grade alone: the scores beside a demo verdict are samples.
+        Some(v) if real => {
+            let (l, variant, hint, ..) = grade_text(v);
+            Some(
+                col()
+                    .key(format!("{key}/jev"))
+                    .w_full()
+                    .gap(4.0)
+                    .mt(6.0)
+                    .child(row().child(Badge::new(l).variant(variant).build(k)))
+                    .child(text(hint).font(SMALL).color(m.fg_muted).wrap()),
+            )
+        }
         Some(v) => {
             let (l, variant, hint, mt, sp) = grade_text(v);
             Some(
@@ -904,7 +943,10 @@ fn grade_line(s: &State, chapter_i: usize, pi: usize, ai: usize, a: &Attempt, k:
                     .child(text(hint).font(SMALL).color(m.fg_muted).wrap()),
             )
         }
-        None if s.review_ui.deep.pending.iter().any(|p| p.chapter == chapter_i && p.prompt == pi && p.attempt == ai) => Some(
+        None if s.review_ui.deep.pending.iter().any(|p| p.chapter == chapter_i && p.prompt == pi && p.attempt == ai)
+            || grading(s, chapter_i, pi, ai) =>
+        {
+            Some(
             row()
                 .key(format!("review/dr/{chapter_i}/written/{pi}/attempt/{ai}/jev"))
                 .mt(6.0)
@@ -912,7 +954,60 @@ fn grade_line(s: &State, chapter_i: usize, pi: usize, ai: usize, a: &Attempt, k:
                 .center_y()
                 .child(Spinner::new().size(12.0).color(m.fg_muted).build(k))
                 .child(text("Checking your answer against the code with Jev…").font(SMALL).color(m.fg_muted)),
-        ),
+            )
+        }
+        None if real => {
+            if let Some(e) = s.review_ui.deep.failed.get(&(chapter_i, pi, ai)) {
+                return Some(
+                    row()
+                        .key(format!("{key}/jev/error"))
+                        .w_full()
+                        .mt(6.0)
+                        .gap(8.0)
+                        .items_start()
+                        .child(row().h(20.0).center().child(rune::icon(&TRIANGLE_ALERT, 13.0).color(m.danger)))
+                        .child(
+                            Rich::new()
+                                .push("Jev couldn’t grade this answer. ", m.fg, Some(500.0))
+                                .push(e, m.fg_muted, None)
+                                .build(SMALL)
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .child(
+                            Button::new("Grade again")
+                                .control_size(ControlSize::Small)
+                                .on_press(move |s: &mut State, tx: &mut Tx| regrade(s, chapter_i, pi, ai, tx))
+                                .build(k)
+                                .key(format!("{key}/jev/again")),
+                        ),
+                );
+            }
+            if s.settings.guide.jev_key.is_some() {
+                // Written before Jev was connected: graded when asked.
+                return Some(
+                    row().mt(6.0).child(
+                        Button::new("Grade with Jev")
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
+                                regrade(s, chapter_i, pi, ai, tx)
+                            })
+                            .build(k)
+                            .key(format!("{key}/jev/grade")),
+                    ),
+                );
+            }
+            Some(
+                row().mt(6.0).child(
+                    Link::new("Connect Jev to grade answers")
+                        .underline(LinkUnderline::Always)
+                        .on_press(|s: &mut State| crate::views::settings::open(s, SettingsTab::GuidedReview))
+                        .build(k)
+                        .key(format!("{key}/connect-jev")),
+                ),
+            )
+        }
         None => None,
     }
 }
@@ -1067,6 +1162,31 @@ pub fn scene_jev_verdict(s: &mut State) {
                     verdict: Some(JevVerdict::Matches),
                 }],
             ],
+        );
+    }
+    frame::go(s, Stop::Card(1), frame::EXPLAIN);
+}
+
+/// A real guide's one-way answer without Jev: locked, the guide's answer beside it, and the way to connect Jev.
+pub fn scene_guide_jev_off(s: &mut State) {
+    real_explain(s, None);
+}
+
+/// A real guide's one-way answer graded by Jev.
+pub fn scene_guide_jev_graded(s: &mut State) {
+    s.settings.guide.jev_key = Some(crate::jev::KeyStore::Keychain);
+    real_explain(s, Some(JevVerdict::Matches));
+}
+
+fn real_explain(s: &mut State, verdict: Option<JevVerdict>) {
+    super::briefing::sample::ready(s, crate::guide::ReviewTarget::PullRequest(212), Some(DoorKind::TwoWay));
+    if let Some(r) = s.review.as_mut() {
+        r.attempts.insert(
+            1,
+            vec![vec![Attempt {
+                text: "The session is deleted under the request, so its next call is refused and the user has to sign in again.".into(),
+                verdict,
+            }]],
         );
     }
     frame::go(s, Stop::Card(1), frame::EXPLAIN);

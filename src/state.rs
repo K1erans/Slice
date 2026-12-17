@@ -28,6 +28,8 @@ pub enum Route {
     PullRequests(PrFilter),
     /// Repository-wide merge queue in the demo workspace.
     AutoMerge,
+    /// The connected repository's automations: rules and run log.
+    Automations,
     /// Guided review of `State::review` (a PR or local changes).   Ctrl+R
     Review,
     /// Stashed changes.
@@ -51,6 +53,7 @@ pub enum SettingsTab {
     Account,
     Git,
     GuidedReview,
+    Connectors,
     Appearance,
     Shortcuts,
     #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -257,6 +260,10 @@ pub struct PullRequest {
     pub deletions: usize,
     /// Your review is requested.
     pub review_requested: bool,
+    /// The head commit (headRefOid). Empty for demo PRs.
+    pub head_sha: String,
+    /// Label names, as GitHub returns them.
+    pub labels: Vec<String>,
     /// Opened by you.
     pub mine: bool,
     pub unread: bool,
@@ -515,6 +522,9 @@ pub struct State {
     /// Set while a merge has stopped on conflicts.
     pub merge: Option<MergeInProgress>,
     pub settings: Settings,
+    /// The reviewer's connectors, their send log, and a send in progress.
+    pub connectors: crate::connectors::Connectors,
+    pub automations: crate::automations::engine::Runtime,
 
     // View-local state, one per area. Each is owned by that area's file.
     pub sidebar_ui: views::sidebar::SidebarUi,
@@ -525,6 +535,7 @@ pub struct State {
     pub github: views::pull_requests::Workspace,
     pub prs_ui: views::pull_requests::PullRequestsUi,
     pub review_ui: views::review::ReviewUi,
+    pub automations_ui: views::pull_requests::automations::AutomationsUi,
     pub stashes_ui: views::stashes::StashesUi,
     pub tags_ui: views::tags::TagsUi,
     pub autowiki_ui: views::autowiki::AutoWikiUi,
@@ -576,6 +587,8 @@ impl State {
                 }
                 st
             },
+            connectors: crate::connectors::Connectors::load(),
+            automations: Default::default(),
             sidebar_ui: Default::default(),
             toolbar_ui: Default::default(),
             changes_ui: Default::default(),
@@ -584,6 +597,7 @@ impl State {
             github: Default::default(),
             prs_ui: Default::default(),
             review_ui: Default::default(),
+            automations_ui: Default::default(),
             stashes_ui: Default::default(),
             tags_ui: Default::default(),
             autowiki_ui: Default::default(),
@@ -750,12 +764,14 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     s.toasts.retain(|t| t.until > now);
     changed |= s.toasts.len() != before;
     changed |= views::pull_requests::poll(s, now, tx);
+    changed |= crate::automations::engine::poll(s, now, tx);
     changed |= views::review::poll(s, now, tx);
     changed |= views::tags::poll(s, now, tx);
     changed |= views::review::dialogs::poll(s, now, tx);
     changed |= views::review::deep_read::poll(s, now, tx);
     changed |= crate::accounts::poll(s, now, tx);
     changed |= views::add_repo::poll(s, now, tx);
+    changed |= views::settings::poll(s, now, tx);
     if let Some((op, due)) = s.op.clone() {
         if now >= due {
             s.op = None;

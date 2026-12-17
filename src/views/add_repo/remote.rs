@@ -637,8 +637,10 @@ mod tests {
             ))
         );
         rt.click("add-repo/submit");
+        // The host can't resolve, so on a slow machine the click's own frame may already
+        // have collected the failed clone.
         assert!(
-            rt.state.local.busy() || rt.state.local.opening,
+            rt.state.local.busy() || rt.state.local.opening || rt.state.local.error.is_some(),
             "the clone started"
         );
         rt.frame(0.0);

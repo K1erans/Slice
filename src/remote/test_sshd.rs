@@ -158,15 +158,55 @@ impl Drop for FakeSsh {
 
 /// Kills every process whose executable lies under `dir`: the Slice servers installed there.
 pub fn kill_servers(dir: &Path) {
-    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Ok(exe) = fs::read_link(entry.path().join("exe")) else {
-            continue;
-        };
-        if exe.starts_with(dir) {
-            let pid = entry.file_name();
-            let _ = Command::new("kill").arg("-KILL").arg(&pid).status();
+    // Executables come as real paths, and a temporary folder can sit behind a link (macOS's
+    // /var is /private/var).
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+    for (pid, exe) in executables() {
+        if exe.starts_with(&dir) {
+            let _ = Command::new("kill")
+                .arg("-KILL")
+                .arg(pid.to_string())
+                .status();
         }
     }
+}
+
+/// Every process's id and executable, from /proc.
+#[cfg(target_os = "linux")]
+fn executables() -> Vec<(u32, PathBuf)> {
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse().ok()?;
+            Some((pid, fs::read_link(entry.path().join("exe")).ok()?))
+        })
+        .collect()
+}
+
+/// Every process's id and the files it runs from (its executable and libraries), from `lsof`:
+/// macOS has no /proc, and its `ps` shows argv[0], which for a server is `./slice-server`.
+#[cfg(not(target_os = "linux"))]
+fn executables() -> Vec<(u32, PathBuf)> {
+    let Ok(out) = Command::new("lsof")
+        .args(["-w", "-n", "-P", "-d", "txt", "-F", "pn"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    // Field lines: `p<pid>` starts a process, `n<path>` names one of its files.
+    let mut pid = None;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            if let Some(id) = line.strip_prefix('p') {
+                pid = id.parse().ok();
+                return None;
+            }
+            Some((pid?, PathBuf::from(line.strip_prefix('n')?)))
+        })
+        .collect()
 }
 
 /// A user-mode sshd on 127.0.0.1 with throwaway keys, logging in as this user with the real
@@ -180,6 +220,11 @@ impl Sshd {
     pub const HOST: &str = "slice-e2e";
 
     pub fn start() -> Sshd {
+        Sshd::start_with("")
+    }
+
+    /// Like `start`, with `extra` lines appended to the sshd config.
+    pub fn start_with(extra: &str) -> Sshd {
         let dir = tempfile::Builder::new()
             .prefix("slice-sshd")
             .tempdir()
@@ -204,7 +249,7 @@ impl Sshd {
             format!(
                 "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\n\
                  PasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\n\
-                 PidFile {}\nStrictModes no\n",
+                 PidFile {}\nStrictModes no\n{extra}",
                 at("host_key").display(),
                 at("authorized_keys").display(),
                 at("sshd.pid").display(),

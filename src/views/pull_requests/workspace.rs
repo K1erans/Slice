@@ -34,7 +34,7 @@ pub struct Workspace {
     runs: u64,
 }
 
-/// Seconds between automatic re-reads while the Pull requests page shows.
+/// Seconds between automatic re-reads while the Pull requests page shows (or an automation is on).
 pub const REFRESH_SECS: f64 = 60.0;
 
 /// An auto-refresh read: the open PRs and the selected PR's detail with its head sha.
@@ -295,6 +295,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 demo,
                 saved_pending,
             });
+            crate::automations::engine::refreshed(s, tx);
             let list = super::listed(s, filter);
             let n = list
                 .iter()
@@ -320,7 +321,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 Sent::Review => {
                     if let Some(n) = s.github.live.as_ref().and_then(|l| l.selected) {
-                        s.prs_ui.records.entry(n).or_default().notes.clear();
+                        s.prs_ui.records.entry(n).or_default().submit();
                         super::progress::save(s, n);
                     }
                     s.prs_ui.review.clear();
@@ -382,11 +383,13 @@ impl Workspace {
     }
 }
 
-/// Auto-refresh: while the connected Pull requests page shows, re-read the open PRs and the
-/// selected PR every [`REFRESH_SECS`] on a worker thread, without the busy state. A tick that
-/// finds a job running skips; a read overtaken by a user's job is dropped.
+/// Auto-refresh: while the connected Pull requests page shows, or the connected repository has
+/// an enabled automation, re-read the open PRs and the selected PR every [`REFRESH_SECS`] on a
+/// worker thread, without the busy state. A tick that finds a job running skips; a read
+/// overtaken by a user's job is dropped.
 pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let showing = matches!(s.route, crate::state::Route::PullRequests(_));
+    let on_page = matches!(s.route, crate::state::Route::PullRequests(_));
+    let showing = on_page || crate::automations::engine::active(s);
     let g = &mut s.github;
     if !showing || g.live.is_none() {
         g.next_tick = None;
@@ -403,7 +406,14 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             return false;
         }
         match result {
-            Ok((prs, detail)) => merge(s, prs, detail, now),
+            Ok((prs, None)) if !on_page => {
+                keep_detail(s, prs, now);
+                crate::automations::engine::refreshed(s, tx);
+            }
+            Ok((prs, detail)) => {
+                merge(s, prs, detail, now);
+                crate::automations::engine::refreshed(s, tx);
+            }
             Err(_) => s.github.stale = Some(format!("Last updated {}", crate::views::review::dialogs::posted::ago(now - s.github.loaded_at))),
         }
         return true;
@@ -419,7 +429,8 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         return false;
     }
     let live = g.live.as_ref().unwrap();
-    let (repo, selected) = (live.repo.clone(), live.selected);
+    // Off the page only automations read the inbox, and they need the list alone.
+    let (repo, selected) = (live.repo.clone(), live.selected.filter(|_| on_page));
     g.tick = Some((
         g.runs,
         std::thread::spawn(move || {
@@ -457,6 +468,28 @@ fn merge(s: &mut State, mut prs: Vec<PullRequest>, detail: Option<(PullRequest, 
     {
         apply_detail(s, pr, sha);
     }
+}
+
+/// Replace the open-PR rows from a list read off the page. The selected PR keeps what only its detail read gives,
+/// until the page reads it again.
+fn keep_detail(s: &mut State, mut prs: Vec<PullRequest>, now: f64) {
+    s.github.refreshed(now);
+    let Some(live) = &mut s.github.live else { return };
+    if let Some(n) = live.selected
+        && let Some(old) = live.prs.iter().find(|p| p.number == n)
+    {
+        match prs.iter_mut().find(|p| p.number == n) {
+            Some(row) => {
+                row.comments = old.comments.clone();
+                row.files = old.files.clone();
+                row.check_runs = old.check_runs.clone();
+                row.readiness = old.readiness.clone();
+                row.threads = old.threads.clone();
+            }
+            None => prs.push(old.clone()),
+        }
+    }
+    live.prs = prs;
 }
 
 /// Shows a freshly read PR if it is still selected. A new head resets what belongs to the

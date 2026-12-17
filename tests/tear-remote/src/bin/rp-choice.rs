@@ -159,7 +159,8 @@ fn fake_ssh() -> ! {
 
 // ------------------------------------------------------------------ fakes
 
-/// One generic python Slice binary: `cfg` picks how it misbehaves.
+/// One generic python Slice binary: `cfg` picks how it misbehaves. It speaks this build's
+/// protocol `VERSION` unless `cfg` names another.
 fn fake_text(cfg: &str) -> String {
     format!(
         r#"#!/usr/bin/python3
@@ -208,11 +209,11 @@ while True:
     if kind == "Hello":
         time.sleep(CFG.get("delay_hello", 0))
         if CFG.get("crash") == "half_frame":
-            b = json.dumps({{"id": m["id"], "body": {{"Hello": {{"version": 2, "build": build, "os": "linux", "arch": "x86_64"}}}}}}).encode()
+            b = json.dumps({{"id": m["id"], "body": {{"Hello": {{"version": {VERSION}, "build": build, "os": "linux", "arch": "x86_64"}}}}}}).encode()
             out.write(struct.pack(">I", len(b)) + b[:7]); out.flush()
             sys.stderr.write("fake slice: crashed mid-frame\n"); sys.exit(1)
-        send(m["id"], {{"Hello": {{"version": CFG.get("version", 2), "build": build, "os": "linux", "arch": "x86_64"}}}})
-        log("hello %s %s" % (CFG.get("version", 2), build))
+        send(m["id"], {{"Hello": {{"version": CFG.get("version", {VERSION}), "build": build, "os": "linux", "arch": "x86_64"}}}})
+        log("hello %s %s" % (CFG.get("version", {VERSION}), build))
     else:
         send(m["id"], {{"Error": "fake"}})
 "#
@@ -468,6 +469,26 @@ struct Report {
 const MANUAL_DIRS: [&str; 3] = ["linux-x86_64", "linux-aarch64", "macos-aarch64"];
 static TRIAL: AtomicUsize = AtomicUsize::new(0);
 
+/// The client also looks next to its own executable for `slice-server` and
+/// `server/<platform>/slice-server`. The plan only knows the manual slots, so a server left
+/// beside this model would make every plan wrong: say so instead.
+fn stray_servers() -> Result<(), Failure> {
+    let exe = std::env::current_exe().map_err(|e| Failure::assert("setup", e.to_string()))?;
+    let dir = exe.parent().unwrap_or(Path::new("/"));
+    let stray: Vec<PathBuf> = std::iter::once(dir.join("slice-server"))
+        .chain(MANUAL_DIRS.iter().map(|p| dir.join("server").join(p).join("slice-server")))
+        .filter(|p| p.is_file())
+        .collect();
+    if stray.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::assert(
+            "setup",
+            format!("remove {stray:?}: the client would find it, and this model can't plan around it"),
+        ))
+    }
+}
+
 fn root() -> &'static Path {
     static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
     ROOT.get_or_init(|| tempfile::Builder::new().prefix("rp-choice-").tempdir().unwrap())
@@ -477,6 +498,7 @@ fn root() -> &'static Path {
 impl Rig {
     fn open(seed: u64) -> Result<Rig, Failure> {
         check_choose_table()?;
+        stray_servers()?;
         let n = TRIAL.fetch_add(1, Ordering::Relaxed);
         let root = root().join(format!("t{n}"));
         let ctl = root.join("ctl");
@@ -641,7 +663,7 @@ impl Rig {
                 AppKind::BigJunk => Some(fake("app-bigjunk", r#""mode":"bigjunk""#)),
                 AppKind::SilentExit => Some(fake("app-silent", r#""mode":"silent_exit""#)),
                 AppKind::WrongVersion => {
-                    Some(fake("app-wrongversion", r#""mode":"serve","version":3,"build":"app""#))
+                    Some(fake("app-wrongversion", &format!(r#""mode":"serve","version":{},"build":"app""#, VERSION + 1)))
                 }
                 AppKind::Slow { secs, before_marker } => {
                     let key = if before_marker { "delay_marker" } else { "delay_hello" };
@@ -676,7 +698,7 @@ impl Rig {
                         &format!(r#""mode":"serve","build":"{}""#, "f".repeat(64)),
                     )),
                     InstKind::OtherVersion => {
-                        Some(fake("inst-other-version", r#""mode":"serve","version":3"#))
+                        Some(fake("inst-other-version", &format!(r#""mode":"serve","version":{}"#, VERSION + 1)))
                     }
                     InstKind::Crash => Some(fake("inst-crash", r#""mode":"serve","crash":"after_marker""#)),
                     InstKind::Junk => Some(wrong_arch_bytes()),

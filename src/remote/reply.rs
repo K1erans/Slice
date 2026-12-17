@@ -3,8 +3,12 @@
 //! one that doesn't is garbled and ends the connection.
 use crate::local::{Result, Snapshot};
 use crate::state::{FileDiff, FileStat};
+use slice_core::Commit;
+use slice_core::context::RepoContext;
+use slice_core::exec::{CommandOutput, OUTPUT_CAP};
 use slice_core::harness::HarnessStatus;
 use slice_core::inbox::Checkout;
+use slice_core::job::JobError;
 use slice_core::protocol::{Request, Response};
 use std::collections::HashMap;
 
@@ -36,6 +40,28 @@ pub fn check(request: &Request, response: Response) -> Option<Response> {
         (Q::SignIn { .. }, A::Prompt(p)) if p.valid() => A::Prompt(p),
         (Q::SignIn { .. }, A::SignIn(r)) => A::SignIn(valid(r, |_| true)?),
         (Q::Cancel { .. }, A::Cancelled) => A::Cancelled,
+        // Shown as a line under the running guide: one plain line that can't read differently.
+        (Q::Job { .. }, A::JobProgress(line)) if progress(&line) => A::JobProgress(line),
+        (Q::Job { .. }, A::Job(r)) => A::Job(r.map_err(|e| JobError {
+            message: bounded(e.message),
+            ..e
+        })),
+        (Q::Context { paths, .. }, A::Context(r)) => A::Context(valid(r, |c| context(c, paths))?),
+        (Q::WorktreePatch { .. }, A::WorktreePatch(r)) => A::WorktreePatch(valid(r, |f| diffs(f))?),
+        (Q::Conversation { .. }, A::JobProgress(line)) if progress(&line) => A::JobProgress(line),
+        (Q::Conversation { .. }, A::Answer(output)) => A::Answer(output),
+        (Q::Conversation { .. }, A::Conversation(r)) => A::Conversation(r.map_err(|e| JobError {
+            message: bounded(e.message),
+            ..e
+        })),
+        (Q::Turn { .. }, A::Turn(r)) => A::Turn(valid(r, |_| true)?),
+        (Q::Close { .. }, A::Closed) => A::Closed,
+        (Q::RunCommand { .. }, A::RunCommand(r)) => A::RunCommand(valid(r, command)?),
+        // It goes on a connector's command line as one word.
+        (Q::Session { .. }, A::Session(r)) => A::Session(valid(r, |id| {
+            id.as_deref().is_none_or(slice_core::context::session_id)
+        })?),
+        (Q::Commits { .. }, A::Commits(r)) => A::Commits(valid(r, |c| commits(c))?),
         _ => return None,
     })
 }
@@ -82,6 +108,40 @@ fn snapshot(s: &Snapshot) -> bool {
 /// Text from the host that Slice shows or compares: bounded, one line, no control characters.
 fn plain(s: &str, max: usize) -> bool {
     s.chars().count() <= max && !s.chars().any(char::is_control)
+}
+
+/// A job's progress line: what the host's `slice_core::job` makes of the tool's own output.
+fn progress(line: &str) -> bool {
+    let hidden = |c: char| {
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || slice_core::job::invisible(c)
+    };
+    !line.trim().is_empty() && line.chars().count() <= 120 && !line.chars().any(hidden)
+}
+
+/// Within the limits `slice_core::context` keeps, naming only files Slice asked about.
+fn context(c: &RepoContext, asked: &[String]) -> bool {
+    c.glossary
+        .as_deref()
+        .is_none_or(|g| g.chars().count() <= 4_000)
+        && c.generated.iter().all(|p| asked.contains(p))
+        && c.plan
+            .as_ref()
+            .is_none_or(|p| p.text.chars().count() <= 20_000)
+}
+
+/// Within what `slice_core::exec` keeps: each byte it read is at most one character.
+fn command(output: &CommandOutput) -> bool {
+    [&output.stdout, &output.stderr]
+        .iter()
+        .all(|s| s.chars().count() <= OUTPUT_CAP)
+}
+
+/// What `slice_core::read::commits` gives: at most 100 commits with real shas and no files.
+fn commits(commits: &[Commit]) -> bool {
+    commits.len() <= 100
+        && commits
+            .iter()
+            .all(|c| sha(&c.sha) && c.files.is_empty() && c.stats.is_none())
 }
 
 fn checkout(c: &Checkout) -> bool {

@@ -10,7 +10,7 @@ use crate::{Branch, Commit, FileStat, MergeInProgress, Stash, Tag};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-pub use patches::{branch_patch, patch};
+pub use patches::{branch_patch, patch, worktree_patch};
 
 pub fn snapshot(path: &Path) -> Result<Snapshot> {
     let mut state = probe(path, true)?;
@@ -323,6 +323,48 @@ fn stashes(root: &Path, stamp: &mut blake3::Hasher, preview: bool) -> Result<Vec
         });
     }
     Ok(stashes)
+}
+
+/// The commits on HEAD that `base` doesn't have, newest first, at most 100. No files: [`patch`]
+/// reads one commit's.
+pub fn commits(root: &Path, base: &str) -> Result<Vec<Commit>> {
+    // Git would read a base like --output=x as an option.
+    if base.is_empty() || base.starts_with('-') {
+        return Err("That base is not a branch or commit.".into());
+    }
+    let log = git(
+        root,
+        &[
+            "log",
+            "--no-show-signature",
+            "-z",
+            "--format=%H%x00%s%x00%b%x00%an%x00%ar",
+            "-n100",
+            &format!("{base}..HEAD"),
+            "--",
+        ],
+    )?;
+    let mut commits = Vec::new();
+    let mut fields = log.split_terminator('\0');
+    while let Some(sha) = fields.next() {
+        let summary = fields.next().ok_or("Missing commit subject.")?;
+        let body = fields.next().ok_or("Missing commit body.")?;
+        let author = fields.next().ok_or("Missing commit author.")?;
+        let age = fields.next().ok_or("Missing commit date.")?;
+        commits.push(Commit {
+            stats: None,
+            sha: sha.trim_start_matches('\n').into(),
+            summary: summary.into(),
+            description: body.trim_end().into(),
+            author: author.into(),
+            author_initials: crate::initials(author),
+            age: age.into(),
+            unpushed: false,
+            tags: Vec::new(),
+            files: Vec::new(),
+        });
+    }
+    Ok(commits)
 }
 
 fn history(target: &Target, tags: &[Tag]) -> Result<Vec<Commit>> {

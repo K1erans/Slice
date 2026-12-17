@@ -26,7 +26,7 @@ pub static ARROW_RIGHT: Icon = Icon { name: "slice-shell-arrow-right", view: 24.
 /// The pull request behind a review, when it is one.
 fn pr_of<'a>(s: &'a State, r: &Review) -> Option<&'a PullRequest> {
     let n = pr_number(r)?;
-    s.pull_requests.iter().find(|p| p.number == n)
+    s.github.live.as_ref().map_or(&s.pull_requests, |l| &l.prs).iter().find(|p| p.number == n)
 }
 
 /// Header title: the PR or guide title.
@@ -51,6 +51,11 @@ fn title_of(s: &State, r: &Review) -> String {
 
 /// "acme/payments-api#1482 · priya/ledger-refunds → main · cached guide".
 pub fn source_line(s: &State, r: &Review) -> String {
+    if r.real.is_some()
+        && let Some(x) = s.review_ui.real.as_ref()
+    {
+        return super::job::source(s, x);
+    }
     let repo = s.repo().full_name();
     let mut parts: Vec<String> = match r.target {
         ReviewTarget::PullRequest(n) => {
@@ -100,6 +105,8 @@ fn divider() -> El {
 /// never shrinks.
 pub fn header(s: &State, k: &Kit, minimal: bool) -> El {
     let m = colors();
+    // Drawn before the chapters: their comment cards learn here whether they can be sent.
+    dialogs::send::begin_frame(s);
     let review = s.review.as_ref();
     let mut bar = row()
         .key("review/header")
@@ -128,6 +135,9 @@ pub fn header(s: &State, k: &Kit, minimal: bool) -> El {
         bar = bar.child(brand_mark().ml(4.0).mr(4.0));
     }
 
+    if let Some(x) = super::job::shown(s) {
+        return real_header(bar, s, x, k, minimal);
+    }
     if s.is_local() {
         return super::checkout::header(bar, s, k);
     }
@@ -209,6 +219,90 @@ pub fn header(s: &State, k: &Kit, minimal: bool) -> El {
         bar = bar.child(submit_buttons(s, r, ready, k).ml(4.0));
     }
     bar
+}
+
+/// The header of a real target's guide page: back, the title and source, and once the guide is
+/// ready the chapter pips, the diff toggle, Regenerate and the submit buttons.
+fn real_header(mut bar: El, s: &State, x: &super::job::Session, k: &Kit, minimal: bool) -> El {
+    let m = colors();
+    let back = match x.target {
+        ReviewTarget::PullRequest(_) => "Back to the pull request",
+        ReviewTarget::Branch => "Back to the branch",
+        ReviewTarget::LocalChanges => "Back to changes",
+    };
+    bar = bar.child(
+        IconButton::new(&CHEVRON_LEFT)
+            .variant(IconButtonVariant::GhostMuted)
+            .label(back)
+            .on_press(super::job::back)
+            .build(k)
+            .key("prs/back"),
+    );
+    let review = s.review.as_ref().filter(|r| super::job::ready_shown(s) && r.status == ReviewStatus::Ready && r.guide.is_some());
+    let title = review.map_or_else(|| super::job::title(s, &x.target), |r| title_of(s, r));
+    let compact = super::frame::is_compact(s);
+    // A connected PR's guide pairs with its PR tabs (Conversation · Diff · Guided review), as
+    // the demo's does; narrow, the tabs keep the room and the title goes.
+    let pr = match x.target {
+        ReviewTarget::PullRequest(n) => crate::views::pull_requests::guided::live_pr(s, n),
+        _ => None,
+    };
+    if pr.is_none() || !compact {
+        bar = bar.child(
+            col()
+                .key("review/heading")
+                .min_w(if pr.is_some() { 0.0 } else { 160.0 })
+                .shrink()
+                .child(text(title).font(ty::LABEL_SEMIBOLD).color(m.fg).truncate())
+                .child(text(super::job::source(s, x)).key("review/source").font(ty::META_MONO).color(m.fg_muted).truncate()),
+        );
+    }
+    bar = bar.child(spacer());
+    if let Some(p) = pr {
+        use crate::views::pull_requests::{PrTab, guided};
+        bar = bar.child(guided::tabs(s, p, PrTab::Guided, compact, false, k));
+    } else if !matches!(x.target, ReviewTarget::PullRequest(_)) {
+        bar = bar.child(super::checkout::tabs(s, &x.target, false, k));
+    }
+    let Some(r) = review.filter(|_| !minimal) else { return bar };
+    if pr.is_some() {
+        bar = bar.child(divider());
+    }
+    if let Some(p) = progress(s, r).filter(|_| !compact) {
+        bar = bar.child(p);
+    }
+    bar.child(diff_toggle(s, k))
+        .child(divider())
+        .child(
+            IconButton::new(&icons::REFRESH_CW)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Large)
+                .label("Regenerate")
+                .help("Regenerate: write the guide again")
+                .on_press(|s: &mut State| dialogs::open_regenerate(s))
+                .build(k)
+                .key("review/regenerate"),
+        )
+        .child(send_to(s, k))
+        .child(submit_buttons(s, r, true, k).ml(4.0))
+}
+
+/// "Send to…": everything not yet on the pull request, to one of the reviewer's connectors.
+fn send_to(s: &State, k: &Kit) -> El {
+    let unsent = crate::connectors::review_feedback(s).is_some();
+    IconButton::new(&icons::SEND)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Large)
+        .label("Send to…")
+        .help(if unsent { "Send to…: your unsent comments to one of your connectors" } else { "Send to…: write a comment first" })
+        .disabled(!unsent)
+        .on_press(|s: &mut State| {
+            if let Some(f) = crate::connectors::review_feedback(s) {
+                crate::connectors::open_send(s, f);
+            }
+        })
+        .build(k)
+        .key("review/send-to")
 }
 
 /// The Slice logo.
@@ -547,9 +641,22 @@ pub(super) fn post_button(standing: ReviewAction, unsent: crate::guide::Unsent, 
     }
 }
 
-/// "View on GitHub" (mock: says where it would go).
+/// "View on GitHub".
 fn view_on_github(s: &mut State, tx: &mut Tx) {
     let Some(n) = s.review.as_ref().and_then(pr_number) else { return };
+    open_pull_request(s, n, tx);
+}
+
+/// Opens PR `n` on GitHub: a connected PR in the browser, as the inbox opens it; the demo's
+/// sample PRs say where they would go.
+pub(super) fn open_pull_request(s: &mut State, n: u32, tx: &mut Tx) {
+    let real = s.review.as_ref().is_some_and(|r| r.real.is_some());
+    if let Some(url) = s.github.live.as_ref().filter(|_| real).map(|l| l.repo.url(n)) {
+        if tx.open_url(&url).is_err() {
+            s.toast("Slice couldn’t open the link. Copy it into your browser.", true, tx);
+        }
+        return;
+    }
     let url = format!("github.com/{}/pull/{n}", s.repo().full_name());
     s.toast(format!("Would open {url}"), false, tx);
 }
@@ -857,6 +964,43 @@ pub fn posted_banner(s: &State, r: &Review, k: &Kit) -> Option<El> {
             .key("review/banner/dismiss"),
     );
     Some(b)
+}
+
+/// A real guide whose change has moved on since it was written: it says so, and Regenerate
+/// writes it for the change as it is now.
+pub fn out_of_date_banner(s: &State, k: &Kit) -> Option<El> {
+    if !super::job::out_of_date(s) {
+        return None;
+    }
+    let m = colors();
+    let what = match s.review_ui.real.as_ref().map(|x| &x.target) {
+        Some(ReviewTarget::PullRequest(_)) => "The pull request has new commits since this guide was written.",
+        Some(ReviewTarget::Branch) => "The branch has changed since this guide was written.",
+        _ => "The changes have moved on since this guide was written.",
+    };
+    let tone = &k.c.warning;
+    Some(
+        row()
+            .key("review/out-of-date")
+            .role("status")
+            .w_full()
+            .px(16.0)
+            .py(8.0)
+            .gap(12.0)
+            .center_y()
+            .fill(tone.bg)
+            .border_sides([0.0, 0.0, 1.0, 0.0], tone.border)
+            .child(rune::icon(&icons::HISTORY, 16.0).color(tone.icon))
+            .child(text(what).font(ty::LABEL).color(m.fg).truncate().shrink())
+            .child(spacer())
+            .child(
+                Button::new("Regenerate")
+                    .icon(&icons::REFRESH_CW)
+                    .on_press(|s: &mut State| dialogs::open_regenerate(s))
+                    .build(k)
+                    .key("review/out-of-date/regenerate"),
+            ),
+    )
 }
 
 /// The banner's "Next in stack" is the one next step (accented) while nothing

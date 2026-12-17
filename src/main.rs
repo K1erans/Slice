@@ -5,15 +5,22 @@
 //! `target/debug/slice --tree tree.json --scene changes`.
 
 mod accounts;
+mod ai;
+mod automations;
 mod app;
+mod connectors;
 mod github;
 mod local;
 mod icons;
 mod guide;
+mod history;
+mod jev;
+mod jobs;
 mod mock;
 mod mock_context;
 mod mock_guide;
 mod mock_autowiki;
+mod private_file;
 mod remote;
 mod state;
 mod theme;
@@ -97,5 +104,9 @@ fn main() {
     if updates::start() { return; }
     rune::set_app_id(APP_ID);
     let scene = cfg!(debug_assertions) && std::env::args_os().any(|arg| arg == "--scene");
-    rune::App::new(if scene { spec() } else { startup_spec() }).chrome(chrome()).on_quit(|s, _| views::pull_requests::flush(s)).run();
+    rune::App::new(if scene { spec() } else { startup_spec() }).chrome(chrome()).on_quit(|s, _| {
+        // The guide's memory first: a pull request's lives in its inbox record, which the inbox flush writes.
+        views::review::job::remember::flush(s);
+        views::pull_requests::flush(s);
+    }).run();
 }

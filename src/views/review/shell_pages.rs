@@ -13,10 +13,11 @@
 //! OWNER: review shell agent.
 
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Kit, Skeleton, Spinner};
+use rune_kit::{Button, ButtonVariant, Callout, Kit, Skeleton, Spinner};
 
 use super::dialogs::{self, LinkForm};
 use super::frame::{self, Stop};
+use super::job::{self, Blocked, Gathered, Phase, Session};
 use super::shell_header::source_line;
 use crate::guide::{Review, ReviewAction, ReviewTarget, Submitted};
 use crate::icons;
@@ -339,7 +340,6 @@ fn clock(sec: f64) -> String {
 }
 
 pub fn generating(s: &State, r: &Review, progress: &[String], total: f64, quiet: f64, k: &Kit) -> El {
-    let m = colors();
     let agent = format!("Claude ({})", s.settings.guide.model);
     let pr = match r.target {
         ReviewTarget::PullRequest(n) => format!("{}#{n}, ", s.repo().full_name()),
@@ -350,11 +350,23 @@ pub fn generating(s: &State, r: &Review, progress: &[String], total: f64, quiet:
         "{agent} is reading {pr}{n} changed file{}, and sorting them into chapters: the core change first, then its effects, then the glue.",
         if n == 1 { "" } else { "s" }
     );
-    let mut content = lifecycle("review/generating", Lead::Working, "Writing the guide", detail, k);
-    let log_font = ty::META_MONO.lh(20.0);
+    let content = lifecycle("review/generating", Lead::Working, "Writing the guide", detail, k);
+    // Heartbeat: a model reasoning quietly looks exactly like a hung job.
+    let beat = if quiet >= 10.0 {
+        format!("Still thinking… {} since the last step", clock(quiet))
+    } else {
+        "Working".to_owned()
+    };
+    let content = progress_log(content, progress, beat, format!("· {} so far", clock(total)));
+    frame_shell(s, "review/page", content, true, k)
+}
 
+/// The last six progress lines under `content`, then the heartbeat row.
+fn progress_log(mut content: El, progress: &[String], beat: String, so_far: String) -> El {
+    let m = colors();
+    let log_font = ty::META_MONO.lh(20.0);
     if !progress.is_empty() {
-        let shown = &progress[progress.len().saturating_sub(6)..];
+        let shown = &progress[progress.len().saturating_sub(job::SHOWN)..];
         let mut log = col()
             .key("review/progress-log")
             .role("log")
@@ -379,22 +391,15 @@ pub fn generating(s: &State, r: &Review, progress: &[String], total: f64, quiet:
         content = content.child(log);
     }
 
-    // Heartbeat: a model reasoning quietly looks exactly like a hung job.
-    let beat = if quiet >= 10.0 {
-        text(format!("Still thinking… {} since the last step", clock(quiet))).font(log_font).color(m.fg_muted)
-    } else {
-        text("Working").font(log_font).color(m.fg_muted)
-    };
-    content = content.child(
+    content.child(
         row()
             .key("review/heartbeat")
             .mt(8.0)
             .gap(8.0)
             .center_y()
-            .child(beat)
-            .child(text(format!("· {} so far", clock(total))).font(log_font).color(m.fg_muted)),
-    );
-    frame_shell(s, "review/page", content, true, k)
+            .child(text(beat).font(log_font).color(m.fg_muted))
+            .child(text(so_far).font(log_font).color(m.fg_muted)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -515,10 +520,7 @@ pub fn done(s: &State, r: &Review, k: &Kit) -> El {
                 .icon(&icons::EXTERNAL_LINK)
                 .variant(ButtonVariant::Ghost)
                 .control_size(rune_kit::ControlSize::Large)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    let url = format!("github.com/{}/pull/{n}", s.repo().full_name());
-                    s.toast(format!("Would open {url}"), false, tx);
-                })
+                .on_press(move |s: &mut State, tx: &mut Tx| super::shell_header::open_pull_request(s, n, tx))
                 .build(k)
                 .key("review/done/open"),
         );
@@ -564,6 +566,293 @@ pub fn done(s: &State, r: &Review, k: &Kit) -> El {
                 }
             }),
     )
+}
+
+// ---------------------------------------------------------------------------
+// A real target's guide, before it is ready
+
+/// The guide page of a real target that has no guide yet: reading the change, the summary
+/// card, writing the guide, or why it couldn't be written.
+pub fn real(s: &State, x: &Session, k: &Kit, layer: &mut Vec<El>) -> El {
+    let m = colors();
+    let body = match &x.phase {
+        Phase::Gathering(_) => {
+            let detail = format!("Reading the patch and the repository’s glossary on {}.", place_name(&x.runner.place));
+            frame_shell(s, "review/page", lifecycle("review/gathering", Lead::Working, "Reading the change", detail, k), true, k)
+        }
+        Phase::Unreadable(e) => failed(s, "review/unreadable", "The change could not be read", e.clone(), k),
+        Phase::Idle(g) => summary(s, x, g, k),
+        Phase::Running(r) => running(s, x, r, k),
+        Phase::Failed(_, e) => error(s, &e.message, k),
+        Phase::Ready(_) => idle(s, k),
+    };
+    dialogs::overlays(s, k, layer);
+    col()
+        .key("review")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(m.bg)
+        .child(super::shell_header::header(s, k, false))
+        .child(body)
+}
+
+/// "this computer", "devbox".
+fn place_name(place: &str) -> String {
+    if place == job::HERE { "this computer".into() } else { place.to_owned() }
+}
+
+/// A failure with Try again (the error page's shape, its own title).
+fn failed(s: &State, key: &str, title: &str, message: String, k: &Kit) -> El {
+    let content = lifecycle(key, Lead::Failed, title, message, k).child(row().mt(16.0).gap(8.0).child(try_again(k)));
+    frame_shell(s, "review/page", content, false, k)
+}
+
+fn try_again(k: &Kit) -> El {
+    Button::new("Try again")
+        .icon(&icons::REFRESH_CW)
+        .variant(ButtonVariant::Contrast)
+        .control_size(rune_kit::ControlSize::Large)
+        .on_press(|s: &mut State, tx: &mut Tx| super::retry(s, tx))
+        .build(&primary_kit(k))
+        .key("review/try-again")
+}
+
+/// "0:42", "12:05".
+pub(crate) fn minutes(sec: f64) -> String {
+    let sec = sec.max(0.0).floor() as u64;
+    format!("{}:{:02}", sec / 60, sec % 60)
+}
+
+/// "About 14 KB".
+pub(crate) fn approx_size(bytes: usize) -> String {
+    match bytes {
+        0..1024 => format!("About {bytes} bytes"),
+        1024..1_048_576 => format!("About {} KB", bytes.div_ceil(1024)),
+        _ => format!("About {:.1} MB", bytes as f64 / 1_048_576.0),
+    }
+}
+
+/// One fact on the summary card: a muted label, then its value.
+pub(crate) fn fact(key: &str, label: &str, value: String, mono: bool) -> El {
+    let m = colors();
+    row()
+        .key(key.to_owned())
+        .w_full()
+        .gap(12.0)
+        .items_start()
+        .child(text(label.to_owned()).font(ty::LABEL).color(m.fg_muted).w(120.0).min_w(120.0))
+        .child(text(value).font(if mono { ty::LABEL_MONO } else { ty::LABEL }).color(m.fg).wrap().grow(1.0).min_w(0.0))
+}
+
+/// How many file rows the card lists before "and n more".
+const FILE_ROWS: usize = 8;
+
+/// The summary card: exactly what will be sent, where it runs, and Generate guide.
+fn summary(s: &State, x: &Session, g: &Gathered, k: &Kit) -> El {
+    let m = colors();
+    let o = &g.outgoing;
+    let runner = &x.runner;
+    let tool = super::job::engine_label(o.harness, o.model.as_deref());
+    let effort = o.effort.as_deref().map_or("default effort".to_owned(), |e| format!("{e} effort"));
+    let detail = format!(
+        "{} reads the change on {}, read-only, and sorts it into chapters. Nothing is sent until you start.",
+        o.harness.name(),
+        place_name(&o.place)
+    );
+    let mut content = col().key("review/guide/summary").w_full().gap(16.0).child(
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(text("What will be sent").font(ty::H1).color(m.fg).wrap())
+            .child(text(detail).font(ty::BODY).color(m.fg_muted).wrap()),
+    );
+
+    content = match &runner.blocked {
+        None => content.child(
+            row().w_full().gap(8.0).child(
+                Button::new("Generate guide")
+                    .icon(&icons::SPARKLES)
+                    .variant(ButtonVariant::Contrast)
+                    .control_size(rune_kit::ControlSize::Large)
+                    .on_press(job::generate)
+                    .build(&primary_kit(k))
+                    .key("review/guide/generate"),
+            ),
+        ),
+        Some(blocked) => content.child(blocker(s, blocked, k)),
+    };
+
+    let mut facts = col()
+        .key("review/guide/facts")
+        .w_full()
+        .gap(6.0)
+        .child(fact("review/guide/tool", "Coding tool", format!("{tool} · {effort}"), false))
+        .child(fact("review/guide/place", "Runs on", o.place.clone(), false))
+        .child(fact("review/guide/size", "Prompt", approx_size(o.bytes()), false));
+    let mut extra: Vec<String> = Vec::new();
+    if o.pr_text {
+        extra.push("Pull request title and description".into());
+    }
+    if o.glossary {
+        extra.push("Glossary".into());
+    }
+    if o.instructions {
+        extra.push("Standing instructions".into());
+    }
+    if let Some(p) = &o.plan {
+        extra.push(format!("Your plan ({} session, {} messages)", p.harness.name(), p.messages));
+    }
+    let extra = if extra.is_empty() { "Nothing else".to_owned() } else { extra.join(" · ") };
+    facts = facts.child(fact("review/guide/also", "Also sent", extra, false));
+    content = content.child(facts);
+
+    let mut files = col().key("review/guide/files").w_full().gap(4.0).child(ui::eyebrow(&format!("Files · {}", o.files.len())));
+    for (i, f) in o.files.iter().take(FILE_ROWS).enumerate() {
+        files = files.child(
+            row()
+                .key(format!("review/guide/file/{i}"))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text(f.path.clone()).font(ty::LABEL_MONO).color(m.fg).truncate().grow(1.0).shrink().min_w(0.0))
+                .child(crate::views::diff::stats(f.added, f.removed)),
+        );
+    }
+    if o.files.len() > FILE_ROWS {
+        files = files.child(text(format!("and {} more", o.files.len() - FILE_ROWS)).font(ty::LABEL).color(m.fg_muted));
+    }
+    content = content.child(files);
+    if !o.skipped.is_empty() {
+        let mut skipped = col()
+            .key("review/guide/skipped")
+            .w_full()
+            .gap(4.0)
+            .child(ui::eyebrow(&format!("Left out · {}", o.skipped.len())))
+            .child(text("Lock files, bundles and generated files aren’t sent.").font(ty::LABEL).color(m.fg_muted).wrap());
+        for (i, path) in o.skipped.iter().take(FILE_ROWS).enumerate() {
+            skipped = skipped.child(text(path.clone()).key(format!("review/guide/skip/{i}")).font(ty::LABEL_MONO).color(m.fg_muted).truncate());
+        }
+        if o.skipped.len() > FILE_ROWS {
+            skipped = skipped.child(text(format!("and {} more", o.skipped.len() - FILE_ROWS)).font(ty::LABEL).color(m.fg_muted));
+        }
+        content = content.child(skipped);
+    }
+
+    frame_shell(s, "review/page", content, false, k)
+}
+
+/// What a blocked AI tool is for, in [`blocked`]'s keys and copy.
+pub(crate) struct Aim {
+    /// Key prefix: "review/guide", "tools".
+    pub key: &'static str,
+    /// "write a guide".
+    pub to: &'static str,
+    /// "write the guide there".
+    pub there: &'static str,
+    /// Diff works without it (the guide).
+    pub diff: bool,
+}
+
+const GUIDE: Aim = Aim { key: "review/guide", to: "write a guide", there: "write the guide there", diff: true };
+
+/// Why no guide can be written now, and the way to fix it. Diff keeps working either way.
+fn blocker(s: &State, blocked: &Blocked, k: &Kit) -> El {
+    self::blocked(s, blocked, &GUIDE, k)
+}
+
+/// Why no AI tool can run now, and the way to fix it.
+pub(crate) fn blocked(s: &State, blocked: &Blocked, aim: &Aim, k: &Kit) -> El {
+    let key = |name: &str| format!("{}/{name}", aim.key);
+    let (one, it) = if aim.diff { (" Diff works without one.", " Diff works without it.") } else { ("", "") };
+    let mut out = col().key(key("blocked")).w_full().gap(12.0);
+    match blocked {
+        Blocked::Checking => {
+            out = out.child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(Spinner::new().size(16.0).color(colors().fg_muted).build(k))
+                    .child(text("Checking your coding tools…").font(ty::LABEL).color(colors().fg_muted)),
+            );
+        }
+        Blocked::NotConnected => {
+            out = out
+                .child(
+                    Callout::warning()
+                        .title("No coding tool is connected")
+                        .description(format!("Connect Codex or Claude Code and choose your preferred one in Settings → Account to {}.{one}", aim.to))
+                        .build(k)
+                        .key(key("not-connected")),
+                )
+                .child(
+                    Button::new("Open Settings")
+                        .icon(&icons::SETTINGS)
+                        .on_press(|s: &mut State| crate::views::settings::open(s, SettingsTab::Account))
+                        .build(k)
+                        .key(key("settings"))
+                        .self_start(),
+                );
+        }
+        Blocked::HostSignedOut { host, harness } => {
+            let (host_name, name, harness) = (host.as_str().to_owned(), harness.name(), *harness);
+            let how = if harness.device_sign_in().is_some() {
+                format!("Sign in to {name} on {host_name} to {}, next to the code.{it}", aim.there)
+            } else {
+                format!("Run `{}` on {host_name} in a terminal, then refresh.{it}", harness.terminal_command())
+            };
+            out = out
+                .child(
+                    Callout::warning()
+                        .title(format!("No coding tool is signed in on {host_name}"))
+                        .description(how)
+                        .build(k)
+                        .key(key("host-signed-out")),
+                )
+                .child(
+                    Button::new(format!("Sign in on {host_name}"))
+                        .icon(&icons::LOG_IN)
+                        .on_press(move |s: &mut State, tx: &mut Tx| crate::accounts::sign_in_host(s, harness, tx))
+                        .build(k)
+                        .key(key("host-sign-in"))
+                        .self_start(),
+                );
+            if let Some(panel) = crate::views::welcome::pending(s, k) {
+                out = out.child(panel);
+            }
+        }
+    }
+    out
+}
+
+/// Writing the guide: the harness's own steps, the heartbeat, and Cancel.
+fn running(s: &State, x: &Session, r: &job::Running, k: &Kit) -> El {
+    let n = r.gathered.outgoing.files.len();
+    let detail = format!(
+        "{} is reading {n} changed file{} on {}, read-only, and sorting them into chapters: the core change first, then its effects, then the glue.",
+        super::job::engine_label(r.runner.harness, r.runner.model.as_deref()),
+        if n == 1 { "" } else { "s" },
+        place_name(&r.runner.place),
+    );
+    let content = lifecycle("review/generating", Lead::Working, "Writing the guide", detail, k);
+    let quiet = x.now - r.last_step;
+    let beat = if quiet >= job::QUIET_SECS {
+        format!("Still thinking… {} since the last step", minutes(quiet))
+    } else {
+        "Working".to_owned()
+    };
+    let content = progress_log(content, &r.progress, beat, format!("· {} so far", minutes(x.now - r.started))).child(
+        Button::new("Cancel")
+            .variant(ButtonVariant::Ghost)
+            .help("Stop writing the guide")
+            .on_press(|s: &mut State| job::cancel(s))
+            .build(k)
+            .key("review/guide/cancel")
+            .mt(12.0)
+            .self_start(),
+    );
+    frame_shell(s, "review/page", content, true, k)
 }
 
 #[cfg(test)]

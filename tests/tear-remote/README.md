@@ -6,11 +6,12 @@ Run these from the repository root:
 
 ```sh
 npm install --prefix target/tear-audit --no-audit --no-fund @anomaly/tear@0.3.1
-export PATH="$PWD/target/tear-audit/node_modules/.bin:$PATH"
-cargo build -p slice-server --features fixture
-cargo build --manifest-path tests/tear-remote/Cargo.toml --target-dir target/tear-remote --bin rp-wire
-tear test --host target/tear-remote/debug/rp-wire --test rp-wire --seed 1 --runs 30
+scripts/test-tear-remote.sh
 ```
+
+The runner builds the fixture `slice-server` and every model, starts the `rp-ssh` rig, and runs each model with seed 1 and 30 trials. It continues after a finding and returns the highest exit code. For one model with custom options, use e.g. `scripts/test-tear-remote.sh rp-wire --seed 2 --runs 10`. It allows each call 150 s instead of Tear's default 10 s, because Slice waits longer than that on purpose: ssh's 10 s connect timeout, up to 60 s for a server's hello, and `rp-parity`'s Pile step in a debug build. Set `TEAR_CALL_TIMEOUT_MS` to change it.
+
+`rp-ssh` installs this tree's fixture server in the rig's config folder, and `rp-choice` stops with a setup failure if a `slice-server` sits next to the model binaries, since the client would find it there.
 
 | Model | What it covers |
 | --- | --- |

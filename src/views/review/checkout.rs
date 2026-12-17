@@ -17,6 +17,8 @@ pub(super) struct Walk {
     caption: String,
     patches: Patches,
     step: usize,
+    /// Open file from Review tools: the step to show once the patches are read.
+    want: Option<String>,
 }
 
 enum Patches {
@@ -45,7 +47,7 @@ fn committed(files: Vec<FileDiff>) -> Patches {
     Patches::Ready(files.into_iter().map(|file| Step::new(file, "Committed")).collect())
 }
 
-fn comparison(s: &State, target: &Target) -> Option<(String, String)> {
+pub(crate) fn comparison(s: &State, target: &Target) -> Option<(String, String)> {
     let exists = |name: &str| s.branches.iter().any(|b| b.name == name);
     let candidates = [s.settings.default_branch.as_str(), "main", "master", "trunk"];
     let default = candidates.into_iter().find(|name| exists(name));
@@ -110,7 +112,9 @@ pub(super) fn start(s: &mut State, source: ReviewTarget, tx: &mut Tx) {
         caption,
         patches,
         step: 0,
+        want: None,
     });
+    s.review_ui.tools = None;
     s.navigate(Route::Review);
 }
 
@@ -120,7 +124,10 @@ pub(super) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let source = walk.source.clone();
         s.review_ui.checkout = None;
         if s.route == Route::Review {
+            // Review tools stay open over the walkthrough read again.
+            let tools = s.review_ui.tools.take();
             start(s, source, tx);
+            s.review_ui.tools = tools;
         }
         return true;
     }
@@ -137,7 +144,146 @@ pub(super) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         Ok(Err(error)) => Patches::Failed(error),
         Err(_) => Patches::Failed("Could not load the branch comparison.".into()),
     };
+    if let Some(path) = walk.want.take() {
+        select_path(s, &path, tx);
+    }
     true
+}
+
+/// The step showing `path`, if the patches are read.
+fn select_path(s: &mut State, path: &str, tx: &mut Tx) {
+    let i = match s.review_ui.checkout.as_ref().map(|w| &w.patches) {
+        Some(Patches::Ready(steps)) => steps.iter().position(|st| st.file.path == path),
+        _ => None,
+    };
+    if let Some(i) = i {
+        select(s, i, tx);
+    }
+}
+
+/// Open file in Review tools: the walkthrough of `target` at `path`.
+pub(crate) fn show_path(s: &mut State, target: ReviewTarget, path: &str, tx: &mut Tx) {
+    if s.review_ui.checkout.as_ref().is_none_or(|w| w.source != target) {
+        start(s, target, tx);
+    }
+    s.review_ui.tools = None;
+    if let Some(x) = s.review_ui.real.as_mut() {
+        x.shown = false;
+    }
+    s.navigate(Route::Review);
+    if let Some(walk) = &mut s.review_ui.checkout
+        && matches!(walk.patches, Patches::Reading(_))
+    {
+        walk.want = Some(path.to_owned());
+        return;
+    }
+    select_path(s, path, tx);
+}
+
+/// The Guided review tab: the target's guide when there is one, else its walkthrough.
+fn show_guide(s: &mut State, target: &ReviewTarget, tx: &mut Tx) {
+    s.review_ui.tools = None;
+    if super::job::session_for(s, target).is_some() {
+        return super::job::open(s, target.clone(), tx);
+    }
+    if s.review_ui.checkout.as_ref().is_none_or(|w| w.source != *target) {
+        start(s, target.clone(), tx);
+    }
+}
+
+/// The Review tools tab: the tools of `target` take the review page.
+fn show_tools(s: &mut State, target: &ReviewTarget) {
+    if let Some(x) = s.review_ui.real.as_mut() {
+        x.shown = false;
+    }
+    crate::views::pull_requests::open_review_tools(s, target.clone());
+    s.review_ui.tools = Some(target.clone());
+    s.navigate(Route::Review);
+}
+
+/// Back from Review tools: to the changes or the branch.
+pub(super) fn leave_tools(s: &mut State) {
+    let branch = s.review_ui.tools.take() == Some(ReviewTarget::Branch);
+    s.navigate(if branch {
+        Route::Branch(s.current_branch)
+    } else {
+        Route::Changes
+    });
+}
+
+/// Guided review | Review tools, on the review page of local changes and a branch.
+pub(crate) fn tabs(s: &State, target: &ReviewTarget, tools: bool, k: &Kit) -> El {
+    let m = colors();
+    let mut tabs = row()
+        .key("review/tabs")
+        .role("tablist")
+        .label("Review methods")
+        .gap(2.0)
+        .center_y()
+        .padding(3.0)
+        .radius(size::RADIUS_LG)
+        .fill(m.raised);
+    let compact = crate::views::review::frame::is_compact(s);
+    for (is_tools, label, short, key) in [
+        (false, "Guided review", "Guide", "review/tab/guide"),
+        (true, "Review tools", "Tools", "review/tab/tools"),
+    ] {
+        let selected = is_tools == tools;
+        let ink = if selected { m.fg } else { m.fg_muted };
+        let mut tab = row()
+            .key(key)
+            .role("tab")
+            .label(label)
+            .focus_selected(selected)
+            .center_y()
+            .gap(5.0)
+            .px(if compact { 6.0 } else { 9.0 })
+            .h(28.0)
+            .radius(size::RADIUS_MD)
+            .children((is_tools && !compact).then(|| rune::icon(&icons::SPARKLES, 14.0).color(ink)))
+            .child(text(if compact { short } else { label }).font(ty::LABEL_MEDIUM).color(ink));
+        if selected {
+            tab = tab.fill(m.muted).border(1.0, m.border_strong);
+        }
+        let target = target.clone();
+        tabs = tabs.child(ui::pressable(tab, k).on_press(move |s: &mut State, tx: &mut Tx| {
+            if selected {
+                return;
+            }
+            if is_tools {
+                show_tools(s, &target);
+            } else {
+                show_guide(s, &target, tx);
+            }
+        }));
+    }
+    tabs
+}
+
+/// The header of Review tools on the review page.
+fn tools_header(bar: El, s: &State, target: &ReviewTarget, k: &Kit) -> El {
+    let m = colors();
+    let branch = *target == ReviewTarget::Branch;
+    let caption = s.local.target.as_ref().map(|t| {
+        if branch { format!("{} · Branch changes", t.branch) } else { format!("{} · Local changes", t.branch) }
+    });
+    bar.child(
+        IconButton::new(&shell_header::CHEVRON_LEFT)
+            .variant(IconButtonVariant::GhostMuted)
+            .label(if branch { "Back to branches" } else { "Back to changes" })
+            .on_press(leave_tools)
+            .build(k)
+            .key("prs/back"),
+    )
+    .child(
+        col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .child(text("Review tools").font(ty::LABEL_SEMIBOLD).color(m.fg))
+            .children(caption.map(|c| text(c).key("review/source").font(ty::META_MONO).color(m.fg_muted).truncate())),
+    )
+    .child(tabs(s, target, true, k))
 }
 
 fn back(s: &mut State) {
@@ -182,6 +328,9 @@ pub(super) fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 pub(super) fn header(bar: El, s: &State, k: &Kit) -> El {
     let m = colors();
+    if let Some(target) = &s.review_ui.tools {
+        return tools_header(bar, s, target, k);
+    }
     let walk = s.review_ui.checkout.as_ref();
     let branch = walk.is_some_and(|w| w.source == ReviewTarget::Branch);
     let mut bar = bar
@@ -207,8 +356,19 @@ pub(super) fn header(bar: El, s: &State, k: &Kit) -> El {
                         .truncate()
                 })),
         );
-    if walk.is_some() {
+    if let Some(w) = walk {
+        let source = w.source.clone();
+        let label = if super::job::session_for(s, &source).is_some() { "Open guide" } else { "Generate guide" };
         bar = bar
+            .child(tabs(s, &source, false, k))
+            .child(
+                Button::new(label)
+                    .icon(&icons::SPARKLES)
+                    .help("Write a guide to these changes with your coding tool")
+                    .on_press(move |s: &mut State, tx: &mut Tx| super::job::open(s, source.clone(), tx))
+                    .build(k)
+                    .key("review/generate-guide"),
+            )
             .child(
                 Button::new("Change source")
                     .variant(ButtonVariant::Ghost)

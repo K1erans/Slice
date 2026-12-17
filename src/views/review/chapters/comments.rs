@@ -15,6 +15,7 @@ use crate::icons;
 use crate::state::*;
 use crate::theme::{colors, size, ty};
 use crate::views::review::dialogs::posted::{self, CardMark};
+use crate::views::review::dialogs::send;
 use crate::views::review::drafts::{self, Which};
 use crate::views::review::whiteboard::atoms::stripe_box;
 
@@ -109,6 +110,7 @@ pub fn comment_card(
             .w_full()
             .justify_end()
             .gap(4.0)
+            .children(send_chapter(&key, k))
             .child(
                 Button::new("Edit")
                     .variant(ButtonVariant::Ghost)
@@ -120,6 +122,20 @@ pub fn comment_card(
             .child(delete.build(k).key(format!("{key}/delete"))),
     );
     stripe_box(stripe(sev), m.surface, size::RADIUS_MD, content).key(key)
+}
+
+/// "Send to…" on a chapter comment of a real review: the chapter's comments, to a connector.
+fn send_chapter(key: &str, k: &Kit) -> Option<El> {
+    let id: u64 = key.strip_prefix("review/sc/")?.parse().ok()?;
+    send::sendable().then(|| {
+        Button::new("Send chapter…")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .help("Send this chapter's comments to one of your connectors")
+            .on_press(move |s: &mut State| send::send_chapter_of(s, id))
+            .build(k)
+            .key(format!("{key}/send"))
+    })
 }
 
 // ---------------------------------------------------------------------------

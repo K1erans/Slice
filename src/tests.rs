@@ -478,10 +478,17 @@ fn hidden_sidebar_keeps_collaboration_tabs_and_updates_the_pending_list() {
 }
 
 mod review_tools;
+mod connectors;
 
 mod guided_button;
 mod auto_merge;
 mod scenes;
+pub(crate) mod guide_engine;
+mod guide_frame;
+mod ai_tools;
+mod ai_rereview;
+pub(crate) mod ai_ui;
+mod history_ui;
 
 #[test]
 fn history_rows_open_a_diff_focused_commit_that_steps_and_returns() {

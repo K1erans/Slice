@@ -44,3 +44,35 @@ Slice's default Changes view, with a checkbox beside each file showing what is s
 
 **Staged and Unstaged mode**:
 An alternative Changes view with separate lists for changes included in the next commit and changes left out. A file with both kinds of changes appears in both lists.
+
+**Guide**:
+A reading order for one change, written by the **harness**: the change sorted into **chapters**, each with an explanation next to the real diff, plus the decisions behind it and questions that test the reader's understanding.
+_Avoid_: Summary, AI review (that is a separate list of findings)
+
+**Chapter**:
+One part of a **guide**: a group of changed files with an explanation and a **door**. The heart of the change comes first, then its effects, then the glue.
+_Avoid_: Section, step
+
+**Door**:
+How hard a change is to undo. A one-way door is costly or impossible to walk back (a dropped table, a public API, a deletion). A two-way door can be reverted cheaply.
+
+**Declared door**:
+The **door** a pull request's author states in its description, under Merge Danger.
+
+**Assessed door**:
+The **door** a **guide** gives each **chapter** of a pull request revision.
+
+**AI job**:
+A piece of work Slice asks the **preferred harness** to do on a change, such as writing a **guide** or reviewing a pull request. It runs on the computer that holds the repository and never changes the code.
+_Avoid_: Agent run, task
+
+**Automation**:
+A rule the user builds in Slice that starts an **AI job** when a chosen event happens on a repository and the rule's conditions hold. The same event always gets the same result.
+_Avoid_: Trigger (the event is one part of an automation), workflow
+
+**Connector**:
+A command the user defines that Slice sends review feedback to, such as another coding tool.
+_Avoid_: Integration, destination
+
+**Plan comparison**:
+Writing a **guide** against the reviewer's own words from their latest coding session on the branch, so it can point out where the code departs from what they asked for.

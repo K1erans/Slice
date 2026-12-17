@@ -328,6 +328,10 @@ fn stashes(root: &Path, stamp: &mut blake3::Hasher, preview: bool) -> Result<Vec
 /// The commits on HEAD that `base` doesn't have, newest first, at most 100. No files: [`patch`]
 /// reads one commit's.
 pub fn commits(root: &Path, base: &str) -> Result<Vec<Commit>> {
+    // Git would read a base like --output=x as an option.
+    if base.is_empty() || base.starts_with('-') {
+        return Err("That base is not a branch or commit.".into());
+    }
     let log = git(
         root,
         &[

@@ -652,3 +652,13 @@ fn branch_patch_base_is_never_an_option() {
     assert!(!repo.root.join("written").exists());
     assert!(branch_patch(&target, "main").unwrap().is_empty());
 }
+
+#[test]
+fn commits_base_is_never_an_option() {
+    let repo = Repo::new();
+    repo.git(&["commit", "--allow-empty", "-m", "base"]);
+    for base in ["--output=written", "-", "--stat", ""] {
+        assert!(crate::read::commits(&repo.root, base).is_err(), "{base:?}");
+    }
+    assert!(!repo.root.join("written").exists());
+}

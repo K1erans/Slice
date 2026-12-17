@@ -68,7 +68,8 @@ fn cancel_during_the_grace_still_stops() {
 #[test]
 fn an_argument_too_long_says_to_use_stdin() {
     let run_ = CommandRun {
-        argv: vec!["true".into(), "x".repeat(200 * 1024)],
+        // Over Linux's limit for one argument on any page size, and macOS's 1 MiB for all of them.
+        argv: vec!["true".into(), "x".repeat(4 << 20)],
         ..sh("", 5)
     };
     assert_eq!(

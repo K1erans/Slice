@@ -603,9 +603,22 @@ pub(super) fn post_button(standing: ReviewAction, unsent: crate::guide::Unsent, 
     }
 }
 
-/// "View on GitHub" (mock: says where it would go).
+/// "View on GitHub".
 fn view_on_github(s: &mut State, tx: &mut Tx) {
     let Some(n) = s.review.as_ref().and_then(pr_number) else { return };
+    open_pull_request(s, n, tx);
+}
+
+/// Opens PR `n` on GitHub: a connected PR in the browser, as the inbox opens it; the demo's
+/// sample PRs say where they would go.
+pub(super) fn open_pull_request(s: &mut State, n: u32, tx: &mut Tx) {
+    let real = s.review.as_ref().is_some_and(|r| r.real.is_some());
+    if let Some(url) = s.github.live.as_ref().filter(|_| real).map(|l| l.repo.url(n)) {
+        if tx.open_url(&url).is_err() {
+            s.toast("Slice couldn’t open the link. Copy it into your browser.", true, tx);
+        }
+        return;
+    }
     let url = format!("github.com/{}/pull/{n}", s.repo().full_name());
     s.toast(format!("Would open {url}"), false, tx);
 }

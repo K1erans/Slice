@@ -520,10 +520,7 @@ pub fn done(s: &State, r: &Review, k: &Kit) -> El {
                 .icon(&icons::EXTERNAL_LINK)
                 .variant(ButtonVariant::Ghost)
                 .control_size(rune_kit::ControlSize::Large)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    let url = format!("github.com/{}/pull/{n}", s.repo().full_name());
-                    s.toast(format!("Would open {url}"), false, tx);
-                })
+                .on_press(move |s: &mut State, tx: &mut Tx| super::shell_header::open_pull_request(s, n, tx))
                 .build(k)
                 .key("review/done/open"),
         );

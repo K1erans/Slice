@@ -57,10 +57,31 @@ const DENIED: &[&str] = &[
     "Bash(git * --config-env*)",
     "Bash(git grep *)",
     "Bash(git ls-remote *)",
+    // Git that reads files or repositories outside the checkout.
+    "Bash(git * --no-index*)",
+    "Bash(git -C *)",
+    "Bash(git --git-dir*)",
+    "Bash(git * --git-dir*)",
+    "Bash(git --work-tree*)",
+    "Bash(git * --work-tree*)",
     "Bash(gh api *)",
+    // Credentials a prompt in the checkout could ask the agent to read into its answer.
+    "Read(~/.claude/.credentials.json)",
+    "Read(~/.claude.json)",
+    "Read(~/.codex/**)",
+    "Read(~/.ssh/**)",
+    "Read(~/.config/gh/**)",
+    "Read(~/.aws/**)",
+    "Read(~/.netrc)",
 ];
 
-pub(super) fn args(request: &JobRequest) -> Vec<String> {
+/// No user, project or local settings: their allow rules, hooks and plugins could widen the
+/// read-only policy. Sign-in does not need them (proven live).
+const SETTINGS: &str = r#"{"disableAllHooks":true}"#;
+
+/// The argv for `request`. `env` is the child's environment: a credential folder moved by
+/// `CLAUDE_CONFIG_DIR`, `CODEX_HOME` or `GH_CONFIG_DIR` is denied where it is.
+pub(super) fn args(request: &JobRequest, env: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -84,6 +105,25 @@ pub(super) fn args(request: &JobRequest) -> Vec<String> {
     if request.policy == Policy::ReadOnlyPr {
         allowed.extend(ALLOWED_PR);
     }
+    let mut denied: Vec<String> = DENIED.iter().map(|s| s.to_string()).collect();
+    for (var, files) in [
+        (
+            "CLAUDE_CONFIG_DIR",
+            &[".credentials.json", ".claude.json"][..],
+        ),
+        ("CODEX_HOME", &["**"]),
+        ("GH_CONFIG_DIR", &["**"]),
+    ] {
+        // `//` starts an absolute path in a permission rule. A path with a comma or
+        // parenthesis can't be written in one, and stays covered by the home rules only.
+        let Some(dir) = env(var)
+            .filter(|d| d.starts_with('/') && !d.contains([',', '(', ')', '\\', '*', ' ', '\n']))
+        else {
+            continue;
+        };
+        let dir = dir.trim_end_matches('/');
+        denied.extend(files.iter().map(|f| format!("Read(/{dir}/{f})")));
+    }
     args.extend(
         [
             "--no-session-persistence",
@@ -94,9 +134,11 @@ pub(super) fn args(request: &JobRequest) -> Vec<String> {
             "--allowedTools",
             &allowed.join(","),
             "--disallowedTools",
-            &DENIED.join(","),
+            &denied.join(","),
             "--setting-sources",
-            "user",
+            "",
+            "--settings",
+            SETTINGS,
             "--strict-mcp-config",
             "--append-system-prompt",
             SHELL_GUIDANCE,
@@ -137,13 +179,21 @@ impl Claude {
             if event["subtype"] == "error_max_structured_output_retries" {
                 return Step::Error(error(Harness::Claude, JobErrorKind::InvalidOutput, None));
             }
-            let errors: Vec<&str> = event["errors"]
-                .as_array()
-                .map(|e| e.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            let status = event["api_error_status"].to_string();
-            let all = format!("{text} {} {status}", errors.join(" "));
-            let kind = classify(&all).unwrap_or(JobErrorKind::Failed);
+            // The API's status names the kind; the text only when there is none.
+            let kind = match event["api_error_status"].as_u64() {
+                Some(401 | 403) => Some(JobErrorKind::SignedOut),
+                Some(429 | 503 | 529) => Some(JobErrorKind::Limited),
+                _ => None,
+            };
+            let kind = kind
+                .or_else(|| {
+                    let errors: Vec<&str> = event["errors"]
+                        .as_array()
+                        .map(|e| e.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    classify(&format!("{text} {}", errors.join(" ")))
+                })
+                .unwrap_or(JobErrorKind::Failed);
             return Step::Error(error(Harness::Claude, kind, Some(text)));
         }
         let structured = Some(&event["structured_output"])

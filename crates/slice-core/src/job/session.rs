@@ -8,7 +8,7 @@ use crate::harness::{Harness, Tools, spawn};
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::process::CommandExt,
-    process::{Child, ChildStdin, ChildStdout, Stdio},
+    process::{Child, ChildStdin, ChildStdout, ExitStatus, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -24,6 +24,11 @@ const LINE_LIMIT: usize = 8 * 1024 * 1024;
 const STDERR_LIMIT: usize = 64 * 1024;
 /// How long a stopped session may take to exit by itself before its group is killed.
 const GRACE: Duration = Duration::from_secs(2);
+/// How long output may stay open once the child is gone. A process that left the group
+/// (`setsid`) can hold it open long after; its lines no longer count.
+const AFTER_EXIT: Duration = Duration::from_millis(500);
+/// How often the driver looks for a child that is gone while its output stays open.
+const TICK: Duration = Duration::from_millis(50);
 
 pub(super) enum Step {
     Write(String),
@@ -61,6 +66,15 @@ struct Shared {
     /// An error has ended the session, so its exit says nothing more.
     failed: AtomicBool,
     pid: i32,
+    group: Mutex<Group>,
+}
+
+/// The child's group, killed only while the child is unreaped: until then its number can't
+/// name another process's group.
+#[derive(Default)]
+struct Group {
+    reaped: bool,
+    killed: bool,
 }
 
 impl Shared {
@@ -76,6 +90,29 @@ impl Shared {
 
     fn stopped(&self) -> bool {
         self.cancelled.load(Ordering::Acquire) || self.timed_out.load(Ordering::Acquire)
+    }
+
+    fn kill(&self) {
+        let mut group = self.group.lock().unwrap();
+        if !group.reaped {
+            kill_group(self.pid);
+            group.killed = true;
+        }
+    }
+
+    fn killed(&self) -> bool {
+        self.group.lock().unwrap().killed
+    }
+
+    /// Kills what is left of the group, then reaps the child.
+    fn reap(&self, child: &mut Child) -> Option<ExitStatus> {
+        let mut group = self.group.lock().unwrap();
+        if !group.reaped {
+            kill_group(self.pid);
+        }
+        let _ = child.kill();
+        group.reaped = true;
+        child.wait().ok()
     }
 }
 
@@ -162,6 +199,9 @@ pub(super) fn start(tools: &Tools, request: JobRequest) -> Result<Job, JobError>
     if !request.cwd.is_absolute() || !request.cwd.is_dir() {
         return Err(failed("The repository folder is not available."));
     }
+    if request.limit_secs == 0 {
+        return Err(failed("The time limit is not valid."));
+    }
     let names = [&request.model, &request.effort];
     if names.into_iter().flatten().any(|s| !token(s)) {
         return Err(failed("The model or effort setting is not valid."));
@@ -171,7 +211,10 @@ pub(super) fn start(tools: &Tools, request: JobRequest) -> Result<Job, JobError>
     };
     let (args, mut protocol): (Vec<String>, Box<dyn Protocol>) = match harness {
         Harness::Claude => (
-            claude::args(&request),
+            claude::args(&request, |var| {
+                let set = cmd.get_envs().find(|(k, _)| *k == var).and_then(|(_, v)| v);
+                set.and_then(|v| v.to_str()).map(str::to_owned)
+            }),
             Box::new(claude::Claude::new(&request)),
         ),
         Harness::Codex => (
@@ -211,6 +254,7 @@ pub(super) fn start(tools: &Tools, request: JobRequest) -> Result<Job, JobError>
         timed_out: AtomicBool::new(false),
         failed: AtomicBool::new(false),
         pid: child.id() as i32,
+        group: Mutex::default(),
     });
     let (events, events_rx) = mpsc::channel();
     let (control, control_rx) = mpsc::channel();
@@ -289,19 +333,20 @@ fn supervise(shared: &Shared, control: Receiver<Control>, limit: Duration) {
             }
             shared.close();
             if !matches!(control.recv_timeout(GRACE), Ok(Control::Done)) {
-                kill_group(shared.pid);
+                shared.kill();
             }
         }
         Ok(Control::Done) | Err(RecvTimeoutError::Disconnected) => {}
         Err(RecvTimeoutError::Timeout) => {
             shared.timed_out.store(true, Ordering::Release);
             shared.close();
-            kill_group(shared.pid);
+            shared.kill();
         }
     }
 }
 
-/// Reads the session until the child closes stdout, then reaps it and reports how it ended.
+/// Reads the session until the child closes stdout, or soon after the child is gone, then
+/// reaps it and reports how it ended.
 fn drive(
     shared: &Shared,
     mut child: Child,
@@ -317,25 +362,25 @@ fn drive(
         }
         shared.close();
     };
-    let mut reader = BufReader::new(stdout);
-    let mut buf = Vec::new();
+    let lines = read_lines(stdout);
+    let mut gone: Option<Instant> = None;
     loop {
-        buf.clear();
-        match reader
-            .by_ref()
-            .take(LINE_LIMIT as u64 + 1)
-            .read_until(b'\n', &mut buf)
-        {
-            Ok(0) => break,
-            Ok(_) if buf.len() > LINE_LIMIT => {
+        if gone.is_none() && (shared.killed() || exited(shared.pid)) {
+            gone = Some(Instant::now());
+        }
+        if gone.is_some_and(|at| at.elapsed() > AFTER_EXIT) {
+            break;
+        }
+        let buf = match lines.recv_timeout(TICK) {
+            Ok(Some(buf)) => buf,
+            Ok(None) => {
                 report(error(harness, JobErrorKind::InvalidOutput, None));
-                kill_group(shared.pid);
+                shared.kill();
                 break;
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => break,
+        };
         let line = String::from_utf8_lossy(&buf);
         let line = line.trim();
         if line.is_empty() {
@@ -359,27 +404,13 @@ fn drive(
         }
     }
     // A tool that closed its output is exiting: give it a moment, so its own exit status
-    // counts, before the group goes.
+    // counts. Then what it started goes with it: the group is killed while the child is
+    // still unreaped, so its number can't have been reused.
     let start = Instant::now();
-    let mut status = None;
-    while start.elapsed() < GRACE {
-        match child.try_wait() {
-            Ok(Some(s)) => {
-                status = Some(s);
-                break;
-            }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(_) => break,
-        }
+    while !shared.killed() && !exited(shared.pid) && start.elapsed() < GRACE {
+        thread::sleep(Duration::from_millis(10));
     }
-    // The child leads its own group, and what it started can outlive it. Its number stays
-    // reserved while any of its group still runs, as in `harness::run`.
-    kill_group(shared.pid);
-    let _ = child.kill();
-    let status = status.or_else(|| child.wait().ok());
-    let stderr = tail
-        .recv_timeout(Duration::from_secs(1))
-        .unwrap_or_default();
+    let status = shared.reap(&mut child);
 
     if shared.cancelled.load(Ordering::Acquire) || shared.failed.load(Ordering::Acquire) {
         return;
@@ -391,6 +422,9 @@ fn drive(
     if !shared.protocol.lock().unwrap().busy() {
         return;
     }
+    let stderr = tail
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap_or_default();
     let e = match status {
         Some(s) if s.success() => error(harness, JobErrorKind::InvalidOutput, None),
         _ => match super::classify(&stderr) {
@@ -399,6 +433,64 @@ fn drive(
         },
     };
     let _ = events.send(JobEvent::Error(e));
+}
+
+/// Each stdout line, `None` for one over [`LINE_LIMIT`]. The channel closes at end of output.
+/// The thread outlives the session while a process outside the group holds stdout open.
+fn read_lines(stdout: ChildStdout) -> Receiver<Option<Vec<u8>>> {
+    let (lines, rx) = mpsc::sync_channel(64);
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            match reader
+                .by_ref()
+                .take(LINE_LIMIT as u64 + 1 - buf.len() as u64)
+                .read_until(b'\n', &mut buf)
+            {
+                Ok(0) if buf.is_empty() => return,
+                Ok(_) if buf.len() > LINE_LIMIT => {
+                    let _ = lines.send(None);
+                    return;
+                }
+                Ok(_) => {
+                    if lines.send(Some(std::mem::take(&mut buf))).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    });
+    rx
+}
+
+/// Whether the child has exited, leaving it unreaped (`WNOWAIT`), so its number stays
+/// reserved for the group kill that follows.
+fn exited(pid: i32) -> bool {
+    unsafe extern "C" {
+        fn waitid(idtype: i32, id: u32, info: *mut i32, options: i32) -> i32;
+    }
+    const P_PID: i32 = 1;
+    const WNOHANG: i32 = 1;
+    const WEXITED: i32 = 4;
+    #[cfg(target_os = "linux")]
+    const WNOWAIT: i32 = 0x0100_0000;
+    #[cfg(not(target_os = "linux"))]
+    const WNOWAIT: i32 = 0x20;
+    // Larger than any `siginfo_t`. `si_signo` comes first and stays 0 while the child runs.
+    let mut info = [0i32; 64];
+    // SAFETY: `info` is writable, aligned and big enough for the `siginfo_t` written to it.
+    let r = unsafe {
+        waitid(
+            P_PID,
+            pid as u32,
+            info.as_mut_ptr(),
+            WEXITED | WNOHANG | WNOWAIT,
+        )
+    };
+    r == 0 && info[0] != 0
 }
 
 fn kill_group(pid: i32) {

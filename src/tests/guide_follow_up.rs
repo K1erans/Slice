@@ -684,7 +684,15 @@ fn reopen_posted(opened: Opened) {
         Some(Submitted::Posted { .. })
     ));
 
+    // The Guided review tab, still selected on the posted page, goes back to the guide.
+    press(&mut rt, "prs/guide-tab");
+    assert!(job::ready_shown(&rt.state));
+    assert_eq!(rt.state.review.as_ref().unwrap().submitted, None);
+    assert!(rt.find("review/done").is_none(), "not the done page");
+    assert!(unsent(&rt).is_empty(), "nothing new to send");
+
     // Back to pull requests, then Resume review: the guide, its header saying Posted ✓.
+    review(&mut rt, |r| r.submitted = Some(Submitted::Posted { action: ReviewAction::RequestChanges, inline: 1 }));
     press(&mut rt, "review/done/back");
     press(&mut rt, "prs/guided-review");
     assert!(job::ready_shown(&rt.state));

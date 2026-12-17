@@ -315,7 +315,9 @@ pub(crate) fn tabs(s: &State, p: &PullRequest, active: PrTab, compact: bool, pro
             section = section.fill(m.muted).border(1.0, m.border_strong);
         }
         let section = ui::pressable(section, k).on_press(move |s: &mut State, tx: &mut Tx| {
-            if selected {
+            // On the "posted" page the Guided review tab is still the selected one; pressing it goes back to the guide.
+            let done = s.review.as_ref().is_some_and(|r| r.submitted.is_some());
+            if selected && !(tab == PrTab::Guided && guide && done) {
                 return;
             }
             if tab == PrTab::Guided && guide {

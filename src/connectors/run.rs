@@ -3,7 +3,7 @@
 //! reviewer's terminal on it, over `ssh -t` for a remote repository.
 //!
 //! A terminal, and ssh on the host, run their command through a shell, so there every word is
-//! single-quoted: the prompt is always one literal argument, whatever it holds.
+//! quoted: the prompt is always one literal argument, whatever it holds.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -50,9 +50,22 @@ impl Opener {
     }
 }
 
-/// `word` as one word for a POSIX shell: single-quoted, each `'` written `'\''`.
+/// `word` as one word for the reviewer's shell, which may be sh, bash, zsh or fish (a host's
+/// login shell, macOS Terminal): single-quoted, with `'` written `'"'"'` and `\` written
+/// `'"\\"'`. fish reads `\'` and `\\` inside single quotes as escapes, so neither character is
+/// left inside them.
 pub fn quote(word: &str) -> String {
-    format!("'{}'", word.replace('\'', r"'\''"))
+    let mut out = String::with_capacity(word.len() + 2);
+    out.push('\'');
+    for c in word.chars() {
+        match c {
+            '\'' => out.push_str(r#"'"'"'"#),
+            '\\' => out.push_str(r#"'"\\"'"#),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// A shell line that runs `argv` in `cwd`: `cd -- '<cwd>' && exec '<program>' '<arg>'…`.
@@ -144,6 +157,7 @@ pub fn launch(argv: &[String]) -> Result<(), String> {
             std::io::ErrorKind::NotFound => {
                 format!("{program} was not found. Set $TERMINAL to your terminal.")
             }
+            _ if slice_core::exec::too_long(&e) => "The prompt is too long to pass to a terminal. Use a Background connector without {prompt}, so the prompt goes on stdin.".to_owned(),
             _ => format!("{program} could not start."),
         })?;
     // Reaped when it ends, so no zombie stays behind.

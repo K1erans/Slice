@@ -173,7 +173,17 @@ impl Template {
                     Piece::Text(t) => out.push_str(t),
                     Piece::Hole(Placeholder::Prompt) => out.push_str(&v.prompt),
                     Piece::Hole(Placeholder::Repo) => out.push_str(&v.repo),
-                    Piece::Hole(Placeholder::Branch) => out.push_str(&v.branch),
+                    Piece::Hole(Placeholder::Branch) => {
+                        // A PR's author names its branch, and `--upload-pack=x` is a valid
+                        // name: a tool would read it as an option.
+                        if v.branch.starts_with('-') {
+                            return Err(format!(
+                                "The branch {} starts with -, so it isn't sent as an argument.",
+                                v.branch
+                            ));
+                        }
+                        out.push_str(&v.branch);
+                    }
                     Piece::Hole(Placeholder::Pr) => {
                         let n = v.pr.ok_or(
                             "This feedback isn't on a pull request, so {pr} has nothing to fill.",
@@ -200,11 +210,17 @@ impl Template {
 /// is the one Settings → Connectors shows.
 pub fn check(c: &Connector) -> Result<Template, String> {
     let t = parse(&c.command)?;
-    if t.words[0]
-        .iter()
-        .any(|p| matches!(p, Piece::Hole(Placeholder::Prompt)))
-    {
-        return Err("The command has to start with a program, not {prompt}.".into());
+    // The prompt, a PR's branch and a session id come from someone else: none names the program.
+    for (p, name) in [
+        (Placeholder::Prompt, "prompt"),
+        (Placeholder::Branch, "branch"),
+        (Placeholder::Session, "session"),
+    ] {
+        if t.words[0].contains(&Piece::Hole(p)) {
+            return Err(format!(
+                "The command has to start with a program, not {{{name}}}."
+            ));
+        }
     }
     if c.mode == Mode::Terminal && !t.uses(Placeholder::Prompt) {
         return Err("A terminal connector needs {prompt} in its command. Without it, choose Background and the prompt goes on stdin.".into());

@@ -362,6 +362,50 @@ pub fn repositories_json<'a>(
     serde_json::to_vec(&locations.into_iter().collect::<Vec<_>>())
 }
 
+/// A live AI job session on the repository's machine: progress, an answer per turn, another turn
+/// on request. Dropping it cancels the session.
+pub struct Conversation(Live);
+
+enum Live {
+    Local(slice_core::job::Job),
+    /// Boxed: the host's session carries its connection's bookkeeping.
+    Remote(Box<crate::remote::Conversation>),
+}
+
+impl Conversation {
+    /// The next event, waiting at most `wait`. `Finished` is always last, and repeats.
+    pub fn next(&self, wait: std::time::Duration) -> Option<slice_core::job::JobEvent> {
+        match &self.0 {
+            Live::Local(job) => job.next(wait),
+            Live::Remote(session) => session.next(wait),
+        }
+    }
+
+    /// Another turn, after a `Result`.
+    pub fn send(&self, prompt: &str) -> Result<()> {
+        match &self.0 {
+            Live::Local(job) => job.send(prompt),
+            Live::Remote(session) => session.send(prompt),
+        }
+    }
+
+    /// Ends the session after its last turn.
+    pub fn close(&self) {
+        match &self.0 {
+            Live::Local(job) => job.close(),
+            Live::Remote(session) => session.close(),
+        }
+    }
+
+    /// Stops it now; afterwards only `Finished`.
+    pub fn cancel(&self) {
+        match &self.0 {
+            Live::Local(job) => job.cancel(),
+            Live::Remote(session) => session.cancel(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,49 +479,5 @@ mod tests {
         ));
         let devbox = Client::get(&Host::parse("devbox").unwrap());
         assert!(matches!(there.backend(), Backend::Remote(c) if Arc::ptr_eq(&c, &devbox)));
-    }
-}
-
-/// A live AI job session on the repository's machine: progress, an answer per turn, another turn
-/// on request. Dropping it cancels the session.
-pub struct Conversation(Live);
-
-enum Live {
-    Local(slice_core::job::Job),
-    /// Boxed: the host's session carries its connection's bookkeeping.
-    Remote(Box<crate::remote::Conversation>),
-}
-
-impl Conversation {
-    /// The next event, waiting at most `wait`. `Finished` is always last, and repeats.
-    pub fn next(&self, wait: std::time::Duration) -> Option<slice_core::job::JobEvent> {
-        match &self.0 {
-            Live::Local(job) => job.next(wait),
-            Live::Remote(session) => session.next(wait),
-        }
-    }
-
-    /// Another turn, after a `Result`.
-    pub fn send(&self, prompt: &str) -> Result<()> {
-        match &self.0 {
-            Live::Local(job) => job.send(prompt),
-            Live::Remote(session) => session.send(prompt),
-        }
-    }
-
-    /// Ends the session after its last turn.
-    pub fn close(&self) {
-        match &self.0 {
-            Live::Local(job) => job.close(),
-            Live::Remote(session) => session.close(),
-        }
-    }
-
-    /// Stops it now; afterwards only `Finished`.
-    pub fn cancel(&self) {
-        match &self.0 {
-            Live::Local(job) => job.cancel(),
-            Live::Remote(session) => session.cancel(),
-        }
     }
 }

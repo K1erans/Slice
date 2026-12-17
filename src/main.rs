@@ -10,6 +10,8 @@ mod github;
 mod local;
 mod icons;
 mod guide;
+mod jev;
+mod jobs;
 mod mock;
 mod mock_context;
 mod mock_guide;

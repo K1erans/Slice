@@ -2,10 +2,12 @@
 //! It has no UI, so the same code runs in the app and in `slice-server` on another host.
 pub mod actions;
 mod command;
+pub mod context;
 #[cfg(any(test, feature = "fixture"))]
 pub mod fixture;
 pub mod harness;
 pub mod inbox;
+pub mod job;
 pub mod protocol;
 pub mod read;
 mod types;

@@ -10,14 +10,21 @@
 
 #![allow(dead_code)]
 
+pub mod doors;
+pub mod format;
+pub mod noise;
+pub mod prompt;
+pub mod send;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::state::FileDiff;
+use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------
 // The guide (what the agent writes)
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DoorKind {
     /// Cheap and easy to reverse.
     TwoWay,
@@ -35,7 +42,7 @@ impl DoorKind {
 }
 
 /// Per-chapter "merge danger" call.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Door {
     pub kind: DoorKind,
     /// Why it is a one-way or two-way door.
@@ -46,7 +53,7 @@ pub struct Door {
     pub ramifications: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SketchFormat {
     /// +/- line tinting.
     Diff,
@@ -56,7 +63,7 @@ pub enum SketchFormat {
 }
 
 /// Collapsible "Shape" sketch: call tree, component tree, file layout…
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Sketch {
     pub format: SketchFormat,
     /// "Call tree", "File layout", "Control flow".
@@ -66,7 +73,7 @@ pub struct Sketch {
 }
 
 /// A file a chapter points at.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiffRef {
     /// Must match a `FileDiff::path` in `Review::files`.
     pub file: String,
@@ -75,7 +82,7 @@ pub struct DiffRef {
 }
 
 /// Lines `start..=end` of the NEW version of a changed file.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodeRef {
     pub file: String,
     pub start: u32,
@@ -92,7 +99,7 @@ impl CodeRef {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QuizKind {
     Why,
     Tradeoff,
@@ -114,7 +121,7 @@ impl QuizKind {
 }
 
 /// Multiple choice; exactly one option matches the code.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QuizQuestion {
     pub kind: QuizKind,
     pub question: String,
@@ -126,7 +133,7 @@ pub struct QuizQuestion {
     pub refs: Vec<CodeRef>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Provenance {
     /// A person asked for it in words (plan, PR description, commit message).
     Stated,
@@ -149,7 +156,7 @@ impl Provenance {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Decision {
     /// "Session storage", "Retry policy".
     pub area: String,
@@ -164,7 +171,7 @@ pub struct Decision {
 }
 
 /// Where the code drifted from the reviewer's plan.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Deviation {
     pub planned: String,
     pub built: String,
@@ -173,7 +180,7 @@ pub struct Deviation {
 
 /// The decisions behind the change ("whiteboard defense") and the
 /// "Defend it" quiz.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Whiteboard {
     /// The 60-second version.
     pub summary: String,
@@ -189,7 +196,7 @@ pub struct Whiteboard {
 }
 
 /// One step from where execution enters down to the changed code.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CallFrame {
     /// `POST /api/refunds`, `RefundService.refund`.
     pub func: String,
@@ -198,7 +205,7 @@ pub struct CallFrame {
     pub note: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChangeEvidence {
     pub before: String,
     pub after: String,
@@ -207,7 +214,7 @@ pub struct ChangeEvidence {
 }
 
 /// Answered in the reviewer's own words; `answer` is the guide's own.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WrittenPrompt {
     pub question: String,
     pub answer: String,
@@ -217,7 +224,7 @@ pub struct WrittenPrompt {
 /// Read by risk: two-way chapters get pseudocode + one multiple-choice check
 /// (code folded); one-way chapters get call stack, evidence, pseudocode, the
 /// code in full, then 1-2 written prompts.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeepRead {
     pub pseudocode: String,
     /// One-way only. Entry first, changed code last.
@@ -231,7 +238,7 @@ pub struct DeepRead {
 }
 
 /// One chapter.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Section {
     /// Concept-level title, never a filename paraphrase.
     pub title: String,
@@ -248,7 +255,7 @@ pub struct Section {
 
 /// The reviewer's plan a guide was written against: the latest Claude Code
 /// session on the branch ("Against your plan · Claude Code session, 2 h ago").
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlanSource {
     /// "Claude Code session, 2 h ago".
     pub source: String,
@@ -256,7 +263,7 @@ pub struct PlanSource {
     pub messages: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Guide {
     /// From the PR title when there is one.
     pub title: String,

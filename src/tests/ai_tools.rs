@@ -8,6 +8,7 @@ use crate::guide::Severity;
 use crate::jobs::{JobKind, JobStatus, Revision, Store};
 use crate::local::Backend;
 use crate::state::FileDiff;
+use crate::tests::guide_engine::alive;
 use serde_json::{Value, json};
 use slice_core::context::RepoContext;
 use slice_core::harness::{self, Harness};
@@ -200,10 +201,6 @@ fn files() -> Vec<FileDiff> {
 
 fn finding(file: &str, start: u32, end: u32, severity: &str, title: &str) -> Value {
     json!({"file": file, "start": start, "end": end, "severity": severity, "title": title, "body": "Because."})
-}
-
-fn alive(pid: &str) -> bool {
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
 fn wait_for(what: &str, done: impl Fn() -> bool) {

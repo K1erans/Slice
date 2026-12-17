@@ -882,4 +882,10 @@ fn other_repository(opened: Opened) {
     assert!(rt.state.review_ui.dialogs.sending.is_none());
     assert!(!Path::new("last-request").exists(), "no review sent");
     assert!(rt.state.review.as_ref().unwrap().posted.is_empty());
+    // Nor is its feedback offered to the other repository's connectors.
+    assert!(
+        crate::connectors::review_feedback(&rt.state).is_none(),
+        "no feedback to send there"
+    );
+    assert!(crate::connectors::chapter_feedback(&rt.state, 0).is_none());
 }

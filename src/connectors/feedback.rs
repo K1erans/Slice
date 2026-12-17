@@ -54,6 +54,13 @@ fn target_label(s: &State, r: &Review, place: &Place) -> String {
 
 fn with_items(s: &State, r: &Review, items: Vec<Item>) -> Option<Feedback> {
     r.real.as_ref()?;
+    // The inbox was switched to another repository with a PR of the same number: its checkout
+    // and sessions aren't this review's.
+    if let (ReviewTarget::PullRequest(n), Some(live)) = (&r.target, &s.github.live)
+        && !crate::views::review::job::remember::session_of(s, &live.repo, *n)
+    {
+        return None;
+    }
     let place = place_of(s, &r.target)?;
     let title = r
         .guide

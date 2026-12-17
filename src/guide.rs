@@ -5,8 +5,9 @@
 //! An agent sorts a diff into chapters (the heart of the change first, then
 //! its effects, then the glue) and the reviewer reads it chapter by chapter:
 //! each chapter puts a short overview next to the real diff. Slice's PR review
-//! and "Review changes" both run through this model. All data is MOCK
-//! (`mock_guide.rs`); "generating" is a fake timed progress log.
+//! and "Review changes" both run through this model. A real guide comes from
+//! the reviewer's harness through `format::parse`; the demo guides and their
+//! timed progress log are in `mock_guide.rs`.
 
 #![allow(dead_code)]
 

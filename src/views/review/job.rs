@@ -303,6 +303,7 @@ pub fn session_for<'a>(s: &'a State, target: &ReviewTarget) -> Option<&'a Sessio
 /// written or being written) comes back as it was; another target's is cancelled.
 pub fn open(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
     s.navigate(Route::Review);
+    s.review_ui.tools = None;
     if let Some(x) = s.review_ui.real.as_mut().filter(|x| x.target == target) {
         x.shown = true;
         return;
@@ -536,6 +537,32 @@ fn run(s: &State, gathered: Box<Gathered>, now: f64) -> Running {
 
 /// The plain message for a failed job, naming where it ran.
 pub fn explain(e: &JobError, place: &str, harness: Harness) -> String {
+    explain_for(e, place, harness, None)
+}
+
+/// [`explain`] for a review tool (`Some("AI review")`): the same sentences, naming the tool's
+/// result instead of the guide.
+pub(crate) fn explain_for(e: &JobError, place: &str, harness: Harness, tool: Option<&str>) -> String {
+    let Some(tool) = tool else {
+        return explain_guide(e, place, harness);
+    };
+    let name = harness.name();
+    match e.kind {
+        JobErrorKind::Limited => format!(
+            "{name} is busy or over its usage limit, so it stopped before it finished {tool}. Try again in a minute."
+        ),
+        JobErrorKind::InvalidOutput => {
+            format!("{name} did not return a usable answer for {tool}. {}", e.message)
+        }
+        JobErrorKind::TimedOut => {
+            format!("{name} took longer than its time limit and was stopped. Nothing was kept.")
+        }
+        JobErrorKind::Cancelled => format!("{tool} was cancelled."),
+        _ => explain_guide(e, place, harness),
+    }
+}
+
+fn explain_guide(e: &JobError, place: &str, harness: Harness) -> String {
     let name = harness.name();
     let on = if place == HERE {
         "on this computer".to_owned()
@@ -560,6 +587,67 @@ pub fn explain(e: &JobError, place: &str, harness: Harness) -> String {
         }
         JobErrorKind::Cancelled => "The guide was cancelled.".into(),
         JobErrorKind::Failed => e.message.clone(),
+    }
+}
+
+/// The change a review tool runs on, read off the UI thread the way a guide reads it (the
+/// same patch, revision, context and standing instructions), as an [`crate::ai::Setup`]. The
+/// guide session is not touched.
+pub(crate) fn read_for_tools(
+    s: &State,
+    target: &ReviewTarget,
+) -> Result<JoinHandle<Result<crate::ai::Setup, String>>, String> {
+    let runner = runner(s);
+    let reading = begin_gathering(s, target, &runner)?;
+    let tools = this_computer_tools(s);
+    let backend = location_of(s, target)
+        .map(|l| l.backend())
+        .ok_or("Open a repository to use the review tools.")?;
+    let store = store_at(s, target);
+    Ok(thread::spawn(move || {
+        let g = reading
+            .join()
+            .map_err(|_| "Slice could not read the change.".to_owned())??;
+        let subject = match g.subject {
+            Owned::LocalChanges { branch } => crate::ai::Subject::LocalChanges { branch },
+            Owned::Branch { branch, base } => crate::ai::Subject::Branch { branch, base },
+            Owned::PullRequest {
+                number,
+                title,
+                body,
+                head,
+                base,
+                ..
+            } => crate::ai::Subject::PullRequest {
+                number,
+                title,
+                body,
+                head,
+                base,
+            },
+        };
+        Ok(crate::ai::Setup {
+            backend,
+            tools,
+            cwd: g.cwd,
+            revision: g.revision,
+            subject,
+            files: g.files,
+            context: g.context,
+            instructions: g.instructions,
+            runner: tools_runner(&runner),
+            store: store.and_then(|at| at.open()),
+        })
+    }))
+}
+
+/// The guide's runner as an AI tool's.
+pub(crate) fn tools_runner(r: &Runner) -> crate::ai::Runner {
+    crate::ai::Runner {
+        harness: r.harness,
+        model: r.model.clone(),
+        effort: r.effort.clone(),
+        place: r.place.clone(),
     }
 }
 

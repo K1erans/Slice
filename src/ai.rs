@@ -5,8 +5,6 @@
 //! UI thread and stores its [`Outcome`] in the jobs store, and [`Ask`] keeps a conversation going. Model output is
 //! untrusted: every finding, stop and change is checked against the patch that was sent, and anything that points
 //! outside it is dropped.
-// The tools UI (wave 2) is the first caller outside tests.
-#![cfg_attr(not(test), allow(dead_code, unused_imports))]
 
 mod ask;
 mod parse;

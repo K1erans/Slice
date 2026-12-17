@@ -178,7 +178,7 @@ pub fn back(s: &mut State) {
     }
 }
 
-pub(crate) fn tabs(s: &State, p: &PullRequest, active: PrTab, compact: bool, prototype: bool, k: &Kit) -> El {
+pub(crate) fn tabs(s: &State, p: &PullRequest, active: PrTab, compact: bool, tools: bool, k: &Kit) -> El {
     let m = colors();
     let n = p.number;
     let mut tabs = row()
@@ -199,7 +199,7 @@ pub(crate) fn tabs(s: &State, p: &PullRequest, active: PrTab, compact: bool, pro
         if tab == PrTab::Guided && (active != tab || !paired(s)) {
             continue;
         }
-        if tab == PrTab::Tools && !prototype {
+        if tab == PrTab::Tools && !tools {
             continue;
         }
         let selected = tab == active;

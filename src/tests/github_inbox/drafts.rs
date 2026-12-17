@@ -129,8 +129,8 @@ fn suggestions(opened: Opened) {
         "removed lines take no suggestion"
     );
     assert!(
-        rt.find("prs/line-composer/ask").is_none(),
-        "Ask AI is demo only"
+        rt.find("prs/line-composer/ask").is_some(),
+        "Ask AI about any picked lines"
     );
     pick(&mut rt, Side::Additions, "Use the newer name");
     rt.click("prs/line-composer/suggest");

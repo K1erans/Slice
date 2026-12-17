@@ -483,7 +483,7 @@ mod connectors;
 mod guided_button;
 mod auto_merge;
 mod scenes;
-mod guide_engine;
+pub(crate) mod guide_engine;
 mod guide_frame;
 mod ai_tools;
 mod ai_rereview;

@@ -8,7 +8,7 @@ use crate::guide::{
     DoorKind, GlobalComment, LineComment, ReviewAction, ReviewTarget, Severity, Side, Submitted,
 };
 use crate::jobs::Store;
-use crate::tests::guide_engine::{Fake, guide, phase_is, shows};
+use crate::tests::guide_engine::{Fake, alive, guide, phase_is, shows};
 use crate::views::review::job::{self, Phase};
 use rune::{Key, KeyEvent, Mods};
 
@@ -269,7 +269,7 @@ fn head_moves(opened: Opened) {
     });
     assert_eq!(head(&rt.state).as_deref(), Some("0123"));
     let until = Instant::now() + Duration::from_secs(5);
-    while Path::new(&format!("/proc/{pid}")).exists() {
+    while alive(&pid) {
         assert!(
             Instant::now() < until,
             "the run for the old head still runs"

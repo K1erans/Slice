@@ -6,6 +6,7 @@ use crate::jobs::{JobKind, JobStatus, Revision, Store};
 use crate::local::fixture::Repo;
 use crate::local::tests::{click, open_local, settle};
 use crate::state::State;
+use crate::tests::guide_engine::alive;
 use crate::views::review::job::Engine;
 use rune::Runtime;
 use serde_json::{Value, json};
@@ -179,10 +180,6 @@ pub(crate) fn shows(rt: &Runtime<State>, label: &str) -> bool {
 
 pub(crate) fn drawn(key: &'static str) -> impl Fn(&Runtime<State>) -> bool {
     move |rt| rt.find(key).is_some()
-}
-
-fn alive(pid: &str) -> bool {
-    std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
 /// a.rs, b.rs and Cargo.lock committed, then all three edited and new.rs added.

@@ -10,6 +10,7 @@ use crate::automations::{Action, Engine, Job};
 use crate::connectors::{Connector, Connectors, Mode};
 use crate::guide::{DoorKind, HarnessChoice};
 use crate::jobs::{JobKind, Revision, Store, Trigger};
+use crate::tests::guide_engine::alive;
 use crate::views::review::job::{self, Phase};
 use slice_core::harness::Harness;
 use std::sync::Arc;
@@ -239,7 +240,7 @@ fn guide_stops(opened: Opened) {
     assert!(matches!(out, Outcome::Cancelled(_)), "{out:?}");
     let pid = fake.read("pid").trim().to_owned();
     let until = Instant::now() + Duration::from_secs(5);
-    while Path::new(&format!("/proc/{pid}")).exists() {
+    while alive(&pid) {
         assert!(Instant::now() < until, "the harness is still running");
         std::thread::sleep(Duration::from_millis(10));
     }

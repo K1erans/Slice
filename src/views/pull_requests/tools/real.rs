@@ -86,6 +86,21 @@ pub(super) struct Slot {
     pub(super) open_change: Option<usize>,
 }
 
+impl Slot {
+    /// Puts `result` on screen. A different result starts its tour, patches and code views
+    /// afresh; `fresh` (a run that just finished) always does.
+    fn show(&mut self, result: Option<(Revision, Outcome)>, fresh: bool) {
+        if fresh || result != self.result {
+            self.stop = 0;
+            self.revealed = false;
+            self.visited.clear();
+            self.open_change = None;
+            self.expanded = None;
+        }
+        self.result = result;
+    }
+}
+
 #[derive(Default)]
 pub(super) enum Phase {
     #[default]
@@ -700,7 +715,7 @@ fn poll_one(s: &mut State, i: usize, now: f64, tx: &mut Tx) -> bool {
             {
                 for (slot, tool) in p.slots.iter_mut().zip(SLOTS) {
                     if !matches!(slot.phase, Phase::Running(_)) {
-                        slot.result = ai::last(store, &setup.revision, tool);
+                        slot.show(ai::last(store, &setup.revision, tool), false);
                         slot.by = tool
                             .kind()
                             .and_then(|kind| store.latest(&setup.revision, kind))
@@ -782,11 +797,10 @@ fn poll_runs(p: &mut Panel, now: f64, tx: &mut Tx) -> bool {
         }
         match done {
             Some(Ok(outcome)) => {
-                slot.result = revision.clone().map(|rev| (rev, outcome));
+                slot.show(revision.clone().map(|rev| (rev, outcome)), true);
                 slot.by = None;
                 slot.phase = Phase::Idle;
                 slot.plan = None;
-                slot.expanded = None;
                 changed = true;
             }
             Some(Err(e)) if e.kind == JobErrorKind::Cancelled => {

@@ -573,3 +573,37 @@ fn out_of_date_results_show_no_code_at_their_old_lines() {
     assert!(rt.find("tools/open/0").is_some(), "the file still opens");
 }
 
+#[test]
+fn a_rerun_starts_the_tour_and_the_patches_afresh() {
+    let repo = changed_repo();
+    let fake = Fake::new();
+    explore_answers(&fake);
+    let mut rt = tools_tab(&repo, &fake);
+    run_tool(&mut rt, &fake, "tour", "tools/tour");
+    press(&mut rt, "tools/next");
+    press(&mut rt, "tools/next");
+    assert!(shows(&rt, "Tour complete"));
+    press(&mut rt, "tools/again");
+    wait(&mut rt, "the card", drawn("tools/run"));
+    let runs = fake.runs();
+    press(&mut rt, "tools/run");
+    wait(&mut rt, "the new tour", |rt| {
+        fake.runs() > runs && rt.find("tools/tour").is_some()
+    });
+    assert!(!shows(&rt, "Tour complete"), "a new tour, no stop visited");
+
+    run_tool(&mut rt, &fake, "semantic", "tools/semantic");
+    press(&mut rt, "tools/change/0/patch");
+    assert!(rt.find("tools/patch/0").is_some());
+    press(&mut rt, "tools/again");
+    wait(&mut rt, "the card", drawn("tools/run"));
+    let runs = fake.runs();
+    press(&mut rt, "tools/run");
+    wait(&mut rt, "the new changes", |rt| {
+        fake.runs() > runs && rt.find("tools/semantic").is_some()
+    });
+    assert!(
+        rt.find("tools/patch/0").is_none(),
+        "no patch open on new results"
+    );
+}

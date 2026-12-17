@@ -22,7 +22,7 @@ use crate::state::{PrFilter, Route, State};
 use crate::theme::{colors, size, ty};
 use crate::ui;
 
-/// The page's own state. It lives in `ToolbarUi` (`s.toolbar_ui.automations`) because `State` has no slot for it.
+/// The page's own state (`s.automations_ui`).
 #[derive(Default)]
 pub struct AutomationsUi {
     editor: Option<editor::Editor>,
@@ -45,11 +45,11 @@ struct Sample {
 }
 
 fn ui(s: &State) -> &AutomationsUi {
-    &s.toolbar_ui.automations
+    &s.automations_ui
 }
 
 fn ui_mut(s: &mut State) -> &mut AutomationsUi {
-    &mut s.toolbar_ui.automations
+    &mut s.automations_ui
 }
 
 /// Opens the page with the sensitive paths as saved.
@@ -317,7 +317,7 @@ fn disconnected(k: &Kit) -> El {
     col().key("automations").w_full().h_full().min_h(0.0).min_w(0.0).child(ui::empty_state(
         "automations/disconnected",
         ui::EmptyKind::Detail,
-        &icons::LIST_CHECKS,
+        &icons::SPARKLES,
         "Connect the pull request inbox",
         "Automations start Guided reviews and AI reviews on a connected GitHub repository. Open Pull requests and connect GitHub to set them up.",
         Some(

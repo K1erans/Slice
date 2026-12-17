@@ -5,6 +5,7 @@
 //! A job builds the same inputs the review page and the tools panel build (the same prompt, schema and cache key for
 //! the same engine), so what an automation writes is what those pages find in the store afterwards.
 
+use super::eval::overall;
 use super::store::Outcome;
 use super::{Action, Engine, Job};
 use crate::ai::{self, Tool};
@@ -134,17 +135,6 @@ fn inputs(ctx: &Ctx, pr: &PullRequest, head: String, runner: Runner) -> Inputs {
         runner,
         tools: ctx.tools.clone(),
         store: ctx.store.clone(),
-    }
-}
-
-/// One-way if any chapter is, two-way if any chapter has a door, none otherwise.
-fn overall(assessed: &[Option<DoorKind>]) -> Option<DoorKind> {
-    if assessed.contains(&Some(DoorKind::OneWay)) {
-        Some(DoorKind::OneWay)
-    } else if assessed.iter().any(Option::is_some) {
-        Some(DoorKind::TwoWay)
-    } else {
-        None
     }
 }
 

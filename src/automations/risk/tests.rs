@@ -144,3 +144,26 @@ fn noise_files_count_for_nothing() {
 fn tiers_order_from_trivial_to_full() {
     assert!(Tier::Trivial < Tier::Lite && Tier::Lite < Tier::Full);
 }
+
+#[test]
+fn hostile_globs_match_in_polynomial_time() {
+    let deep = format!("{}/x.rs", vec!["a".repeat(60); 8].join("/"));
+    let flat = "a".repeat(60);
+    let cases = [
+        ("**/*a*a*a*a*a*b", deep.as_str(), false),
+        ("**/**/**/**/**/**/*a*a*a*b", deep.as_str(), false),
+        ("*a*a*a*a*a*a*b", flat.as_str(), false),
+        ("**/**/**/**/**/**/*a*a*a*", deep.as_str(), false),
+        ("**/**/**/**/**/**/*.rs", deep.as_str(), true),
+        ("*a*a*a*a*a*a*", flat.as_str(), true),
+    ];
+    for (pattern, path, want) in cases {
+        let start = std::time::Instant::now();
+        assert_eq!(glob(pattern, path), want, "{pattern}");
+        let took = start.elapsed();
+        assert!(
+            took < std::time::Duration::from_millis(50),
+            "{pattern} took {took:?}"
+        );
+    }
+}

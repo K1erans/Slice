@@ -928,6 +928,43 @@ pub fn posted_banner(s: &State, r: &Review, k: &Kit) -> Option<El> {
     Some(b)
 }
 
+/// A real guide whose change has moved on since it was written: it says so, and Regenerate
+/// writes it for the change as it is now.
+pub fn out_of_date_banner(s: &State, k: &Kit) -> Option<El> {
+    if !super::job::out_of_date(s) {
+        return None;
+    }
+    let m = colors();
+    let what = match s.review_ui.real.as_ref().map(|x| &x.target) {
+        Some(ReviewTarget::PullRequest(_)) => "The pull request has new commits since this guide was written.",
+        Some(ReviewTarget::Branch) => "The branch has changed since this guide was written.",
+        _ => "The changes have moved on since this guide was written.",
+    };
+    let tone = &k.c.warning;
+    Some(
+        row()
+            .key("review/out-of-date")
+            .role("status")
+            .w_full()
+            .px(16.0)
+            .py(8.0)
+            .gap(12.0)
+            .center_y()
+            .fill(tone.bg)
+            .border_sides([0.0, 0.0, 1.0, 0.0], tone.border)
+            .child(rune::icon(&icons::HISTORY, 16.0).color(tone.icon))
+            .child(text(what).font(ty::LABEL).color(m.fg).truncate().shrink())
+            .child(spacer())
+            .child(
+                Button::new("Regenerate")
+                    .icon(&icons::REFRESH_CW)
+                    .on_press(|s: &mut State| dialogs::open_regenerate(s))
+                    .build(k)
+                    .key("review/out-of-date/regenerate"),
+            ),
+    )
+}
+
 /// The banner's "Next in stack" is the one next step (accented) while nothing
 /// is left to post here. With something new written, the header's follow-up is.
 pub(super) fn banner_next_leads(s: &State, r: &Review) -> bool {

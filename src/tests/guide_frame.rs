@@ -43,6 +43,33 @@ fn pr(declared: Option<DoorKind>) -> Runtime<State> {
 // Doors
 
 #[test]
+fn the_pull_request_scenes_name_their_branches() {
+    use crate::views::review::{briefing, deep_read};
+    let scenes = [
+        (
+            "review-guide-doors",
+            briefing::scene_guide_doors as fn(&mut State),
+        ),
+        ("review-guide-jev-off", deep_read::scene_guide_jev_off),
+        ("review-guide-jev-graded", deep_read::scene_guide_jev_graded),
+    ];
+    for (name, scene) in scenes {
+        let mut rt = app();
+        rt.update(|s, _| scene(s));
+        run(&mut rt, 0.2);
+        assert!(
+            mentions(&rt, "#212 · revoke-sessions → main"),
+            "{name}: the source line names the head and base"
+        );
+        assert!(!mentions(&rt, " · →"), "{name}: no empty branch");
+        assert!(
+            shows(&rt, "Revoke every session when a password changes"),
+            "{name}: the title"
+        );
+    }
+}
+
+#[test]
 fn a_two_way_declaration_against_a_one_way_chapter_is_called_out() {
     let rt = pr(Some(DoorKind::TwoWay));
     assert!(rt.find("review/brief/doors").is_some());

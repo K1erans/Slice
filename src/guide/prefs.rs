@@ -7,7 +7,7 @@
 //! here; whether Jev is connected is what was last saved.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -96,7 +96,7 @@ pub fn save_to(path: &Path, g: &GuideSettings) -> io::Result<()> {
             KeyStore::File => "file".into(),
         }),
     };
-    write_private(path, &serde_json::to_vec_pretty(&p)?)
+    crate::private_file::write(path, &serde_json::to_vec_pretty(&p)?)
 }
 
 /// A hand-edited file can't ask a CLI for an effort it rejects: padding is trimmed, an empty
@@ -111,31 +111,6 @@ fn clean(c: HarnessChoice, efforts: &[&str]) -> HarnessChoice {
         .map(|e| e.trim().to_owned())
         .filter(|e| efforts.contains(&e.as_str()));
     HarnessChoice { model, effort }
-}
-
-/// Atomic like the review records: a temp file created 0600, then renamed over the old one.
-fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| {
-        let mut file = options.open(&tmp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
 }
 
 #[cfg(test)]

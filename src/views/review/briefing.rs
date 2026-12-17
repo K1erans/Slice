@@ -808,7 +808,7 @@ fn stop_row(key: String, icon: &'static rune::Icon, title: &str, what: El, stats
 /// The changed files of the sample: two chapters with doors, one without, one
 /// file the guide missed, and two files left out of what was sent.
 pub mod sample {
-    use crate::guide::{DoorKind, RealGuide, Review, ReviewStatus, ReviewTarget};
+    use crate::guide::{DoorKind, RealGuide, Review, ReviewStatus, ReviewTarget, StackLayer};
     use crate::jobs::Revision;
     use crate::state::{FileDiff, Route, State};
 
@@ -887,7 +887,22 @@ pub mod sample {
             ReviewTarget::LocalChanges => Revision::LocalChanges { hash: "4be1".into() },
         };
         let pr = matches!(target, ReviewTarget::PullRequest(_));
+        // The header reads a pull request's branches from its stack; one layer draws no stack bar.
+        let stack = match target {
+            ReviewTarget::PullRequest(number) => Some(vec![StackLayer {
+                number,
+                title: g.title.clone(),
+                head: "revoke-sessions".into(),
+                base: "main".into(),
+                one_way: g.sections.iter().any(|c| c.door.as_ref().is_some_and(|d| d.kind == DoorKind::OneWay)),
+                reviewed: 0,
+                chapters: g.sections.len(),
+                posted: false,
+            }]),
+            _ => None,
+        };
         let mut r = Review::new(target, files());
+        r.stack = stack;
         r.status = ReviewStatus::Ready;
         r.engine = "Claude Code · sonnet".into();
         r.reviewed = vec![false; g.sections.len()];

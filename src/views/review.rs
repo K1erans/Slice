@@ -46,6 +46,7 @@ pub struct ReviewUi {
     /// The guide of a real target (local changes, a branch, a connected pull request).
     pub real: Option<job::Session>,
     /// Tests: the harness tools and store a real guide uses instead of this computer's.
+    #[cfg(test)]
     pub engine: Option<job::Engine>,
     pub shell: ShellUi,
     pub chapters: chapters::ChaptersUi,
@@ -136,6 +137,9 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 page = page.child(bar);
             }
             if let Some(banner) = shell_header::posted_banner(s, r, k) {
+                page = page.child(banner);
+            }
+            if let Some(banner) = shell_header::out_of_date_banner(s, k) {
                 page = page.child(banner);
             }
             match &r.status {

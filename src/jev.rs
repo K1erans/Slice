@@ -10,8 +10,6 @@
 //! in the environment. `-q` keeps a user's `.curlrc` out, and redirects are never followed, so the key only ever
 //! goes to `base`.
 
-#![allow(dead_code)] // The deep read and settings lanes wire this in.
-
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -24,6 +22,10 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// The most code sent for one side of a grade (Jev's chunks are functions, ~10-300 lines).
 const MAX_CODE: usize = 24_000;
 const KEY_FILE: &str = "jev-key";
+/// Jev's reply is a few hundred bytes; past this it is not Jev, and Slice stops reading.
+const MAX_REPLY: usize = 1 << 20;
+/// The status line curl writes after the reply (`--write-out`).
+const STATUS_LINE: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Grade {
@@ -38,7 +40,9 @@ pub enum Grade {
 }
 
 pub struct Ask<'a> {
+    #[allow(dead_code)] // The contract's request; Jev judges the answer against the code alone.
     pub question: &'a str,
+    #[allow(dead_code)] // As `question`: the guide's own answer is never what Jev checks.
     pub expected: &'a str,
     /// What the reviewer wrote.
     pub answer: &'a str,
@@ -188,8 +192,12 @@ fn post(key: &str, body: &str, base: &str, limit: Duration) -> Result<f64, Failu
             )));
         }
     }
+    let too_large = out.stdout.len() > MAX_REPLY + STATUS_LINE;
     let out = String::from_utf8_lossy(&out.stdout);
     let (reply, status) = out.rsplit_once('\n').unwrap_or(("", &out));
+    if too_large || reply.len() > MAX_REPLY {
+        return Err(Failure::Final("Jev's reply was too large to read.".into()));
+    }
     match status.trim().parse::<u16>().unwrap_or(0) {
         200..=299 => {
             answer(reply).ok_or_else(|| Failure::Final("Slice could not read Jev's reply.".into()))
@@ -231,7 +239,8 @@ fn valid_key(key: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
 }
 
-/// Runs `cmd` with `input` on stdin, killing it after `limit`.
+/// Runs `cmd` with `input` on stdin, killing it after `limit`. Reads at most a reply and its
+/// status line of stdout, and one byte more to tell that there was more.
 fn run(mut cmd: Command, input: &[u8], limit: Duration) -> io::Result<Output> {
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -246,7 +255,10 @@ fn run(mut cmd: Command, input: &[u8], limit: Duration) -> io::Result<Output> {
     let mut stdout = child.stdout.take().expect("piped");
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
+        let cap = (MAX_REPLY + STATUS_LINE + 1) as u64;
+        let _ = (&mut stdout).take(cap).read_to_end(&mut buf);
+        // The rest is drained unread, so the child never blocks on a full pipe.
+        let _ = io::copy(&mut stdout, &mut io::sink());
         buf
     });
     let deadline = Instant::now() + limit;
@@ -305,7 +317,7 @@ fn save_in(dir: Option<&Path>, key: &str) -> Result<KeyStore, String> {
         return Ok(KeyStore::Keychain);
     }
     let dir = dir.ok_or("Slice has no config folder to keep the key in.")?;
-    write_private(&dir.join(KEY_FILE), key.as_bytes())
+    crate::private_file::write(&dir.join(KEY_FILE), key.as_bytes())
         .map_err(|e| format!("Could not save the key. {e}"))?;
     Ok(KeyStore::File)
 }
@@ -315,29 +327,6 @@ fn forget_in(dir: Option<&Path>) {
     if let Some(dir) = dir {
         let _ = fs::remove_file(dir.join(KEY_FILE));
     }
-}
-
-/// Atomic like the job results store: a temp file created 0600, then renamed over the old one.
-fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
-    fs::create_dir_all(path.parent().expect("the key file has a folder"))?;
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| {
-        let mut file = options.open(&tmp)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
 }
 
 /// Tests never reach a real keychain.

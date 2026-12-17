@@ -5,17 +5,14 @@
 //! never sees half a record. A file that can't be read is renamed to `.bad` and treated as missing: a broken cache
 //! costs a rerun, never the review.
 
-#![allow(dead_code)] // The review view and settings lanes wire this in.
-
 use crate::guide::{DoorKind, Guide};
 use crate::local::Location;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use slice_core::harness::Harness;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Revision {
@@ -114,11 +111,13 @@ impl Store {
         write(&self.doors_path(number, head), &doors)
     }
 
+    #[allow(dead_code)] // Read by run D's merge rules; written by every PR guide now.
     pub fn assessed_doors(&self, number: u32, head: &str) -> Option<Vec<Option<DoorKind>>> {
         self.doors(number, head).map(|d| d.assessed)
     }
 
     /// `Some(None)`: the PR body declared no door. `None`: nothing stored for this revision.
+    #[allow(dead_code)] // Read by run D's merge rules; written by every PR guide now.
     pub fn declared_door(&self, number: u32, head: &str) -> Option<Option<DoorKind>> {
         self.doors(number, head).map(|d| d.declared)
     }
@@ -188,31 +187,7 @@ fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
 }
 
 fn write(path: &Path, data: &impl Serialize) -> io::Result<()> {
-    // Unique per write, so two threads replacing the same record never share a temp file.
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    fs::create_dir_all(path.parent().expect("record paths have a folder"))?;
-    let tmp = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&tmp)?;
-    let result = (|| {
-        file.write_all(&serde_json::to_vec(data)?)?;
-        file.sync_all()?;
-        fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
+    crate::private_file::write(path, &serde_json::to_vec(data)?)
 }
 
 #[cfg(test)]

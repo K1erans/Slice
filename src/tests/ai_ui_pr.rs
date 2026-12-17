@@ -119,3 +119,65 @@ fn push_while_running(opened: Opened) {
     assert!(rt.find("tools/send/0").is_some(), "Send to… stays");
     assert!(rt.state.prs_ui.queued(42).is_empty());
 }
+
+#[test]
+fn a_finding_whose_note_leaves_the_pending_review_can_be_added_again() {
+    variant(
+        module_path!(),
+        "a_finding_whose_note_leaves_the_pending_review_can_be_added_again",
+        false,
+        remove_and_add_again,
+    );
+}
+
+fn remove_note(rt: &mut Runtime<State>) {
+    press(rt, "prs/finish");
+    press(rt, "prs/remove/0");
+    rt.state.github.dialog = None;
+    settle(rt);
+    assert!(rt.state.prs_ui.queued(42).is_empty());
+}
+
+fn remove_and_add_again(opened: Opened) {
+    let mut rt = opened.rt;
+    let _fake = findings(&mut rt);
+    press(&mut rt, "tools/queue/0");
+    assert_eq!(rt.state.prs_ui.queued(42).len(), 1);
+    assert!(rt.find("tools/queue/0").is_none());
+    let body = rt.state.prs_ui.queued(42)[0].0.clone();
+
+    // Removed from the pending review: open again, and Add to review puts it back once.
+    remove_note(&mut rt);
+    assert!(!shows(&rt, "Queued"), "it is no longer queued");
+    assert!(rt.find("tools/dismiss/0").is_some());
+    press(&mut rt, "tools/queue/0");
+    assert_eq!(rt.state.prs_ui.queued(42).len(), 1);
+    assert!(rt.find("tools/queue/0").is_none());
+
+    // Once its comment is on the PR (submitted), it stays queued and isn't offered again.
+    remove_note(&mut rt);
+    let live = rt.state.github.live.as_mut().unwrap();
+    let pr = live.prs.iter_mut().find(|p| p.number == 42).unwrap();
+    pr.threads.push(crate::state::Thread {
+        id: "PRRT_ai".into(),
+        path: "test.rs".into(),
+        line: Some(1),
+        original_line: Some(1),
+        resolved: false,
+        outdated: false,
+        hunk: String::new(),
+        comments: vec![crate::state::PrComment {
+            author: "me".into(),
+            author_initials: "ME".into(),
+            age: String::new(),
+            at: String::new(),
+            verdict: None,
+            body,
+            location: Some(("test.rs".into(), 1)),
+            bot: false,
+        }],
+    });
+    press(&mut rt, "tools/method/ai");
+    assert!(shows(&rt, "Queued"));
+    assert!(rt.find("tools/queue/0").is_none());
+}

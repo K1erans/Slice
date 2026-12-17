@@ -142,7 +142,12 @@ fn finding(
     k: &Kit,
 ) -> El {
     let m = colors();
-    let (label, ink) = match f.state {
+    // Queued, but its note was removed from the pending review: open again, so it can be added back.
+    let state = match (f.state, pr) {
+        (ai::State::Queued, Some(n)) if !real::in_review(s, n, f) => ai::State::Open,
+        (state, _) => state,
+    };
+    let (label, ink) = match state {
         ai::State::Dismissed => ("Dismissed", m.fg_muted),
         ai::State::Queued => ("Queued", m.success),
         ai::State::Open => (f.severity.label(), severity_ink(f.severity)),
@@ -158,7 +163,7 @@ fn finding(
             actions()
                 .child(rune::el().size(7.0, 7.0).radius(4.0).fill(ink))
                 .child(text(label).font(ty::LABEL_MEDIUM).color(ink))
-                .children((f.state != ai::State::Open).then(|| hint(f.severity.label())))
+                .children((state != ai::State::Open).then(|| hint(f.severity.label())))
                 .child(
                     text(lines_label(f))
                         .font(ty::META_MONO)
@@ -221,15 +226,15 @@ fn finding(
             .build(k)
             .key(format!("tools/send/{i}")),
     );
-    if f.state != ai::State::Queued {
+    if state != ai::State::Queued {
         let (t, id) = (p.target.clone(), f.id.clone());
-        let next = if f.state == ai::State::Dismissed {
+        let next = if state == ai::State::Dismissed {
             ai::State::Open
         } else {
             ai::State::Dismissed
         };
         bar = bar.child(
-            Button::new(if f.state == ai::State::Dismissed {
+            Button::new(if state == ai::State::Dismissed {
                 "Restore"
             } else {
                 "Dismiss"
@@ -241,8 +246,7 @@ fn finding(
         );
     }
     // An older revision's lines may name other code now: Send to… only.
-    let can_add =
-        !old && f.state == ai::State::Open && pr.is_none_or(|n| real::can_queue(s, n, f));
+    let can_add = !old && state == ai::State::Open && pr.is_none_or(|n| real::can_queue(s, n, f));
     if can_add {
         let (t, id) = (p.target.clone(), f.id.clone());
         bar = bar.child(

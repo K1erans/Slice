@@ -433,6 +433,31 @@ pub(super) fn can_queue(s: &State, n: u32, f: &ai::Finding) -> bool {
     super::super::can_review(s, p) && super::on_new_side(file, &d)
 }
 
+/// The comment finding `f` makes in a pull request's review.
+fn note_body(f: &ai::Finding) -> String {
+    format!("{}\n\n{}", f.title, f.body)
+}
+
+/// Whether finding `f`'s comment is in pull request `n`'s pending review, or on the pull request (submitted). A
+/// queued finding that is in neither had its note removed from the pending review: it is open again.
+pub(super) fn in_review(s: &State, n: u32, f: &ai::Finding) -> bool {
+    let body = note_body(f);
+    let pending = s
+        .prs_ui
+        .notes(n)
+        .iter()
+        .any(|note| note.line.path == f.file && note.line.body == body);
+    let posted = super::super::progress::pr(s, n).is_some_and(|p| {
+        p.threads.iter().any(|t| {
+            t.path == f.file
+                && t.comments
+                    .first()
+                    .is_some_and(|c| c.body.trim() == body.trim())
+        })
+    });
+    pending || posted
+}
+
 /// Add to review: on a connected pull request, a comment in its pending review (nothing is sent
 /// to GitHub until the review is submitted); elsewhere the finding is marked to send later.
 pub(super) fn queue(s: &mut State, target: &ReviewTarget, tool: Tool, id: &str, tx: &mut Tx) {
@@ -451,7 +476,7 @@ pub(super) fn queue(s: &mut State, target: &ReviewTarget, tool: Tool, id: &str, 
         return;
     };
     if let ReviewTarget::PullRequest(n) = *target {
-        if !can_queue(s, n, &f) {
+        if !can_queue(s, n, &f) || in_review(s, n, &f) {
             return;
         }
         let Some(file) = super::super::progress::pr(s, n)
@@ -465,7 +490,7 @@ pub(super) fn queue(s: &mut State, target: &ReviewTarget, tool: Tool, id: &str, 
             start: f.start,
             end: f.end,
             left: false,
-            body: format!("{}\n\n{}", f.title, f.body),
+            body: note_body(&f),
         };
         super::super::pending::append(s, n, super::super::progress::Note::new(line, &file), tx);
     }

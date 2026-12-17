@@ -223,7 +223,6 @@ fn one_line(text: &str) -> String {
         .to_owned()
 }
 
-
 #[cfg(test)]
 mod tests;
 

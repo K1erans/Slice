@@ -28,6 +28,7 @@ fn claude(scripts: &Scripts, turn: &str, interrupt: &str, end: &str) {
         "claude",
         &format!(
             r#"printf '%s\n' "$@" > "$HOME/argv"
+env > "$HOME/env"
 pwd > "$HOME/cwd"
 echo $$ > "$HOME/pid"
 echo '{{"type":"system","subtype":"init"}}'
@@ -217,6 +218,15 @@ fn claude_streams_progress_then_the_structured_result() {
         json!({"type": "user", "message": {"role": "user", "content": "Write the guide."},
             "parent_tool_use_id": null, "session_id": ""})
     );
+}
+
+#[test]
+fn the_agents_git_never_rewrites_the_index() {
+    let scripts = Scripts::new();
+    claude(&scripts, RESULT, "", "");
+    let r = request(Harness::Claude, &scripts.dir);
+    scripts.tools().run_job(r, &AtomicBool::new(false), |_| {}).unwrap();
+    assert!(read(&scripts, "env").lines().any(|l| l == "GIT_OPTIONAL_LOCKS=0"));
 }
 
 #[test]

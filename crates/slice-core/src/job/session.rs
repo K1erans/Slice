@@ -213,7 +213,14 @@ pub(super) fn start(tools: &Tools, request: JobRequest) -> Result<Job, JobError>
         Harness::Claude => (
             claude::args(&request, |var| {
                 let set = cmd.get_envs().find(|(k, _)| *k == var).and_then(|(_, v)| v);
-                set.and_then(|v| v.to_str()).map(str::to_owned)
+                let child = set.and_then(|v| v.to_str()).map(str::to_owned);
+                // The child never gets SLICE_CONFIG_DIR, but Slice keeps its settings there
+                // when it is set, so that folder is denied where this process sees it.
+                child.or_else(|| {
+                    (var == "SLICE_CONFIG_DIR")
+                        .then(|| std::env::var(var).ok())
+                        .flatten()
+                })
             }),
             Box::new(claude::Claude::new(&request)),
         ),
@@ -230,6 +237,9 @@ pub(super) fn start(tools: &Tools, request: JobRequest) -> Result<Job, JobError>
         .env("GH_NO_UPDATE_NOTIFIER", "1")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // The agent's own `git status` must not rewrite the index: Slice would read that as
+        // the change having moved on and set the guide aside.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("NO_COLOR", "1")
         .process_group(0);
     let mut child = spawn(&mut cmd).map_err(|_| failed("It could not be started."))?;

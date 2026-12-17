@@ -604,6 +604,10 @@ fn ask(s: &State, p: &Panel, k: &Kit) -> El {
         }));
     }
     let ready = p.setup().is_some();
+    let unread = match &p.change {
+        Change::Failed(e) => Some(e.clone()),
+        _ => None,
+    };
     let busy = p.asking.is_some();
     let blocked = real::blocked(s, p);
     let mut prompts = actions();
@@ -643,6 +647,7 @@ fn ask(s: &State, p: &Panel, k: &Kit) -> El {
         .on_press(move |s: &mut State, tx: &mut Tx| real::ask(s, &t3, None, tx));
     let status = match (&p.asking, ready) {
         (Some(_), _) => "Answering…".to_owned(),
+        (None, false) if unread.is_some() => String::new(),
         (None, false) => "Reading the change…".to_owned(),
         (None, true) => p.setup().map_or(String::new(), |x| {
             job::engine_label(x.runner.harness, x.runner.model.as_deref())
@@ -656,6 +661,23 @@ fn ask(s: &State, p: &Panel, k: &Kit) -> El {
     );
     if let Some(b) = &blocked {
         body = body.child(shell_pages::blocked(s, b, &TOOLS, k));
+    }
+    if let Some(e) = unread {
+        let t = target.clone();
+        body = body.child(
+            Callout::danger()
+                .title("The change could not be read")
+                .description(e)
+                .action(
+                    Button::new("Try again")
+                        .icon(&icons::REFRESH_CW)
+                        .on_press(move |s: &mut State| real::again(s, &t, Tool::Ask, false))
+                        .build(k)
+                        .key("tools/try-again"),
+                )
+                .build(k)
+                .key("tools/read-error"),
+        );
     }
     if let Some((started, line)) = &p.asking {
         let t = target.clone();

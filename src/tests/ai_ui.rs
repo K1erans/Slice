@@ -470,3 +470,25 @@ fn try_again_after_a_failed_read_shows_the_summary_card_and_sends_nothing() {
     assert_eq!(fake.runs(), runs, "nothing runs until Run");
 }
 
+#[test]
+fn ask_ai_shows_a_failed_read_and_tries_again() {
+    let repo = changed_repo();
+    let fake = Fake::new();
+    let mut rt = review_then_fail_to_read(&repo, &fake);
+    let runs = fake.runs();
+    press(&mut rt, "tools/method/ask");
+    assert!(
+        rt.find("tools/read-error").is_some(),
+        "the error, not \"Reading the change…\""
+    );
+    assert!(!shows(&rt, "Reading the change…"));
+    undo_edit(&repo);
+    press(&mut rt, "tools/try-again");
+    wait(&mut rt, "the change read", |rt| {
+        rt.find("tools/read-error").is_none() && !shows(rt, "Reading the change…")
+    });
+    assert_eq!(fake.runs(), runs, "Try again only reads the change");
+    press(&mut rt, "tools/prompt/0");
+    wait(&mut rt, "the answer", |rt| shows(rt, "Answer 1"));
+}
+

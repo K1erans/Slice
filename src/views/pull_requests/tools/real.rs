@@ -325,12 +325,16 @@ pub(super) fn cancel(s: &mut State, target: &ReviewTarget, tool: Tool) {
 }
 
 /// Run again (results) and Try again (an error): read the change again, then show the summary
-/// card or run.
+/// card or run. Ask AI keeps no slot: only the change is read again.
 pub(super) fn again(s: &mut State, target: &ReviewTarget, tool: Tool, run_now: bool) {
     let Some(p) = panel_mut(s, target) else {
         return;
     };
     if p.running() {
+        return;
+    }
+    if tool == Tool::Ask {
+        p.change = Change::Unread;
         return;
     }
     p.slot_mut(tool).phase = Phase::Idle;

@@ -486,7 +486,9 @@ fn jev(s: &State, k: &Kit) -> El {
                 "settings/guide/jev-row",
                 "Connect Jev",
                 None,
-                Some("Jev grades your written answers on one-way chapters. Paste your Typesafe API key; Slice keeps it in the system keychain."),
+                Some(
+                    "Jev grades your written answers on one-way chapters. Paste your Typesafe API key; Slice keeps it in the system keychain, or in a private file in Slice’s settings folder if this computer has none.",
+                ),
                 row().w_full().gap(8.0).child(col().grow(1.0).min_w(0.0).child(field)).child(button),
             )
         }
@@ -509,6 +511,39 @@ pub(super) fn open_real(s: &mut State) {
 
 #[cfg(test)]
 mod tests {
+    use crate::state::{SettingsTab, State};
+    use rune::{App, Env, Runtime};
+
+    /// Whether any text on the page contains `part`.
+    fn says(rt: &Runtime<State>, part: &str) -> bool {
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref().is_some_and(|t| t.contains(part)))
+    }
+
+    #[test]
+    fn the_connect_form_says_where_the_key_goes_before_it_is_saved() {
+        let mut rt =
+            App::new(crate::spec()).headless_runtime((1440.0, 2400.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            super::open_real(s);
+            crate::views::settings::open(s, SettingsTab::GuidedReview);
+        });
+        for _ in 0..12 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.find("settings/guide/jev-connect").is_some(),
+            "the Connect form"
+        );
+        assert!(says(&rt, "system keychain"));
+        assert!(
+            says(&rt, "private file"),
+            "the fallback is named before Connect"
+        );
+    }
+
     #[test]
     fn counts_with_thousands_separators() {
         assert_eq!(super::thousands(12_000), "12,000");

@@ -3,6 +3,7 @@
 pub(crate) mod auto_merge;
 mod controls;
 mod file_list;
+pub(crate) mod memory_store;
 pub mod guided;
 mod open;
 pub(crate) mod pending;

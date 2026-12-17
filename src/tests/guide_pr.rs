@@ -277,3 +277,40 @@ fn head_moves(opened: Opened) {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn the_diff_layout_shortcut_works_on_a_connected_prs_guide() {
+    variant(
+        module_path!(),
+        "the_diff_layout_shortcut_works_on_a_connected_prs_guide",
+        false,
+        layout_shortcut,
+    );
+}
+
+fn layout_shortcut(opened: Opened) {
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    let fake = Fake::new(&guide(&["test.rs"]));
+    rt.state.review_ui.engine = Some(fake.engine());
+    click(&mut rt, "prs/guided-review");
+    click(&mut rt, "prs/generate-guide");
+    wait(&mut rt, "the summary card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+    let before = rt.state.diff_mode;
+    rt.key(KeyEvent {
+        key: Key::Command('d'),
+        mods: Mods {
+            cmd: true,
+            ctrl: true,
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    settle(&mut rt);
+    assert_ne!(rt.state.diff_mode, before, "⌘⇧D switches the diff layout");
+    assert!(job::ready_shown(&rt.state), "still on the guide");
+}

@@ -248,6 +248,8 @@ pub struct ChapterMemory {
     /// Written prompt text -> attempts (max 2).
     pub attempts: BTreeMap<String, Vec<Attempt>>,
     pub code_shown: bool,
+    /// Flagged "Changed since you read it" and not read or ticked again since.
+    pub changed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -320,8 +322,10 @@ impl Memory {
     ///
     /// - `revision` is the shown guide's (`r.real`); left as it is for a review without one.
     /// - Chapters and quiz answers are left as they are while `r` has no guide (regenerating).
-    /// - Comments written last time and never sent whose lines changed live in
-    ///   `r.carry_over`, not in the comments: they are kept from the previous snapshot.
+    /// - A chapter stays flagged changed while it is in `r.changed` and not ticked: the app
+    ///   drops it from `r.changed` when the reader opens it again.
+    /// - Saved comments that live only in `r.carry_over` (lines changed or gone, posted or
+    ///   not) and are not from `last_round` are kept from the previous snapshot.
     /// - `decisions` takes every decided carry-over entry; `last_round` is left as it is.
     pub fn capture(&mut self, r: &Review, stop: Option<usize>, act: usize, visited: &[bool]) {
         if let Some(real) = &r.real {
@@ -360,6 +364,8 @@ impl Memory {
                             .filter(|(_, a)| !a.is_empty())
                             .collect(),
                         code_shown: r.code_shown.contains(&i),
+                        changed: r.changed.contains(&i)
+                            && !r.reviewed.get(i).copied().unwrap_or(false),
                     }
                 })
                 .collect();
@@ -373,14 +379,15 @@ impl Memory {
         self.stop = stop;
         self.act = act;
 
-        let unsent: BTreeSet<u64> = r
-            .carry_over
+        let in_round: BTreeSet<u64> = self
+            .last_round
             .iter()
-            .filter(|e| e.never_sent)
-            .map(|e| e.id)
+            .flat_map(|round| round.comments.ids())
             .collect();
+        let carry: BTreeSet<u64> = r.carry_over.iter().map(|e| e.id).collect();
         let present: BTreeSet<u64> = r.comments().map(|(_, id, _, _)| id).collect();
-        let carried = |id: u64| unsent.contains(&id) && !present.contains(&id);
+        let carried =
+            |id: u64| carry.contains(&id) && !in_round.contains(&id) && !present.contains(&id);
         let old = std::mem::take(&mut self.comments);
         let mut lines: Vec<SavedLine> = r
             .line_comments
@@ -440,7 +447,8 @@ impl Memory {
     ///
     /// - Chapters match by title first, else by the same set of files. A tick comes back only
     ///   when the match's files are byte-identical; answers come back by question text (D3).
-    /// - A matched chapter that was ticked or visited and whose files changed is flagged (D4).
+    /// - A matched chapter that was ticked or visited and whose files changed is flagged (D4),
+    ///   and so is one still flagged when it was saved.
     /// - Unsent comments are relocated: same/moved ones stay on their lines, changed/gone ones
     ///   become `CarryEntry { never_sent: true }`.
     /// - When `last_round` was sent at another revision, its comments are the carry-over,
@@ -477,7 +485,7 @@ impl Memory {
                         == prints.get(f.as_str()).map(String::as_str)
                 });
             reviewed[j] = saved.reviewed && unchanged;
-            if (saved.reviewed || saved.visited) && !unchanged {
+            if saved.changed || ((saved.reviewed || saved.visited) && !unchanged) {
                 out.changed.push(j);
             }
             out.visited[j] = saved.visited;
@@ -527,9 +535,13 @@ impl Memory {
             })
             .collect();
 
+        // A stop past the saved chapters is "Everything else" or "Tests": the same card now.
         out.stop = self
             .stop
-            .and_then(|k| matched.iter().position(|m| *m == Some(k)));
+            .and_then(|k| match k.checked_sub(self.chapters.len()) {
+                Some(past) => Some(n + past).filter(|j| r.card_title(*j).is_some()),
+                None => matched.iter().position(|m| *m == Some(k)),
+            });
         out.act = match (self.stop, out.stop) {
             (None, _) => self.act,
             (Some(_), Some(j)) if !out.changed.contains(&j) => self.act,
@@ -547,30 +559,31 @@ impl Memory {
         out
     }
 
-    /// For each current section, the saved chapter it matches: by title first, else by the
-    /// same set of files. A saved chapter matches at most one section.
+    /// For each current section, the saved chapter it matches: same title and same set of
+    /// files, then same title (in order), then (a chapter with files) the same set of files.
+    /// A saved chapter matches at most one section.
     fn match_chapters(&self, sections: &[Section]) -> Vec<Option<usize>> {
         let mut used = vec![false; self.chapters.len()];
         let mut matched = vec![None; sections.len()];
-        for (j, sec) in sections.iter().enumerate() {
-            if let Some(k) = (0..self.chapters.len())
-                .find(|k| !used[*k] && self.chapters[*k].title.trim() == sec.title.trim())
-            {
-                used[k] = true;
-                matched[j] = Some(k);
-            }
-        }
-        for (j, sec) in sections.iter().enumerate() {
-            if matched[j].is_some() || sec.diffs.is_empty() {
-                continue;
-            }
-            let files = chapter_files(sec);
-            let want = file_set(&files);
-            if let Some(k) = (0..self.chapters.len())
-                .find(|k| !used[*k] && file_set(&self.chapters[*k].files) == want)
-            {
-                used[k] = true;
-                matched[j] = Some(k);
+        let files: Vec<Vec<String>> = sections.iter().map(chapter_files).collect();
+        let same_title =
+            |k: usize, j: usize| self.chapters[k].title.trim() == sections[j].title.trim();
+        let same_files =
+            |k: usize, j: usize| file_set(&self.chapters[k].files) == file_set(&files[j]);
+        let passes: [&dyn Fn(usize, usize) -> bool; 3] = [
+            &|k, j| same_title(k, j) && same_files(k, j),
+            &same_title,
+            &|k, j| !files[j].is_empty() && same_files(k, j),
+        ];
+        for pass in passes {
+            for (j, m) in matched.iter_mut().enumerate() {
+                if m.is_some() {
+                    continue;
+                }
+                if let Some(k) = (0..self.chapters.len()).find(|&k| !used[k] && pass(k, j)) {
+                    used[k] = true;
+                    *m = Some(k);
+                }
             }
         }
         matched
@@ -597,7 +610,7 @@ impl Memory {
                 .copied()
                 .unwrap_or(CarryDecision::Pending)
         };
-        let mut place = Placer::new(r);
+        let mut place = Placer::new(r, posted.clone());
 
         // The review's own comments. One from the last round is in the carry-over instead,
         // unless "Still applies" put it back: then this saved copy, edits and all, is it.
@@ -776,10 +789,12 @@ struct Placer {
     sections: Vec<SectionComment>,
     globals: Vec<GlobalComment>,
     carry: Vec<CarryEntry>,
+    /// Ids already on the pull request: they keep their text, so they read Posted.
+    posted: BTreeSet<u64>,
 }
 
 impl Placer {
-    fn new(r: &Review) -> Self {
+    fn new(r: &Review, posted: BTreeSet<u64>) -> Self {
         let n = r.guide.as_ref().map_or(0, |g| g.sections.len());
         Self {
             titles: (0..n + 2)
@@ -789,6 +804,7 @@ impl Placer {
             sections: Vec::new(),
             globals: Vec::new(),
             carry: Vec::new(),
+            posted,
         }
     }
 
@@ -799,15 +815,20 @@ impl Placer {
             .flatten()
     }
 
-    /// On its lines while its file is in the diff; a general comment naming them when not.
+    /// On its lines while its file is in the diff; a general comment when not, naming them
+    /// unless it is already posted (its text stays as posted, so it is not sent again).
     fn kept_line(&mut self, c: LineComment, status: CarryStatus) {
         if status == CarryStatus::Gone {
-            let text = format!(
-                "Earlier, on `{}` line {}: {}",
-                c.file,
-                c.start,
-                c.text.trim()
-            );
+            let text = if self.posted.contains(&c.id) {
+                c.text
+            } else {
+                format!(
+                    "Earlier, on `{}` line {}: {}",
+                    c.file,
+                    c.start,
+                    c.text.trim()
+                )
+            };
             self.globals.push(GlobalComment {
                 id: c.id,
                 text,
@@ -818,7 +839,8 @@ impl Placer {
         }
     }
 
-    /// On the chapter of that title while there is one; a general comment naming it when not.
+    /// On the chapter of that title while there is one; a general comment when not, naming
+    /// it unless it is already posted.
     fn kept_chapter(&mut self, title: &str, id: u64, text: &str, severity: Severity) {
         match self.chapter(title) {
             Some(section) => self.sections.push(SectionComment {
@@ -829,7 +851,11 @@ impl Placer {
             }),
             None => self.globals.push(GlobalComment {
                 id,
-                text: format!("Earlier, on the chapter “{title}”: {}", text.trim()),
+                text: if self.posted.contains(&id) {
+                    text.to_owned()
+                } else {
+                    format!("Earlier, on the chapter “{title}”: {}", text.trim())
+                },
                 severity,
             }),
         }

@@ -124,7 +124,10 @@ pub(super) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let source = walk.source.clone();
         s.review_ui.checkout = None;
         if s.route == Route::Review {
+            // Review tools stay open over the walkthrough read again.
+            let tools = s.review_ui.tools.take();
             start(s, source, tx);
+            s.review_ui.tools = tools;
         }
         return true;
     }

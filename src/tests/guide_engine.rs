@@ -867,3 +867,30 @@ fn a_regenerate_that_is_cancelled_dropped_or_fails_keeps_the_guide() {
     reopen(&mut rt);
     assert_eq!(fake.runs(), 4, "no run to get it back");
 }
+
+#[test]
+fn a_save_in_the_checkout_keeps_review_tools_open() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    click(&mut rt, "changes/review");
+    click(&mut rt, "review/tab/tools");
+    assert_eq!(rt.state.review_ui.tools, Some(ReviewTarget::LocalChanges));
+
+    fs::write(repo.root.join("a.rs"), "fn a() { retry(); backoff(); }\n").unwrap();
+    refresh(&mut rt);
+    for _ in 0..5 {
+        rt.frame(0.05);
+    }
+    assert_eq!(
+        rt.state.review_ui.tools,
+        Some(ReviewTarget::LocalChanges),
+        "Review tools stay open"
+    );
+    assert_eq!(rt.state.route, Route::Review);
+    click(&mut rt, "review/tab/guide");
+    assert!(
+        rt.find("review/next").is_some() || rt.find("review/mark").is_some(),
+        "the walkthrough is a tab away"
+    );
+}

@@ -1,5 +1,6 @@
 //! Collect line comments locally, then publish them with one review decision.
 use super::{ReviewKind, progress, workspace::Dialog};
+use crate::github::Inline;
 use crate::state::*;
 use crate::theme::{colors, size, ty};
 use crate::{icons, ui};
@@ -295,6 +296,133 @@ pub(super) fn dialog(s: &State, n: u32, k: &Kit, layer: &mut Vec<El>) {
         );
 }
 
+/// The connected PR `n` with its detail loaded and its pending review in memory: where a
+/// guide's comments can go.
+pub(crate) fn connected(s: &State, n: u32) -> bool {
+    s.github.live.as_ref().is_some_and(|l| l.selected == Some(n) && l.sha.is_some()) && s.prs_ui.records.contains_key(&n)
+}
+
+/// Bring a guide's comments into PR `n`'s pending review: `lines` (guide comment id and its
+/// inline note) as notes, `body` (its chapter and summary comments) as a block of the review
+/// summary. Applies only what changed since the last call, then saves. A line on a file the
+/// PR doesn't have is left out.
+pub(crate) fn mirror(s: &mut State, n: u32, lines: Vec<(u64, Inline)>, body: String) {
+    if !connected(s, n) {
+        return;
+    }
+    let ui = &mut s.prs_ui;
+    let record = ui.records.get_mut(&n).expect("connected");
+    let same = record.guide.body == body
+        && record.guide.lines.len() == lines.len()
+        && record.guide.lines.iter().zip(&lines).all(|(a, b)| a.0 == b.0 && same_line(&a.1, &b.1));
+    if same {
+        return;
+    }
+    let Some(p) = progress::pr(s, n) else { return };
+    let files = p.files.clone();
+    let ui = &mut s.prs_ui;
+    let record = ui.records.get_mut(&n).expect("connected");
+    let old = std::mem::take(&mut record.guide.lines);
+    for (id, _) in &old {
+        if !lines.iter().any(|(new, _)| new == id) {
+            record.notes.retain(|note| note.guide != Some(*id));
+        }
+    }
+    for (id, line) in &lines {
+        if old.iter().any(|(was, before)| was == id && same_line(before, line)) {
+            continue;
+        }
+        let at = record.notes.iter().position(|note| note.guide == Some(*id));
+        let Some(f) = files.iter().find(|f| f.path == line.path) else {
+            if let Some(at) = at {
+                record.notes.remove(at);
+            }
+            continue;
+        };
+        let mut note = progress::Note::new(line.clone(), f);
+        note.guide = Some(*id);
+        match at {
+            Some(at) => record.notes[at] = note,
+            None => record.notes.push(note),
+        }
+    }
+    record.guide.lines = lines;
+    if record.guide.body != body {
+        let summary = splice(&ui.review.text, &record.guide.body, &body);
+        if summary != ui.review.text {
+            ui.review.replace_text(&summary);
+        }
+        record.guide.body = body;
+    }
+    progress::save(s, n);
+}
+
+fn same_line(a: &Inline, b: &Inline) -> bool {
+    (a.body.as_str(), a.path.as_str(), a.left, a.start, a.end) == (b.body.as_str(), b.path.as_str(), b.left, b.start, b.end)
+}
+
+/// `summary` with the guide's block `old` replaced by `new`, or `new` added at its end when
+/// `old` is no longer there as written. Blocks are set apart by a blank line.
+fn splice(summary: &str, old: &str, new: &str) -> String {
+    let join = |parts: [&str; 3]| parts.into_iter().map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n");
+    match summary.find(old).filter(|_| !old.is_empty()) {
+        Some(at) => join([&summary[..at], new, &summary[at + old.len()..]]),
+        None if new.is_empty() => summary.to_owned(),
+        None => join([summary, new, ""]),
+    }
+}
+
+/// Why PR `n`'s pending review can't be submitted as `kind` now, or `None` when it can.
+pub(crate) fn blocked(s: &State, n: u32, kind: ReviewKind) -> Option<&'static str> {
+    let Some(p) = progress::pr(s, n).filter(|_| connected(s, n)) else {
+        return Some("Open this pull request in Pull requests to post");
+    };
+    if p.mine {
+        return Some("GitHub does not let you review your own pull request");
+    }
+    if !matches!(p.state, PrState::Open | PrState::Draft) {
+        return Some("This pull request is closed");
+    }
+    if s.github.busy() {
+        return Some("Waiting for GitHub");
+    }
+    if s.prs_ui.notes(n).iter().any(|note| note.outdated) {
+        return Some("A pending comment is outdated: redo it in Pull requests first");
+    }
+    if kind.needs_summary() && s.prs_ui.review.text.trim().is_empty() {
+        return Some("Add a summary first");
+    }
+    None
+}
+
+/// Submit PR `n`'s pending review as `kind` through the reader's own path. True when it went
+/// out to GitHub; [`sending`] says when it is back.
+pub(crate) fn submit(s: &mut State, n: u32, kind: ReviewKind, tx: &mut Tx) -> bool {
+    if blocked(s, n, kind).is_some() {
+        return false;
+    }
+    s.prs_ui.review_kind = kind;
+    super::submit_review(s, n, tx);
+    sending(s)
+}
+
+/// A write to GitHub is in flight.
+pub(crate) fn sending(s: &State) -> bool {
+    s.github.progress == Some(super::workspace::SENDING)
+}
+
+/// How many inline comments PR `n`'s pending review holds.
+pub(crate) fn inline_count(s: &State, n: u32) -> usize {
+    s.prs_ui.notes(n).len()
+}
+
+/// The connected PR `n`: its repository's name and the PR, for a dialog's description.
+pub(crate) fn title(s: &State, n: u32) -> Option<(String, String, bool)> {
+    let live = s.github.live.as_ref()?;
+    let p = live.prs.iter().find(|p| p.number == n)?;
+    Some((live.repo.name.clone(), p.title.clone(), p.mine))
+}
+
 /// Connected PR #1482's files with line 30 of `client.ts` picked and a suggested edit open.
 pub fn scene_live_suggestion(s: &mut State) {
     super::scene_live_list(s);
@@ -345,5 +473,17 @@ mod tests {
         assert_eq!(split_suggestion(&suggestion_block("")), Some(("", "")));
         assert_eq!(split_suggestion("Ends with `code`"), None);
         assert_eq!(split_suggestion("Plain ```"), None);
+    }
+
+    #[test]
+    fn the_guide_block_is_replaced_in_place_and_the_rest_kept() {
+        assert_eq!(splice("", "", "A"), "A");
+        assert_eq!(splice("Mine.", "", "A"), "Mine.\n\nA");
+        assert_eq!(splice("Mine.\n\nA\n\nAfter.", "A", "B"), "Mine.\n\nB\n\nAfter.");
+        assert_eq!(splice("Mine.\n\nA\n\nAfter.", "A", ""), "Mine.\n\nAfter.");
+        assert_eq!(splice("A", "A", ""), "");
+        assert_eq!(splice("Rewritten by hand", "A", ""), "Rewritten by hand", "nothing to take out");
+        assert_eq!(splice("Rewritten by hand", "A", "B"), "Rewritten by hand\n\nB", "a changed block is added");
+        assert_eq!(splice("  \n", "", "A"), "A", "a blank summary is no summary");
     }
 }

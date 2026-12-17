@@ -1,0 +1,228 @@
+//! Claude Code's stream-json session: `claude -p` reading user messages and control requests
+//! on stdin and writing one event per line on stdout. Proven against claude 2.1.337
+//! (RUN/research/protocol.md).
+use super::{
+    JobErrorKind, JobOutput, JobRequest, Policy, SHELL_GUIDANCE, classify, error, progress,
+    session::{Protocol, Step},
+};
+use crate::harness::Harness;
+use serde_json::{Value, json};
+
+/// Reads and searches files, and Git that only reads. `Agent` runs subagents under the same lists.
+const ALLOWED: &[&str] = &[
+    "Agent",
+    "Read",
+    "Glob",
+    "Grep",
+    "Bash(git status:*)",
+    "Bash(git diff:*)",
+    "Bash(git log:*)",
+    "Bash(git show:*)",
+    "Bash(git blame:*)",
+    "Bash(git merge-base:*)",
+    "Bash(git rev-parse:*)",
+    "Bash(git ls-files:*)",
+    "Bash(git ls-tree:*)",
+    "Bash(git branch)",
+    "Bash(git branch --show-current)",
+    "Bash(git remote)",
+    "Bash(git remote -v)",
+    "Bash(git remote get-url:*)",
+];
+
+const ALLOWED_PR: &[&str] = &["Bash(gh pr view:*)", "Bash(gh pr diff:*)"];
+
+/// Denied even where a broader allow rule or a user setting would match. Anything not allowed
+/// is refused anyway in `dontAsk` mode; these close the gaps inside allowed prefixes.
+const DENIED: &[&str] = &[
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "WebFetch",
+    "WebSearch",
+    "Bash(python:*)",
+    "Bash(python3:*)",
+    "Bash(node:*)",
+    "Bash(npx:*)",
+    "Bash(bun:*)",
+    "Bash(bunx:*)",
+    "Bash(sh:*)",
+    "Bash(bash:*)",
+    "Bash(zsh:*)",
+    "Bash(curl:*)",
+    "Bash(wget:*)",
+    "Bash(git * --out*)",
+    "Bash(git -c *)",
+    "Bash(git --config-env*)",
+    "Bash(git * --config-env*)",
+    "Bash(git grep *)",
+    "Bash(git ls-remote *)",
+    "Bash(gh api *)",
+];
+
+pub(super) fn args(request: &JobRequest) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+    ]
+    .map(String::from)
+    .into();
+    if let Some(schema) = &request.schema {
+        args.extend(["--json-schema".into(), schema.to_string()]);
+    }
+    if let Some(model) = &request.model {
+        args.extend(["--model".into(), model.clone()]);
+    }
+    if let Some(effort) = &request.effort {
+        args.extend(["--effort".into(), effort.clone()]);
+    }
+    let mut allowed = ALLOWED.to_vec();
+    if request.policy == Policy::ReadOnlyPr {
+        allowed.extend(ALLOWED_PR);
+    }
+    args.extend(
+        [
+            "--no-session-persistence",
+            "--permission-mode",
+            "dontAsk",
+            "--tools",
+            "Agent,Bash,Read,Glob,Grep",
+            "--allowedTools",
+            &allowed.join(","),
+            "--disallowedTools",
+            &DENIED.join(","),
+            "--setting-sources",
+            "user",
+            "--strict-mcp-config",
+            "--append-system-prompt",
+            SHELL_GUIDANCE,
+        ]
+        .map(String::from),
+    );
+    args
+}
+
+pub(super) struct Claude {
+    cwd: String,
+    busy: bool,
+}
+
+impl Claude {
+    pub fn new(request: &JobRequest) -> Claude {
+        Claude {
+            cwd: request.cwd.to_string_lossy().into_owned(),
+            busy: false,
+        }
+    }
+
+    fn user(&mut self, prompt: &str) -> String {
+        self.busy = true;
+        json!({
+            "type": "user",
+            "message": {"role": "user", "content": prompt},
+            "parent_tool_use_id": null,
+            "session_id": "",
+        })
+        .to_string()
+    }
+
+    fn result(&mut self, event: &Value) -> Step {
+        self.busy = false;
+        let text = event["result"].as_str().unwrap_or_default();
+        if event["is_error"].as_bool() != Some(false) {
+            if event["subtype"] == "error_max_structured_output_retries" {
+                return Step::Error(error(Harness::Claude, JobErrorKind::InvalidOutput, None));
+            }
+            let errors: Vec<&str> = event["errors"]
+                .as_array()
+                .map(|e| e.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let status = event["api_error_status"].to_string();
+            let all = format!("{text} {} {status}", errors.join(" "));
+            let kind = classify(&all).unwrap_or(JobErrorKind::Failed);
+            return Step::Error(error(Harness::Claude, kind, Some(text)));
+        }
+        let structured = Some(&event["structured_output"])
+            .filter(|v| !v.is_null())
+            .cloned();
+        if structured.is_none() && text.trim().is_empty() {
+            return Step::Error(error(Harness::Claude, JobErrorKind::InvalidOutput, None));
+        }
+        Step::Result(JobOutput {
+            structured,
+            text: text.to_owned(),
+        })
+    }
+}
+
+impl Protocol for Claude {
+    fn harness(&self) -> Harness {
+        Harness::Claude
+    }
+
+    fn start(&mut self, prompt: &str) -> Vec<String> {
+        vec![self.user(prompt)]
+    }
+
+    fn line(&mut self, line: &str) -> Vec<Step> {
+        let Ok(event) = serde_json::from_str::<Value>(line) else {
+            return Vec::new();
+        };
+        match event["type"].as_str() {
+            Some("assistant") => event["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "tool_use")
+                .filter_map(|block| {
+                    let name = block["name"].as_str()?;
+                    // The schema answer arrives as a tool call; it is not a step of the work.
+                    if name == "StructuredOutput" {
+                        return None;
+                    }
+                    let input = &block["input"];
+                    let detail = ["command", "file_path", "pattern", "description"]
+                        .iter()
+                        .find_map(|k| input[k].as_str());
+                    Some(Step::Progress(progress(name, detail, &self.cwd)))
+                })
+                .collect(),
+            // One answer per turn: a repeated result line adds nothing.
+            Some("result") if self.busy => vec![self.result(&event)],
+            // Only a host that asked for permission prompts gets them; refuse any that come.
+            Some("control_request") => {
+                let id = &event["request_id"];
+                let response = if event["request"]["subtype"] == "can_use_tool" {
+                    json!({"subtype": "success", "request_id": id, "response": {
+                        "behavior": "deny", "message": "Slice allows read-only tools only."}})
+                } else {
+                    json!({"subtype": "error", "request_id": id, "error": "Not supported."})
+                };
+                vec![Step::Write(
+                    json!({"type": "control_response", "response": response}).to_string(),
+                )]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn send(&mut self, prompt: &str) -> Option<Vec<String>> {
+        (!self.busy).then(|| vec![self.user(prompt)])
+    }
+
+    fn interrupt(&mut self) -> Option<String> {
+        self.busy.then(|| {
+            json!({"type": "control_request", "request_id": "slice-interrupt",
+                "request": {"subtype": "interrupt"}})
+            .to_string()
+        })
+    }
+
+    fn busy(&self) -> bool {
+        self.busy
+    }
+}

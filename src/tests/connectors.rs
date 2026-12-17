@@ -850,3 +850,15 @@ fn settings_adds_edits_validates_and_deletes_connectors() {
     assert!(rt.state.connectors.list.is_empty());
     assert!(rt.find("settings/connectors/editor").is_none());
 }
+
+#[test]
+fn terminal_values_with_arguments_and_xdg_terminal_exec_open_the_right_way() {
+    assert_eq!(Opener::from_terminal(""), Opener::XdgTerminalExec);
+    assert_eq!(Opener::from_terminal("  xdg-terminal-exec "), Opener::XdgTerminalExec);
+    assert_eq!(Opener::from_terminal("/usr/bin/xdg-terminal-exec"), Opener::XdgTerminalExec);
+    let kitty = Opener::from_terminal(" kitty  --single-instance ");
+    assert_eq!(
+        connectors::terminal_argv(&kitty, vec!["sh".into(), "-c".into(), "x".into()]),
+        ["kitty", "--single-instance", "-e", "sh", "-c", "x"]
+    );
+}

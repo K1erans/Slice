@@ -20,7 +20,8 @@ pub const LIMIT_SECS: u64 = 120;
 pub enum Opener {
     /// macOS: Terminal, through `osascript`.
     MacTerminal,
-    /// A terminal program run as `<program> -e <command…>` (Linux `$TERMINAL`; tests' fake).
+    /// A terminal program, with any arguments of its own, run as `<program> … -e <command…>`
+    /// (Linux `$TERMINAL`; tests' fake).
     Program(String),
     /// `xdg-terminal-exec <command…>`, when `$TERMINAL` isn't set.
     XdgTerminalExec,
@@ -32,9 +33,19 @@ impl Opener {
         if cfg!(target_os = "macos") {
             return Opener::MacTerminal;
         }
-        match std::env::var("TERMINAL") {
-            Ok(t) if !t.trim().is_empty() => Opener::Program(t.trim().to_owned()),
-            _ => Opener::XdgTerminalExec,
+        Opener::from_terminal(&std::env::var("TERMINAL").unwrap_or_default())
+    }
+
+    /// The opener a `$TERMINAL` value names. It may carry arguments (`kitty --single-instance`);
+    /// `xdg-terminal-exec` takes the command without `-e`.
+    pub fn from_terminal(value: &str) -> Opener {
+        let words: Vec<&str> = value.split_whitespace().collect();
+        match words[..] {
+            [] => Opener::XdgTerminalExec,
+            [one] if Path::new(one).file_name() == Some("xdg-terminal-exec".as_ref()) => {
+                Opener::XdgTerminalExec
+            }
+            _ => Opener::Program(words.join(" ")),
         }
     }
 }
@@ -105,7 +116,12 @@ pub fn terminal_argv(opener: &Opener, inner: Vec<String>) -> Vec<String> {
                 "tell application \"Terminal\" to activate".into(),
             ]
         }
-        Opener::Program(p) => [p.clone(), "-e".into()].into_iter().chain(inner).collect(),
+        Opener::Program(p) => p
+            .split_whitespace()
+            .map(String::from)
+            .chain(["-e".to_owned()])
+            .chain(inner)
+            .collect(),
         Opener::XdgTerminalExec => ["xdg-terminal-exec".to_owned()]
             .into_iter()
             .chain(inner)

@@ -14,9 +14,9 @@ use std::thread::JoinHandle;
 
 use super::submit::with_severity;
 use super::{Open, record_post};
-use crate::github::{Edit, Inline, Landed};
+use crate::github::{Edit, Inline, Landed, Repo};
 use crate::guide::{
-    CommentKind, LineComment, PostMark, PostedComment, Review, ReviewAction, ReviewTarget, Severity, Side, Submitted,
+    CommentKind, LineComment, PostMark, PostedComment, PostedReview, Review, ReviewAction, ReviewTarget, Severity, Side, Submitted,
 };
 use crate::state::State;
 use crate::views::pull_requests::{ReviewKind, pending};
@@ -98,19 +98,29 @@ fn body(r: &Review) -> String {
 /// `sending` is what the dialog shows of it).
 pub(super) struct Flight {
     n: u32,
+    /// The repository posted to: what lands is recorded in its PR `n`'s memory when that
+    /// review is no longer on show.
+    repo: Repo,
     action: ReviewAction,
     /// Comments the new review carries, recorded once it lands.
     news: Vec<PostedComment>,
+    /// The file of each new line comment, to learn what it became.
+    paths: Vec<(u64, String)>,
     /// Edited comments (each with its GitHub id), recorded once their updates went through.
     edits: Vec<PostedComment>,
     changes: Vec<Edit>,
+    /// Edited comments not sent: Slice never learned what they became on GitHub.
+    unknown: usize,
     stage: Stage,
 }
 
 enum Stage {
+    /// Reading back again what the last post became, before planning this one: its read-back
+    /// failed, and an edit needs one of its ids.
+    Learn(JoinHandle<crate::github::Result<Landed>>),
     /// The review is with the PR reader's submit.
     Review,
-    /// The review landed as `Review::posted[index]` (none for edits alone): reading back what
+    /// The review landed as `posted[index]` (none for edits alone): reading back what
     /// it became, then sending the edits.
     Work { index: Option<usize>, job: JoinHandle<Work> },
 }
@@ -123,10 +133,10 @@ struct Work {
 /// Mirror the open real guide's unsent comments into its connected PR's pending review, after
 /// taking in what the reader did there. Not while a post is out: the reader's submit clears
 /// the notes it sent, which is not the reader removing them.
-fn sync(s: &mut State) {
+fn sync(s: &mut State, tx: &mut Tx) {
     let Some(n) = pr(s) else { return };
     if s.review_ui.dialogs.sending.is_none() {
-        adopt(s, n);
+        adopt(s, n, tx);
     }
     let Some(r) = s.review.as_ref() else { return };
     let lines = r
@@ -171,7 +181,7 @@ fn set_lines(c: &mut LineComment, line: &Inline) {
 
 /// The reader's side of the one review: their own notes become the guide's line comments, and
 /// what they edited or removed of the guide's is edited or removed here too.
-fn adopt(s: &mut State, n: u32) {
+fn adopt(s: &mut State, n: u32, tx: &mut Tx) {
     let Some(r) = s.review.as_ref() else { return };
     let unsent: BTreeSet<u64> = r
         .line_comments
@@ -187,6 +197,12 @@ fn adopt(s: &mut State, n: u32) {
         next += 1;
         next - 1
     });
+    // An edit open on a comment the reader removed has nothing left to save into.
+    let editing = s.review_ui.chapters.draft.as_ref().and_then(|d| d.editing);
+    if editing.is_some_and(|id| changes.removed.contains(&id)) {
+        crate::views::review::chapters::lines::cancel_draft(s);
+        s.toast("The comment you were editing was removed in Files, so its edit was closed.", true, tx);
+    }
     let Some(r) = s.review.as_mut() else { return };
     r.line_comments.retain(|c| !changes.removed.contains(&c.id));
     for (id, line) in &changes.edited {
@@ -212,44 +228,58 @@ fn adopt(s: &mut State, n: u32) {
 
 /// What a post of PR `n` sends now: the new comments (those it can carry: a line on a file of
 /// the PR, a chapter or global comment only with a summary to carry it) and the edited ones,
-/// each with the GitHub change that updates it. Fails when an edited comment's GitHub id
-/// was never learned.
-fn plan(s: &State, n: u32) -> Result<Plan, &'static str> {
-    let r = s.review.as_ref().ok_or("No review is open")?;
+/// each with the GitHub change that updates it. An edit whose GitHub id was never learned is
+/// left out (`unknown`): never sent as a second copy.
+fn plan(s: &State, n: u32) -> Option<Plan> {
+    let r = s.review.as_ref()?;
     let files = s.github.live.as_ref().and_then(|l| l.prs.iter().find(|p| p.number == n)).map(|p| &p.files[..]).unwrap_or(&[]);
     let with_summary = !s.prs_ui.review.text.trim().is_empty();
-    let (mut news, mut edits, mut changes) = (Vec::new(), Vec::new(), Vec::new());
+    let mut plan = Plan::default();
     for mut c in r.outgoing() {
         if !c.update {
+            let file = r.line_comments.iter().find(|l| l.id == c.id).map(|l| &l.file);
             let carried = match c.kind {
-                CommentKind::Line => r.line_comments.iter().any(|l| l.id == c.id && files.iter().any(|f| f.path == l.file)),
+                CommentKind::Line => file.is_some_and(|file| files.iter().any(|f| &f.path == file)),
                 CommentKind::Chapter | CommentKind::Global => with_summary,
             };
             if carried {
-                news.push(c);
+                if let (CommentKind::Line, Some(file)) = (c.kind, file) {
+                    plan.paths.push((c.id, file.clone()));
+                }
+                plan.news.push(c);
             }
             continue;
         }
         let sent = r.last_sent(c.id).expect("an edit was sent before");
-        let id = sent.github.clone().ok_or("Slice didn’t learn which GitHub comment an edited one became: edit it on GitHub")?;
+        let Some(id) = sent.github.clone() else {
+            plan.unknown.push(c.id);
+            continue;
+        };
         let new = with_severity(&c.text, c.severity);
-        changes.push(match c.kind {
+        // What it is on GitHub decides how it is updated: a posted line comment kept as a
+        // general one (its file left the PR) is still that review comment.
+        plan.changes.push(match sent.kind {
             CommentKind::Line => Edit::Comment { id: id.clone(), body: new },
             CommentKind::Chapter | CommentKind::Global => {
                 Edit::Summary { id: id.clone(), old: with_severity(&sent.text, sent.severity), new }
             }
         });
+        c.kind = sent.kind;
         c.github = Some(id);
-        edits.push(c);
+        plan.edits.push(c);
     }
-    Ok(Plan { news, edits, changes })
+    Some(plan)
 }
 
 /// What a post sends ([`plan`]).
+#[derive(Default)]
 struct Plan {
     news: Vec<PostedComment>,
+    paths: Vec<(u64, String)>,
     edits: Vec<PostedComment>,
     changes: Vec<Edit>,
+    /// Edited comments whose GitHub id is unknown.
+    unknown: Vec<u64>,
 }
 
 /// The post needs a new review on the pull request: it is the first, carries something new,
@@ -264,9 +294,8 @@ fn needs_review(s: &State, action: ReviewAction, news: &[PostedComment]) -> bool
 
 /// Why the pending review can't be posted as `action` now, or `None` when it can.
 pub(super) fn blocked(s: &State, n: u32, action: ReviewAction) -> Option<&'static str> {
-    let Plan { news, edits, .. } = match plan(s, n) {
-        Ok(plan) => plan,
-        Err(why) => return pending::blocked(s, n, kind(action)).or(Some(why)),
+    let Some(Plan { news, edits, unknown, .. }) = plan(s, n) else {
+        return pending::blocked(s, n, kind(action)).or(Some("No review is open"));
     };
     // Edits alone send no review, so the reader's rule that a review needs a summary doesn't
     // apply to them (Approve is the kind it is not asked of).
@@ -274,7 +303,11 @@ pub(super) fn blocked(s: &State, n: u32, action: ReviewAction) -> Option<&'stati
     if let Some(why) = pending::blocked(s, n, checked) {
         return Some(why);
     }
-    if !edits.is_empty() || needs_review(s, action, &news) && (!news.is_empty() || !s.prs_ui.review.text.trim().is_empty()) {
+    // An edit whose id is unknown: posting reads back again what it became.
+    if !edits.is_empty()
+        || !unknown.is_empty()
+        || needs_review(s, action, &news) && (!news.is_empty() || !s.prs_ui.review.text.trim().is_empty())
+    {
         return None;
     }
     let standing = s.review.as_ref().and_then(|r| r.last_post()).map(|p| p.action);
@@ -292,59 +325,117 @@ pub(super) fn inline(s: &State, n: u32) -> usize {
     pending::inline_count(s, n)
 }
 
+/// The sentence for edits that weren't sent because their GitHub ids are unknown.
+fn unknown_text(count: usize) -> String {
+    match count {
+        1 => "Slice couldn’t find one edited comment on GitHub, so that edit wasn’t sent. Edit it on GitHub.".into(),
+        n => format!("Slice couldn’t find {n} edited comments on GitHub, so those edits weren’t sent. Edit them on GitHub."),
+    }
+}
+
+/// The last post's comments still without a GitHub id: its read-back failed.
+fn unlearned(r: &Review) -> bool {
+    r.posted.last().is_some_and(|p| p.comments.iter().any(|c| c.github.is_none()))
+}
+
 /// "Post review": send PR `n`'s pending review with the guide's latest comments in it, and the
-/// edits of what is already posted.
+/// edits of what is already posted. An edit of a comment whose GitHub id is unknown first
+/// reads back again what the last post became.
 pub(super) fn post(s: &mut State, n: u32, tx: &mut Tx) {
     if s.review_ui.dialogs.sending.is_some() {
         return;
     }
     let action = s.review_ui.dialogs.action.unwrap_or(ReviewAction::Comment);
-    sync(s);
+    sync(s, tx);
     if blocked(s, n, action).is_some() {
         return;
     }
-    let Ok(Plan { news, edits, changes }) = plan(s, n) else { return };
-    let inline = news.iter().filter(|c| c.kind == CommentKind::Line).count();
+    let Some(repo) = s.github.live.as_ref().map(|l| l.repo.clone()) else { return };
+    s.review_ui.dialogs.held = None;
+    let relearn = plan(s, n).is_some_and(|p| !p.unknown.is_empty()) && s.review.as_ref().is_some_and(unlearned);
+    let flight = if relearn {
+        s.github.error = None;
+        let reader = repo.clone();
+        let job = std::thread::spawn(move || reader.landed(n));
+        tx.wake_at(tx.clock() + 0.05);
+        Some(Flight {
+            n,
+            repo,
+            action,
+            news: Vec::new(),
+            paths: Vec::new(),
+            edits: Vec::new(),
+            changes: Vec::new(),
+            unknown: 0,
+            stage: Stage::Learn(job),
+        })
+    } else {
+        send(s, n, repo, action, tx)
+    };
+    if let Some(flight) = flight {
+        s.review_ui.dialogs.sending = Some((action, flight.news.iter().filter(|c| c.kind == CommentKind::Line).count()));
+        s.review_ui.dialogs.flight = Some(flight);
+    }
+}
+
+/// Start sending what [`plan`] holds now. `None` when nothing could go.
+fn send(s: &mut State, n: u32, repo: Repo, action: ReviewAction, tx: &mut Tx) -> Option<Flight> {
+    let Plan { news, paths, edits, changes, unknown } = plan(s, n)?;
     let stage = if needs_review(s, action, &news) {
         if !pending::submit(s, n, kind(action), tx) {
-            return;
+            return None;
         }
         Stage::Review
     } else {
         s.github.error = None;
         tx.wake_at(tx.clock() + 0.05);
-        work(s, n, None, false, changes.clone())
+        work(&repo, n, None, false, changes.clone())
     };
-    s.review_ui.dialogs.sending = Some((action, inline));
-    s.review_ui.dialogs.flight = Some(Flight { n, action, news, edits, changes, stage });
+    Some(Flight { n, repo, action, news, paths, edits, changes, unknown: unknown.len(), stage })
 }
 
 /// The worker that reads back what the review became (`read`) and sends the edits.
-fn work(s: &State, n: u32, index: Option<usize>, read: bool, changes: Vec<Edit>) -> Stage {
-    let repo = s.github.live.as_ref().map(|l| l.repo.clone());
+fn work(repo: &Repo, n: u32, index: Option<usize>, read: bool, changes: Vec<Edit>) -> Stage {
+    let repo = repo.clone();
     let job = std::thread::spawn(move || {
-        let Some(repo) = repo else {
-            return Work { landed: None, edited: Err("Open this pull request in Pull requests to post".into()) };
-        };
         let landed = read.then(|| repo.landed(n));
         Work { landed, edited: repo.edit(&changes) }
     });
     Stage::Work { index, job }
 }
 
-/// Record on the open review that a post to PR `n` landed at `now` with `comments`. A plain
-/// Comment leaves the decision already posted standing. Returns its index in the posted log.
-fn record(s: &mut State, n: u32, now: f64, action: ReviewAction, comments: Vec<PostedComment>) -> Option<usize> {
-    if pr(s) != Some(n) {
-        return None;
+/// The flight's pull request is the review on show (else what lands goes to its memory).
+fn on_show(s: &State, f: &Flight) -> bool {
+    pr(s) == Some(f.n) && crate::views::review::job::remember::session_of(s, &f.repo, f.n)
+}
+
+/// Change the flight's PR's posted log: the open review's when it is on show, else the one in
+/// its memory.
+fn change_log<R>(s: &mut State, f: &Flight, change: impl FnOnce(&mut Vec<PostedReview>) -> R) -> Option<R> {
+    if on_show(s, f) {
+        return s.review.as_mut().map(|r| change(&mut r.posted));
+    }
+    crate::views::review::job::remember::posted_away(s, &f.repo, f.n, change)
+}
+
+/// Record that a post of the flight's landed at `now` with `comments`. A plain Comment leaves
+/// the decision already posted standing. Returns its index in the posted log.
+fn record(s: &mut State, f: &Flight, now: f64, comments: Vec<PostedComment>) -> Option<usize> {
+    let decision = |posted: &[PostedReview]| match posted.last().map(|p| p.action) {
+        Some(standing) if f.action == ReviewAction::Comment => standing,
+        _ => f.action,
+    };
+    if !on_show(s, f) {
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        return change_log(s, f, |posted| {
+            let action = decision(posted);
+            posted.push(PostedReview { at: now, unix, action, comments });
+            posted.len() - 1
+        });
     }
     let r = s.review.as_ref()?;
-    let standing = r.last_post().map(|p| p.action);
+    let action = decision(&r.posted);
     let submitted = r.submitted.clone();
-    let action = match standing {
-        Some(standing) if action == ReviewAction::Comment => standing,
-        _ => action,
-    };
     record_post(s, now, action, true)?;
     let r = s.review.as_mut()?;
     // The done screen waits until the whole post is through.
@@ -354,22 +445,36 @@ fn record(s: &mut State, n: u32, now: f64, action: ReviewAction, comments: Vec<P
     Some(r.posted.len() - 1)
 }
 
-/// Each new comment of `posted` gets the GitHub id of what it became: a line comment the
-/// review comment on its file with its body (in order, for twins), the others the review.
-fn learn(r: &mut Review, index: usize, landed: Landed) {
-    let lines: Vec<(u64, String, String)> =
-        r.line_comments.iter().map(|c| (c.id, c.file.clone(), with_severity(&c.text, c.severity))).collect();
-    let Some(posted) = r.posted.get_mut(index) else { return };
+/// The comments of `posted` without a GitHub id get the id of what it became: a line comment
+/// the review comment on its file (`paths`) with its body (in order, for twins), the others
+/// the review. Nothing is learned unless every such line comment is found there: a reply
+/// that isn't this review teaches nothing.
+fn learn(posted: &mut PostedReview, paths: &[(u64, String)], landed: Landed) -> bool {
     let mut left = landed.comments;
-    for c in &mut posted.comments {
-        c.github = match c.kind {
-            CommentKind::Line => lines.iter().find(|(id, ..)| *id == c.id).and_then(|(_, path, body)| {
-                let at = left.iter().position(|(_, p, b)| p == path && b.trim() == body.trim())?;
-                Some(left.remove(at).0)
-            }),
-            CommentKind::Chapter | CommentKind::Global => Some(landed.review.clone()),
+    let mut found = Vec::new();
+    for c in posted.comments.iter().filter(|c| c.github.is_none()) {
+        let id = match c.kind {
+            CommentKind::Line => {
+                let body = with_severity(&c.text, c.severity);
+                let path = paths.iter().find(|(id, _)| *id == c.id).map(|(_, p)| p);
+                let at = path.and_then(|path| left.iter().position(|(_, p, b)| p == path && b.trim() == body.trim()));
+                match at {
+                    Some(at) => left.remove(at).0,
+                    None => return false,
+                }
+            }
+            CommentKind::Chapter | CommentKind::Global => landed.review.clone(),
         };
+        found.push((c.id, id));
     }
+    for c in &mut posted.comments {
+        if c.github.is_none()
+            && let Some(at) = found.iter().position(|(id, _)| *id == c.id)
+        {
+            c.github = Some(found.remove(at).1);
+        }
+    }
+    true
 }
 
 /// Keep the pending review in step with the guide, and move a post along: once the review is
@@ -382,70 +487,111 @@ pub(super) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         && let Some(flight) = s.review_ui.dialogs.flight.take()
     {
         changed = true;
-        if let Some(flight) = advance(s, now, flight) {
+        if let Some(flight) = advance(s, now, flight, tx) {
             changed = false;
             // Keep the frame coming while its worker runs.
-            if matches!(flight.stage, Stage::Work { .. }) {
+            if !matches!(flight.stage, Stage::Review) {
                 tx.wake_at(now + 0.05);
             }
             s.review_ui.dialogs.flight = Some(flight);
         }
     }
-    sync(s);
+    sync(s, tx);
     changed
 }
 
 /// One step of `flight`; `Some` while it is still out.
-fn advance(s: &mut State, now: f64, mut flight: Flight) -> Option<Flight> {
+fn advance(s: &mut State, now: f64, mut flight: Flight, tx: &mut Tx) -> Option<Flight> {
     let n = flight.n;
-    match flight.stage {
-        Stage::Review if pending::sending(s) => return Some(flight),
+    let stage = std::mem::replace(&mut flight.stage, Stage::Review);
+    match stage {
+        Stage::Learn(job) if !job.is_finished() => flight.stage = Stage::Learn(job),
+        Stage::Learn(job) => {
+            s.review_ui.dialogs.sending = None;
+            // Read only: left for another review, nothing is lost.
+            if !on_show(s, &flight) {
+                return None;
+            }
+            if let (Ok(Ok(landed)), Some(r)) = (job.join(), s.review.as_mut()) {
+                let paths: Vec<(u64, String)> = r.line_comments.iter().map(|c| (c.id, c.file.clone())).collect();
+                if let Some(last) = r.posted.last_mut() {
+                    learn(last, &paths, landed);
+                }
+            }
+            if blocked(s, n, flight.action).is_some() {
+                return None;
+            }
+            let next = send(s, n, flight.repo, flight.action, tx)?;
+            let inline = next.news.iter().filter(|c| c.kind == CommentKind::Line).count();
+            s.review_ui.dialogs.sending = Some((next.action, inline));
+            return Some(next);
+        }
+        Stage::Review if pending::sending(s) => {}
         Stage::Review if s.github.error.is_some() => {
             s.review_ui.dialogs.sending = None;
             return None;
         }
         Stage::Review => {
-            let index = record(s, n, now, flight.action, std::mem::take(&mut flight.news));
-            let read = index.is_some_and(|i| s.review.as_ref().is_some_and(|r| !r.posted[i].comments.is_empty()));
-            flight.stage = work(s, n, index, read, flight.changes.clone());
-            return Some(flight);
+            let news = std::mem::take(&mut flight.news);
+            let read = !news.is_empty();
+            let index = record(s, &flight, now, news);
+            flight.stage = work(&flight.repo, n, index, read && index.is_some(), flight.changes.clone());
         }
-        Stage::Work { ref job, .. } if !job.is_finished() => return Some(flight),
+        Stage::Work { index, job } if !job.is_finished() => flight.stage = Stage::Work { index, job },
         Stage::Work { index, job } => {
-            let work = job.join().unwrap_or_else(|_| Work {
-                landed: None,
-                edited: Err("GitHub worker stopped. Refresh to check the result.".into()),
-            });
-            let same = pr(s) == Some(n);
-            // Not knowing what the review became only means a later edit of it can't be sent.
-            if let (true, Some(i), Some(Ok(landed)), Some(r)) = (same, index, work.landed, s.review.as_mut()) {
-                learn(r, i, landed);
+            finish(s, now, flight, index, job, tx);
+            return None;
+        }
+    }
+    Some(flight)
+}
+
+/// The flight's worker is through: learn what the review became, record the edits that
+/// went, and show the done screen, or say what didn't go.
+fn finish(s: &mut State, now: f64, mut flight: Flight, index: Option<usize>, job: JoinHandle<Work>, tx: &mut Tx) {
+    let work = job.join().unwrap_or_else(|_| Work {
+        landed: None,
+        edited: Err("GitHub worker stopped. Refresh to check the result.".into()),
+    });
+    s.review_ui.dialogs.sending = None;
+    // Not knowing what the review became only means a later post reads it back again.
+    if let (Some(i), Some(Ok(landed))) = (index, work.landed) {
+        let paths = std::mem::take(&mut flight.paths);
+        change_log(s, &flight, |posted| posted.get_mut(i).map(|p| learn(p, &paths, landed)));
+    }
+    if let Err(e) = work.edited {
+        s.github.error = Some(e);
+        return;
+    }
+    let edits = std::mem::take(&mut flight.edits);
+    if !edits.is_empty() {
+        match index {
+            Some(i) => {
+                change_log(s, &flight, |posted| posted.get_mut(i).map(|p| p.comments.extend(edits)));
             }
-            s.review_ui.dialogs.sending = None;
-            if let Err(e) = work.edited {
-                s.github.error = Some(e);
-                return None;
-            }
-            let edits = std::mem::take(&mut flight.edits);
-            if !edits.is_empty() && same {
-                match index {
-                    Some(i) => {
-                        if let Some(p) = s.review.as_mut().and_then(|r| r.posted.get_mut(i)) {
-                            p.comments.extend(edits);
-                        }
-                    }
-                    None => {
-                        record(s, n, now, flight.action, edits);
-                    }
-                }
-            }
-            s.review_ui.dialogs.open = Open::None;
-            if same && let Some(r) = s.review.as_mut() {
-                let action = r.last_post().map_or(flight.action, |p| p.action);
-                let inline = r.posted.last().map_or(0, |p| p.comments.iter().filter(|c| c.kind == CommentKind::Line && !c.update).count());
-                r.submitted = Some(Submitted::Posted { action, inline });
+            None => {
+                record(s, &flight, now, edits);
             }
         }
     }
-    None
+    // The rest went out; the dialog stays with the reason the unknown edits didn't.
+    if flight.unknown > 0 {
+        s.review_ui.dialogs.held = Some(unknown_text(flight.unknown));
+        return;
+    }
+    s.review_ui.dialogs.open = Open::None;
+    // Updates alone are no new review: the guide stays, its header back to Posted ✓.
+    if index.is_none() {
+        let n = flight.changes.len();
+        let what = if n == 1 { "1 comment".to_owned() } else { format!("{n} comments") };
+        s.toast(format!("{what} updated on GitHub"), false, tx);
+        return;
+    }
+    if on_show(s, &flight)
+        && let Some(r) = s.review.as_mut()
+    {
+        let action = r.last_post().map_or(flight.action, |p| p.action);
+        let inline = r.posted.last().map_or(0, |p| p.comments.iter().filter(|c| c.kind == CommentKind::Line && !c.update).count());
+        r.submitted = Some(Submitted::Posted { action, inline });
+    }
 }

@@ -332,6 +332,13 @@ pub fn open(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
         .filter(|x| x.target == target && remember::same(x, home.as_ref()))
     {
         x.shown = true;
+        // Back to a guide whose review was posted: the guide, Posted ✓ in its header, not the
+        // done page again.
+        if let Some(r) = s.review.as_mut().filter(|r| r.real.is_some() && r.target == target)
+            && matches!(r.submitted, Some(crate::guide::Submitted::Posted { .. }))
+        {
+            r.submitted = None;
+        }
         return;
     }
     remember::flush(s);

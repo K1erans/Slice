@@ -389,3 +389,333 @@ fn no_summary(opened: Opened) {
         Some("Add a summary first")
     );
 }
+
+/// The guide's comment 1 on line 1 of test.rs.
+fn name_it(text: &str) -> LineComment {
+    LineComment {
+        id: 1,
+        file: "test.rs".into(),
+        side: Side::Additions,
+        start: 1,
+        end: 1,
+        text: text.into(),
+        severity: Severity::Blocking,
+        from_last_round: false,
+    }
+}
+
+fn brand_new() -> LineComment {
+    LineComment {
+        id: 9,
+        text: "Brand new".into(),
+        severity: Severity::ShouldFix,
+        ..name_it("")
+    }
+}
+
+#[test]
+fn a_failed_read_back_is_tried_again_and_never_holds_back_new_comments() {
+    variant(
+        module_path!(),
+        "a_failed_read_back_is_tried_again_and_never_holds_back_new_comments",
+        false,
+        read_back,
+    );
+}
+
+fn read_back(opened: Opened) {
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    open_guide(&mut rt);
+    review(&mut rt, |r| r.line_comments.push(name_it("Name it fresh")));
+
+    // The first post lands, but what it became can't be read back.
+    let _ = fs::remove_file("gql/PostedReview.json");
+    post_as(&mut rt, ReviewAction::Comment);
+    assert_eq!(rt.state.github.error, None);
+    take_review().expect("the first review");
+    assert_eq!(github_ids(&rt, 0), [(1, None)]);
+
+    // An edit of it and a new comment: the read-back is tried again first, and what it
+    // learns sends the edit as an update.
+    review(&mut rt, |r| {
+        r.line_comments[0].text = "Name it newest".into();
+        r.line_comments.push(brand_new());
+    });
+    assert_eq!(unsent(&rt), Unsent { new: 1, edited: 1 });
+    landed("PRR_1", &[("PRRC_1", "**Blocking:** Name it fresh")]);
+    post_as(&mut rt, ReviewAction::Comment);
+    assert_eq!(rt.state.github.error, None);
+    let second = take_review().expect("the new comment went out");
+    assert_eq!(
+        bodies(&second),
+        ["Brand new"],
+        "the edit is not a second copy"
+    );
+    assert_eq!(graphql_log(), ["GRAPHQL updatePullRequestReviewComment"]);
+    assert_eq!(last_graphql()["variables"]["id"], "PRRC_1");
+    assert_eq!(github_ids(&rt, 0), [(1, Some("PRRC_1".into()))]);
+    // The same reply read back for the new review doesn't hold its comment: nothing is
+    // guessed.
+    assert_eq!(github_ids(&rt, 1)[0], (9, None));
+    assert!(unsent(&rt).is_empty());
+
+    // The read-back fails again: the new comment still goes out, the edit of the comment
+    // whose id is unknown is not sent, and one sentence says so.
+    let _ = fs::remove_file("gql/PostedReview.json");
+    review(&mut rt, |r| {
+        r.line_comments[1].text = "Brand newer".into();
+        r.line_comments.push(LineComment {
+            id: 10,
+            text: "Third".into(),
+            ..brand_new()
+        });
+    });
+    assert_eq!(unsent(&rt), Unsent { new: 1, edited: 1 });
+    post_as(&mut rt, ReviewAction::Comment);
+    let third = take_review().expect("the new comment went out");
+    assert_eq!(bodies(&third), ["Third"]);
+    assert_eq!(graphql_log().len(), 1, "no update without an id");
+    assert_eq!(
+        rt.state.review_ui.dialogs.held.as_deref(),
+        Some(
+            "Slice couldn’t find one edited comment on GitHub, so that edit wasn’t sent. Edit it on GitHub."
+        )
+    );
+    assert_eq!(unsent(&rt), Unsent { new: 0, edited: 1 });
+    let r = rt.state.review.as_ref().unwrap();
+    assert_eq!(r.posted.len(), 3);
+    assert!(r.posted[2].comments.iter().all(|c| c.id == 10));
+
+    // Only the unknown edit left: trying again sends nothing and says so again.
+    rt.update(|s, _| s.review_ui.dialogs.held = None);
+    post_as(&mut rt, ReviewAction::Comment);
+    assert!(take_review().is_none());
+    assert_eq!(graphql_log().len(), 1);
+    assert!(rt.state.review_ui.dialogs.held.is_some());
+    assert_eq!(rt.state.review.as_ref().unwrap().posted.len(), 3);
+}
+
+#[test]
+fn a_kept_line_comment_that_became_general_is_updated_where_it_was_posted() {
+    variant(
+        module_path!(),
+        "a_kept_line_comment_that_became_general_is_updated_where_it_was_posted",
+        false,
+        kept_line,
+    );
+}
+
+fn kept_line(opened: Opened) {
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    open_guide(&mut rt);
+    review(&mut rt, |r| r.line_comments.push(name_it("Name it fresh")));
+    landed("PRR_1", &[("PRRC_1", "**Blocking:** Name it fresh")]);
+    post_as(&mut rt, ReviewAction::Comment);
+    take_review().expect("the first review");
+    assert_eq!(github_ids(&rt, 0), [(1, Some("PRRC_1".into()))]);
+
+    // Its file left the pull request: the next round keeps it as a general comment, edited.
+    review(&mut rt, |r| {
+        r.line_comments.clear();
+        r.global_comments.push(crate::guide::GlobalComment {
+            id: 1,
+            text: "Name it newest".into(),
+            severity: Severity::Blocking,
+        });
+    });
+    assert_eq!(unsent(&rt), Unsent { new: 0, edited: 1 });
+    post_as(&mut rt, ReviewAction::Comment);
+    assert_eq!(rt.state.github.error, None);
+    assert!(take_review().is_none(), "an edit alone is no new review");
+    assert_eq!(graphql_log(), ["GRAPHQL updatePullRequestReviewComment"]);
+    let update = last_graphql();
+    assert_eq!(update["variables"]["id"], "PRRC_1");
+    assert_eq!(update["variables"]["body"], "**Blocking:** Name it newest");
+    assert!(unsent(&rt).is_empty());
+
+    // Edited again, it is still that review comment.
+    review(&mut rt, |r| {
+        r.global_comments[0].text = "Name it newer".into()
+    });
+    post_as(&mut rt, ReviewAction::Comment);
+    assert_eq!(
+        graphql_log(),
+        [
+            "GRAPHQL updatePullRequestReviewComment",
+            "GRAPHQL updatePullRequestReviewComment"
+        ]
+    );
+    assert_eq!(last_graphql()["variables"]["id"], "PRRC_1");
+}
+
+#[test]
+fn a_post_that_lands_after_another_guide_opened_is_kept_by_its_own_pr() {
+    variant(
+        module_path!(),
+        "a_post_that_lands_after_another_guide_opened_is_kept_by_its_own_pr",
+        false,
+        switch_mid_post,
+    );
+}
+
+fn switch_mid_post(opened: Opened) {
+    use super::guide_paired::{real_pr_guide, wait};
+    use crate::guide::{PostMark, ReviewTarget};
+    use crate::views::review::job;
+    let mut rt = opened.rt;
+    let fake = real_pr_guide(&mut rt);
+    review(&mut rt, |r| r.line_comments.push(name_it("Name it fresh")));
+    run(&mut rt, 1.5);
+    rt.update(|s, _| s.prs_ui.review.replace_text("Summary."));
+    landed("PRR_1", &[("PRRC_1", "**Blocking:** Name it fresh")]);
+    rt.update(|s, tx| dialogs::open_submit(s, ReviewAction::Comment, tx));
+    run(&mut rt, 0.1);
+    post(&mut rt);
+    assert!(
+        rt.state.review_ui.dialogs.sending.is_some(),
+        "the post is out"
+    );
+
+    // Another pull request's guide opens before the post lands.
+    rt.update(|s, tx| job::open(s, ReviewTarget::PullRequest(43), tx));
+    let until = Instant::now() + Duration::from_secs(10);
+    while rt.state.review_ui.dialogs.sending.is_some() {
+        assert!(Instant::now() < until, "stuck posting");
+        std::thread::sleep(Duration::from_millis(5));
+        rt.frame(0.08);
+    }
+    settle(&mut rt);
+    let first = take_review().expect("the review reached GitHub");
+    assert_eq!(bodies(&first), ["**Blocking:** Name it fresh"]);
+
+    // Back on PR 42: Posted ✓, the comment with what it became, nothing to send again.
+    rt.update(|s, tx| job::open(s, ReviewTarget::PullRequest(42), tx));
+    wait(&mut rt, "the guide again", job::ready_shown);
+    let r = rt.state.review.as_ref().unwrap();
+    assert_eq!(r.posted.len(), 1);
+    assert_eq!(github_ids(&rt, 0), [(1, Some("PRRC_1".into()))]);
+    let c = r
+        .line_comments
+        .iter()
+        .find(|c| c.id == 1)
+        .expect("the comment is kept");
+    assert_eq!(r.post_mark(c.id, &c.text, c.severity), PostMark::Posted);
+    assert!(unsent(&rt).is_empty());
+    assert!(queued(&rt).is_empty());
+    assert!(r.last_post().is_some());
+    rt.update(|s, _| s.prs_ui.review.replace_text("Summary."));
+    post_as(&mut rt, ReviewAction::Comment);
+    let again = take_review();
+    assert!(
+        again.as_ref().is_none_or(|v| bodies(v).is_empty()),
+        "sent twice: {again:?}"
+    );
+    assert!(graphql_log().is_empty());
+    assert_eq!(fake.runs(), 1);
+}
+
+#[test]
+fn removing_a_comment_in_files_closes_its_edit_in_the_guide_and_says_so() {
+    variant(
+        module_path!(),
+        "removing_a_comment_in_files_closes_its_edit_in_the_guide_and_says_so",
+        false,
+        removed_while_editing,
+    );
+}
+
+fn removed_while_editing(opened: Opened) {
+    use crate::views::review::chapters::lines;
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    open_guide(&mut rt);
+    review(&mut rt, |r| r.line_comments.push(name_it("Name it fresh")));
+    assert_eq!(queued(&rt), ["**Blocking:** Name it fresh"]);
+    rt.update(|s, _| {
+        lines::edit_line_comment(s, 1);
+        s.review_ui.chapters.draft_text = rune::TextEdit::new("half edit");
+    });
+    run(&mut rt, 0.1);
+
+    // Removed from the pending review in Files.
+    rt.update(|s, _| s.prs_ui.tab = PrTab::Files);
+    settle(&mut rt);
+    rt.click("prs/finish");
+    settle(&mut rt);
+    rt.click("prs/remove/0");
+    settle(&mut rt);
+    let r = rt.state.review.as_ref().unwrap();
+    assert!(r.line_comments.is_empty());
+    assert!(
+        rt.state.review_ui.chapters.draft.is_none(),
+        "no composer for a comment that is gone"
+    );
+    let told: Vec<_> = rt.state.toasts.iter().map(|t| t.message.clone()).collect();
+    assert_eq!(
+        told,
+        ["The comment you were editing was removed in Files, so its edit was closed."]
+    );
+}
+
+#[test]
+fn reopening_a_posted_guide_shows_the_guide_with_posted() {
+    variant(
+        module_path!(),
+        "reopening_a_posted_guide_shows_the_guide_with_posted",
+        false,
+        reopen_posted,
+    );
+}
+
+fn reopen_posted(opened: Opened) {
+    use super::guide_paired::{press, real_pr_guide};
+    use crate::guide::{ReviewTarget, Submitted};
+    use crate::views::review::job;
+    let mut rt = opened.rt;
+    let _fake = real_pr_guide(&mut rt);
+    review(&mut rt, |r| r.line_comments.push(name_it("Name it fresh")));
+    landed("PRR_1", &[("PRRC_1", "**Blocking:** Name it fresh")]);
+    post_as(&mut rt, ReviewAction::RequestChanges);
+    take_review().expect("the review");
+    assert!(matches!(
+        rt.state.review.as_ref().unwrap().submitted,
+        Some(Submitted::Posted { .. })
+    ));
+
+    // Back to pull requests, then Resume review: the guide, its header saying Posted ✓.
+    press(&mut rt, "review/done/back");
+    press(&mut rt, "prs/guided-review");
+    assert!(job::ready_shown(&rt.state));
+    assert_eq!(rt.state.review.as_ref().unwrap().submitted, None);
+    assert!(rt.find("review/done").is_none(), "not the done page");
+    assert!(rt.state.review.as_ref().unwrap().has_posted());
+
+    // Back, then the guide again: the same.
+    rt.update(|s, _| job::back(s));
+    rt.update(|s, tx| job::open(s, ReviewTarget::PullRequest(42), tx));
+    run(&mut rt, 0.3);
+    assert_eq!(rt.state.review.as_ref().unwrap().submitted, None);
+    review(&mut rt, |r| r.line_comments.push(brand_new()));
+    assert_eq!(posted::follow_up_label(unsent(&rt)), "Post 1 new");
+
+    // An edit alone updates it on GitHub and stays on the guide.
+    review(&mut rt, |r| {
+        r.line_comments.retain(|c| c.id == 1);
+        r.line_comments[0].text = "Name it newest".into();
+    });
+    post_as(&mut rt, ReviewAction::Comment);
+    assert!(take_review().is_none());
+    assert_eq!(graphql_log(), ["GRAPHQL updatePullRequestReviewComment"]);
+    assert_eq!(
+        rt.state.review.as_ref().unwrap().submitted,
+        None,
+        "no done page"
+    );
+    let told: Vec<_> = rt.state.toasts.iter().map(|t| t.message.clone()).collect();
+    assert!(
+        told.contains(&"1 comment updated on GitHub".to_owned()),
+        "{told:?}"
+    );
+}

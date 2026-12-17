@@ -457,7 +457,7 @@ pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             counts = counts.child(text(format!("This PR is {c}.")).font(ty::LABEL).color(m.warning));
         }
     }
-    if let Some(message) = real.and(s.github.error.as_ref()) {
+    if let Some(message) = real.and(s.github.error.as_ref().or(s.review_ui.dialogs.held.as_ref())) {
         counts = counts.child(text(message.clone()).font(ty::LABEL).color(m.warning).wrap());
     }
     body = body.child(counts);

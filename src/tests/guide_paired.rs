@@ -31,7 +31,7 @@ fn two_chapters(first: &[&str], second: &[&str]) -> Value {
     })
 }
 
-fn wait(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
+pub(super) fn wait(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
     let start = Instant::now();
     while !done(&rt.state) {
         assert!(
@@ -44,7 +44,7 @@ fn wait(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
     run(rt, 0.3);
 }
 
-fn press(rt: &mut Runtime<State>, key: &str) {
+pub(super) fn press(rt: &mut Runtime<State>, key: &str) {
     assert!(rt.find(key).is_some(), "{key} is drawn");
     rt.click(key);
     run(rt, 0.3);
@@ -200,8 +200,8 @@ fn a_connected_pr_pairs_its_guide_with_the_pr_tabs_and_keeps_the_place() {
     );
 }
 
-fn connected_pr(opened: Opened) {
-    let mut rt = opened.rt;
+/// Connected PR #42 over two files, its guide written by a fake harness and on show.
+pub(super) fn real_pr_guide(rt: &mut Runtime<State>) -> Fake {
     fs::create_dir_all("rest").unwrap();
     let files = json!([[
         {"filename": "test.rs", "patch": "@@ -1 +1 @@\n-old\n+new"},
@@ -211,16 +211,22 @@ fn connected_pr(opened: Opened) {
     let mut detail = detail_reply();
     detail["data"]["repository"]["pullRequest"]["changedFiles"] = json!(2);
     gql("PullRequest", detail);
-    connect(&mut rt);
+    connect(rt);
     let fake = Fake::new(&two_chapters(&["test.rs"], &["other.rs"]));
     rt.state.review_ui.engine = Some(fake.engine());
-    press(&mut rt, "prs/guided-review");
-    press(&mut rt, "prs/generate-guide");
-    wait(&mut rt, "the summary card", |s| {
+    press(rt, "prs/guided-review");
+    press(rt, "prs/generate-guide");
+    wait(rt, "the summary card", |s| {
         phase_is(s, |p| matches!(p, Phase::Idle(_)))
     });
-    press(&mut rt, "review/guide/generate");
-    wait(&mut rt, "the guide", job::ready_shown);
+    press(rt, "review/guide/generate");
+    wait(rt, "the guide", job::ready_shown);
+    fake
+}
+
+fn connected_pr(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = real_pr_guide(&mut rt);
 
     // The guide page carries the PR's tabs, Guided review on.
     for key in ["prs/conversation", "prs/files", "prs/guide-tab"] {

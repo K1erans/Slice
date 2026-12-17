@@ -121,7 +121,8 @@ pub fn pick_lines(s: &mut State, target: &ReviewTarget, lines: Option<Focus>) {
 }
 
 /// The frame opens: land on the chapter holding the selected file (the current one when it
-/// does), and reopen the comment that was being written.
+/// does), and reopen the comment that was being written (unless a guide comment's edit is
+/// still open there).
 pub fn open_frame(s: &mut State) {
     let Some(r) = s.review.as_ref() else { return };
     if !s.review_ui.selection.of(r) || r.guide.is_none() {
@@ -153,7 +154,7 @@ pub fn open_frame(s: &mut State) {
             side,
             start,
             end,
-        }) => {
+        }) if s.review_ui.chapters.draft.is_none() => {
             let pr =
                 s.prs_ui.line_draft.as_ref().filter(|d| {
                     d.file == file && d.side == side && d.start == start && d.end == end

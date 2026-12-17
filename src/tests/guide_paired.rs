@@ -323,3 +323,57 @@ fn connected_pr(opened: Opened) {
     assert_eq!(fake.runs(), 1, "never a fresh generation");
     fs::remove_file(FILES).unwrap();
 }
+
+#[test]
+fn returning_to_guided_keeps_an_open_comment_edit() {
+    variant(
+        module_path!(),
+        "returning_to_guided_keeps_an_open_comment_edit",
+        false,
+        keeps_the_edit,
+    );
+}
+
+/// A guide comment being edited, then a new comment started in Files: back in Guided, the
+/// edit is still open with its unsaved text, and the Files comment waits in Files.
+fn keeps_the_edit(opened: Opened) {
+    let mut rt = opened.rt;
+    real_pr_guide(&mut rt);
+    draft(&mut rt, "test.rs", "Name it fresh");
+    rt.update(|s, _| lines::save_draft(s));
+    run(&mut rt, 0.2);
+    let id = rt.state.review.as_ref().unwrap().line_comments[0].id;
+    rt.update(|s, _| {
+        lines::edit_line_comment(s, id);
+        s.review_ui.chapters.draft_text = rune::TextEdit::new("Name it fresh, and say why");
+    });
+    run(&mut rt, 0.2);
+
+    press(&mut rt, "prs/files");
+    rt.update(|s, _| {
+        s.prs_ui.line_draft = Some(LineDraft {
+            number: 42,
+            file: "other.rs".into(),
+            side: Side::Additions,
+            start: 1,
+            end: 2,
+        });
+        s.prs_ui.line_text = rune::TextEdit::new("Two helpers?");
+    });
+    run(&mut rt, 0.2);
+    press(&mut rt, "prs/guide-tab");
+
+    let ui = &rt.state.review_ui.chapters;
+    assert_eq!(
+        ui.draft.as_ref().and_then(|d| d.editing),
+        Some(id),
+        "the edit is still open"
+    );
+    assert_eq!(ui.draft_text.text, "Name it fresh, and say why");
+    assert!(
+        rt.state.prs_ui.line_draft.is_some(),
+        "the Files comment is kept"
+    );
+    assert_eq!(rt.state.prs_ui.line_text.text, "Two helpers?");
+    fs::remove_file(FILES).unwrap();
+}

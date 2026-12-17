@@ -164,6 +164,7 @@ fn generate_and_post(opened: Opened) {
         "the submit dialog is drawn"
     );
     click(&mut rt, "review/submit/post");
+    super::guide_post::posted(&mut rt);
     assert_eq!(rt.state.github.error, None);
     assert_eq!(
         fs::read_to_string("last-request").unwrap().trim(),

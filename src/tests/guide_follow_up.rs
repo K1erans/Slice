@@ -2,7 +2,7 @@
 //! the guide, the first post records what each comment became on GitHub, and a follow-up
 //! sends only what is new, with edits updating what is already there. Mounted under
 //! `tests::github_inbox` for its fixture rig; nothing reaches real GitHub.
-use super::guide_post::{open_guide, post, queued, review};
+use super::guide_post::{open_guide, post, posted, queued, review};
 use super::*;
 use crate::guide::{
     CommentKind, LineComment, ReviewAction, SectionComment, Severity, Side, Unsent,
@@ -42,14 +42,7 @@ fn post_as(rt: &mut Runtime<State>, action: ReviewAction) {
     rt.update(|s, tx| dialogs::open_submit(s, action, tx));
     run(rt, 0.1);
     post(rt);
-    let until = Instant::now() + Duration::from_secs(10);
-    settle(rt);
-    while rt.state.review_ui.dialogs.sending.is_some() {
-        assert!(Instant::now() < until, "stuck posting");
-        std::thread::sleep(Duration::from_millis(5));
-        rt.frame(0.08);
-    }
-    settle(rt);
+    posted(rt);
 }
 
 fn unsent(rt: &Runtime<State>) -> Unsent {

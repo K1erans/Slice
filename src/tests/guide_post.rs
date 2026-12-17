@@ -100,6 +100,18 @@ pub(super) fn post(rt: &mut Runtime<State>) {
     rt.update(dialogs::post);
 }
 
+/// Frames until the post is through: the review, then reading back what it became.
+pub(super) fn posted(rt: &mut Runtime<State>) {
+    let until = Instant::now() + Duration::from_secs(10);
+    settle(rt);
+    while rt.state.review_ui.dialogs.sending.is_some() {
+        assert!(Instant::now() < until, "stuck posting");
+        std::thread::sleep(Duration::from_millis(5));
+        rt.frame(0.08);
+    }
+    settle(rt);
+}
+
 fn comments_and_post(opened: Opened) {
     let mut rt = opened.rt;
     connect(&mut rt);
@@ -206,7 +218,7 @@ fn comments_and_post(opened: Opened) {
     run(&mut rt, 0.1);
     fs::write("reject", "").unwrap();
     post(&mut rt);
-    settle(&mut rt);
+    posted(&mut rt);
     fs::remove_file("reject").unwrap();
     assert_eq!(rt.state.github.error.as_deref(), Some("Permission denied"));
     assert_eq!(rt.state.review.as_ref().unwrap().submitted, None);
@@ -229,7 +241,7 @@ fn comments_and_post(opened: Opened) {
         .map(|p| p.comments.len())
         .sum::<usize>();
     post(&mut rt);
-    settle(&mut rt);
+    posted(&mut rt);
     assert_eq!(rt.state.github.error, None);
     assert_eq!(
         fs::read_to_string("last-request").unwrap().trim(),
@@ -282,7 +294,7 @@ fn comments_and_post(opened: Opened) {
     fs::remove_file("last-request").unwrap();
     rt.update(|s, tx| dialogs::open_submit(s, ReviewAction::Comment, tx));
     post(&mut rt);
-    settle(&mut rt);
+    posted(&mut rt);
     assert!(!Path::new("last-request").exists() && graphql_log().is_empty());
     assert_eq!(rt.state.review.as_ref().unwrap().posted.len(), 1);
 }

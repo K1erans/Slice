@@ -492,6 +492,7 @@ pub struct PostedComment {
     /// The GitHub node id of what it became: the review comment for a line comment, the
     /// review whose summary carried it for a chapter or global comment. `None` until GitHub's
     /// reply was read back (and in the demo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<String>,
 }
 

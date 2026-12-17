@@ -574,6 +574,7 @@ fn an_items_key_is_a_fingerprint_of_what_it_says() {
 fn entry(connector: &str, keys: &[&str], outcome: Outcome) -> Entry {
     Entry {
         connector: connector.into(),
+        command: format!("{connector} {{prompt}}"),
         keys: keys.iter().map(|k| k.to_string()).collect(),
         at: 1,
         outcome,
@@ -604,15 +605,16 @@ fn the_log_counts_only_what_reached_that_connector() {
         },
     ));
     assert_eq!(
-        log.already_sent("t3", &items),
+        log.already_sent("t3", "t3 {prompt}", &items),
         1,
         "a failed send didn't reach it; another connector's doesn't count"
     );
-    assert_eq!(log.already_sent("claude", &items), 1);
-    assert_eq!(log.already_sent("codex", &items), 0);
+    assert_eq!(log.already_sent("claude", "claude {prompt}", &items), 1);
+    assert_eq!(log.already_sent("codex", "codex {prompt}", &items), 0);
     assert_eq!(log.of("t3").count(), 2);
-    log.forget("t3");
-    assert_eq!(log.already_sent("t3", &items), 0);
+    // Deleted and added again with the same command: a new id, the same history.
+    assert_eq!(log.already_sent("new-id", "t3 {prompt}", &items), 1);
+    assert_eq!(log.already_sent("new-id", "other {prompt}", &items), 0);
     for _ in 0..500 {
         log.record(entry("x", &["k"], Outcome::Opened));
     }

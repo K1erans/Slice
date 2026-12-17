@@ -252,11 +252,10 @@ impl Connectors {
         self.save()
     }
 
-    /// Removes connector `id` and what was sent to it, and saves.
+    /// Removes connector `id`, and saves. What was sent to it stays in the log, so the same
+    /// command added again still asks before sending something twice.
     pub fn remove(&mut self, id: &str) -> Result<(), String> {
         self.list.retain(|c| c.id != id);
-        self.log.forget(id);
-        self.save_log();
         self.save()
     }
 }
@@ -312,7 +311,7 @@ pub fn send(s: &mut State) {
     let Some(connector) = x.connector.as_deref().and_then(|id| c.get(id)) else {
         return;
     };
-    let already = c.log.already_sent(&connector.id, &x.feedback.items);
+    let already = c.log.already_sent(&connector.id, &connector.command, &x.feedback.items);
     if already > 0 {
         if let Some(x) = s.connectors.send.as_mut() {
             x.phase = Phase::Confirm { already };
@@ -467,16 +466,15 @@ pub fn poll(s: &mut State) -> bool {
         },
     };
     let id = x.connector.clone().unwrap_or_default();
-    let name = c
-        .list
-        .iter()
-        .find(|k| k.id == id)
-        .map_or_else(|| "the connector".to_owned(), |k| k.name.clone());
+    let known = c.list.iter().find(|k| k.id == id);
+    let name = known.map_or_else(|| "the connector".to_owned(), |k| k.name.clone());
+    let command = known.map(|k| k.command.clone()).unwrap_or_default();
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     c.log.record(Entry {
         connector: id,
+        command,
         keys: x.feedback.items.iter().map(|i| i.key.clone()).collect(),
         at,
         outcome: outcome.clone(),

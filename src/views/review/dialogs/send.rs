@@ -325,6 +325,7 @@ pub fn scene_send_again(s: &mut State) {
         .map(|x| x.feedback.items.iter().map(|i| i.key.clone()).collect())
         .unwrap_or_default();
     s.connectors.log.record(connectors::Entry {
+        command: String::new(),
         connector: "t3".into(),
         keys,
         at: 0,

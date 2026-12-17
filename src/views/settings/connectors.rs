@@ -468,6 +468,7 @@ pub fn scene(s: &mut State, editing: bool) {
             .map_or(0, |d| d.as_secs());
         let entry = |at: u64, outcome: Outcome| connectors::Entry {
             connector: "claude".into(),
+            command: String::new(),
             keys: vec!["a".into(), "b".into()],
             at,
             outcome,

@@ -66,6 +66,10 @@ impl Outcome {
 pub struct Entry {
     /// The connector's id.
     pub connector: String,
+    /// Its command when this was sent: a connector deleted and added again with the same command
+    /// still knows what reached it.
+    #[serde(default)]
+    pub command: String,
     /// The items' keys ([`Item::key`]).
     pub keys: Vec<String>,
     /// Seconds since the Unix epoch.
@@ -80,11 +84,15 @@ pub struct Log {
 }
 
 impl Log {
-    /// Of `items`, how many already reached `connector`.
-    pub fn already_sent(&self, connector: &str, items: &[Item]) -> usize {
+    /// Of `items`, how many already reached the connector with this id, or one with the same
+    /// command.
+    pub fn already_sent(&self, connector: &str, command: &str, items: &[Item]) -> usize {
+        let same = |e: &Entry| {
+            e.connector == connector || (!e.command.is_empty() && e.command == command)
+        };
         let sent = |key: &str| {
             self.entries.iter().any(|e| {
-                e.connector == connector && e.outcome.delivered() && e.keys.iter().any(|k| k == key)
+                same(e) && e.outcome.delivered() && e.keys.iter().any(|k| k == key)
             })
         };
         items.iter().filter(|i| sent(&i.key)).count()
@@ -103,9 +111,5 @@ impl Log {
             .iter()
             .rev()
             .filter(move |e| e.connector == connector)
-    }
-
-    pub fn forget(&mut self, connector: &str) {
-        self.entries.retain(|e| e.connector != connector);
     }
 }

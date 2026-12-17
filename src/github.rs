@@ -467,11 +467,23 @@ fn replace_once(body: &str, old: &str, new: &str) -> Replaced {
     if old.is_empty() || old == new {
         return Replaced::Unchanged;
     }
-    // `old` inside a `new` already there (a rerun after `old` grew into `new`) isn't another copy.
-    let news = lines_at(body, new);
-    let olds: Vec<usize> = lines_at(body, old)
-        .into_iter()
-        .filter(|&at| !news.iter().any(|&n| (n..n + new.len()).contains(&at)))
+    // A match lying wholly inside a match of the other text is part of it, not a copy: `old`
+    // inside a `new` already there (a rerun after `old` grew into `new`), and `new` inside the
+    // `old` it is cut down from ("Add tests." in "Add tests.\nCover refunds.").
+    let inside = |at: usize, len: usize, of: &[usize], of_len: usize| {
+        len < of_len && of.iter().any(|&o| o <= at && at + len <= o + of_len)
+    };
+    let all_news = lines_at(body, new);
+    let all_olds = lines_at(body, old);
+    let news: Vec<usize> = all_news
+        .iter()
+        .copied()
+        .filter(|&at| !inside(at, new.len(), &all_olds, old.len()))
+        .collect();
+    let olds: Vec<usize> = all_olds
+        .iter()
+        .copied()
+        .filter(|&at| !inside(at, old.len(), &all_news, new.len()))
         .collect();
     match (&olds[..], news.is_empty()) {
         ([], _) => Replaced::Unchanged,
@@ -701,6 +713,19 @@ mod tests {
         );
         assert_eq!(
             replace_once("Split", "Split it.", "Split"),
+            Replaced::Unchanged
+        );
+        // Cut down to its first line: the rest goes, and a rerun changes nothing.
+        let Replaced::Body(shorter) = replace_once(
+            "A\n\nAdd tests.\nCover refunds.",
+            "Add tests.\nCover refunds.",
+            "Add tests.",
+        ) else {
+            panic!("a shorter edit is sent")
+        };
+        assert_eq!(shorter, "A\n\nAdd tests.");
+        assert_eq!(
+            replace_once(&shorter, "Add tests.\nCover refunds.", "Add tests."),
             Replaced::Unchanged
         );
         assert_eq!(replace_once("x", "", "y"), Replaced::Unchanged);

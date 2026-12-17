@@ -801,3 +801,85 @@ fn same_words(opened: Opened) {
     );
     assert!(unsent(&rt).is_empty());
 }
+
+#[test]
+fn a_guide_never_mirrors_or_posts_into_another_repositorys_pr_of_the_same_number() {
+    variant(
+        module_path!(),
+        "a_guide_never_mirrors_or_posts_into_another_repositorys_pr_of_the_same_number",
+        false,
+        other_repository,
+    );
+}
+
+fn other_repository(opened: Opened) {
+    use super::guide_paired::real_pr_guide;
+    let mut rt = opened.rt;
+    let _fake = real_pr_guide(&mut rt);
+    review(&mut rt, |r| r.line_comments.push(name_it("Name it fresh")));
+    assert_eq!(queued(&rt), ["**Blocking:** Name it fresh"]);
+
+    // The inbox is switched to another repository whose PR #42 has its own pending review
+    // (Back to demo, then Connect with that repository's folder); the guide stays open.
+    fs::copy(
+        "rest/repos_test_project_pulls_42_files_per_page_100.json",
+        "rest/repos_test_other_pulls_42_files_per_page_100.json",
+    )
+    .unwrap();
+    fs::write(
+        "rest/repos_test_other.json",
+        json!({"full_name": "test/other", "default_branch": "main", "allow_merge_commit": false})
+            .to_string(),
+    )
+    .unwrap();
+    let git = fs::read_to_string("git").unwrap();
+    let other = git.replace(
+        "remote) echo https://github.com/test/project.git",
+        "remote) echo https://github.com/test/other.git",
+    );
+    assert_ne!(git, other);
+    fs::write("git", other).unwrap();
+    rt.update(|s, _| {
+        crate::views::review::job::back(s);
+        s.prs_ui.tab = PrTab::Conversation;
+    });
+    settle(&mut rt);
+    rt.click("prs/disconnect");
+    settle(&mut rt);
+    assert!(rt.state.github.live.is_none());
+    connect(&mut rt);
+    assert_eq!(
+        rt.state.github.live.as_ref().unwrap().repo.name,
+        "test/other"
+    );
+    assert!(rt.state.review.is_some(), "the guide is still open");
+    review(&mut rt, |r| {
+        r.line_comments.push(LineComment {
+            id: 9,
+            text: "Brand new".into(),
+            ..name_it("")
+        });
+        r.section_comments.push(SectionComment {
+            id: 10,
+            section: 0,
+            text: "Split this chapter.".into(),
+            severity: Severity::Nit,
+        });
+    });
+    run(&mut rt, 0.5);
+    assert!(queued(&rt).is_empty(), "nothing mirrored into the other PR");
+    assert!(
+        rt.state.prs_ui.review.text.is_empty(),
+        "nor into its summary"
+    );
+
+    // And nothing is posted there.
+    let _ = fs::remove_file("last-request");
+    rt.update(|s, tx| dialogs::open_submit(s, ReviewAction::Comment, tx));
+    run(&mut rt, 0.1);
+    post(&mut rt);
+    settle(&mut rt);
+    assert!(rt.state.review_ui.dialogs.sending.is_none());
+    assert!(!Path::new("last-request").exists(), "no review sent");
+    assert!(rt.state.review.as_ref().unwrap().posted.is_empty());
+}

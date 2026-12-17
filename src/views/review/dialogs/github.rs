@@ -136,6 +136,10 @@ struct Work {
 /// the notes it sent, which is not the reader removing them.
 fn sync(s: &mut State, tx: &mut Tx) {
     let Some(n) = pr(s) else { return };
+    // Its PR is another repository's.
+    if elsewhere(s, n) {
+        return;
+    }
     if s.review_ui.dialogs.sending.is_none() {
         adopt(s, n, tx);
     }
@@ -293,8 +297,20 @@ fn needs_review(s: &State, action: ReviewAction, news: &[PostedComment]) -> bool
         || (action != ReviewAction::Comment && Some(action) != standing)
 }
 
+/// The inbox shows another repository than the one the open guide's PR `n` is of: it was
+/// switched to one with a PR of the same number.
+fn elsewhere(s: &State, n: u32) -> bool {
+    s.github
+        .live
+        .as_ref()
+        .is_some_and(|l| !crate::views::review::job::remember::session_of(s, &l.repo, n))
+}
+
 /// Why the pending review can't be posted as `action` now, or `None` when it can.
 pub(super) fn blocked(s: &State, n: u32, action: ReviewAction) -> Option<&'static str> {
+    if elsewhere(s, n) {
+        return Some("This guide is for a pull request in another repository");
+    }
     let Some(Plan { news, edits, unknown, .. }) = plan(s, n) else {
         return pending::blocked(s, n, kind(action)).or(Some("No review is open"));
     };

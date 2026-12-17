@@ -55,12 +55,18 @@ pub(crate) fn reviews_dir() -> Option<PathBuf> {
 }
 
 /// The memory saved for `key` in the reviews folder `dir`; empty when there is none. A record
-/// that can't be read is moved aside to `<name>.json.bad` and the error is a sentence for the
-/// reviewer; the next load starts empty and the next save works.
+/// that doesn't parse is moved aside to `<name>.json.bad`, so the next load starts empty and
+/// the next save works; one that can't be read (permissions, IO) stays where it is. Either
+/// way the error is a sentence for the reviewer.
 pub(crate) fn load_memory(dir: &Path, key: &MemoryKey) -> Result<Memory, String> {
     let path = key.file(dir);
     progress::read(&path).map(|r| r.memory).map_err(|e| {
-        let _ = fs::rename(&path, path.with_extension("json.bad"));
+        let unparsable = e
+            .get_ref()
+            .is_some_and(|inner| inner.is::<serde_json::Error>());
+        if unparsable {
+            let _ = fs::rename(&path, path.with_extension("json.bad"));
+        }
         format!("Could not restore review. {e}")
     })
 }
@@ -345,5 +351,18 @@ mod tests {
         fs::write(&path, "{ not json").unwrap();
         assert!(save_memory(&dir.0, &key, &memory()).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_for_another_reason_stays_where_it_is() {
+        let dir = Dir::new("ioerror");
+        let key = local("feat", false);
+        let path = key.file(&dir.0);
+        // Reading a folder fails with an IO error, not a parse error.
+        fs::create_dir_all(&path).unwrap();
+        let err = load_memory(&dir.0, &key).unwrap_err();
+        assert!(err.starts_with("Could not restore review."), "{err}");
+        assert!(path.is_dir(), "left in place");
+        assert!(!path.with_extension("json.bad").exists());
     }
 }

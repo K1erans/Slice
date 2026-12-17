@@ -870,13 +870,177 @@ fn a_kept_comment_whose_file_left_becomes_a_general_one() {
     let mut r = review(vec![b_v1()], two_chapters(), rev("2"));
     m.restore(&mut r, &rev("2"));
     assert_eq!(r.global_comments.len(), 1);
-    assert_eq!(r.global_comments[0].id, 1);
+    let c = &r.global_comments[0];
+    assert_eq!((c.id, c.text.as_str()), (1, "Check the amount"));
+    assert_eq!(r.post_mark(c.id, &c.text, c.severity), PostMark::Posted);
     assert!(
-        r.global_comments[0]
-            .text
-            .starts_with("Earlier, on `a.rs` line 2:")
+        r.outgoing().is_empty(),
+        "a kept posted comment is not sent again"
     );
     assert_eq!(r.carry_over[0].status, CarryStatus::Gone);
+}
+
+#[test]
+fn a_kept_never_sent_comment_whose_file_left_names_its_place() {
+    let mut r = worked();
+    r.line_comments[0].file = "c.rs".into();
+    let mut m = captured(&r);
+    m.decisions.insert(1, CarryDecision::Kept);
+    let mut r2 = review(vec![a_v1(), b_v1()], two_chapters(), rev("2"));
+    m.restore(&mut r2, &rev("2"));
+    let c = r2.global_comments.iter().find(|c| c.id == 1).unwrap();
+    assert!(
+        c.text.starts_with("Earlier, on `c.rs` line 2:"),
+        "{}",
+        c.text
+    );
+}
+
+#[test]
+fn a_kept_posted_chapter_comment_whose_chapter_left_is_not_resent() {
+    let mut m = posted_round();
+    m.decisions.insert(2, CarryDecision::Kept);
+    let g = guide(vec![chapter("Something else", &["a.rs"], &[], &[])], &[]);
+    let mut r = review(vec![a_v1(), b_v1()], g, rev("2"));
+    m.restore(&mut r, &rev("2"));
+    let c = r.global_comments.iter().find(|c| c.id == 2).unwrap();
+    assert_eq!(c.text, "Audit format?");
+    assert!(r.outgoing().is_empty(), "{:?}", r.outgoing());
+}
+
+#[test]
+fn the_changed_flag_survives_a_restart_at_the_new_revision() {
+    let m = captured(&worked());
+    let a_v2 = file(
+        "a.rs",
+        &["fn refund() {", "    charge.reverse(amount)?;", "}"],
+    );
+    let mut r = review(vec![a_v2.clone(), b_v1()], two_chapters(), rev("2"));
+    let got = m.restore(&mut r, &rev("2"));
+    assert_eq!(got.changed, vec![0]);
+    let mut m2 = m.clone();
+    m2.capture(&r, got.stop, got.act, &got.visited);
+    let mut again = review(vec![a_v2.clone(), b_v1()], two_chapters(), rev("2"));
+    let got2 = m2.restore(&mut again, &rev("2"));
+    assert_eq!(got2.changed, vec![0], "flag survives the restart");
+    assert_eq!(again.changed, BTreeSet::from([0]));
+
+    // Read again (the app drops it from r.changed): the flag is gone for good.
+    again.changed.clear();
+    let mut m3 = m2.clone();
+    m3.capture(&again, None, 0, &got2.visited);
+    let mut third = review(vec![a_v2.clone(), b_v1()], two_chapters(), rev("2"));
+    assert!(m3.restore(&mut third, &rev("2")).changed.is_empty());
+
+    // Ticked again: the flag is gone too.
+    let mut ticked = review(vec![a_v2.clone(), b_v1()], two_chapters(), rev("2"));
+    m2.restore(&mut ticked, &rev("2"));
+    ticked.reviewed[0] = true;
+    let mut m4 = m2.clone();
+    m4.capture(&ticked, None, 0, &got2.visited);
+    let mut fourth = review(vec![a_v2, b_v1()], two_chapters(), rev("2"));
+    assert!(m4.restore(&mut fourth, &rev("2")).changed.is_empty());
+    assert_eq!(fourth.reviewed, vec![true, true]);
+}
+
+#[test]
+fn an_old_chapter_memory_without_a_changed_mark_loads() {
+    let m: Memory = serde_json::from_str(
+        r#"{"chapters":[{"title":"Refunds","files":["a.rs"],"reviewed":true}]}"#,
+    )
+    .unwrap();
+    assert!(!m.chapters[0].changed);
+}
+
+#[test]
+fn a_posted_chapter_comment_survives_a_guideless_restore_and_capture() {
+    let mut r = worked();
+    r.record_post(1.0, ReviewAction::Comment, true);
+    let m = captured(&r);
+    let mut bare = Review::new(ReviewTarget::LocalChanges, vec![a_v1(), b_v1()]);
+    bare.real = r.real.clone();
+    m.restore(&mut bare, &rev("1"));
+    let mut m2 = m.clone();
+    m2.capture(&bare, None, 0, &[]);
+    let mut back = review(vec![a_v1(), b_v1()], two_chapters(), rev("1"));
+    m2.restore(&mut back, &rev("1"));
+    let ids: Vec<u64> = back
+        .section_comments
+        .iter()
+        .map(|c| c.id)
+        .chain(back.carry_over.iter().map(|e| e.id))
+        .collect();
+    assert!(ids.contains(&2), "posted chapter comment 2 lost: {ids:?}");
+}
+
+#[test]
+fn a_posted_line_comment_whose_lines_changed_survives_capture() {
+    let mut r = worked();
+    r.record_post(1.0, ReviewAction::Comment, true);
+    let m = captured(&r);
+    let a_v2 = file("a.rs", &["fn refund() {", "    charge.undo(total);", "}"]);
+    let mut r2 = review(vec![a_v2.clone(), b_v1()], two_chapters(), rev("2"));
+    m.restore(&mut r2, &rev("2"));
+    let mut m2 = m.clone();
+    m2.capture(&r2, None, 0, &[true, true]);
+    let mut r3 = review(vec![a_v2, b_v1()], two_chapters(), rev("2"));
+    m2.restore(&mut r3, &rev("2"));
+    let e = r3
+        .carry_over
+        .iter()
+        .find(|e| e.id == 1)
+        .expect("still carried");
+    assert_eq!((e.status, e.never_sent), (CarryStatus::Changed, false));
+}
+
+#[test]
+fn a_reader_on_the_tests_or_everything_else_card_comes_back_there() {
+    let mut g = two_chapters();
+    g.unplaced = vec!["c.rs".into()];
+    let mut r = review(vec![a_v1(), b_v1()], g.clone(), rev("1"));
+    r.reviewed = vec![true, false];
+    let mut m = Memory::default();
+    m.capture(&r, Some(2), 1, &[true, false]);
+    let mut back = review(vec![a_v1(), b_v1()], g.clone(), rev("1"));
+    let got = m.restore(&mut back, &rev("1"));
+    assert_eq!((got.stop, got.act), (Some(2), 1), "Everything else card");
+
+    // A regenerated guide with one more chapter: still the same card, past the chapters.
+    let mut g3 = g.clone();
+    g3.sections.push(chapter("Third", &["c.rs"], &[], &[]));
+    let mut more = review(vec![a_v1(), b_v1()], g3, rev("1"));
+    assert_eq!(m.restore(&mut more, &rev("1")).stop, Some(3));
+
+    // That card is gone: back on the Briefing.
+    let mut none = review(vec![a_v1(), b_v1()], two_chapters(), rev("1"));
+    let got = m.restore(&mut none, &rev("1"));
+    assert_eq!((got.stop, got.act), (None, 0));
+}
+
+#[test]
+fn chapters_with_equal_titles_match_by_their_files_first() {
+    let g = guide(
+        vec![
+            chapter("Same", &["a.rs"], &[], &[]),
+            chapter("Same", &["b.rs"], &[], &[]),
+        ],
+        &[],
+    );
+    let mut r = review(vec![a_v1(), b_v1()], g, rev("1"));
+    r.reviewed = vec![false, true];
+    let mut m = Memory::default();
+    m.capture(&r, None, 0, &[false, true]);
+    let g2 = guide(
+        vec![
+            chapter("Same", &["b.rs"], &[], &[]),
+            chapter("Same", &["a.rs"], &[], &[]),
+        ],
+        &[],
+    );
+    let mut r2 = review(vec![a_v1(), b_v1()], g2, rev("1"));
+    let got = m.restore(&mut r2, &rev("1"));
+    assert_eq!(r2.reviewed, vec![true, false]);
+    assert!(got.changed.is_empty(), "{:?}", got.changed);
 }
 
 #[test]

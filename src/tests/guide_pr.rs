@@ -313,4 +313,20 @@ fn layout_shortcut(opened: Opened) {
     settle(&mut rt);
     assert_ne!(rt.state.diff_mode, before, "⌘⇧D switches the diff layout");
     assert!(job::ready_shown(&rt.state), "still on the guide");
+
+    // A key the guide page leaves alone still reaches the inbox: ⌘3 shows Waiting on you.
+    rt.key(KeyEvent {
+        key: Key::Command('3'),
+        mods: Mods {
+            cmd: true,
+            ctrl: true,
+            ..Mods::default()
+        },
+    });
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.github.live.as_ref().unwrap().filter,
+        crate::state::PrFilter::WaitingOnYou,
+        "⌘3 filters the inbox"
+    );
 }

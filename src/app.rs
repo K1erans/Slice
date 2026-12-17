@@ -349,8 +349,12 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.github.live.is_some() || s.github.dialog.is_some() || s.github.busy() {
         if is("mod+q") {
             tx.quit();
-        } else if pr_guide_shown(s) && s.github.dialog.is_none() && !is("mod+shift+d") {
-            return views::review::on_key(s, ev, tx);
+        } else if pr_guide_shown(s)
+            && s.github.dialog.is_none()
+            && !is("mod+shift+d")
+            && views::review::on_key(s, ev, tx)
+        {
+            // The guide page took it; keys it leaves go on to the inbox's shortcuts below.
         } else if s.github.live.is_some() && !s.github.busy() && s.github.dialog.is_none() {
             if is("mod+3") || is("mod+4") {
                 views::pull_requests::filter(s, if is("mod+3") { PrFilter::WaitingOnYou } else { PrFilter::Yours }, tx);

@@ -67,6 +67,19 @@ impl Fake {
         self.calls.lock().unwrap().clone()
     }
 
+    /// Waits until the worker was called `n` times: a Running entry shows just before its call.
+    fn settled(&self, n: usize) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.calls().len() < n {
+            assert!(
+                Instant::now() < until,
+                "the worker was called {} times",
+                self.calls().len()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn heads(&self) -> Vec<(u32, String)> {
         self.calls()
             .into_iter()
@@ -345,6 +358,7 @@ fn queue(opened: Opened) {
     wait(&mut rt, "two runs", |s| {
         count(s, &Outcome::Running) == MAX_RUNNING
     });
+    fake.settled(2);
     run(&mut rt, 0.3);
     assert_eq!(count(&rt.state, &Outcome::Running), 2);
     assert_eq!(
@@ -623,6 +637,7 @@ fn the_queue_runs_two_at_once_and_a_failure_skips_the_rest() {
         }
     });
     wait(&mut rt, "two runs", |s| count(s, &Outcome::Running) == 2);
+    fake.settled(2);
     run(&mut rt, 0.2);
     assert_eq!(
         count(&rt.state, &Outcome::Queued),

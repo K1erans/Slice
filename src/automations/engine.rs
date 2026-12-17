@@ -27,6 +27,8 @@ pub const MAX_RUNNING: usize = 2;
 
 /// Seconds between checks of the job store for doors that waiting rules need.
 const DOORS_EVERY: f64 = 2.0;
+/// Seconds between looks at running jobs.
+const RUNS_EVERY: f64 = 0.5;
 
 #[derive(Default)]
 pub struct Runtime {
@@ -176,7 +178,9 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.automations.finish(&u.repo, u.entry, u.outcome);
     }
     let check_doors = finished || now >= s.automations.next_doors;
-    if let Ok(ctx) = work::context(s) {
+    if (!arrived.is_empty() || check_doors)
+        && let Ok(ctx) = work::context(s)
+    {
         let awaiting: Vec<Pending> = s.automations.awaiting.clone();
         for wait in awaiting
             .iter()
@@ -201,9 +205,12 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     {
         tx.wake_at(rt.next_doors);
     }
-    // What the evaluations above queued starts on the next poll.
-    if rt.runs.busy() || !rt.reads.is_empty() {
-        tx.wake_at(now + 0.1);
+    // Files reads are short and a rule waits on them; runs take minutes, and their log can lag a moment. What the
+    // evaluations above queued starts on the next poll.
+    if !rt.reads.is_empty() {
+        tx.wake_at(now + 0.05);
+    } else if rt.runs.busy() {
+        tx.wake_at(now + RUNS_EVERY);
     }
     rt.save();
     changed

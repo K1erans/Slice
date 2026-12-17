@@ -644,7 +644,9 @@ fn the_queue_runs_two_at_once_and_a_failure_skips_the_rest() {
         2,
         "the third run's two actions wait"
     );
-    assert_eq!(fake.heads(), [(1, "h1".into()), (2, "h2".into())]);
+    let mut heads = fake.heads();
+    heads.sort();
+    assert_eq!(heads, [(1, "h1".into()), (2, "h2".into())]);
     let fail = Arc::new(AtomicBool::new(true));
     let calls = fake.calls.clone();
     rt.state.automations.worker = Some(Arc::new(move |_, target, action, trigger, _| {
@@ -775,4 +777,299 @@ fn chain(opened: Opened) {
     assert_eq!(fake.runs(), runs);
     assert_eq!(engine::log(&rt.state).len(), 2);
     fs::remove_file("changed").unwrap();
+}
+
+one!(
+    a_run_new_commits_cancelled_runs_again_on_the_new_head,
+    worker_saw_new_commits
+);
+
+/// `work::run` finds the head moved before a refresh saw it and ends the run Cancelled(new commits). The next refresh
+/// sees the new head and considers the Opened rule there once with its original event.
+fn worker_saw_new_commits(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = Fake::default();
+    let calls = fake.calls.clone();
+    rt.state.automations.worker = Some(Arc::new(move |_c, t, a, tr, _cancel| {
+        let mut c = calls.lock().unwrap();
+        c.push((t.clone(), a.clone(), tr.clone()));
+        if c.len() == 1 {
+            Outcome::Cancelled("New commits on the pull request".into())
+        } else {
+            Outcome::Done("Fine".into())
+        }
+    }));
+    connect(&mut rt);
+    save(&mut rt, vec![rule("open", Event::Opened, vec![])]);
+    tick(&mut rt);
+    list(vec![row(7, "s7", |_| {})]);
+    tick(&mut rt);
+    wait(&mut rt, "the first run to end", |s| {
+        count(
+            s,
+            &Outcome::Cancelled("New commits on the pull request".into()),
+        ) == 1
+    });
+    tick(&mut rt);
+    run(&mut rt, 0.3);
+    assert_eq!(
+        fake.heads(),
+        [(7, "s7".into())],
+        "the same head waits for its push"
+    );
+    list(vec![row(7, "t7", |_| {})]);
+    tick(&mut rt);
+    wait(&mut rt, "the run on the new head", |s| done(s) == 1);
+    tick(&mut rt);
+    run(&mut rt, 0.3);
+    assert_eq!(fake.heads(), [(7, "s7".into()), (7, "t7".into())]);
+    let last = engine::log(&rt.state).last().unwrap().clone();
+    assert_eq!((last.head.as_str(), last.event), ("t7", Event::Opened));
+    assert!(engine::waiting(&rt.state).is_empty());
+}
+
+one!(a_door_wait_moves_to_the_new_head, door_wait_moves);
+
+/// An Opened rule waiting for doors on a head that moves waits again on the new head with its event.
+fn door_wait_moves(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = Fake::install(&mut rt);
+    connect(&mut rt);
+    save(
+        &mut rt,
+        vec![rule("door", Event::Opened, vec![Condition::AnyOneWay])],
+    );
+    tick(&mut rt);
+    list(vec![row(7, "s7", |_| {})]);
+    tick(&mut rt);
+    let heads = |s: &State| -> Vec<(u32, String)> {
+        engine::waiting(s)
+            .iter()
+            .map(|p| (p.pr, p.head.clone()))
+            .collect()
+    };
+    assert_eq!(heads(&rt.state), [(7, "s7".into())]);
+    list(vec![row(7, "t7", |_| {})]);
+    tick(&mut rt);
+    assert_eq!(heads(&rt.state), [(7, "t7".into())]);
+    assert_eq!(engine::waiting(&rt.state)[0].event, Event::Opened);
+    let store = crate::views::review::job::pr_store(&rt.state).unwrap();
+    store
+        .set_doors(7, "t7", None, &[Some(DoorKind::OneWay)])
+        .unwrap();
+    wait(&mut rt, "the waiting rule", |s| done(s) == 1);
+    assert_eq!(fake.heads(), [(7, "t7".into())]);
+}
+
+one!(deleting_a_rule_cancels_its_runs, deleted);
+
+/// Three runs, two slots: deleting the rule cancels the queued run and stops both running ones.
+fn deleted(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = Fake::held(&mut rt);
+    list(vec![row(7, "a7", |_| {}), row(8, "a8", |_| {})]);
+    connect(&mut rt);
+    save(&mut rt, vec![rule("push", Event::Pushed, vec![])]);
+    tick(&mut rt);
+    list(vec![row(7, "b7", |_| {}), row(8, "b8", |_| {})]);
+    push(&mut rt);
+    wait(&mut rt, "two runs", |s| {
+        count(s, &Outcome::Running) == MAX_RUNNING
+    });
+    fake.settled(2);
+    save(&mut rt, vec![]);
+    assert_eq!(
+        count(&rt.state, &Outcome::Cancelled("Rule deleted".into())),
+        3,
+        "{:?}",
+        outcomes(&rt.state)
+    );
+    fake.release();
+    run(&mut rt, 0.5);
+    assert_eq!(fake.calls().len(), 2, "the queued run never ran");
+    assert_eq!(
+        count(&rt.state, &Outcome::Cancelled("Rule deleted".into())),
+        3,
+        "a stopped run's late outcome is ignored"
+    );
+    fs::remove_file("changed").unwrap();
+}
+
+one!(
+    changing_or_disabling_a_rule_cancels_its_queued_runs,
+    changed_rule
+);
+
+/// Editing a rule cancels its queued run and lets the running ones finish; turning it off stops them all.
+fn changed_rule(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = Fake::held(&mut rt);
+    list(vec![row(7, "a7", |_| {}), row(8, "a8", |_| {})]);
+    connect(&mut rt);
+    let mut push_rule = rule("push", Event::Pushed, vec![]);
+    save(&mut rt, vec![push_rule.clone()]);
+    tick(&mut rt);
+    list(vec![row(7, "b7", |_| {}), row(8, "b8", |_| {})]);
+    push(&mut rt);
+    wait(&mut rt, "two runs", |s| {
+        count(s, &Outcome::Running) == MAX_RUNNING
+    });
+    fake.settled(2);
+    push_rule.name = "Renamed".into();
+    save(&mut rt, vec![push_rule.clone()]);
+    assert_eq!(
+        count(&rt.state, &Outcome::Cancelled("Rule changed".into())),
+        1
+    );
+    assert_eq!(count(&rt.state, &Outcome::Running), 2);
+    push_rule.enabled = false;
+    save(&mut rt, vec![push_rule]);
+    assert_eq!(
+        count(&rt.state, &Outcome::Cancelled("Rule turned off".into())),
+        2
+    );
+    fake.release();
+    run(&mut rt, 0.5);
+    assert_eq!(fake.calls().len(), 2);
+    fs::remove_file("changed").unwrap();
+}
+
+/// The run log names a connector by its name when the entry is written, and by its id once it is gone.
+#[test]
+fn the_log_names_the_connector() {
+    let mut rt = app();
+    rt.update(|s, _| {
+        crate::views::pull_requests::scene_live_list(s);
+        let pr = &mut s.github.live.as_mut().unwrap().prs[0];
+        pr.head_sha = "h1".into();
+        s.connectors.list = vec![crate::connectors::Connector {
+            id: "c1".into(),
+            name: "Claude Code".into(),
+            command: "true".into(),
+            mode: crate::connectors::Mode::Background,
+            session: None,
+        }];
+    });
+    let _fake = Fake::held(&mut rt);
+    let n = rt.state.github.live.as_ref().unwrap().prs[0].number;
+    let mut send = rule("send", Event::Pushed, vec![]);
+    send.actions = vec![
+        Action::SendFindings {
+            connector: "c1".into(),
+        },
+        Action::SendFindings {
+            connector: "gone".into(),
+        },
+    ];
+    rt.update(|s, _| engine::queue_for_test(s, &send, n, Event::Pushed));
+    let actions: Vec<String> = engine::log(&rt.state)
+        .iter()
+        .map(|e| e.action.clone())
+        .collect();
+    assert_eq!(
+        actions,
+        ["Send findings to Claude Code", "Send findings to gone"]
+    );
+}
+
+one!(idle_polls_and_previews_build_no_context, no_context);
+
+/// With nothing waiting, polling doesn't build an action context; a preview needs only the job store.
+fn no_context(opened: Opened) {
+    let mut rt = opened.rt;
+    let _fake = Fake::install(&mut rt);
+    connect(&mut rt);
+    save(&mut rt, vec![rule("push", Event::Pushed, vec![])]);
+    let before = engine::contexts();
+    run(&mut rt, 5.0);
+    let _ = engine::preview(&rt.state, &rule("p", Event::Opened, vec![]));
+    assert_eq!(engine::contexts(), before);
+}
+
+one!(a_files_wait_survives_a_restart, files_restart);
+
+/// A rule waiting on changed files whose read failed still runs after Slice restarts.
+fn files_restart(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = Fake::install(&mut rt);
+    // The fixture doesn't answer `pulls/7` until it is written below, so reading #7's files fails.
+    let pr7 = "rest/repos_test_project_pulls_7.json";
+    list(vec![row(7, "a7", |_| {})]);
+    connect(&mut rt);
+    save(
+        &mut rt,
+        vec![rule(
+            "rs",
+            Event::Pushed,
+            vec![Condition::ChangedPaths(vec!["*.rs".into()])],
+        )],
+    );
+    tick(&mut rt);
+    list(vec![row(7, "b7", |_| {})]);
+    tick(&mut rt);
+    run(&mut rt, 0.3);
+    assert!(fake.calls().is_empty(), "the read failed");
+    drop(rt);
+    fs::create_dir_all("rest").unwrap();
+    fs::write(pr7, r#"{"number":7,"head":{"sha":"b7"}}"#).unwrap();
+    let mut rt = demo().rt;
+    let fake = Fake::install(&mut rt);
+    connect(&mut rt);
+    wait(&mut rt, "the waiting rule", |s| done(s) == 1);
+    assert_eq!(fake.heads(), [(7, "b7".into())]);
+}
+
+/// The connected repository's ledger file.
+fn ledger(s: &State) -> std::path::PathBuf {
+    let dir = crate::theme::store::config_dir()
+        .unwrap()
+        .join("automations");
+    let name = &s.github.live.as_ref().unwrap().repo.name;
+    crate::automations::store::repo_dir(&dir, name).join("ledger.json")
+}
+
+one!(off_the_page_the_tick_reads_only_the_list, off_page_list);
+
+/// Off the Pull requests page a refresh reads the list but not the selected PR's detail, keeps that PR's files, still
+/// starts its events, and writes the ledger only when something changed.
+fn off_page_list(opened: Opened) {
+    let mut rt = opened.rt;
+    fs::rename("gh", "gh-real").unwrap();
+    script(
+        Path::new("gh"),
+        "#!/bin/sh\necho \"$6\" >> gets\nexec \"$(dirname \"$0\")/gh-real\" \"$@\"\n",
+    );
+    let details = || {
+        fs::read_to_string("gets")
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| *l == "repos/test/project/issues/42/comments?per_page=100")
+            .count()
+    };
+    let fake = Fake::install(&mut rt);
+    connect(&mut rt);
+    save(&mut rt, vec![rule("push", Event::Pushed, vec![])]);
+    rt.update(|s, _| s.navigate(Route::Automations));
+    tick(&mut rt);
+    let read = details();
+    let files = rt.state.github.live.as_ref().unwrap().prs[0].files.len();
+    assert!(files > 0);
+    fs::remove_file(ledger(&rt.state)).unwrap();
+    tick(&mut rt);
+    assert!(
+        !ledger(&rt.state).exists(),
+        "an unchanged refresh doesn't write the ledger"
+    );
+    push(&mut rt);
+    wait(&mut rt, "the push on the selected PR", |s| done(s) == 1);
+    assert_eq!(fake.heads(), [(42, "def".into())]);
+    assert_eq!(details(), read, "no detail read off the page");
+    assert_eq!(
+        rt.state.github.live.as_ref().unwrap().prs[0].files.len(),
+        files,
+        "the selected PR keeps its files"
+    );
+    assert!(ledger(&rt.state).exists());
+    fs::remove_file("changed").unwrap();
+    fs::rename("gh-real", "gh").unwrap();
 }

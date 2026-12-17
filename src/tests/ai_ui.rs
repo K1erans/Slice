@@ -492,3 +492,26 @@ fn ask_ai_shows_a_failed_read_and_tries_again() {
     wait(&mut rt, "the answer", |rt| shows(rt, "Answer 1"));
 }
 
+#[test]
+fn run_says_why_it_waits_while_another_tool_runs() {
+    let repo = changed_repo();
+    let fake = Fake::new();
+    fake.touch("tour.slow");
+    let mut rt = tools_tab(&repo, &fake);
+    press(&mut rt, "tools/method/tour");
+    wait(&mut rt, "the tour's card", drawn("tools/run"));
+    press(&mut rt, "tools/run");
+    wait(&mut rt, "the tour running", |rt| {
+        rt.find("tools/running").is_some() && fake.pids().len() == 1
+    });
+    press(&mut rt, "tools/method/ai");
+    wait(&mut rt, "AI review's card", drawn("tools/summary"));
+    assert!(
+        shows(&rt, "Code tour is running. One tool runs at a time."),
+        "Run says why it waits"
+    );
+    rt.click("tools/run");
+    settle(&mut rt);
+    assert_eq!(fake.runs(), 1, "Run does nothing while the tour runs");
+}
+

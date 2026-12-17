@@ -161,9 +161,16 @@ impl Panel {
     }
 
     fn running(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|s| matches!(s.phase, Phase::Running(_)))
+        self.running_tool().is_some()
+    }
+
+    /// The tool running now: one runs at a time.
+    pub(super) fn running_tool(&self) -> Option<Tool> {
+        SLOTS
+            .into_iter()
+            .zip(&self.slots)
+            .find(|(_, s)| matches!(s.phase, Phase::Running(_)))
+            .map(|(tool, _)| tool)
     }
 
     /// The current result of `tool`, and whether it is for an older revision.

@@ -203,18 +203,21 @@ fn summary(s: &State, p: &Panel, tool: Tool, k: &Kit) -> El {
         what_it_does(tool)
     );
     let blocked = real::blocked(s, p);
+    let busy = busy(p);
     let t = target.clone();
-    let run = Button::new(if plan.previous.is_some() {
+    let mut run = Button::new(if plan.previous.is_some() {
         "Run again"
     } else {
         "Run"
     })
     .icon(&icons::SPARKLES)
     .variant(ButtonVariant::Contrast)
-    .disabled(rules_missing)
-    .on_press(move |s: &mut State, tx: &mut Tx| real::run(s, &t, tool, tx))
-    .build(&primary_kit(k))
-    .key("tools/run");
+    .disabled(rules_missing || busy.is_some())
+    .on_press(move |s: &mut State, tx: &mut Tx| real::run(s, &t, tool, tx));
+    if let Some(why) = &busy {
+        run = run.help(why.clone());
+    }
+    let run = run.build(&primary_kit(k)).key("tools/run");
     let t = target.clone();
     let mut head = actions().child(title(tool.name())).child(spacer());
     if p.result(tool).is_some() {
@@ -240,6 +243,7 @@ fn summary(s: &State, p: &Panel, tool: Tool, k: &Kit) -> El {
         None => content.child(
             actions()
                 .child(run)
+                .children(busy.map(|why| hint(why).key("tools/busy")))
                 .children(rules_missing.then(|| hint("Add a rule to run Custom review."))),
         ),
         Some(b) => content.child(shell_pages::blocked(s, b, &TOOLS, k)),
@@ -480,11 +484,26 @@ fn running(p: &Panel, tool: Tool, r: &real::Running, k: &Kit) -> El {
         )
 }
 
+/// Why no tool can start now: another is running ("Code tour is running…").
+fn busy(p: &Panel) -> Option<String> {
+    p.running_tool()
+        .map(|t| format!("{} is running. One tool runs at a time.", t.name()))
+}
+
 /// An error with Try again, which reads the change again first, then runs `tool` (`run_now`)
 /// or shows its summary card.
 fn failure(p: &Panel, tool: Tool, heading: &str, message: String, run_now: bool, k: &Kit) -> El {
     let m = colors();
     let t = p.target.clone();
+    let busy = busy(p);
+    let mut again = Button::new("Try again")
+        .icon(&icons::REFRESH_CW)
+        .variant(ButtonVariant::Contrast)
+        .disabled(busy.is_some())
+        .on_press(move |s: &mut State| real::again(s, &t, tool, run_now));
+    if let Some(why) = busy {
+        again = again.help(why);
+    }
     col()
         .key("tools/error")
         .w_full()
@@ -501,10 +520,7 @@ fn failure(p: &Panel, tool: Tool, heading: &str, message: String, run_now: bool,
         )
         .child(note(message))
         .child(
-            Button::new("Try again")
-                .icon(&icons::REFRESH_CW)
-                .variant(ButtonVariant::Contrast)
-                .on_press(move |s: &mut State| real::again(s, &t, tool, run_now))
+            again
                 .build(&primary_kit(k))
                 .key("tools/try-again")
                 .self_start(),
@@ -513,15 +529,22 @@ fn failure(p: &Panel, tool: Tool, heading: &str, message: String, run_now: bool,
 
 /// The results header: the tool, Run again, and a note when the change has moved on.
 pub(super) fn results_head(p: &Panel, tool: Tool, old: bool, k: &Kit) -> El {
+    let busy = busy(p);
+    let again = |b: Button| match &busy {
+        Some(why) => b.disabled(true).help(why.clone()),
+        None => b,
+    };
     let t = p.target.clone();
-    let again = Button::new("Run again")
-        .icon(&icons::REFRESH_CW)
-        .on_press(move |s: &mut State| real::again(s, &t, tool, false));
+    let again_top = again(
+        Button::new("Run again")
+            .icon(&icons::REFRESH_CW)
+            .on_press(move |s: &mut State| real::again(s, &t, tool, false)),
+    );
     let mut head = col().w_full().gap(10.0).child(
         actions()
             .child(title(tool.name()))
             .child(spacer())
-            .children((!old).then(|| again.build(k).key("tools/again"))),
+            .children((!old).then(|| again_top.build(k).key("tools/again"))),
     );
     if let Some(by) = p.slot(tool).by.clone() {
         head = head.child(hint(by).key("tools/started-by"));
@@ -540,11 +563,13 @@ pub(super) fn results_head(p: &Panel, tool: Tool, old: bool, k: &Kit) -> El {
                     .child(hint("The change has moved on since this ran."))
                     .child(spacer())
                     .child(
-                        Button::new("Run again")
-                            .variant(ButtonVariant::Contrast)
-                            .on_press(move |s: &mut State| real::again(s, &t, tool, false))
-                            .build(&primary_kit(k))
-                            .key("tools/again"),
+                        again(
+                            Button::new("Run again")
+                                .variant(ButtonVariant::Contrast)
+                                .on_press(move |s: &mut State| real::again(s, &t, tool, false)),
+                        )
+                        .build(&primary_kit(k))
+                        .key("tools/again"),
                     ),
             ),
         );

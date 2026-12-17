@@ -20,6 +20,8 @@ pub struct Selection {
     pub chapter: Option<usize>,
     /// The comment being written or opened: a guide comment id, or the open line composer's lines.
     pub comment: Option<Focus>,
+    /// `file` was picked in another mode since the frame was left: the frame scrolls to it.
+    pub reveal: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -82,6 +84,7 @@ pub fn note_frame(s: &mut State) {
     let files = chapter.map(|ci| files_of(s, ci)).unwrap_or_default();
     let Some(sel) = begin(s) else { return };
     sel.chapter = chapter;
+    sel.reveal = false;
     sel.comment = draft.as_ref().map(|d| match d.editing {
         Some(id) => Focus::Comment(id),
         None => Focus::Lines {
@@ -107,6 +110,7 @@ pub fn pick_file(s: &mut State, target: &ReviewTarget, path: &str) {
             ..Selection::default()
         };
     }
+    sel.reveal |= sel.file.as_deref() != Some(path);
     sel.file = Some(path.to_owned());
 }
 
@@ -121,13 +125,14 @@ pub fn pick_lines(s: &mut State, target: &ReviewTarget, lines: Option<Focus>) {
 }
 
 /// The frame opens: land on the chapter holding the selected file (the current one when it
-/// does), and reopen the comment that was being written (unless a guide comment's edit is
-/// still open there).
+/// does), scroll to that file when it was picked elsewhere, and reopen the comment that was
+/// being written (unless a guide comment's edit is still open there).
 pub fn open_frame(s: &mut State) {
     let Some(r) = s.review.as_ref() else { return };
     if !s.review_ui.selection.of(r) || r.guide.is_none() {
         return;
     }
+    let reveal = std::mem::take(&mut s.review_ui.selection.reveal);
     let sel = s.review_ui.selection.clone();
     if let Some(file) = &sel.file {
         let (stop, _) = frame::current(s);
@@ -143,6 +148,13 @@ pub fn open_frame(s: &mut State) {
             .or_else(|| cards.into_iter().find(|ci| files_of(s, *ci).contains(file)));
         if let Some(ci) = holder.filter(|_| !here) {
             frame::go_stop(s, Stop::Card(ci));
+        }
+        let fi = s
+            .review
+            .as_ref()
+            .and_then(|r| r.files.iter().position(|f| &f.path == file));
+        if let Some(fi) = fi.filter(|_| reveal) {
+            s.review_ui.chapters.scroll_to = Some((chapters::file_key(fi), 0.0));
         }
     }
     match sel.comment {

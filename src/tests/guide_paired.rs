@@ -325,6 +325,39 @@ fn connected_pr(opened: Opened) {
 }
 
 #[test]
+fn a_file_picked_in_files_is_scrolled_into_view_in_guided() {
+    let mut rt = app();
+    let target = ReviewTarget::PullRequest(212);
+    rt.update(|s, _| crate::views::review::briefing::sample::ready(s, target.clone(), None));
+    run(&mut rt, 0.3);
+    // The first chapter covers every file: its last is below the others.
+    let (path, fi) = {
+        let r = rt.state.review.as_mut().unwrap();
+        let paths: Vec<String> = r.files.iter().map(|f| f.path.clone()).collect();
+        let first = &mut r.guide.as_mut().unwrap().sections[0];
+        let model = first.diffs[0].clone();
+        first.diffs = paths
+            .iter()
+            .map(|p| crate::guide::DiffRef {
+                file: p.clone(),
+                ..model.clone()
+            })
+            .collect();
+        (paths.last().unwrap().clone(), paths.len() - 1)
+    };
+    rt.update(|s, _| {
+        crate::views::review::selection::pick_file(s, &target, &path);
+        crate::views::review::selection::open_frame(s);
+    });
+    run(&mut rt, 0.5);
+    let at = rt.find(&format!("{}/header", lines::file_key(fi)));
+    assert!(
+        at.is_some_and(|(_, y)| y > 0.0 && y < 900.0),
+        "{path} is on screen: {at:?}"
+    );
+}
+
+#[test]
 fn returning_to_guided_keeps_an_open_comment_edit() {
     variant(
         module_path!(),

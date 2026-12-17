@@ -29,6 +29,8 @@ pub(crate) struct Panel {
     then: Option<Then>,
     /// The checkout and pull request head the change was read at.
     read_at: (Option<Target>, Option<String>),
+    /// The change has moved on since it was read (a run holds off reading it again): every result is out of date.
+    moved: bool,
     pub(super) slots: [Slot; 4],
     /// Custom review's rules for this repository, and the editor. Every panel of a repository holds the same list.
     pub(super) rules: Option<ai::Rules>,
@@ -125,6 +127,7 @@ impl Panel {
             change: Change::Unread,
             then: None,
             read_at: (None, None),
+            moved: false,
             slots: Default::default(),
             rules: None,
             rules_at: None,
@@ -166,7 +169,7 @@ impl Panel {
     /// The current result of `tool`, and whether it is for an older revision.
     pub(super) fn result(&self, tool: Tool) -> Option<(&Outcome, bool)> {
         let (revision, outcome) = self.slot(tool).result.as_ref()?;
-        let old = self.setup().is_some_and(|s| s.revision != *revision);
+        let old = self.moved || self.setup().is_some_and(|s| s.revision != *revision);
         Some((outcome, old))
     }
 
@@ -433,8 +436,15 @@ pub(super) fn can_queue(s: &State, n: u32, f: &ai::Finding) -> bool {
 /// Add to review: on a connected pull request, a comment in its pending review (nothing is sent
 /// to GitHub until the review is submitted); elsewhere the finding is marked to send later.
 pub(super) fn queue(s: &mut State, target: &ReviewTarget, tool: Tool, id: &str, tx: &mut Tx) {
-    let Some(f) = panel(s, target)
-        .and_then(|p| p.report(tool))
+    let Some(p) = panel(s, target) else {
+        return;
+    };
+    // An older revision's lines may name other code now.
+    if p.result(tool).is_none_or(|(_, old)| old) || moved_on(s, p) {
+        return;
+    }
+    let Some(f) = p
+        .report(tool)
         .and_then(|r| r.findings.iter().find(|f| f.id == id))
         .cloned()
     else {
@@ -621,6 +631,8 @@ fn poll_one(s: &mut State, i: usize, now: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    let moved = moved_on(s, &s.prs_ui.real[i]);
+    changed |= std::mem::replace(&mut s.prs_ui.real[i].moved, moved) != moved;
     // Who runs the tools, as of now: a new model or a sign-in changes what would be sent.
     let runner = job::tools_runner(&job::runner(s));
     let location = location(s, &target);

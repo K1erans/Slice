@@ -72,3 +72,50 @@ fn review_and_queue(opened: Opened) {
     assert_eq!(send.feedback.items.len(), 1);
     assert_eq!(send.feedback.place.pr, Some(42));
 }
+
+/// Connects, runs AI review on PR 42 and waits for its two findings, both on test.rs:1.
+fn findings(rt: &mut Runtime<State>) -> Fake {
+    connect(rt);
+    let fake = Fake::new();
+    fake.review(["test.rs", "test.rs"]);
+    rt.state.review_ui.engine = Some(fake.engine());
+    press(rt, "prs/tools-tab");
+    wait(rt, "the summary card", drawn("tools/summary"));
+    press(rt, "tools/run");
+    wait(rt, "the findings", drawn("tools/findings"));
+    fake
+}
+
+#[test]
+fn a_push_while_another_tool_runs_takes_add_to_review_off_the_older_findings() {
+    variant(
+        module_path!(),
+        "a_push_while_another_tool_runs_takes_add_to_review_off_the_older_findings",
+        false,
+        push_while_running,
+    );
+}
+
+fn push_while_running(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = findings(&mut rt);
+    assert!(rt.find("tools/queue/0").is_some());
+
+    // Code tour runs on while a push lands.
+    fake.touch("tour.slow");
+    press(&mut rt, "tools/method/tour");
+    wait(&mut rt, "the tour's summary card", drawn("tools/summary"));
+    press(&mut rt, "tools/run");
+    wait(&mut rt, "the tour running", drawn("tools/running"));
+    rt.state.github.live.as_mut().unwrap().sha = Some("def".into());
+    press(&mut rt, "tools/method/ai");
+
+    // The findings are of the older head: their lines may hold other code now.
+    assert!(rt.find("tools/findings").is_some());
+    assert!(
+        rt.find("tools/queue/0").is_none() && rt.find("tools/queue/1").is_none(),
+        "no Add to review on an older head's findings"
+    );
+    assert!(rt.find("tools/send/0").is_some(), "Send to… stays");
+    assert!(rt.state.prs_ui.queued(42).is_empty());
+}

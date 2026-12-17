@@ -298,3 +298,129 @@ fn comments_and_post(opened: Opened) {
     assert!(!Path::new("last-request").exists() && graphql_log().is_empty());
     assert_eq!(rt.state.review.as_ref().unwrap().posted.len(), 1);
 }
+
+#[test]
+fn a_guide_on_an_older_patch_keeps_its_lines_off_the_new_code() {
+    variant(
+        module_path!(),
+        "a_guide_on_an_older_patch_keeps_its_lines_off_the_new_code",
+        false,
+        older_patch,
+    );
+}
+
+/// The guide shown is a ready real guide of test.rs as `patch`, not the PR's patch now: as
+/// when its read after a push failed (on a remote repository whose connection dropped).
+fn read_at(rt: &mut Runtime<State>, patch: &str) {
+    rt.update(|s, _| {
+        let r = s.review.as_mut().unwrap();
+        r.files
+            .iter_mut()
+            .find(|f| f.path == "test.rs")
+            .unwrap()
+            .unified = patch.into();
+    });
+    run(rt, 0.1);
+}
+
+/// The guide's line composer on test.rs line 1 (new side) holding `body`.
+fn guide_draft(rt: &mut Runtime<State>, body: &str) {
+    rt.update(|s, tx| {
+        crate::views::review::chapters::lines::press_line(
+            s,
+            "test.rs",
+            Side::Additions,
+            1,
+            false,
+            tx,
+        );
+        s.review_ui.chapters.draft_text = rune::TextEdit::new(body);
+    });
+    run(rt, 0.2);
+}
+
+fn press(rt: &mut Runtime<State>, key: &str) {
+    assert!(rt.find(key).is_some(), "{key} is drawn");
+    rt.click(key);
+    run(rt, 0.3);
+}
+
+fn older_patch(opened: Opened) {
+    use super::guide_paired::real_pr_guide;
+    let mut rt = opened.rt;
+    let _fake = real_pr_guide(&mut rt);
+    review(&mut rt, |r| {
+        r.line_comments.push(line(
+            1,
+            Side::Additions,
+            "Name it fresh",
+            Severity::Blocking,
+        ))
+    });
+    assert_eq!(queued(&rt), ["**Blocking:** Name it fresh"]);
+    read_at(&mut rt, "@@ -1 +1 @@\n-older\n+new");
+
+    // A comment written on the older patch isn't put on the new code's line 1.
+    review(&mut rt, |r| {
+        r.line_comments
+            .push(line(2, Side::Additions, "Brand new", Severity::ShouldFix))
+    });
+    run(&mut rt, 0.3);
+    assert_eq!(queued(&rt), ["**Blocking:** Name it fresh"], "not mirrored");
+
+    // Post review says why it can't go, and sends nothing.
+    rt.update(|s, tx| dialogs::open_submit(s, ReviewAction::Comment, tx));
+    run(&mut rt, 0.1);
+    let _ = fs::remove_file("last-request");
+    post(&mut rt);
+    posted(&mut rt);
+    assert!(!Path::new("last-request").exists(), "no review sent");
+    assert!(rt.state.review.as_ref().unwrap().posted.is_empty());
+    rt.update(|s, _| s.review_ui.dialogs.open = dialogs::Open::None);
+    run(&mut rt, 0.1);
+
+    // Its open composer goes to Files as text only: the lines are picked again on the new code.
+    guide_draft(&mut rt, "Half written");
+    press(&mut rt, "prs/files");
+    assert_eq!(rt.state.prs_ui.tab, PrTab::Files);
+    assert!(
+        rt.state.prs_ui.line_draft.is_none(),
+        "no lines of the older patch"
+    );
+    assert_eq!(rt.state.prs_ui.line_text.text, "Half written");
+    assert_eq!(
+        rt.state.github.error.as_deref(),
+        Some("This patch changed. Select the lines again to attach your draft.")
+    );
+
+    // And lines picked in Files stay there.
+    rt.update(|s, _| {
+        s.github.error = None;
+        s.prs_ui.line_draft = Some(LineDraft {
+            number: 42,
+            file: "test.rs".into(),
+            side: Side::Additions,
+            start: 1,
+            end: 1,
+        });
+    });
+    run(&mut rt, 0.2);
+    press(&mut rt, "prs/guide-tab");
+    assert!(
+        rt.state.review_ui.chapters.draft.is_none(),
+        "not on the older patch"
+    );
+    assert!(rt.state.prs_ui.line_draft.is_some(), "kept in Files");
+
+    // Caught up, the guide's comments go to the pull request again.
+    let now = rt.state.github.live.as_ref().unwrap().prs[0]
+        .files
+        .iter()
+        .find(|f| f.path == "test.rs")
+        .unwrap()
+        .unified
+        .clone();
+    read_at(&mut rt, &now);
+    run(&mut rt, 0.3);
+    assert_eq!(queued(&rt), ["**Blocking:** Name it fresh", "Brand new"]);
+}

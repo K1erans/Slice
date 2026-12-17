@@ -302,6 +302,26 @@ pub(crate) fn connected(s: &State, n: u32) -> bool {
     s.github.live.as_ref().is_some_and(|l| l.selected == Some(n) && l.sha.is_some()) && s.prs_ui.records.contains_key(&n)
 }
 
+/// The open real guide of PR `n` shows another patch than the connected PR's: its line numbers
+/// are an older revision's (it is catching up after a push, or its read failed).
+pub(crate) fn guide_behind(s: &State, n: u32) -> bool {
+    let Some(r) = s
+        .review
+        .as_ref()
+        .filter(|r| r.real.is_some() && r.target == crate::guide::ReviewTarget::PullRequest(n))
+    else {
+        return false;
+    };
+    let Some(p) = progress::pr(s, n).filter(|_| connected(s, n)) else {
+        return false;
+    };
+    r.files.iter().any(|f| {
+        p.files
+            .iter()
+            .any(|now| now.path == f.path && now.unified != f.unified)
+    })
+}
+
 /// Bring a guide's comments into PR `n`'s pending review: `lines` (guide comment id and its
 /// inline note) as notes, `body` (its chapter and summary comments) as a block of the review
 /// summary. Applies only what changed since the last call, then saves. A line on a file the

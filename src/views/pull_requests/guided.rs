@@ -114,9 +114,24 @@ fn leave_guide(s: &mut State) {
         selection::note_frame(s);
         selection::take_draft(s)
     });
+    let behind =
+        matches!(target, ReviewTarget::PullRequest(n) if super::pending::guide_behind(s, n));
     job::back(s);
     if let (ReviewTarget::PullRequest(n), Some(Some((d, text)))) = (target, draft) {
-        s.prs_ui.line_draft = Some(super::LineDraft { number: n, file: d.file, side: d.side, start: d.start, end: d.end });
+        // Its lines are an older patch's: the text comes along, to be put on the new lines.
+        s.prs_ui.line_draft = if behind {
+            s.github.error =
+                Some("This patch changed. Select the lines again to attach your draft.".into());
+            None
+        } else {
+            Some(super::LineDraft {
+                number: n,
+                file: d.file,
+                side: d.side,
+                start: d.start,
+                end: d.end,
+            })
+        };
         s.prs_ui.line_text = text;
     }
 }
@@ -144,12 +159,18 @@ fn open_guide(s: &mut State, n: u32, tx: &mut Tx) {
     let file = super::progress::pr(s, n)
         .and_then(|p| ui.focus_file.and_then(|i| p.files.get(i)))
         .map(|f| f.path.clone());
-    let lines = ui.line_draft.as_ref().filter(|d| d.number == n).map(|d| selection::Focus::Lines {
-        file: d.file.clone(),
-        side: d.side,
-        start: d.start,
-        end: d.end,
-    });
+    // A guide on an older patch can't hold lines picked on this one: the draft stays in Files.
+    let behind = super::pending::guide_behind(s, n);
+    let lines = ui
+        .line_draft
+        .as_ref()
+        .filter(|d| d.number == n && !behind)
+        .map(|d| selection::Focus::Lines {
+            file: d.file.clone(),
+            side: d.side,
+            start: d.start,
+            end: d.end,
+        });
     if let Some(file) = file {
         selection::pick_file(s, &target, &file);
     }

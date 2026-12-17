@@ -136,8 +136,8 @@ struct Work {
 /// the notes it sent, which is not the reader removing them.
 fn sync(s: &mut State, tx: &mut Tx) {
     let Some(n) = pr(s) else { return };
-    // Its PR is another repository's.
-    if elsewhere(s, n) {
+    // Its line numbers are another patch's, or its PR another repository's.
+    if pending::guide_behind(s, n) || elsewhere(s, n) {
         return;
     }
     if s.review_ui.dialogs.sending.is_none() {
@@ -310,6 +310,9 @@ fn elsewhere(s: &State, n: u32) -> bool {
 pub(super) fn blocked(s: &State, n: u32, action: ReviewAction) -> Option<&'static str> {
     if elsewhere(s, n) {
         return Some("This guide is for a pull request in another repository");
+    }
+    if pending::guide_behind(s, n) {
+        return Some("This pull request changed. Wait for the guide to catch up, or regenerate it");
     }
     let Some(Plan { news, edits, unknown, .. }) = plan(s, n) else {
         return pending::blocked(s, n, kind(action)).or(Some("No review is open"));

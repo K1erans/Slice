@@ -1,0 +1,330 @@
+# Auto-merge spec
+
+Auto-merge lets a repository merge pull requests that meet its rules. Some rules merge on their own, and others wait for someone to click **Merge** in Slice. A small GitHub App on your own server enforces shared rules while Slice is closed. Slice is where you edit rules, watch the queue, run AI jobs and pause the App.
+
+This spec replaces section 3 of the [implementation checklist](IMPLEMENTATION_CHECKLIST.md). Each ticket below should be one small pull request.
+
+## Decisions
+
+| # | Decision |
+| --- | --- |
+| 1 | Auto-merge is part of Automations: one engine, one rule format, one editor. Merging is an action. The queue is a read-only view of every PR against the merge rules. |
+| 2 | Each merge rule has a mode: **Ask me** (a Merge button in the queue) or **Merge automatically**. When a PR matches both kinds, automatic wins. |
+| 3 | Every merge rule gets a fixed floor that can't be removed. Approvals are set per rule and can be zero. |
+| 4 | A self-hosted GitHub App merges while Slice is closed, under its own bot identity. |
+| 5 | The App runs on a server you already manage. There's no serverless option for now. |
+| 6 | Agent jobs (guides, AI review, Custom review) run only in Slice on your device, with your own sign-in. |
+| 7 | Shared rules live in `.github/slice-merge.yml` and are read **only from the default branch**. Slice changes them with a commit or a PR. |
+| 8 | Automatic rules count only approvals of the exact head commit. **Ask me** rules follow GitHub's branch protection. |
+| 9 | GitHub handles PRs that are behind their base. The App updates the branch itself only for rules that need zero approvals. |
+| 10 | Slice can pause the App for one repository or for everything, over SSH, and the App obeys at once. |
+| 11 | The App polls GitHub. Optional webhooks wake the poller early. |
+| 12 | Shared rules are the minimum. Personal rules on your device add AI jobs and can only make merging stricter. |
+| 13 | Slice sets up the App end to end: GitHub's manifest flow, then deploying to the server over SSH. A `slice-merge setup` command does the same from a terminal. |
+| 14 | Jev checks plain-language criteria on the App's server, using the App's own Typesafe key. Jev conditions are allowed only in **Ask me** rules until the Jev spike passes. |
+| 15 | A Slice status counts only if a trusted person posted it. A rules file that can't be read means no merges. Every PR gets a `Slice merge` check run with the reasons. |
+
+## User stories
+
+The **maintainer** sets up the App and owns the shared rules. A **reviewer** approves and merges PRs in Slice. An **author** opens PRs, often without Slice. A **teammate** sees results only on GitHub.
+
+| # | Story | Tickets |
+| --- | --- | --- |
+| US-1 | As a maintainer, I want docs-only PRs to merge on their own once checks pass, so typo fixes don't wait for me. | AM-06, AM-25 |
+| US-2 | As a maintainer, I want Dependabot's lock-file bumps to merge on their own, and their branch updated when they fall behind, so dependencies stay current without my attention. | AM-06, AM-25, AM-26 |
+| US-3 | As a reviewer, I want one queue of every open PR saying Ready, Waiting or Blocked and why, so I know what needs me without opening each PR. | AM-04, AM-15 |
+| US-4 | As a reviewer, I want to merge a Ready PR with one click, knowing a last-second push can't sneak in unchecked code. | AM-20 |
+| US-5 | As a maintainer, I want safety rules I can't accidentally delete, such as no drafts, no failing checks and no outstanding change requests, so a careless edit can't make a rule dangerous. | AM-05, AM-16 |
+| US-6 | As a maintainer, I want rule changes reviewed and recorded like code, and I don't want a PR to be able to loosen the rules that judge it. | AM-14, AM-18 |
+| US-7 | As a maintainer, I want merges to keep happening while my laptop is closed. | AM-21 to AM-25, AM-32 |
+| US-8 | As a maintainer, I want an approval to stop counting for automatic merges once new commits land, so nobody's approval covers code they didn't see. | AM-08 |
+| US-9 | As a maintainer, I want to write a criterion in plain language, such as "makes no network calls", and have it checked against the code, with the offending function shown when it fails. | AM-01, AM-12, AM-29 |
+| US-10 | As a maintainer, I want to require a minimum score from a review bot such as Greptile or CodeRabbit, counting only a score for the current commit. | AM-11 |
+| US-11 | As a maintainer, I want one-way-door changes kept out of automatic merges, using Slice's door assessment, without anyone being able to fake that assessment. | AM-10, AM-19 |
+| US-12 | As a reviewer, I want my own extra rules on my machine, such as "run AI review first" or "only if I've reviewed every file", without loosening the team's rules. | AM-13, AM-16 |
+| US-13 | As an author or teammate without Slice, I want to see on GitHub why my PR isn't merging and what would unblock it. | AM-23, AM-24 |
+| US-14 | As a maintainer, I want to stop all merging instantly when something looks wrong, and see who paused it and when. | AM-27, AM-34 |
+| US-15 | As a maintainer, I want to see every decision and merge the App made, so I can explain afterwards why something merged. | AM-28, AM-35 |
+| US-16 | As a maintainer, I want to set up the App from Slice in a few clicks, without hand-copying keys or editing server config. | AM-31 to AM-33, AM-36 |
+| US-17 | As a maintainer whose server can't take inbound traffic, I want the App to work with polling alone, and to turn on webhooks for faster merges if I have a public endpoint. | AM-22, AM-30 |
+| US-18 | As a maintainer, I want a broken rules file to stop merges rather than merge everything, and to see the error on every PR. | AM-24 |
+
+## Terms
+
+- **Shared rule:** a rule in `.github/slice-merge.yml`. The App and Slice both enforce it.
+- **Personal rule:** a rule saved on your device, as Automations rules are today.
+- **Floor:** the conditions every merge rule gets automatically.
+- **Verdict:** **Ready**, **Waiting** or **Blocked**, with a reason for each unmet condition. **Waiting** means the condition can still come true without anyone acting, for example pending checks, a status not yet posted, or a Jev check still running. **Blocked** means someone has to act.
+- **Head:** the PR's current head commit. Every verdict, approval, status and score is tied to the head.
+
+## Rules file
+
+```yaml
+version: 1
+# Who may post Slice statuses (Slice / door) that rules rely on. Maintainers always count.
+trusted: [kk]
+rules:
+  - name: Docs
+    mode: automatic          # automatic | ask
+    merge_method: squash     # squash | merge | rebase, limited to what the repository allows
+    approvals: 0
+    when:
+      only_touches: ["docs/**", "**/*.md"]
+  - name: Small refactors
+    mode: ask
+    approvals: 1
+    when:
+      only_touches: ["src/**"]
+      never_touches: ["src/auth/**", "migrations/**"]
+      lines_under: 250
+      checks_passed: ["ci / test"]
+      doors: two_way_only
+      bot_score: { from: "greptile-apps[bot]", find: "Confidence score: (\\d)/5", at_least: 4 }
+      jev:
+        - { statement: "makes no network calls", at_least: 0.9 }
+```
+
+## Floor
+
+Every merge rule also requires all of the following. The editor shows them as locked rows.
+
+- Not a draft, and not from a fork.
+- GitHub reports the PR as mergeable: no conflicts, and branch protection is satisfied.
+- Required checks have passed on the head.
+- No outstanding requests for changes.
+- No `do-not-merge` label.
+
+## Conditions in the first pass
+
+| Group | Condition | Exists today |
+| --- | --- | --- |
+| Who and where | Author, base branch glob, head branch glob, label present | Yes |
+| Who and where | Label absent | New |
+| What changed | Any file matches, fewer than N lines, risk tier | Yes |
+| What changed | Only touches, never touches, at most N files | New |
+| Review | N approvals of the head, approved by a named person, no unresolved threads | New |
+| GitHub | Named checks passed | New |
+| Slice | Two-way doors only, declared door matches assessed door | Yes, plus the poster check |
+| Bots | Bot score: bot login, pattern with one number, minimum, posted after the head | New |
+| Jev | A statement about the changed code, scored at or above a minimum | New |
+| Personal **Ask me** only | All files reviewed, no unpublished comments | New |
+
+Later: approved by a team, no AI findings above a chosen severity, time windows.
+
+## Tickets
+
+Each ticket lists what changes, when it's done, and what it depends on. IDs are stable. Don't renumber them.
+
+### Phase 0: spikes
+
+**AM-01 · Jev spike**
+Run about 20 statements with known answers through Jev against real changes from this repository. Include statements about absence ("makes no network calls"), and code sent as the new version alone and as before and after.
+- Done when: a short table in this file shows each statement's score and expected answer, and states which phrasing and code format to use.
+- Lifts the **Ask me** only limit on Jev if at least 18 of 20 are right.
+
+**AM-02 · Evaluation in slice-core**
+Move condition evaluation from `src/automations/eval.rs` and `src/automations/risk.rs` into `crates/slice-core`, so the App can build without the desktop UI.
+- Done when: `src/automations` calls the moved code, and every existing Automations test passes unchanged.
+
+### Phase 1: shared rule model (slice-core)
+
+**AM-03 · Rules file types and parser**
+Add `MergeRules` (version, trusted, rules), `MergeRule` (name, mode, merge method, approvals, conditions) and YAML parsing.
+- Done when: the example above round-trips, and an unknown key, a bad glob, an unknown version or a missing field each gives an error naming its line.
+- Depends on AM-02.
+
+**AM-04 · Verdict type**
+Add `Verdict { Ready, Waiting(reasons), Blocked(reasons) }`, where each reason names its condition and evidence.
+- Done when: a PR failing several conditions lists every reason, with Blocked reasons before Waiting ones.
+- Depends on AM-02.
+
+**AM-05 · Floor**
+Evaluate the floor before a rule's own conditions. It isn't stored in the file and can't be turned off.
+- Done when: a test covers each floor reason, using fixture PRs.
+- Depends on AM-04.
+
+**AM-06 · Path and size conditions**
+Add `only_touches`, `never_touches` and `files_at_most`. Lock and generated files are left out of the count, as `lines_under` already does.
+- Done when: tests cover a PR that only touches docs, one that also touches `src/`, renamed files (both paths count) and deleted files.
+- Depends on AM-04.
+
+**AM-07 · Label absent**
+Add `label_absent` (case-insensitive).
+- Done when: tested.
+- Depends on AM-04.
+
+**AM-08 · Review conditions**
+Add `approvals: N`, counting only approvals whose commit is the head, plus `approved_by` and `no_unresolved_threads`. In **Ask me** rules, approvals follow GitHub's review decision instead.
+- Done when: tests cover an approval on an older commit (it doesn't count in automatic rules but does in **Ask me** rules), a dismissed approval and a self-approval attempt.
+- Depends on AM-04.
+
+**AM-09 · Named checks**
+Add `checks_passed: [names]`. A pending check means Waiting. A failed, cancelled or missing check means Blocked.
+- Done when: tested with check runs and with commit statuses.
+- Depends on AM-04.
+
+**AM-10 · Trusted Slice statuses**
+`doors` and `declared_door_matches` count a `Slice / door` status only on the head, and only from a maintainer or someone listed under `trusted`.
+- Done when: a status posted by an untrusted user is ignored, and the reason says so.
+- Depends on AM-04.
+
+**AM-11 · Bot score**
+Add `bot_score { from, find, at_least }`. It uses the newest matching comment by that bot posted after the head commit. The pattern must contain exactly one number group.
+- Done when: tests cover a score from an older push, two scores, no score yet (Waiting) and a pattern without a number group (a parse error).
+- Depends on AM-04.
+
+**AM-12 · Jev condition**
+Add `jev [{ statement, at_least }]`. Split the changed code into function-sized chunks. The condition passes only if every chunk scores at or above the minimum. The reason names the lowest chunk and its score. Results are cached by statement, chunk text and Jev model.
+- Done when: tests run against a local stand-in Jev. Until AM-01 passes, using this condition in an automatic rule is a parse error.
+- Depends on AM-01 and AM-04.
+
+**AM-13 · Combining rules**
+Given every shared and personal rule for a PR, pick the outcome. Automatic beats **Ask me**. A personal rule can only add conditions to a PR that the shared rules already make Ready.
+- Done when: tests cover two matching rules, a personal rule that would loosen merging (ignored, with a warning) and no matching rule (no verdict).
+- Depends on AM-05.
+
+### Phase 2: Slice desktop
+
+**AM-14 · Read shared rules**
+For a connected repository, read `.github/slice-merge.yml` from the default branch on each inbox refresh. Show parse errors where the rules appear.
+- Done when: editing the file on GitHub changes Slice's verdicts within one refresh. A rules file that exists only on a PR branch has no effect.
+- Depends on AM-03.
+
+**AM-15 · Live queue**
+Open the existing queue (`src/views/pull_requests/auto_merge/queue.rs`) for connected repositories. Show every open PR and draft regardless of inbox filters, Ready, Waiting and Blocked counts, every reason, and a link to each PR. Keep the demo data for the demo repository only.
+- Done when: the queue matches the verdicts the tests expect for a fixture repository, and the `auto-merge` scenes render.
+- Depends on AM-13 and AM-14.
+
+**AM-16 · Rule editor: modes and locked floor**
+Each rule in the editor shows whether it's shared or personal, an **Ask me** / **Merge automatically** switch, the merge method, an approvals count and the floor as locked rows.
+- Done when: the scenes render, and personal-only conditions can't be added to shared rules or to automatic rules.
+- Depends on AM-13.
+
+**AM-17 · Editor: new conditions**
+Add editor rows for the conditions from AM-06 to AM-12, with plain-language summaries.
+- Done when: each condition can be added, edited and removed, and the preview updates.
+- Depends on AM-16.
+
+**AM-18 · Save shared rules**
+Saving a shared rule commits `.github/slice-merge.yml` to the default branch, or opens a PR when the branch is protected or you choose to. Show the diff before saving.
+- Done when: tested against fixture `gh`. A failed push leaves the editor's changes in place.
+- Depends on AM-16.
+
+**AM-19 · Missing status warning**
+Warn when a shared rule needs a Slice status that none of your personal rules post, for example a door rule with no automation that runs Guided review.
+- Done when: the warning appears and clears in the editor.
+- Depends on AM-16.
+
+**AM-20 · Merge button for Ask me rules**
+A Ready PR shows **Merge** in the queue. Clicking it re-evaluates on the latest head, then merges with the head SHA pinned, so a push in between makes the merge fail instead of merging unchecked code.
+- Done when: tests cover a push between evaluating and clicking, and a failed merge showing GitHub's reason.
+- Depends on AM-15.
+
+### Phase 3: the App (`crates/slice-merge`)
+
+**AM-21 · Crate and GitHub App sign-in**
+A new binary crate reads its config: App ID, key path, state folder and polling interval. It signs a JWT and exchanges it for an installation token for each installation.
+- Done when: `slice-merge check` prints the installations and repositories it can see, with no key material in logs or error messages.
+
+**AM-22 · Poller**
+Every polling interval (30 s by default), list each installed repository's open PRs, rules file, reviews, checks, statuses and comments. Use conditional requests, and only re-evaluate PRs whose state changed.
+- Done when: a fixture GitHub test shows one evaluation per change, and an unchanged repository costs only "not modified" responses.
+- Depends on AM-21 and AM-03.
+
+**AM-23 · Check run**
+Post or update a `Slice merge` check run on each PR's head with the verdict and its reasons.
+- Done when: the check run text matches the reasons in Slice's queue for the same fixture.
+- Depends on AM-22 and AM-13.
+
+**AM-24 · Bad rules file**
+If the rules file is missing, unreadable or the wrong version, merge nothing in that repository, and put the error on every PR's check run.
+- Done when: tested.
+- Depends on AM-23.
+
+**AM-25 · Automatic merge**
+When an automatic rule's verdict is Ready, merge with the rule's merge method and the head SHA pinned. Record each attempt and its outcome.
+- Done when: tests cover a successful merge, a push during the merge (which fails safely), and GitHub refusing the merge (shown on the check run, not retried in a loop).
+- Depends on AM-23.
+
+**AM-26 · Update behind branches**
+For rules that need zero approvals, when GitHub reports a PR as behind its base, ask GitHub to update the branch, then evaluate the new head as usual.
+- Done when: tested. Rules that need approvals stay Blocked with "Behind main".
+- Depends on AM-25.
+
+**AM-27 · Pause and resume**
+`slice-merge pause [repository | --all]` and `slice-merge resume …` write the state folder. The poller checks it before every merge, and a paused repository's check runs say "Paused".
+- Done when: a merge already decided but not yet sent is cancelled by a pause.
+- Depends on AM-25.
+
+**AM-28 · Decision log**
+Append every verdict change and merge attempt to a log in the state folder. `slice-merge log [repository]` prints it as JSON lines.
+- Done when: the log survives a restart and is capped in size.
+- Depends on AM-25.
+
+**AM-29 · Jev on the server**
+Read the App's Typesafe key from a file only the service user can read, and run AM-12 on the server. Cache results across restarts.
+- Done when: the server stand-in test passes, and a missing key turns every Jev condition Waiting with "Jev isn't set up on the server".
+- Depends on AM-12 and AM-22.
+
+**AM-30 · Optional webhooks**
+When a webhook secret is configured, listen on a local port, verify each delivery's signature and wake the poller for that repository. Ignore deliveries that are duplicates or fail verification.
+- Done when: tests cover a signed delivery (it wakes the poller), an unsigned one (rejected) and a missed delivery (picked up by the next poll).
+- Depends on AM-22.
+
+### Phase 4: setup and control from Slice
+
+**AM-31 · Create the App**
+Settings → **Set up merge App** runs GitHub's manifest flow with the permissions the App needs: read and write contents, pull requests and checks, read statuses and metadata. Slice receives the App ID and private key.
+- Done when: the key is held only in memory until AM-32 sends it to the server.
+
+**AM-32 · Deploy to the server**
+Over the existing SSH connection, copy the `slice-merge` binary for the host's platform and the private key (mode 0600), write the config, and start the App as a user service (`systemd --user` on Linux, `launchd` on macOS).
+- Done when: setup on a fresh host leaves the service running, and running it again upgrades in place.
+- Depends on AM-21 and AM-31.
+
+**AM-33 · Install on repositories and show status**
+Open GitHub's install page for the new App. The queue header shows "Merge App: running on `<host>`, last poll 12 s ago", or why it isn't running.
+- Done when: a stopped service shows as stopped within one refresh.
+- Depends on AM-32.
+
+**AM-34 · Pause switch in Slice**
+The queue and Settings get **Pause** for one repository and for everything, sent over SSH (AM-27). A banner shows who paused and when.
+- Done when: pausing and resuming takes effect before the App's next merge.
+- Depends on AM-27 and AM-33.
+
+**AM-35 · Log in Slice**
+Show the App's decision log for the repository in the queue's history panel.
+- Depends on AM-28 and AM-33.
+
+**AM-36 · `slice-merge setup`**
+A terminal version of AM-31 to AM-33 for people who prefer SSH.
+- Depends on AM-32.
+
+### Phase 5: verification and docs
+
+**AM-37 · Live run in a throwaway repository**
+Install the App on a throwaway repository. Exercise automatic docs merges, an **Ask me** merge, a push during a merge, a withdrawn approval, a behind branch, a bad rules file, pause, and a status posted by an untrusted user.
+- Done when: every case behaves as specified, and the results are written down in the checklist.
+- Depends on all of the above.
+
+**AM-38 · User docs and checklist**
+Write user-facing setup and rule docs, update `docs/DESIGN.md` for the queue and editor, and point section 3 of the checklist at these tickets.
+
+## Later
+
+These items aren't in the first pass, but they aren't dropped either. Each starts when its trigger happens, not on a date. When one starts, give it the next free ticket ID (AM-39 onwards), split it into tickets the same size as the ones above, and move it out of this table.
+
+Review this table whenever a phase finishes. When AM-37 passes, start with the first row.
+
+| Order | Item | Starts when | What it needs | Why it waits |
+| --- | --- | --- | --- | --- |
+| 1 | **No AI findings above a chosen severity** | The first pass ships: AM-37 passes. | Slice posts a `Slice / AI review` status on the head with the worst severity. A new condition reads it, and AM-10's poster check covers who posted it. | It adds a new status format that other tools may start depending on. |
+| 2 | **Approved by a team** | A repository you use has more than one or two reviewers, or its branch protection requires a team review. | Permission to read organization members, so every installation has to accept the new permission. A cache of team membership. | Named people (AM-08) cover small teams. |
+| 3 | **Time windows** (no merges on Friday afternoons, release freezes) | You first need a freeze. Until then, pause by hand (AM-34). | A time zone and a schedule format in the rules file, and a reason that says when the window opens. | Pause covers the urgent case. |
+| — | **Parsers for individual bots** | A bot you rely on reports something the generic bot score can't read, such as several scores or a table. | One parser per bot, with fixtures taken from that bot's real comments. | The generic bot score (AM-11) handles Greptile and CodeRabbit. A parser per bot breaks whenever the bot changes its wording. |
+| — | **Merge queues** | Automatic merges keep stacking up behind each other, so the App spends its time updating branches (AM-26). | GitHub's merge queue on the repository: the App adds Ready PRs to the queue instead of merging them. | Not every GitHub plan or repository has merge queues. AM-26 covers low volume. |
+| — | **Agent jobs on a server** | You want door or AI conditions on automatic rules while your laptop is closed, and you accept paying for API keys. | Claude Code or Codex signed in with an API key on the server (checklist item 5.4), and a job runner that the App starts. The Slice server already runs coding tools for remote repositories. | Your subscription sign-in is for individual use. This is a project of its own. |
+| — | **Serverless App** | Someone without a server of their own wants to run the App. This is likely tied to distributing Slice beyond private builds. | A second deployment target, plus moving the state folder (pause, log, Jev cache) to storage the platform provides. Agent jobs would run on GitHub Actions. | It's a second deployment to maintain. |
+| — | **Force push** | Not planned. | — | Decided against in checklist item 4.6. It's listed here only so nobody assumes it's coming. |
+
+Rows without a number start only when their trigger happens, in whatever order the triggers arrive.

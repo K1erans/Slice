@@ -67,8 +67,38 @@ A piece of work Slice asks the **preferred harness** to do on a change, such as 
 _Avoid_: Agent run, task
 
 **Automation**:
-A rule the user builds in Slice that starts an **AI job** when a chosen event happens on a repository and the rule's conditions hold. The same event always gets the same result.
+A rule the user builds in Slice that acts when a chosen event happens on a repository and the rule's conditions hold: it starts an **AI job**, sends findings to a **connector**, posts a status, or merges. The same event always gets the same result.
 _Avoid_: Trigger (the event is one part of an automation), workflow
+
+**Merge rule**:
+An **automation** whose action is merging. Its mode is **Ask me** (Slice shows a Merge button) or **Merge automatically** (the **merge App** merges on its own).
+_Avoid_: Auto-merge policy, merge policy
+
+**Shared rule**:
+A **merge rule** stored in the repository's `.github/slice-merge.yml` on the default branch. Everyone's Slice and the **merge App** enforce it.
+_Avoid_: Team rule, repo rule
+
+**Personal rule**:
+An **automation** saved only on the user's own computer. It can run **AI jobs** and make merging stricter, never looser than the **shared rules**.
+_Avoid_: Local rule (local means a **local repository**)
+
+**Floor**:
+The conditions every **merge rule** gets and nobody can remove: not a draft or fork, mergeable, required checks passed, no requests for changes, no `do-not-merge` label.
+_Avoid_: Defaults, base rules
+
+**Verdict**:
+What the rules say about one pull request at its **head**: Ready, Waiting (it can still become Ready without anyone acting) or Blocked (someone has to act), with a reason for each unmet condition.
+_Avoid_: Status (GitHub's word for a commit status), eligibility
+
+**Head**:
+A pull request's current head commit. Every **verdict**, approval, status and score counts only for the head it was made on.
+
+**Merge App**:
+The GitHub App the user runs on their own server. It reads the **shared rules**, posts a `Slice merge` check run with the **verdict**, and merges when a **Merge automatically** rule is Ready.
+_Avoid_: Bot, merge bot, server (the **Slice server** is a different program)
+
+**Merge queue**:
+Slice's list of every open pull request in a repository with its **verdict**. Not GitHub's merge queue feature.
 
 **Connector**:
 A command the user defines that Slice sends review feedback to, such as another coding tool.

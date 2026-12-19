@@ -483,6 +483,8 @@ mod connectors;
 mod guided_button;
 mod auto_merge;
 mod auto_merge_live;
+mod merge_app_settings;
+mod merge_app_queue;
 mod automations_merge;
 mod scenes;
 pub(crate) mod guide_engine;

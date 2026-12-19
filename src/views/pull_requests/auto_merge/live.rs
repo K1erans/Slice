@@ -16,18 +16,29 @@ use rune_kit::{
 };
 use slice_core::rules::{Mode, PrState, RulesFile, Severity};
 
+/// The merge App's status line, pause buttons, banner and History panel (AM-33 to AM-35).
+#[path = "app.rs"]
+pub(crate) mod app;
+
 /// The page's own state: the filter tab and the expanded row.
 #[derive(Default)]
 pub(crate) struct Ui {
     /// `None`: All.
     filter: Option<Status>,
     expanded: Option<u32>,
+    /// The merge App's History panel is open.
+    log: bool,
 }
 
 impl Ui {
     /// Expands row `n`, as clicking it does.
     pub(crate) fn expand(&mut self, n: u32) {
         self.expanded = Some(n);
+    }
+
+    /// Opens or closes the merge App's History panel without reading the log.
+    pub(crate) fn show_log(&mut self, open: bool) {
+        self.log = open;
     }
 }
 
@@ -119,10 +130,9 @@ fn filters(ui: &Ui, q: &MergeQueue, k: &Kit) -> El {
             tab = tab.border_sides([0., 0., 2., 0.], m.primary);
         }
         tabs = tabs.child(ui::pressable(tab, k).on_press(move |s: &mut State| {
-            *ui_mut(s) = Ui {
-                filter,
-                expanded: None,
-            };
+            let ui = ui_mut(s);
+            ui.filter = filter;
+            ui.expanded = None;
         }));
     }
     tabs
@@ -579,17 +589,32 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if !missing {
         title = title.child(rules_button("queue/rules", false, k));
     }
-    let header = col().w_full().gap(5.0).pt(22.0).pb(15.0).child(title).child(
-        text(format!(
-            "Every open pull request and draft in {}, judged by its shared merge rules. Inbox search and filters don't apply here.",
-            live.repo.name
-        ))
-        .font(ty::LABEL)
-        .color(m.fg_muted)
-        .wrap(),
-    );
-    let mut body = col().w_full().grow(1.0).min_h(0.0).px(24.0).child(header);
-    let notes = callouts(q, k);
+    let header = col()
+        .w_full()
+        .gap(5.0)
+        .pt(22.0)
+        .pb(12.0)
+        .child(title)
+        .child(
+            text(format!(
+                "Every open pull request and draft in {}, judged by its shared merge rules. Inbox search and filters don't apply here.",
+                live.repo.name
+            ))
+            .font(ty::LABEL)
+            .color(m.fg_muted)
+            .wrap(),
+        )
+        .child(app::line(s, ui, k).mt(4.0));
+    let mut body = col()
+        .w(0.0)
+        .grow(1.0)
+        .h_full()
+        .min_h(0.0)
+        .min_w(0.0)
+        .px(24.0)
+        .child(header);
+    let mut notes: Vec<El> = app::banner(s, k).into_iter().collect();
+    notes.extend(callouts(q, k));
     if !notes.is_empty() {
         body = body.child(col().w_full().gap(8.0).pb(12.0).children(notes));
     }
@@ -602,6 +627,18 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .fill(m.bg)
         .child(prs::controls::toolbar(s, k))
         .child(crate::views::sidebar::collaboration_tabs(s));
+    // The page below the tabs: the queue, and the merge App's History panel beside it when open.
+    let page = |body: El| {
+        page.child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .min_w(0.0)
+                .child(body)
+                .children(app::panel(s, k)),
+        )
+    };
     if missing {
         let hint = format!(
             "{} has no merge rules yet. Add one and every open pull request shows here as Ready, Waiting or Blocked, with what it still needs.",
@@ -615,7 +652,7 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             &hint,
             Some(rules_button("queue/no-rules/rules", true, k)),
         ));
-        return page.child(body);
+        return page(body);
     }
     if q.file.is_none() && q.entries.is_empty() {
         if q.error.is_none() {
@@ -635,7 +672,7 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     ),
             );
         }
-        return page.child(body);
+        return page(body);
     }
     body = body.child(row().w_full().center_y().child(filters(ui, q, k)));
     let shown: Vec<&Entry> = q
@@ -660,7 +697,7 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             hint,
             None,
         ));
-        return page.child(body);
+        return page(body);
     }
     let columns = row()
         .w_full()
@@ -700,5 +737,5 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             k,
         ));
     }
-    page.child(body.child(columns).child(list))
+    page(body.child(columns).child(list))
 }

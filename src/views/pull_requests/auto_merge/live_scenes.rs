@@ -2,12 +2,15 @@
 //! fill [`MergeQueue`] by hand: snapshots made here, judged by the real `rules::decide` against a parsed rules file,
 //! so every reason reads as it will on screen.
 
+use crate::merge_app::Reading;
 use crate::merge_queue::{Entry, MergeQueue, MergeState, Merging};
 use crate::state::{Route, State};
+use slice_core::merge_app::{AppName, Entry as LogEntry, Event, Pause, Pauser, Service, Status};
 use slice_core::rules::{
     self, Changed, CheckKind, CheckState, CommitCheck, Condition, MergeRule, Mergeable, Method,
     Mode, ParseOptions, PrState, Review, ReviewDecision, ReviewState, RulesFile, Snapshot, Viewer,
 };
+use std::time::Instant;
 
 /// The rules file the scenes read.
 pub(crate) const RULES: &str = r#"version: 1
@@ -241,4 +244,166 @@ pub(crate) fn no_rules(s: &mut State) {
 /// The rules file has an error on line 6: every pull request is Blocked.
 pub(crate) fn broken(s: &mut State) {
     connected(s, queue(file(Some(BROKEN))));
+}
+
+// --- The merge App (`auto-merge-live-app-*`) ---
+
+/// The scenes' server clock, Unix seconds.
+pub(crate) const NOW: i64 = SINCE + 3_600;
+
+/// The App serving `acme`, set up on `devbox`.
+pub(crate) fn set_up() -> crate::merge_app::SetUp {
+    crate::merge_app::SetUp {
+        owner: "acme".into(),
+        app: AppName::parse("slice-merge-acme").unwrap(),
+        app_id: 101,
+        host: crate::remote::Host::parse("devbox").unwrap(),
+    }
+}
+
+/// What `status --json` says for the scenes' App: running, polled 12 s ago, nothing paused.
+pub(crate) fn status() -> Status {
+    Status {
+        app: set_up().app,
+        app_id: 101,
+        version: "0.4.0".into(),
+        service: Service::Running,
+        interval_secs: 60,
+        last_poll: Some(NOW - 12),
+        last_error: None,
+        pause: Pause::default(),
+        linger: Some(true),
+        now: NOW,
+    }
+}
+
+/// A read that has just answered.
+pub(crate) fn read<T>(value: T) -> Reading<T> {
+    Reading::Read {
+        value,
+        at: Instant::now(),
+        again: false,
+    }
+}
+
+/// The mixed queue, with the App serving `acme` and its status reading `status`.
+pub(crate) fn with_app(s: &mut State, status: Option<Reading<Status>>) {
+    mix(s);
+    let app = set_up();
+    s.merge_apps.status.clear();
+    if let Some(status) = status {
+        s.merge_apps.status.insert(app.app.clone(), status);
+    }
+    s.merge_apps.list = vec![app];
+}
+
+/// The App runs and polled 12 s ago.
+pub(crate) fn app_running(s: &mut State) {
+    with_app(s, Some(read(status())));
+}
+
+/// The App's service is stopped; its last poll was 25 minutes ago and failed.
+pub(crate) fn app_stopped(s: &mut State) {
+    let mut st = status();
+    st.service = Service::Stopped;
+    st.last_poll = Some(NOW - 1_500);
+    st.last_error = Some("GitHub's rate limit is used up until 14:05.".into());
+    with_app(s, Some(read(st)));
+}
+
+/// kk paused acme/slice 5 minutes ago.
+pub(crate) fn app_paused(s: &mut State) {
+    let mut st = status();
+    st.pause.repos.insert(
+        "acme/slice".into(),
+        Pauser {
+            by: "kk".into(),
+            at: NOW - 300,
+        },
+    );
+    with_app(s, Some(read(st)));
+}
+
+/// No App serves `acme`: the quiet Set up merge App link.
+pub(crate) fn app_none(s: &mut State) {
+    mix(s);
+    s.merge_apps.list.clear();
+}
+
+/// The App's decision log for acme/slice, oldest first, as `log` prints it.
+pub(crate) fn log() -> Vec<LogEntry> {
+    let e = |ago: i64, pr: Option<u64>, event: Event| LogEntry {
+        at: NOW - ago,
+        repo: "acme/slice".into(),
+        pr,
+        head: pr.map(|n| format!("{n}aa0c3f9e")),
+        event,
+    };
+    let text = |s: &str| s.to_owned();
+    vec![
+        e(
+            7_200,
+            Some(1479),
+            Event::Verdict {
+                verdict: text("waiting"),
+                rule: Some(text("Reviewed changes")),
+                reasons: vec![text("Waiting for ci / test to finish")],
+            },
+        ),
+        e(
+            5_400,
+            Some(1475),
+            Event::UpdateBranch {
+                outcome: text("requested"),
+                message: String::new(),
+            },
+        ),
+        e(
+            3_000,
+            Some(1490),
+            Event::Verdict {
+                verdict: text("ready"),
+                rule: Some(text("Docs")),
+                reasons: vec![],
+            },
+        ),
+        e(
+            2_940,
+            Some(1490),
+            Event::Merge {
+                method: text("squash"),
+                outcome: text("merged"),
+                message: String::new(),
+            },
+        ),
+        e(1_800, None, Event::Pause { by: text("kk") }),
+        e(1_500, None, Event::Resume { by: text("kk") }),
+        e(
+            600,
+            Some(1471),
+            Event::Merge {
+                method: text("squash"),
+                outcome: text("refused"),
+                message: text(
+                    "Pull request is not mergeable: the base branch has conflicting changes.",
+                ),
+            },
+        ),
+        e(
+            40,
+            None,
+            Event::Error {
+                message: text("GitHub answered 502 Bad Gateway. Trying again next poll."),
+            },
+        ),
+    ]
+}
+
+/// The History panel open on the App's log.
+pub(crate) fn app_log(s: &mut State) {
+    app_running(s);
+    s.merge_apps
+        .logs
+        .insert((set_up().app, "acme/slice".into()), read(log()));
+    s.prs_ui.auto_merge.live.show_log(true);
 }

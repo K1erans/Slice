@@ -219,6 +219,12 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
         views::review::scene_idle(s);
     }),
     ("settings-shortcuts", views::settings::scene_shortcuts),
+    ("settings-merge-app-empty", views::settings::merge_app::scene_empty),
+    ("settings-merge-app-list", views::settings::merge_app::scene_list),
+    ("settings-merge-app-creating", views::settings::merge_app::scene_creating),
+    ("settings-merge-app-deploying", views::settings::merge_app::scene_deploying),
+    ("settings-merge-app-done", views::settings::merge_app::scene_done),
+    ("settings-merge-app-failed", views::settings::merge_app::scene_failed),
     ("welcome-providers", views::welcome::scene_providers),
     ("welcome-device-code", views::welcome::scene_device_code),
     ("welcome-waiting", views::welcome::scene_waiting),
@@ -255,6 +261,11 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("auto-merge-live-mix", views::pull_requests::auto_merge::live_scenes::mix),
     ("auto-merge-live-no-rules", views::pull_requests::auto_merge::live_scenes::no_rules),
     ("auto-merge-live-broken", views::pull_requests::auto_merge::live_scenes::broken),
+    ("auto-merge-live-app-running", views::pull_requests::auto_merge::live_scenes::app_running),
+    ("auto-merge-live-app-stopped", views::pull_requests::auto_merge::live_scenes::app_stopped),
+    ("auto-merge-live-app-paused", views::pull_requests::auto_merge::live_scenes::app_paused),
+    ("auto-merge-live-app-none", views::pull_requests::auto_merge::live_scenes::app_none),
+    ("auto-merge-live-app-log", views::pull_requests::auto_merge::live_scenes::app_log),
     ("automations-merge-list", views::pull_requests::automations::scene_merge_list),
     ("automations-merge-editor", views::pull_requests::automations::scene_merge_editor),
     ("automations-merge-warning", views::pull_requests::automations::scene_merge_warning),
@@ -281,6 +292,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             views::pull_requests::automations::view(s, &k, &mut layer)
         } else if s.route == Route::AutoMerge {
             views::pull_requests::auto_merge::live::view(s, &k, &mut layer)
+        } else if matches!(s.route, Route::Settings(_)) {
+            // Settings opens over the inbox too (Ctrl+, and the queue's Set up merge App); Done returns to it.
+            views::settings::view(s, &k, &mut layer)
         } else {
             views::pull_requests::view(s, live.filter, &k, &mut layer)
         };

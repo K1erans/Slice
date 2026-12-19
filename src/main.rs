@@ -11,6 +11,7 @@ mod app;
 mod connectors;
 mod github;
 mod local;
+mod merge_app;
 mod merge_queue;
 mod icons;
 mod guide;

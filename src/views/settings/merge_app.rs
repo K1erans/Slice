@@ -1,0 +1,786 @@
+//! Settings → Merge App (AM-31 to AM-34): the Apps this Slice set up with their status and Pause everything, and Set
+//! up merge App (owner, server, Create on GitHub, deploy, Install on repositories). Lane U1.
+//!
+//! The page only draws [`crate::merge_app::MergeApps`] and calls its methods; every SSH and GitHub call runs there.
+
+use std::time::Duration;
+
+use rune::{El, TextEdit, Tx, col, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Field, Kit, TextInput};
+use slice_core::merge_app::{AppName, Login, Service, Status, install_url};
+
+use super::{group, page_title};
+use crate::accounts::Provider;
+use crate::local::Location;
+use crate::merge_app::{Reading, SetUp, Setup, Step, viewer};
+use crate::remote::Host;
+use crate::state::*;
+use crate::theme::{colors, ty};
+use crate::ui;
+
+/// The Set up form's fields, kept while Settings is open.
+#[derive(Default)]
+pub struct MergeAppUi {
+    /// The GitHub account the App is for.
+    pub owner: TextEdit,
+    /// The server, as `ssh` names it.
+    pub host: TextEdit,
+}
+
+/// A status read younger than this isn't read again when the page opens.
+const FRESH: Duration = Duration::from_secs(30);
+/// At most this many of the user's servers are offered as choices; any other is typed.
+const HOST_CHOICES: usize = 6;
+
+// ---------------------------------------------------------------------------
+// Reads of the rest of the app
+
+/// The connected repository's owner, else the signed-in GitHub account.
+fn suggested_owner(s: &State) -> Option<String> {
+    s.github
+        .live
+        .as_ref()
+        .and_then(|live| {
+            live.repo
+                .name
+                .split_once('/')
+                .map(|(owner, _)| owner.to_owned())
+        })
+        .or_else(|| s.accounts.connected(Provider::GitHub).map(str::to_owned))
+}
+
+/// The hosts of the user's remote repositories, the open one first, each once.
+fn known_hosts(s: &State) -> Vec<Host> {
+    let mut hosts: Vec<Host> = Vec::new();
+    let open = s.local.location().into_iter();
+    let mut remembered: Vec<&Location> = s.local.paths.values().collect();
+    remembered.sort_by_key(|l| match l {
+        Location::Remote { host, .. } => host.as_str().to_owned(),
+        Location::Local(_) => String::new(),
+    });
+    for location in open.chain(remembered) {
+        if let Location::Remote { host, .. } = location
+            && !hosts.contains(host)
+        {
+            hosts.push(host.clone());
+        }
+    }
+    hosts
+}
+
+/// The form's owner, or why it can't be used. Empty: `Ok(None)`.
+fn owner_input(ui: &MergeAppUi) -> Result<Option<String>, String> {
+    let owner = ui.owner.text.trim();
+    if owner.is_empty() {
+        return Ok(None);
+    }
+    Login::parse(owner)
+        .map(|l| Some(l.as_str().to_owned()))
+        .map_err(|_| "A GitHub account name has only letters, digits and -, at most 39.".to_owned())
+}
+
+/// The form's server, or why it can't be used. Empty: `Ok(None)`.
+fn host_input(ui: &MergeAppUi) -> Result<Option<Host>, String> {
+    let host = ui.host.text.trim();
+    if host.is_empty() {
+        return Ok(None);
+    }
+    Host::parse(host).map(Some)
+}
+
+/// Whether a setup is on its way (not finished or failed).
+fn running(setup: Option<&Setup>) -> bool {
+    matches!(
+        setup.map(|s| &s.step),
+        Some(Step::Creating { .. } | Step::Deploying)
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+
+/// The page opened: fill the form's empty fields and read the status of each App not read lately.
+fn opened(s: &mut State) {
+    prefill(s);
+    let stale: Vec<AppName> = s
+        .merge_apps
+        .list
+        .iter()
+        .map(|a| a.app.clone())
+        .filter(|app| match s.merge_apps.status.get(app) {
+            None | Some(Reading::Failed(_)) => true,
+            Some(Reading::Loading) => false,
+            Some(Reading::Read { at, again, .. }) => !again && at.elapsed() > FRESH,
+        })
+        .collect();
+    for app in &stale {
+        s.merge_apps.refresh(app);
+    }
+}
+
+/// Fills an empty owner with the connected repository's owner, and an empty server with the open repository's host
+/// (else the first known one).
+fn prefill(s: &mut State) {
+    let owner = suggested_owner(s);
+    let host = known_hosts(s).into_iter().next();
+    let ui = &mut s.settings_ui.merge_app;
+    if ui.owner.text.trim().is_empty()
+        && let Some(owner) = owner
+    {
+        ui.owner = TextEdit::new(&owner);
+    }
+    if ui.host.text.trim().is_empty()
+        && let Some(host) = host
+    {
+        ui.host = TextEdit::new(host.as_str());
+    }
+}
+
+/// Create on GitHub: starts the setup when both fields hold something usable.
+fn create(s: &mut State) {
+    let ui = &s.settings_ui.merge_app;
+    if let (Ok(Some(owner)), Ok(Some(host))) = (owner_input(ui), host_input(ui))
+        && !running(s.merge_apps.setup.as_ref())
+    {
+        s.merge_apps.start_setup(owner, host);
+    }
+}
+
+fn pick_host(s: &mut State, host: &Host) {
+    s.settings_ui.merge_app.host = TextEdit::new(host.as_str());
+}
+
+fn open_link(s: &mut State, url: &str, tx: &mut Tx) {
+    if tx.open_url(url).is_err() {
+        s.toast(
+            "Slice couldn’t open the link. Copy it into your browser.",
+            true,
+            tx,
+        );
+    }
+}
+
+/// Pause everything (`pause`) or resume it on `app`'s server, as the viewer.
+fn send(s: &mut State, app: &AppName, pause: bool) {
+    let Some(by) = viewer(s) else {
+        return;
+    };
+    if s.merge_apps.sending.is_some() {
+        return;
+    }
+    if pause {
+        s.merge_apps.pause(app, None, by.as_str());
+    } else {
+        s.merge_apps.resume(app, None, by.as_str());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// View
+
+/// "Paused by kk 5 min ago", on the server's clock.
+fn paused_line(status: &Status) -> Option<String> {
+    let p = status.pause.all.as_ref()?;
+    let ago = crate::views::review::dialogs::posted::ago((status.now - p.at) as f64);
+    Some(format!("Everything is paused by {} · {ago}", p.by))
+}
+
+/// The App's status sentence and its colour: the read's sentence, "Reading…" while the first read runs, or the
+/// read's error.
+fn status_text(s: &State, a: &SetUp) -> (String, rune::Color) {
+    let m = colors();
+    match s.merge_apps.status.get(&a.app) {
+        None | Some(Reading::Loading) => (
+            format!("Reading its status on {}…", a.host.as_str()),
+            m.fg_muted,
+        ),
+        Some(Reading::Read { value, .. }) => {
+            let color = if value.healthy() {
+                m.fg_muted
+            } else {
+                m.warning
+            };
+            (value.sentence(a.host.as_str()), color)
+        }
+        Some(Reading::Failed(e)) => (e.clone(), m.danger),
+    }
+}
+
+fn small(label: impl Into<String>, variant: ButtonVariant) -> Button {
+    Button::new(label.into())
+        .variant(variant)
+        .control_size(ControlSize::Small)
+}
+
+/// One App: its name, owner and server, status sentence, who paused, and its buttons.
+fn app_row(s: &State, a: &SetUp, k: &Kit) -> El {
+    let m = colors();
+    let key = format!("settings/merge-app/app/{}", a.app);
+    let (sentence, color) = status_text(s, a);
+    let status = match s.merge_apps.status.get(&a.app) {
+        Some(Reading::Read { value, .. }) => Some(value),
+        _ => None,
+    };
+    let paused = status.is_some_and(|st| st.pause.all.is_some());
+    let sending = s.merge_apps.sending.as_ref().filter(|x| x.app == a.app);
+    let viewer = viewer(s);
+    let pause_label = match sending {
+        Some(x) if x.pause => "Pausing…",
+        Some(_) => "Resuming…",
+        None if paused => "Resume everything",
+        None => "Pause everything",
+    };
+    let app = a.app.clone();
+    let pause = small(pause_label, ButtonVariant::Neutral)
+        .disabled(status.is_none() || viewer.is_none() || s.merge_apps.sending.is_some())
+        .on_press(move |s: &mut State| send(s, &app, !paused))
+        .build(k)
+        .key(format!("{key}/pause"));
+    let url = install_url(&a.app);
+    let install = small("Install on repositories", ButtonVariant::Ghost)
+        .on_press(move |s: &mut State, tx: &mut Tx| open_link(s, &url, tx))
+        .build(k)
+        .key(format!("{key}/install"));
+    let (owner, host) = (a.owner.clone(), a.host.clone());
+    let again = small("Set up again", ButtonVariant::Ghost)
+        .disabled(running(s.merge_apps.setup.as_ref()))
+        .on_press(move |s: &mut State| {
+            if !running(s.merge_apps.setup.as_ref()) {
+                s.merge_apps.start_setup(owner.clone(), host.clone());
+            }
+        })
+        .build(k)
+        .key(format!("{key}/again"));
+
+    let mut info = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .min_w(0.0)
+                .child(
+                    text(a.app.to_string())
+                        .font(ty::LABEL_MEDIUM)
+                        .color(m.fg)
+                        .truncate(),
+                )
+                .child(ui::meta_dot())
+                .child(
+                    text(format!("{} · on {}", a.owner, a.host.as_str()))
+                        .font(ty::META)
+                        .color(m.fg_muted)
+                        .truncate(),
+                ),
+        )
+        .child(
+            text(sentence)
+                .key(format!("{key}/status"))
+                .font(ty::LABEL)
+                .color(color)
+                .wrap()
+                .w_full(),
+        );
+    if let Some(line) = status.and_then(paused_line) {
+        info = info.child(
+            text(line)
+                .key(format!("{key}/paused"))
+                .font(ty::LABEL)
+                .color(m.warning)
+                .wrap()
+                .w_full(),
+        );
+    }
+    col()
+        .key(key)
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(info)
+        .child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(pause)
+                .child(install)
+                .child(again),
+        )
+}
+
+fn list(s: &State, k: &Kit) -> El {
+    let m = colors();
+    let mut rows: Vec<El> = if s.merge_apps.list.is_empty() {
+        vec![
+            row()
+                .key("settings/merge-app/empty")
+                .w_full()
+                .px(16.0)
+                .py(14.0)
+                .child(
+                    text("No merge App yet. Set one up below.")
+                        .font(ty::LABEL)
+                        .color(m.fg_muted),
+                ),
+        ]
+    } else {
+        s.merge_apps.list.iter().map(|a| app_row(s, a, k)).collect()
+    };
+    if viewer(s).is_none() && !s.merge_apps.list.is_empty() {
+        rows.push(
+            row()
+                .key("settings/merge-app/no-login")
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .child(
+                    text(
+                        "Connect GitHub to pause or resume from here: the App records who did it.",
+                    )
+                    .font(ty::META)
+                    .color(m.fg_muted)
+                    .wrap()
+                    .w_full(),
+                ),
+        );
+    }
+    if let Some(e) = &s.merge_apps.store_error {
+        rows.push(
+            row()
+                .key("settings/merge-app/store-error")
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .child(
+                    text(e.clone())
+                        .font(ty::LABEL)
+                        .color(m.warning)
+                        .wrap()
+                        .w_full(),
+                ),
+        );
+    }
+    if let Some(e) = &s.merge_apps.send_error {
+        rows.push(
+            row()
+                .key("settings/merge-app/send-error")
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .child(
+                    text(e.clone())
+                        .font(ty::LABEL)
+                        .color(m.danger)
+                        .wrap()
+                        .w_full(),
+                ),
+        );
+    }
+    group("settings/merge-app/list", "Your merge Apps", rows)
+}
+
+/// The form: owner, server and Create on GitHub.
+fn form(s: &State, k: &Kit) -> Vec<El> {
+    let m = colors();
+    let ui = &s.settings_ui.merge_app;
+    let owner = owner_input(ui);
+    let host = host_input(ui);
+
+    let owner_field = Field::new()
+        .control(
+            TextInput::new(&ui.owner)
+                .label("GitHub account")
+                .placeholder("your-login or your-org")
+                .spellcheck(false)
+                .width(None)
+                .invalid(owner.is_err())
+                .on_edit(|s: &mut State| &mut s.settings_ui.merge_app.owner)
+                .build(k)
+                .key("settings/merge-app/owner"),
+        )
+        .error_opt(owner.as_ref().err().cloned())
+        .build(k)
+        .key("settings/merge-app/owner-field");
+    let mut owner_help =
+        "The user or organization whose repositories it merges. GitHub only lets an App this private serve its owner."
+            .to_owned();
+    if let Ok(Some(o)) = &owner
+        && let Some(existing) = s.merge_apps.for_owner(o)
+    {
+        owner_help = format!(
+            "{} already has {} on {}. Setting up again replaces it here.",
+            existing.owner,
+            existing.app,
+            existing.host.as_str()
+        );
+    }
+
+    let host_field = Field::new()
+        .control(
+            TextInput::new(&ui.host)
+                .label("Server")
+                .placeholder("devbox or user@host")
+                .text_style(ty::MONO)
+                .spellcheck(false)
+                .width(None)
+                .invalid(host.is_err())
+                .on_edit(|s: &mut State| &mut s.settings_ui.merge_app.host)
+                .build(k)
+                .key("settings/merge-app/host"),
+        )
+        .error_opt(host.as_ref().err().cloned())
+        .build(k)
+        .key("settings/merge-app/host-field");
+    let typed = host.as_ref().ok().cloned().flatten();
+    let choices: Vec<El> = known_hosts(s)
+        .into_iter()
+        .take(HOST_CHOICES)
+        .enumerate()
+        .map(|(i, h)| {
+            let chosen = typed.as_ref() == Some(&h);
+            let label = h.as_str().to_owned();
+            small(
+                label,
+                if chosen {
+                    ButtonVariant::Neutral
+                } else {
+                    ButtonVariant::Ghost
+                },
+            )
+            .on_press(move |s: &mut State| pick_host(s, &h))
+            .build(k)
+            .key(format!("settings/merge-app/host-choice/{i}"))
+        })
+        .collect();
+    let mut server = col().w_full().gap(8.0).child(host_field);
+    if !choices.is_empty() {
+        server = server.child(
+            row()
+                .gap(4.0)
+                .center_y()
+                .child(
+                    text("Your servers")
+                        .font(ty::META)
+                        .color(m.fg_muted)
+                        .mr(4.0),
+                )
+                .children(choices),
+        );
+    }
+
+    let ready = matches!((&owner, &host), (Ok(Some(_)), Ok(Some(_))));
+    let create_button = ui::primary_when_actionable(
+        Button::new("Create on GitHub")
+            .disabled(!ready)
+            .on_press(create),
+        ready,
+        k,
+    )
+    .key("settings/merge-app/create");
+    vec![
+        super::setting_block(
+            "settings/merge-app/owner-row",
+            "Owner",
+            None,
+            Some(&owner_help),
+            owner_field,
+        ),
+        super::setting_block(
+            "settings/merge-app/host-row",
+            "Server",
+            None,
+            Some("A computer you reach with ssh that stays on. The App runs there as your user's service."),
+            server,
+        ),
+        row()
+            .key("settings/merge-app/create-row")
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(16.0)
+            .center_y()
+            .child(
+                text("GitHub opens in your browser to create the App. The server collects its key from GitHub; the key never reaches this computer.")
+                    .font(ty::META)
+                    .color(m.fg_muted)
+                    .wrap()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(create_button),
+    ]
+}
+
+/// A step's heading, what it means, and its buttons.
+fn step_block(key: &str, title: String, body: El, buttons: Vec<El>) -> El {
+    let m = colors();
+    col()
+        .key(format!("settings/merge-app/step/{key}"))
+        .w_full()
+        .px(16.0)
+        .py(16.0)
+        .gap(12.0)
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .font(ty::LABEL_MEDIUM)
+                        .color(m.fg)
+                        .wrap()
+                        .w_full(),
+                )
+                .child(body),
+        )
+        .children((!buttons.is_empty()).then(|| row().gap(8.0).center_y().children(buttons)))
+}
+
+fn body(line: String, color: rune::Color) -> El {
+    text(line).font(ty::LABEL).color(color).wrap().w_full()
+}
+
+/// The running or finished setup.
+fn step(setup: &Setup, k: &Kit) -> El {
+    let m = colors();
+    let host = setup.host.as_str();
+    match &setup.step {
+        Step::Creating { url } => {
+            let url = url.clone();
+            step_block(
+                "creating",
+                format!("Creating the App for {} on GitHub", setup.owner),
+                body(
+                    "Finish on the GitHub page in your browser. Slice continues when GitHub sends you back.".into(),
+                    m.fg_muted,
+                ),
+                vec![
+                    small("Open GitHub again", ButtonVariant::Neutral)
+                        .on_press(move |s: &mut State, tx: &mut Tx| open_link(s, &url, tx))
+                        .build(k)
+                        .key("settings/merge-app/reopen"),
+                    small("Cancel", ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| s.merge_apps.cancel_setup())
+                        .build(k)
+                        .key("settings/merge-app/cancel"),
+                ],
+            )
+        }
+        Step::Deploying => step_block(
+            "deploying",
+            format!("Installing the App on {host}"),
+            body(
+                format!(
+                    "Copying the App to {host}, which collects its key from GitHub and starts its service. This takes a few seconds."
+                ),
+                m.fg_muted,
+            ),
+            vec![],
+        ),
+        Step::Done { set_up, status } => {
+            let url = install_url(&set_up.app);
+            let color = if status.healthy() {
+                m.fg_muted
+            } else {
+                m.warning
+            };
+            let install = ui::primary_when_actionable(
+                Button::new("Install on repositories")
+                    .on_press(move |s: &mut State, tx: &mut Tx| open_link(s, &url, tx)),
+                true,
+                k,
+            )
+            .key("settings/merge-app/done/install");
+            step_block(
+                "done",
+                format!("{} is set up", set_up.app),
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .child(body(status.sentence(host), color).key("settings/merge-app/done/status"))
+                    .child(body(
+                        "Next, choose the repositories it may merge in.".into(),
+                        m.fg_muted,
+                    )),
+                vec![
+                    install,
+                    Button::new("Close")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| s.merge_apps.cancel_setup())
+                        .build(k)
+                        .key("settings/merge-app/close"),
+                ],
+            )
+        }
+        Step::Failed(e) => {
+            let (owner, host) = (setup.owner.clone(), setup.host.clone());
+            step_block(
+                "failed",
+                "Setup stopped".into(),
+                body(e.clone(), m.danger).key("settings/merge-app/failed/error"),
+                vec![
+                    small("Try again", ButtonVariant::Neutral)
+                        .on_press(move |s: &mut State| {
+                            s.merge_apps.start_setup(owner.clone(), host.clone())
+                        })
+                        .build(k)
+                        .key("settings/merge-app/retry"),
+                    small("Close", ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| s.merge_apps.cancel_setup())
+                        .build(k)
+                        .key("settings/merge-app/close"),
+                ],
+            )
+        }
+    }
+}
+
+pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let _ = layer;
+    let setup = match &s.merge_apps.setup {
+        Some(setup) => vec![step(setup, k)],
+        None => form(s, k),
+    };
+    col()
+        .key("settings/merge-app")
+        .w_full()
+        .gap(28.0)
+        .on_mount(|s: &mut State, _: &mut Tx| opened(s))
+        .child(page_title(
+            "Merge App",
+            "A GitHub App on your own server that merges pull requests your rules mark ready, also while this computer sleeps.",
+        ))
+        .child(list(s, k))
+        .child(group("settings/merge-app/setup", "Set up merge App", setup))
+}
+
+// ---------------------------------------------------------------------------
+// Scenes
+
+fn app(owner: &str, name: &str, id: u64, host: &str) -> SetUp {
+    SetUp {
+        owner: owner.into(),
+        app: AppName::parse(name).expect("scene App name"),
+        app_id: id,
+        host: Host::parse(host).expect("scene host"),
+    }
+}
+
+/// A running App's status as `status --json` reports it: last poll 12 s ago.
+fn status(set_up: &SetUp) -> Status {
+    let now = 1_766_000_000;
+    Status {
+        app: set_up.app.clone(),
+        app_id: set_up.app_id,
+        version: "0.1.0".into(),
+        service: Service::Running,
+        interval_secs: 30,
+        last_poll: Some(now - 12),
+        last_error: None,
+        pause: Default::default(),
+        linger: Some(true),
+        now,
+    }
+}
+
+fn read<T>(value: T) -> Reading<T> {
+    Reading::Read {
+        value,
+        at: std::time::Instant::now(),
+        again: false,
+    }
+}
+
+fn open(s: &mut State) {
+    super::open(s, SettingsTab::MergeApp);
+    prefill(s);
+}
+
+/// No App yet; the owner comes from the connected repository.
+pub fn scene_empty(s: &mut State) {
+    s.settings_ui.merge_app = MergeAppUi {
+        owner: TextEdit::new("acme"),
+        host: TextEdit::new("devbox"),
+    };
+    open(s);
+}
+
+/// Three Apps: one running, one stopped that also stops at logout, and one with everything paused.
+pub fn scene_list(s: &mut State) {
+    let kk = app("kk", "slice-merge-kk", 101, "devbox");
+    let acme = app("acme", "slice-merge-acme", 102, "build-01");
+    let labs = app("acme-labs", "slice-merge-acme-labs", 103, "devbox");
+    let mut stopped = status(&acme);
+    stopped.service = Service::Stopped;
+    stopped.last_poll = Some(stopped.now - 3 * 3600);
+    stopped.linger = Some(false);
+    let mut paused = status(&labs);
+    paused.pause.all = Some(slice_core::merge_app::Pauser {
+        by: "kk".into(),
+        at: paused.now - 5 * 60,
+    });
+    let apps = &mut s.merge_apps;
+    apps.status.insert(kk.app.clone(), read(status(&kk)));
+    apps.status.insert(acme.app.clone(), read(stopped));
+    apps.status.insert(labs.app.clone(), read(paused));
+    apps.list = vec![kk, acme, labs];
+    s.settings_ui.merge_app = MergeAppUi {
+        owner: TextEdit::new("kk"),
+        host: TextEdit::new("devbox"),
+    };
+    open(s);
+}
+
+fn with_setup(s: &mut State, step: Step) {
+    s.merge_apps.setup = Some(Setup {
+        owner: "acme".into(),
+        host: Host::parse("devbox").expect("scene host"),
+        step,
+    });
+    open(s);
+}
+
+/// The browser is on GitHub's Create page.
+pub fn scene_creating(s: &mut State) {
+    with_setup(
+        s,
+        Step::Creating {
+            url: "http://127.0.0.1:49152/start?state=scene".into(),
+        },
+    );
+}
+
+/// Copying the App to the server.
+pub fn scene_deploying(s: &mut State) {
+    with_setup(s, Step::Deploying);
+}
+
+/// Running on the server; next, install it on repositories.
+pub fn scene_done(s: &mut State) {
+    let set_up = app("acme", "slice-merge-acme", 102, "devbox");
+    let status = status(&set_up);
+    s.merge_apps
+        .status
+        .insert(set_up.app.clone(), read(status.clone()));
+    s.merge_apps.list = vec![set_up.clone()];
+    with_setup(
+        s,
+        Step::Done {
+            set_up,
+            status: Box::new(status),
+        },
+    );
+}
+
+/// The deploy failed: no binary for the server's platform.
+pub fn scene_failed(s: &mut State) {
+    with_setup(
+        s,
+        Step::Failed(
+            "No slice-merge for Linux arm64 on this computer. Put one in ~/.config/slice/merge-app/linux-aarch64/.".into(),
+        ),
+    );
+}

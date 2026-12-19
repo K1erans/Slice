@@ -220,6 +220,7 @@ pub fn refreshed(s: &mut State) {
     if let Some(live) = &mut s.github.live {
         live.merge.start(&live.repo);
     }
+    crate::views::pull_requests::auto_merge::live::app::refreshed(s);
 }
 
 /// Takes finished reads and merges. True when something changed.

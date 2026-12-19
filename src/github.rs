@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 mod commits;
 mod graphql;
 mod merge;
+pub(crate) mod merge_app;
 
 pub use merge::{BotPost, HeadFiles, RULES_PATH, RulesRead, SaveHow, Saved};
 

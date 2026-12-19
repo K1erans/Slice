@@ -131,46 +131,81 @@ pub struct Candidate {
     pub source: Source,
 }
 
-/// Where a manual install puts the server for `platform`:
-/// `<config dir>/server/<platform>/slice-server`.
-pub fn manual(platform: Platform) -> Option<PathBuf> {
-    crate::theme::store::config_dir().map(|dir| nested(&dir, platform))
+/// A program Slice copies to hosts, and where this build of Slice looks for it: built in
+/// (`embedded`), then `<config dir>/<folder>/<platform>/<file>` (a manual install), then
+/// `<exe dir>/<folder>/<platform>/<file>`, then a `<file>` next to `slice` for a host of
+/// Slice's own platform (a development build).
+pub struct Program {
+    pub folder: &'static str,
+    pub file: &'static str,
+    pub embedded: fn(Platform) -> Option<&'static [u8]>,
 }
 
-fn nested(dir: &std::path::Path, platform: Platform) -> PathBuf {
-    dir.join("server").join(platform.dir()).join("slice-server")
-}
+/// The Slice server.
+pub const SERVER: Program = Program {
+    folder: "server",
+    file: "slice-server",
+    embedded,
+};
 
-/// Where this build of Slice looks for a server, in order: built in, then
-/// `<config dir>/server/<platform>/slice-server` (a manual install), then
-/// `<exe dir>/server/<platform>/slice-server`, then a `slice-server` next to `slice` for a
-/// host of Slice's own platform (a Linux development build).
-pub fn candidates() -> Vec<Candidate> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(PathBuf::from));
-    let mut list = Vec::new();
-    for platform in Platform::ALL {
-        if let Some(bytes) = embedded(platform) {
-            list.push(Candidate {
-                platform,
-                source: Source::Embedded(bytes),
-            });
-        }
-        let files = [
-            manual(platform),
-            exe_dir.as_ref().map(|dir| nested(dir, platform)),
-            exe_dir
-                .as_ref()
-                .filter(|_| Platform::native() == Some(platform))
-                .map(|dir| dir.join("slice-server")),
-        ];
-        list.extend(files.into_iter().flatten().map(|path| Candidate {
-            platform,
-            source: Source::File(path),
-        }));
+impl Program {
+    /// Where a manual install puts the program for `platform`.
+    pub fn manual(&self, platform: Platform) -> Option<PathBuf> {
+        crate::theme::store::config_dir().map(|dir| self.nested(&dir, platform))
     }
-    list
+
+    /// The manual install path for messages, or the default one when there is no config dir.
+    pub fn manual_text(&self, platform: Platform) -> String {
+        self.manual(platform).map_or_else(
+            || {
+                format!(
+                    "~/.config/slice/{}/{}/{}",
+                    self.folder,
+                    platform.dir(),
+                    self.file
+                )
+            },
+            |path| path.display().to_string(),
+        )
+    }
+
+    fn nested(&self, dir: &std::path::Path, platform: Platform) -> PathBuf {
+        dir.join(self.folder).join(platform.dir()).join(self.file)
+    }
+
+    /// Every place to look for the program, in order.
+    pub fn candidates(&self) -> Vec<Candidate> {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(PathBuf::from));
+        let mut list = Vec::new();
+        for platform in Platform::ALL {
+            if let Some(bytes) = (self.embedded)(platform) {
+                list.push(Candidate {
+                    platform,
+                    source: Source::Embedded(bytes),
+                });
+            }
+            let files = [
+                self.manual(platform),
+                exe_dir.as_ref().map(|dir| self.nested(dir, platform)),
+                exe_dir
+                    .as_ref()
+                    .filter(|_| Platform::native() == Some(platform))
+                    .map(|dir| dir.join(self.file)),
+            ];
+            list.extend(files.into_iter().flatten().map(|path| Candidate {
+                platform,
+                source: Source::File(path),
+            }));
+        }
+        list
+    }
+}
+
+/// Where this build of Slice looks for a Slice server: [`SERVER`]'s candidates.
+pub fn candidates() -> Vec<Candidate> {
+    SERVER.candidates()
 }
 
 #[cfg(feature = "embedded-server")]
@@ -264,10 +299,7 @@ pub fn choose(host: &Host, platform: Platform, tried: Tried, bundled: bool) -> R
     }
 }
 
-/// The manual install path for messages, or the default one when there is no config dir.
+/// The manual install path of a Slice server for messages.
 pub fn manual_text(platform: Platform) -> String {
-    manual(platform).map_or_else(
-        || format!("~/.config/slice/server/{}/slice-server", platform.dir()),
-        |path| path.display().to_string(),
-    )
+    SERVER.manual_text(platform)
 }

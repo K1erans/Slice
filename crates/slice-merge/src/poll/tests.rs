@@ -660,9 +660,11 @@ fn a_signed_webhook_polls_its_repository_before_the_interval() {
 fn without_a_webhook_the_interval_picks_the_change_up() {
     let mut f = fixture(Some(AUTO_APPROVED), &[pr(1)]);
     f.poller.interval = Duration::from_millis(100);
+    // The interval runs from the start of the last full poll, so time from there: a slow poll on a busy machine
+    // leaves less of the interval for `step` to wait.
+    let start = Instant::now();
     f.poll();
     serve(&f.fake, Some(AUTO_APPROVED), &[pr(1).draft()]);
-    let start = Instant::now();
     let stats = f.poller.step();
     assert!(start.elapsed() >= Duration::from_millis(90));
     assert_eq!(stats.evaluations, 1);

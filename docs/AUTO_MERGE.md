@@ -79,7 +79,7 @@ rules:
       lines_under: 250
       checks_passed: ["ci / test"]
       doors: two_way_only
-      bot_score: { from: "greptile-apps[bot]", find: "Confidence score: (\\d)/5", at_least: 4 }
+      bot_score: { from: "greptile-apps[bot]", find: "Confidence score: {n}/5", at_least: 4 }
       jev:
         - { statement: "makes no network calls", at_least: 0.9 }
 ```
@@ -105,7 +105,7 @@ Every merge rule also requires all of the following. The editor shows them as lo
 | Review | N approvals of the head, approved by a named person, no unresolved threads | New |
 | GitHub | Named checks passed | New |
 | Slice | Two-way doors only, declared door matches assessed door | Yes, plus the poster check |
-| Bots | Bot score: bot login, pattern with one number, minimum, posted after the head | New |
+| Bots | Bot score: bot login, template with one `{n}`, minimum, current for the head | New |
 | Jev | A statement about the changed code, scored at or above a minimum | New |
 | Personal **Ask me** only | All files reviewed, no unpublished comments | New |
 
@@ -169,8 +169,8 @@ Add `checks_passed: [names]`. A pending check means Waiting. A failed, cancelled
 - Depends on AM-04.
 
 **AM-11 · Bot score**
-Add `bot_score { from, find, at_least }`. It uses the newest matching comment by that bot posted after the head commit. The pattern must contain exactly one number group.
-- Done when: tests cover a score from an older push, two scores, no score yet (Waiting) and a pattern without a number group (a parse error).
+Add `bot_score { from, find, at_least }`. It reads the newest post by that bot that speaks for the head: a review body, check run title or summary, or commit status description on the head commit, or a pull request comment last edited after the head arrived. `find` is a template with exactly one `{n}`, matched against the post with Markdown stripped, whitespace collapsed and case ignored; `{n}` is an integer or a decimal, and a space in the template matches any run of spaces.
+- Done when: tests cover a score from an older push, two scores, an edited comment, no score yet (Waiting) and a template without exactly one `{n}` (a parse error).
 - Depends on AM-04.
 
 **AM-12 · Jev condition**
@@ -321,10 +321,12 @@ Review this table whenever a phase finishes. When AM-37 passes, start with the f
 | 1 | **No AI findings above a chosen severity** | The first pass ships: AM-37 passes. | Slice posts a `Slice / AI review` status on the head with the worst severity. A new condition reads it, and AM-10's poster check covers who posted it. | It adds a new status format that other tools may start depending on. |
 | 2 | **Approved by a team** | A repository you use has more than one or two reviewers, or its branch protection requires a team review. | Permission to read organization members, so every installation has to accept the new permission. A cache of team membership. | Named people (AM-08) cover small teams. |
 | 3 | **Time windows** (no merges on Friday afternoons, release freezes) | You first need a freeze. Until then, pause by hand (AM-34). | A time zone and a schedule format in the rules file, and a reason that says when the window opens. | Pause covers the urgent case. |
+| — | **Lower-is-better bot scores** (`at_most`) | A bot you rely on reports risk, effort or issue counts, where a lower number is better. | One `at_most` field on `bot_score`, plus tests. | Every bot score used so far is higher-is-better. The field is additive and breaks no rules file. |
 | — | **Parsers for individual bots** | A bot you rely on reports something the generic bot score can't read, such as several scores or a table. | One parser per bot, with fixtures taken from that bot's real comments. | The generic bot score (AM-11) handles Greptile and CodeRabbit. A parser per bot breaks whenever the bot changes its wording. |
 | — | **Merge queues** | Automatic merges keep stacking up behind each other, so the App spends its time updating branches (AM-26). | GitHub's merge queue on the repository: the App adds Ready PRs to the queue instead of merging them. | Not every GitHub plan or repository has merge queues. AM-26 covers low volume. |
 | — | **Agent jobs on a server** | You want door or AI conditions on automatic rules while your laptop is closed, and you accept paying for API keys. | Claude Code or Codex signed in with an API key on the server (checklist item 5.4), and a job runner that the App starts. The Slice server already runs coding tools for remote repositories. | Your subscription sign-in is for individual use. This is a project of its own. |
 | — | **Serverless App** | Someone without a server of their own wants to run the App. This is likely tied to distributing Slice beyond private builds. | A second deployment target, plus moving the state folder (pause, log, Jev cache) to storage the platform provides. Agent jobs would run on GitHub Actions. | It's a second deployment to maintain. |
+| — | **Org-wide rules** (one file for every repository in an organization) | You keep the same shared rules in several repositories of one organization and they start to drift. | A rules file in the organization's `.github` repository, read for every installed repository, and a rule for how it combines with a repository's own file. | One file per repository covers the first pass, and "shared" means the repository's own file until then. |
 | — | **Force push** | Not planned. | — | Decided against in checklist item 4.6. It's listed here only so nobody assumes it's coming. |
 
 Rows without a number start only when their trigger happens, in whatever order the triggers arrive.

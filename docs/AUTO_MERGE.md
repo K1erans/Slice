@@ -276,29 +276,35 @@ When a webhook secret is configured, listen on a local port, verify each deliver
 **AM-31 · Create the App**
 Settings → **Set up merge App** runs GitHub's manifest flow with the permissions the App needs: read and write contents, pull requests and checks, read statuses and metadata. Slice receives the App ID and private key.
 - Done when: the key is held only in memory until AM-32 sends it to the server.
+- User docs: [Set up the App from Slice](MERGE_APP.md#set-up-the-app-from-slice).
 
 **AM-32 · Deploy to the server**
 Over the existing SSH connection, copy the `slice-merge` binary for the host's platform and the private key (mode 0600), write the config, and start the App as a user service (`systemd --user` on Linux, `launchd` on macOS).
 - Done when: setup on a fresh host leaves the service running, and running it again upgrades in place.
 - Depends on AM-21 and AM-31.
+- User docs: [What lands on the server](MERGE_APP.md#what-lands-on-the-server) and [Upgrade the App](MERGE_APP.md#upgrade-the-app).
 
 **AM-33 · Install on repositories and show status**
 Open GitHub's install page for the new App. The queue header shows "Merge App: running on `<host>`, last poll 12 s ago", or why it isn't running.
 - Done when: a stopped service shows as stopped within one refresh.
 - Depends on AM-32.
+- User docs: [Check the App's status](MERGE_APP.md#check-the-apps-status).
 
 **AM-34 · Pause switch in Slice**
 The queue and Settings get **Pause** for one repository and for everything, sent over SSH (AM-27). A banner shows who paused and when.
 - Done when: pausing and resuming takes effect before the App's next merge.
 - Depends on AM-27 and AM-33.
+- User docs: [Pause the App](MERGE_APP.md#pause-the-app).
 
 **AM-35 · Log in Slice**
 Show the App's decision log for the repository in the queue's history panel.
 - Depends on AM-28 and AM-33.
+- User docs: [Read the decision log](MERGE_APP.md#read-the-decision-log).
 
 **AM-36 · `slice-merge setup`**
 A terminal version of AM-31 to AM-33 for people who prefer SSH.
 - Depends on AM-32.
+- User docs: [Set up the App from a terminal](MERGE_APP.md#set-up-the-app-from-a-terminal).
 
 ### Phase 5: verification and docs
 
@@ -309,6 +315,7 @@ Install the App on a throwaway repository. Exercise automatic docs merges, an **
 
 **AM-38 · User docs and checklist**
 Write user-facing setup and rule docs, update `docs/DESIGN.md` for the queue and editor, and point section 3 of the checklist at these tickets.
+- User docs: [MERGE_APP.md](MERGE_APP.md), covering setup, the server layout, pause, the log, webhooks and writing rules.
 
 ## Later
 

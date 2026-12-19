@@ -351,6 +351,35 @@ the diff gets nearly the whole window.
   while another merge runs. It checks the PR again, then merges (Checking…,
   Merging…, Merged, or why not). Automatic rules say the merge App merges them.
   A missing, broken or unreadable rules file says so above the list.
+- **The merge App line** sits under the queue's description
+  (`views/pull_requests/auto_merge/app.rs`, keys `queue/app/…`). An icon and
+  `Status::sentence` in muted text: green check when `Status::healthy`
+  ("Merge App: running on devbox, last poll 12 s ago."), gold alert when it
+  isn't running, its last poll failed or is stale, or it stops at logout, coral
+  alert with the read's error. The sentence never mentions a pause: the banner
+  below states it. While the first read runs: "Merge App on devbox: reading its
+  status". Then, right-aligned and Ghost: **Pause this repository** and
+  **Pause everything** (hidden while their pause holds; disabled with "A pause
+  or resume is on its way." while one is sent, with a muted "Pausing
+  everything" note; disabled with "Connect GitHub first: the merge App records
+  who paused or resumed it." without a GitHub login, as is the banner's
+  **Resume**), and **History** (Neutral while its panel is open). A
+  failed send shows in coral under the line. With no App for the repository's
+  owner the line reads "No merge App runs for acme, so automatic rules don't
+  merge yet." with a Ghost **Set up merge App** that opens Settings → Merge
+  App. The line refreshes with every inbox refresh.
+- **The paused banner** is a warning Callout above the queue's other callouts:
+  "Auto-merge is paused for acme/slice" or "… for every repository", then
+  "kk paused it 5 min ago." on the server's clock, with **Resume** or **Resume
+  everything**. A pause of everything hides the repository's own banner.
+- **History** opens a 340 pt panel right of the queue (pane fill, left border,
+  52 pt header with a close button). It reads the App's decision log for the
+  repository over SSH and lists at most 200 entries, newest first: an icon,
+  one sentence ("Merged #1490 (squash).", "kk paused this repository.",
+  "GitHub refused to merge #1471: …"), then a meta line with the age, rule and
+  short head. Loading, failed (coral) and empty states are static text. Filter
+  tabs keep the panel open. Scenes: `auto-merge-live-app-*` (running, stopped,
+  paused, none, log).
 - **Set up auto-merge** in the queue and **Merge rules** in the inbox open
   the same editor for all current and future PRs. Enabling the policy
   simulates merging eligible PRs immediately. Drafts wait until ready for
@@ -478,6 +507,41 @@ lives in `src/automations/`. Keys are `automations/…`.
   `automations-merge-*` (list, editor, warning, save), `automations-conditions-*`
   (all, review, bot-score), and the queue's `auto-merge-live-*` (mix, no-rules,
   broken).
+
+### Settings → Merge App (SettingsTab::MergeApp)
+
+Sets up, lists and pauses the self-hosted merge App
+([MERGE_APP.md](MERGE_APP.md)). Code: `views/settings/merge_app.rs`; it draws
+`State.merge_apps` and calls its methods, SSH stays in the model. Keys are
+`settings/merge-app/…`.
+- Two groups. **Your merge Apps**: one row per App this Slice set up, with its
+  name, then "owner · on host" in meta, then `Status::sentence` (muted; gold
+  unless `Status::healthy`; coral for a failed read; "Reading its status on
+  devbox…" while the first read runs). A gold line "Everything is paused by
+  kk · 5 min ago" when it is: the only place the row states the pause. Small buttons: **Pause
+  everything** / **Resume everything** ("Pausing…" / "Resuming…" while sent),
+  **Install on repositories**, **Set up again**. Without a GitHub login a
+  muted line under the list says "Connect GitHub to pause or resume from here:
+  the App records who did it." and the pause buttons are off. No Apps: "No
+  merge App yet. Set one up below." When `merge-apps.json` can't be read, one
+  gold line under the list says so and where Slice keeps it.
+- **Set up merge App**: **Owner** (GitHub account, filled from the connected
+  repository or the GitHub account) and **Server** (mono, filled from the
+  open remote repository or the first known one; up to 6 known hosts as small
+  **Your servers** buttons). Invalid values show the field's error; an empty
+  field shows none. An owner that already has an App says "Setting up again
+  replaces it here." **Create on GitHub** is primary only when both fields are
+  valid, next to a muted line saying the server collects the App's key from
+  GitHub and the key never reaches this computer.
+- A running setup replaces the form with one step block: Creating (**Open
+  GitHub again**, **Cancel**), Deploying ("Installing the App on devbox":
+  the App's name is known once the server answers; static text, no buttons, no
+  spinner), Done ("<app> is set up", the sentence, primary **Install on
+  repositories**, **Close**), Failed ("Setup stopped", the error in coral,
+  **Try again**, **Close**).
+- Opening the page re-reads each App's status unless a read is fresh (30 s) or
+  running. Scenes: `settings-merge-app-*` (empty, list, creating, deploying,
+  done, failed).
 
 ### Review tools prototype
 

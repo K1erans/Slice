@@ -18,9 +18,10 @@ pub struct Snapshot {
     /// The head commit id. Approvals, statuses and checks count only when their commit is this one. Empty: not known
     /// yet, and then nothing is on the head.
     pub head: String,
-    /// When GitHub first showed this head on the pull request, in Unix seconds: a time GitHub sets (the push on the
-    /// pull request's timeline, or the first poll that saw this head), never the author-controlled commit date. A
-    /// plain comment speaks for the head only if it was last edited later. `None`: not known.
+    /// When this head arrived, in Unix seconds, from times GitHub sets: the later of the head commit's earliest check
+    /// suite and the newest force push onto it. Never when a caller first saw it (a bot's one edit per push could
+    /// then look stale forever) and never the author-controlled commit date. A plain comment speaks for the head
+    /// only if it was last edited later. `None`: not known.
     pub head_since: Option<i64>,
     /// Open, draft, merged or closed.
     pub state: PrState,

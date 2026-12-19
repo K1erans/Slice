@@ -14,7 +14,7 @@
 //! Esc cancel / back. Single letters never fire while a text field has focus.
 
 mod editor;
-mod history;
+pub(crate) mod history;
 pub mod markup;
 
 use rune::{El, Key, KeyEvent, ScrollSpec, Span, TextEdit, Tx, col, row, spacer, text};

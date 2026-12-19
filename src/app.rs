@@ -248,6 +248,17 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("automations", views::pull_requests::automations::scene_list),
     ("automations-editor", views::pull_requests::automations::scene_editor),
     ("automations-empty", views::pull_requests::automations::scene_empty),
+    ("automations-conditions-all", views::pull_requests::automations::condition_scenes::scene_conditions),
+    ("automations-conditions-review", views::pull_requests::automations::condition_scenes::scene_conditions_review),
+    ("automations-conditions-bot-score", views::pull_requests::automations::condition_scenes::scene_bot_score),
+    // --- live merge queue (views/pull_requests/auto_merge/live.rs) ---
+    ("auto-merge-live-mix", views::pull_requests::auto_merge::live_scenes::mix),
+    ("auto-merge-live-no-rules", views::pull_requests::auto_merge::live_scenes::no_rules),
+    ("auto-merge-live-broken", views::pull_requests::auto_merge::live_scenes::broken),
+    ("automations-merge-list", views::pull_requests::automations::scene_merge_list),
+    ("automations-merge-editor", views::pull_requests::automations::scene_merge_editor),
+    ("automations-merge-warning", views::pull_requests::automations::scene_merge_warning),
+    ("automations-merge-save", views::pull_requests::automations::scene_merge_save),
 ];
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -268,6 +279,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             views::review::view(s, &k, &mut layer)
         } else if s.route == Route::Automations {
             views::pull_requests::automations::view(s, &k, &mut layer)
+        } else if s.route == Route::AutoMerge {
+            views::pull_requests::auto_merge::live::view(s, &k, &mut layer)
         } else {
             views::pull_requests::view(s, live.filter, &k, &mut layer)
         };

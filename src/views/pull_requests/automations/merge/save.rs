@@ -1,0 +1,451 @@
+//! Saving shared merge rules (AM-18): the whole file written again in Slice's layout, shown as a diff against the
+//! file as read, then sent as a pull request (the default) or a commit to the default branch. The write and the
+//! branch protection check run on their own threads, polled from the frame. A failed save keeps the dialog and the
+//! editor's changes, with GitHub's reason.
+
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
+use rune_kit::{Kit, SegmentedControl, Spinner, TextInput};
+use slice_core::rules::{self, Condition, MergeRule, MergeRules, RulesFile, VERSION};
+
+use super::{branch, same_name};
+use crate::github::{RULES_PATH, SaveHow, Saved};
+use crate::state::{DiffMode, FileDiff, State};
+use crate::theme::{colors, size, ty};
+use crate::views::pull_requests::automations::{editor, ui, ui_mut};
+
+/// GitHub's answers in scenes and tests, which must not call GitHub.
+#[derive(Clone, Debug)]
+pub(in crate::views::pull_requests::automations) struct Canned {
+    /// What `base_protected` answers.
+    pub protected: Result<bool, String>,
+    /// What `save_rules_file` answers.
+    pub save: Result<Saved, String>,
+}
+
+/// What a save changes in the shared file.
+pub(super) enum Change {
+    /// `rule` in place of the rule named `was`, or added.
+    Put {
+        rule: MergeRule,
+        was: Option<String>,
+    },
+    /// Removes the rule with this name.
+    Remove(String),
+}
+
+/// Whether the default branch takes a direct commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Protection {
+    Checking,
+    Open,
+    Protected,
+    /// The check failed: Commit stays offered, and GitHub refuses it if the branch is protected after all.
+    Unknown,
+}
+
+/// The save dialog's state.
+pub(in crate::views::pull_requests::automations) struct Save {
+    /// The rule it saves or deletes, for the title and the default message.
+    rule: String,
+    removing: bool,
+    /// The file's new text and the blob it replaces (`None`: creating the file).
+    yaml: String,
+    blob: Option<String>,
+    branch: String,
+    diff: FileDiff,
+    /// Commit straight to the branch rather than open a pull request.
+    commit: bool,
+    /// The pull request's title or the commit's message.
+    message: TextEdit,
+    protection: Protection,
+    checking: Option<Receiver<Result<bool, String>>>,
+    sending: Option<Receiver<Result<Saved, String>>>,
+    error: Option<String>,
+}
+
+/// The order of the file's `when` keys, which `to_yaml` needs conditions in.
+fn rank(c: &Condition) -> usize {
+    match c {
+        Condition::Author(_) => 0,
+        Condition::BaseBranch(_) => 1,
+        Condition::BranchPattern(_) => 2,
+        Condition::Label(_) => 3,
+        Condition::LabelAbsent(_) => 4,
+        Condition::ChangedPaths(_) => 5,
+        Condition::OnlyTouches(_) => 6,
+        Condition::NeverTouches(_) => 7,
+        Condition::FilesAtMost(_) => 8,
+        Condition::SizeUnder(_) => 9,
+        Condition::RiskTier(_) => 10,
+        Condition::ApprovedBy(_) => 11,
+        Condition::NoUnresolvedThreads => 12,
+        Condition::ChecksPassed(_) => 13,
+        Condition::TwoWayDoorsOnly => 14,
+        Condition::DeclaredDoorMatches => 15,
+        Condition::BotScore(_) => 16,
+        Condition::Jev(_) => 17,
+        // The file can't spell these; `to_yaml` says so.
+        Condition::Draft(_)
+        | Condition::DeclaredDoor(_)
+        | Condition::AnyOneWay
+        | Condition::DoorsDisagree
+        | Condition::AllFilesReviewed
+        | Condition::NoUnpublishedComments => 18,
+    }
+}
+
+/// The shared file with `change` made, and the file's text as read.
+fn changed(s: &State, change: &Change) -> Result<(MergeRules, String, Option<String>), String> {
+    let q = crate::merge_queue::queue(s).ok_or("Connect the pull request inbox.")?;
+    let mut file = match &q.file {
+        None => {
+            return Err("Slice is still reading the shared rules. Try again in a moment.".into());
+        }
+        Some(RulesFile::Broken(_)) => {
+            return Err(format!(
+                "Fix {RULES_PATH} on GitHub first. Slice can’t change a file it can’t read."
+            ));
+        }
+        Some(RulesFile::Missing) => MergeRules {
+            version: VERSION,
+            trusted: Vec::new(),
+            rules: Vec::new(),
+        },
+        Some(RulesFile::Rules(r)) => r.clone(),
+    };
+    match change {
+        Change::Put { rule, was } => {
+            let mut rule = rule.clone();
+            rule.conditions.sort_by_key(rank);
+            match was
+                .as_ref()
+                .and_then(|w| file.rules.iter().position(|r| same_name(&r.name, w)))
+            {
+                Some(i) => file.rules[i] = rule,
+                None => file.rules.push(rule),
+            }
+        }
+        Change::Remove(name) => file.rules.retain(|r| !same_name(&r.name, name)),
+    }
+    let read = q.read.as_ref();
+    let old = read.and_then(|r| r.yaml.clone()).unwrap_or_default();
+    let blob = read.and_then(|r| r.blob.clone());
+    Ok((file, old, blob))
+}
+
+/// Opens the save dialog for `change`, or says why it can't.
+pub(super) fn start(s: &mut State, change: Change) -> Result<(), String> {
+    let (file, old, blob) = changed(s, &change)?;
+    let yaml = rules::to_yaml(&file)
+        .map_err(|e| format!("Slice can’t write this to the rules file: {e}."))?;
+    if yaml == old {
+        return Err("Nothing changed in the shared rules.".into());
+    }
+    let (rule, removing) = match change {
+        Change::Put { rule, .. } => (rule.name, false),
+        Change::Remove(name) => (name, true),
+    };
+    let diff = FileDiff::new(
+        RULES_PATH,
+        &crate::views::autowiki::history::unified(&old, &yaml),
+    );
+    let checking = s.github.live.as_ref().map(|live| {
+        let repo = live.repo.clone();
+        let canned = ui(s).merge.canned.as_ref().map(|c| c.protected.clone());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(canned.unwrap_or_else(|| {
+                if crate::merge_queue::reaches_github() {
+                    repo.base_protected()
+                } else {
+                    Err("Tests don't reach GitHub.".into())
+                }
+            }));
+        });
+        rx
+    });
+    let save = Save {
+        message: TextEdit::new(format!("Update merge rules: {rule}")),
+        rule,
+        removing,
+        yaml,
+        blob,
+        branch: branch(s),
+        diff,
+        commit: false,
+        protection: if checking.is_some() {
+            Protection::Checking
+        } else {
+            Protection::Unknown
+        },
+        checking,
+        sending: None,
+        error: None,
+    };
+    ui_mut(s).merge.save = Some(save);
+    Ok(())
+}
+
+fn send(s: &mut State) {
+    let Some(live) = &s.github.live else { return };
+    let repo = live.repo.clone();
+    let canned = ui(s).merge.canned.as_ref().map(|c| c.save.clone());
+    let Some(save) = ui_mut(s).merge.save.as_mut() else {
+        return;
+    };
+    let message = save.message.text.trim().to_owned();
+    if message.is_empty() || save.sending.is_some() {
+        return;
+    }
+    let how = if save.commit && save.protection != Protection::Protected {
+        SaveHow::Commit { message }
+    } else {
+        SaveHow::PullRequest {
+            title: message,
+            body: format!("Changes `{RULES_PATH}` from Slice's merge rule editor."),
+        }
+    };
+    let (yaml, blob) = (save.yaml.clone(), save.blob.clone());
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ =
+            tx.send(canned.unwrap_or_else(|| {
+                if crate::merge_queue::reaches_github() {
+                    repo.save_rules_file(&yaml, blob.as_deref(), &how)
+                } else {
+                    Err("Tests don't reach GitHub.".into())
+                }
+            }));
+    });
+    save.sending = Some(rx);
+    save.error = None;
+}
+
+/// Takes finished checks and saves. True when something changed on screen.
+pub(in crate::views::pull_requests::automations) fn poll(
+    s: &mut State,
+    now: f64,
+    tx: &mut Tx,
+) -> bool {
+    let Some(save) = ui_mut(s).merge.save.as_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(rx) = &save.checking {
+        match rx.try_recv() {
+            Ok(answer) => {
+                save.protection = match answer {
+                    Ok(true) => Protection::Protected,
+                    Ok(false) => Protection::Open,
+                    Err(_) => Protection::Unknown,
+                };
+                if save.protection == Protection::Protected {
+                    save.commit = false;
+                }
+                save.checking = None;
+                changed = true;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                save.protection = Protection::Unknown;
+                save.checking = None;
+                changed = true;
+            }
+        }
+    }
+    let answer = match save.sending.as_ref().map(Receiver::try_recv) {
+        Some(Ok(answer)) => Some(answer),
+        Some(Err(TryRecvError::Disconnected)) => {
+            Some(Err("The save stopped before GitHub answered.".into()))
+        }
+        Some(Err(TryRecvError::Empty)) | None => None,
+    };
+    if save.checking.is_some() || (save.sending.is_some() && answer.is_none()) {
+        tx.wake_at(now + 0.1);
+    }
+    let Some(answer) = answer else { return changed };
+    save.sending = None;
+    let branch = save.branch.clone();
+    let saved = match answer {
+        Err(e) => {
+            save.error = Some(e);
+            return true;
+        }
+        Ok(saved) => saved,
+    };
+    let ui = ui_mut(s);
+    ui.merge.save = None;
+    let canned = ui.merge.canned.is_some();
+    if ui.editor.as_ref().is_some_and(|ed| ed.merge.is_some()) {
+        editor::close(s);
+    }
+    match saved {
+        Saved::Opened { number, url } => {
+            s.toast(format!("Opened pull request #{number}"), false, tx);
+            ui_mut(s).merge.opened = Some((number, url));
+        }
+        Saved::Committed { .. } => {
+            s.toast(format!("Committed to {branch}"), false, tx);
+            // The file on the branch changed: read it again (scenes have nothing to read).
+            if !canned {
+                crate::merge_queue::refreshed(s);
+            }
+        }
+    }
+    true
+}
+
+/// The diff's height: what the window leaves after the dialog's other parts.
+fn diff_h(s: &State) -> f32 {
+    (ui(s).height - 430.0).clamp(120.0, 400.0)
+}
+
+fn how_line(save: &Save, k: &Kit) -> El {
+    let m = colors();
+    let branch = &save.branch;
+    let mut c = SegmentedControl::new(
+        &["Open a pull request", &format!("Commit to {branch}")],
+        Some(usize::from(save.commit)),
+    )
+    .label("How to save")
+    .fit()
+    .on_pick(|s: &mut State, i: usize, _: &mut Tx| {
+        if let Some(save) = ui_mut(s).merge.save.as_mut()
+            && save.sending.is_none()
+        {
+            save.commit = i == 1 && save.protection != Protection::Protected;
+        }
+    });
+    let note = match save.protection {
+        Protection::Protected => {
+            let why = format!("{branch} is protected, so changes go through a pull request.");
+            c = c
+                .segment_state(1, rune_kit::State::Disabled)
+                .help(1, why.clone());
+            why
+        }
+        Protection::Checking => format!("Checking whether {branch} is protected…"),
+        _ if save.commit => format!("Commits straight to {branch}. The rules change right away."),
+        _ => format!(
+            "Opens a pull request into {branch} from a new branch. The rules change when it merges."
+        ),
+    };
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(c.build(k).key("automations/merge/save/how"))
+        .child(
+            text(note)
+                .key("automations/merge/save/how-note")
+                .font(ty::META)
+                .color(m.fg_muted)
+                .wrap()
+                .w_full(),
+        )
+}
+
+pub(in crate::views::pull_requests::automations) fn dialog(
+    s: &State,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let Some(save) = &ui(s).merge.save else {
+        return;
+    };
+    let m = colors();
+    let diff = col()
+        .key("automations/merge/save/diff")
+        .w_full()
+        .min_w(0.0)
+        .max_h(diff_h(s))
+        .radius(size::RADIUS_LG)
+        .border(1.0, m.border)
+        .clip_rounded(size::RADIUS_LG)
+        .scroll(ScrollSpec::default())
+        .child(crate::views::diff::file_diff(
+            s,
+            "automations/merge/save/file",
+            &save.diff,
+            DiffMode::Unified,
+            k,
+        ));
+    let message = TextInput::new(&save.message)
+        .label(if save.commit {
+            "Commit message"
+        } else {
+            "Pull request title"
+        })
+        .width(None)
+        .on_edit(|s: &mut State| {
+            &mut ui_mut(s)
+                .merge
+                .save
+                .as_mut()
+                .expect("the save dialog is open")
+                .message
+        })
+        .build(k)
+        .key("automations/merge/save/message");
+    let sending = save.sending.is_some();
+    let lead = match (&save.error, sending) {
+        (_, true) => row()
+            .gap(8.0)
+            .center_y()
+            .child(Spinner::new().size(14.0).color(m.fg_muted).build(k))
+            .child(text("Saving to GitHub…").font(ty::LABEL).color(m.fg_muted)),
+        (Some(e), false) => text(e.clone())
+            .key("automations/merge/save/error")
+            .font(ty::LABEL)
+            .color(m.danger)
+            .wrap(),
+        (None, false) => text(format!("Based on {RULES_PATH} as Slice last read it."))
+            .font(ty::META)
+            .color(m.fg_muted)
+            .wrap(),
+    };
+    let title = if save.removing {
+        format!("Delete “{}” from the shared rules", save.rule)
+    } else {
+        format!("Save “{}” to the shared rules", save.rule)
+    };
+    let confirm = if save.commit {
+        format!("Commit to {}", save.branch)
+    } else {
+        "Open pull request".to_owned()
+    };
+    crate::ui::confirm_dialog("automations/merge/save", title, confirm, crate::ui::ConfirmTone::Primary)
+        .width(760.0)
+        .description(format!(
+            "Slice writes {RULES_PATH} on {} again in its own layout. Comments in the file aren't kept.",
+            save.branch
+        ))
+        .child(diff)
+        .child(how_line(save, k))
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text(if save.commit { "Commit message" } else { "Pull request title" })
+                        .font(ty::LABEL_MEDIUM)
+                        .color(m.fg),
+                )
+                .child(message),
+        )
+        .footer_lead(lead)
+        .enabled(!sending && !save.message.text.trim().is_empty())
+        .on_confirm(send)
+        .build(
+            |s| {
+                let ui = ui_mut(s);
+                // A write already sent can't be called back: wait for its answer.
+                if ui.merge.save.as_ref().is_some_and(|x| x.sending.is_none()) {
+                    ui.merge.save = None;
+                }
+            },
+            k,
+            layer,
+        );
+}

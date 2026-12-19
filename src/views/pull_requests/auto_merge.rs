@@ -1,5 +1,8 @@
-//! Repository-wide automation in the demo only. Nothing here dispatches a GitHub action.
+//! The Auto-merge page. A connected repository gets the live queue (`live`); the demo and local checkouts keep the
+//! sample queue and its rules dialog, which never dispatch a GitHub action.
 mod custom;
+pub(crate) mod live;
+pub(crate) mod live_scenes;
 pub(crate) mod queue;
 use super::workspace::Dialog;
 use crate::github::Method;
@@ -14,6 +17,8 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub(super) struct Automation {
     queue: queue::Queue,
+    /// The connected repository's queue page.
+    live: live::Ui,
     draft: Rules,
     editor: custom::Editor,
     preview: Option<u32>,

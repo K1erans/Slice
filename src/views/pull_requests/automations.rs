@@ -1,16 +1,26 @@
-//! The connected repository's automations (Route::Automations): the rule list with an on / off switch for each rule,
-//! the rule editor with its live preview ([`editor`]), the run log ([`log`]) and the sensitive paths the risk tier
-//! reads. Rules are saved through [`engine::save_rules`]; this page never runs anything itself.
+//! The connected repository's automations (Route::Automations): the merge rules, shared and personal ([`merge`]),
+//! the rule list with an on / off switch for each rule, the rule editor with its live preview ([`editor`]), the run
+//! log ([`log`]) and the sensitive paths the risk tier reads. Rules are saved through [`engine::save_rules`]; this
+//! page never runs anything itself.
 
 mod actions;
+mod bots;
+pub(crate) mod condition_scenes;
 mod conditions;
 mod describe;
 mod editor;
 mod log;
+mod merge;
 mod preview;
 mod scenes;
 
-pub use scenes::{scene_editor, scene_empty, scene_list};
+pub use scenes::{
+    scene_editor, scene_empty, scene_list, scene_merge_editor, scene_merge_list, scene_merge_save,
+    scene_merge_warning,
+};
+#[cfg(test)]
+pub use scenes::{scene_merge_draft, scene_merge_github};
+pub(crate) use merge::mode_label;
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, TextArea};
@@ -36,6 +46,10 @@ pub struct AutomationsUi {
     sample: Option<Sample>,
     /// The page's height at the last layout: the editor grows with the window.
     height: f32,
+    /// Recent bot posts for the bot score row's From picker and live test (AM-17).
+    bots: bots::Bots,
+    /// Merge rules on this page: the shared file's and the personal ones, and the save dialog (AM-16, AM-18).
+    merge: merge::MergeUi,
 }
 
 #[derive(Default)]
@@ -58,7 +72,16 @@ pub fn show(s: &mut State) {
     let ui = ui_mut(s);
     ui.sensitive = TextEdit::new(&text);
     ui.open = None;
+    // A new visit reads the recent bot posts again.
+    ui.bots = Default::default();
+    merge::shown(s);
     s.navigate(Route::Automations);
+}
+
+/// From `state::poll`: the page's background reads and writes. True when something changed on screen.
+pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let bots = bots::poll(s, tx);
+    merge::poll(s, now, tx) | bots
 }
 
 /// The run log, newest last.
@@ -282,7 +305,7 @@ fn rules(s: &State, repo: &str, k: &Kit) -> El {
     let new = ui::primary_when_actionable(new, list.is_empty(), k).key("automations/new");
     section(
         "automations/rules",
-        "Rules",
+        "Automations",
         &format!(
             "When something happens to a pull request in {repo} and every condition holds, Slice runs the actions. \
              Rules start off and run only while Slice is open."
@@ -401,12 +424,14 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         return disconnected(k);
     };
     editor::dialog(s, k, layer);
+    merge::dialogs(s, k, layer);
     delete_dialog(s, k, layer);
     let m = colors();
     let content = col()
         .w_full()
         .max_w(880.0)
         .gap(32.0)
+        .child(merge::section_view(s, k))
         .child(rules(s, &live.repo.name, k))
         .child(log::view(s, k))
         .child(sensitive(s, k));

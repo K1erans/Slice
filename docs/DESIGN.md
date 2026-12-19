@@ -108,9 +108,10 @@ badge. People can find planned controls and see what works today.
 
 **More tools** includes AutoWiki and API Bot. Each local checkout has its own
 AutoWiki pages and drafts for this session. Closing Slice clears them. API Bot
-remains a placeholder. **Auto-merge** previews rules against sample pull
-requests while a local repository is open. Updating the preview never merges
-a PR. **Demo PR** switches to the demo workspace to open a sample review.
+remains a placeholder. **Auto-merge** shows the live merge queue while a
+GitHub inbox is connected. With a local repository open it previews rules
+against sample pull requests, and updating the preview never merges a PR.
+**Demo PR** switches to the demo workspace to open a sample review.
 The mock interactions below describe the demo workspace.
 
 ## Window layout (1440×900 reference, min 960×600)
@@ -334,12 +335,22 @@ the diff gets nearly the whole window.
   reviewed marks when new commits arrive.
 - **Give repository-wide automation a dedicated overview with visible blockers.**
   People need to see what is waiting and why, even when their inbox is filtered.
-  **Collaboration → Auto-merge** lists every open PR and draft in the demo,
-  independent of inbox search or filters. Local checkouts show a labelled preview.
+  **Collaboration → Auto-merge** lists every open PR and draft, independent of
+  inbox search or filters. A connected repository gets the live queue (below);
+  the demo and local checkouts show a labelled preview.
   <!-- 2026-12-13: "I want a dedicated Auto-merge tab where I can see every PR and what’s blocking it." -->
   Filter by Ready, Blocked or Drafts. Each blocked PR lists its unmet
   requirements. Expand a row for the full checks or use Open PR to review it.
-  With auto-merge off the queue previews the rules without merging anything.
+  In the demo, with auto-merge off, the queue previews the rules without merging anything.
+- **The live queue** reads `.github/slice-merge.yml` and judges each PR with
+  the shared rules: Ready, Waiting, Blocked or No rule, with a tab for each
+  (No rule only when a PR has none). Your personal rules add steps you see
+  before you merge; they never change the status.
+  A row shows its first reason and the rule; expanded, every reason in order.
+  **Merge** shows for Ask me rules, disabled with its reason until Ready, and
+  while another merge runs. It checks the PR again, then merges (Checking…,
+  Merging…, Merged, or why not). Automatic rules say the merge App merges them.
+  A missing, broken or unreadable rules file says so above the list.
 - **Set up auto-merge** in the queue and **Merge rules** in the inbox open
   the same editor for all current and future PRs. Enabling the policy
   simulates merging eligible PRs immediately. Drafts wait until ready for
@@ -450,11 +461,23 @@ lives in `src/automations/`. Keys are `automations/…`.
   on the right: name, When, If (one row per condition, Add condition menu),
   Then (actions with their own engine or connector, move up, down or remove,
   Add action).
-  A rule that can't be saved keeps the dialog open with the reason.
+  A rule that can't be saved keeps the dialog open with the reason. A
+  condition the rule's kind can't hold says so under the rule for as long as
+  it stays.
 - The run log shows each action a rule started, newest first: when, the rule,
   the PR and commit, the conditions it matched and how it ended (Queued,
   Running, Done, Failed, Cancelled, Skipped).
-- Scenes: `automations`, `automations-editor`, `automations-empty`.
+- **Merge rules** sit above the automations: the shared file's rules, then
+  your personal ones (this device, Ask me only, steps before your own Merge
+  click). The same editor holds a merge rule: mode, method, approvals, the
+  locked floor and the If conditions, with merge-only kinds (bot score, Jev,
+  doors, checks, files reviewed). A door condition with no automation posting
+  door statuses shows a gold callout. Saving a shared rule opens a dialog with
+  the whole file's diff, then commits it or opens a PR on a protected branch.
+- Scenes: `automations`, `automations-editor`, `automations-empty`,
+  `automations-merge-*` (list, editor, warning, save), `automations-conditions-*`
+  (all, review, bot-score), and the queue's `auto-merge-live-*` (mix, no-rules,
+  broken).
 
 ### Review tools prototype
 

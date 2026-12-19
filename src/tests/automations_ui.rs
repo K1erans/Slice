@@ -1,9 +1,6 @@
 //! The Automations page headless: where it is reached from, the rule editor (create, validate, edit), the on / off
 //! switch, Delete's confirmation, the sensitive paths, the live preview and the run log. Tests that need a
 //! connected inbox run on the fixture rig (PR #42, label `backend`).
-//!
-//! Pending merge: the editor builds rules with `store::new_rule` and previews them with `eval::evaluate` (lane
-//! model), so the tests that open it fail on the checkpoint stubs.
 use super::*;
 use crate::automations::{Action, Condition, Event, Job, engine};
 

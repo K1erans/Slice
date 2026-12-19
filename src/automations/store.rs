@@ -24,6 +24,8 @@ pub struct Rules {
     pub rules: Vec<Rule>,
     /// Sensitive-path globs for the risk tier.
     pub sensitive: Vec<String>,
+    /// The viewer's personal merge rules: always Ask me; they only add steps before the viewer's own Merge click.
+    pub merge: Vec<slice_core::rules::MergeRule>,
 }
 
 impl Default for Rules {
@@ -31,6 +33,7 @@ impl Default for Rules {
         Self {
             rules: Vec::new(),
             sensitive: super::risk::defaults(),
+            merge: Vec::new(),
         }
     }
 }

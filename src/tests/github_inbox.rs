@@ -53,8 +53,10 @@ mod open;
 mod threads;
 #[path = "automations_work.rs"] mod automations_work;
 #[path = "automations_engine.rs"] mod automations_engine;
+#[path = "github_inbox/merge_save.rs"] mod merge_save;
 #[path = "automations_ui.rs"]
 mod automations_ui;
+#[path = "github_inbox/merge_queue.rs"] mod merge_queue;
 
 fn script(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
@@ -238,6 +240,10 @@ if test "$method" != GET; then
     cat last-body >> request-bodies
     echo >> request-bodies
     if test -f reject; then echo "Permission denied" >&2; exit 1; fi
+    # A test's own reply to one write: reply/<METHOD_endpoint, with " /?=" as _>.json, or .err to fail with its text.
+    reply="reply/$(echo "$method $endpoint" | tr ' /?=' '____')"
+    if test -f "$reply.err"; then cat "$reply.err" >&2; exit 1; fi
+    if test -f "$reply.json"; then sed "s/@SHA@/$sha/g" "$reply.json"; exit; fi
     case "$endpoint" in
       */merge) echo '{"merged":true}' ;;
       */pulls) echo '{"number":43}' ;;
@@ -247,6 +253,8 @@ if test "$method" != GET; then
     exit
 fi
 rest="rest/$(echo "$endpoint" | tr '/?=' '___').json"
+# rest/<endpoint>.err fails the read with its text (a 404 is "gh: Not Found (HTTP 404)").
+if test -f "${rest%.json}.err"; then cat "${rest%.json}.err" >&2; exit 1; fi
 if test -f "$rest"; then sed "s/@SHA@/$sha/g" "$rest"; exit; fi
 pr='{"number":42,"user":{"login":"sam"},"title":"Example","state":"open","requested_reviewers":[{"login":"tester"}],"head":{"ref":"feature","sha":"'$sha'"},"base":{"ref":"main"},"changed_files":1}'
 case "$endpoint" in

@@ -83,7 +83,12 @@ pub fn evaluate(rule: &Rule, facts: &Facts) -> Verdict {
 fn needs_files(condition: &Condition) -> bool {
     matches!(
         condition,
-        Condition::ChangedPaths(_) | Condition::SizeUnder(_) | Condition::RiskTier(_)
+        Condition::ChangedPaths(_)
+            | Condition::SizeUnder(_)
+            | Condition::RiskTier(_)
+            | Condition::OnlyTouches(_)
+            | Condition::NeverTouches(_)
+            | Condition::FilesAtMost(_)
     )
 }
 

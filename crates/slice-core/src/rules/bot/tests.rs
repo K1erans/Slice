@@ -152,6 +152,21 @@ fn a_decimal_score_with_spaces_matches_a_template_with_spaces() {
 }
 
 #[test]
+fn a_template_without_spaces_reads_a_score_written_with_spaces() {
+    let s = after("**Confidence score:** 4.5 / 5");
+    assert_eq!(
+        check(&score("Confidence score: {n}/5", 4.0), &s),
+        holds("4.5", "4")
+    );
+}
+
+#[test]
+fn a_space_between_two_numbers_doesnt_join_them() {
+    assert_eq!(find(&clean("Scores: 3 10/10"), "{n}/10"), Some(10.0));
+    assert_eq!(find(&clean("Scores: 3 10/10"), "Scores: {n}/10"), None);
+}
+
+#[test]
 fn a_template_space_also_matches_no_space() {
     let s = after("Overall 4.5/5");
     assert_eq!(check(&score("{n} / 5", 4.0), &s), holds("4.5", "4"));

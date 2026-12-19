@@ -82,8 +82,8 @@ pub struct BotScore {
     /// The bot's login (`greptile-apps[bot]`).
     pub from: String,
     /// A template with exactly one `{n}` where the score goes (`Confidence score: {n}/5`). Not a regular expression:
-    /// post and template are compared after markdown is stripped, whitespace collapsed and case ignored, and each
-    /// space in the template also matches none. `{n}` is a whole number or a decimal (`4`, `4.5`).
+    /// post and template are compared after markdown is stripped, whitespace collapsed and case ignored, and spacing
+    /// between parts doesn't matter (`{n}/5` reads "4 / 5"). `{n}` is a whole number or a decimal (`4`, `4.5`).
     pub find: String,
     /// The lowest score that holds.
     pub at_least: Score,

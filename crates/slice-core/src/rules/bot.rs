@@ -91,14 +91,15 @@ pub fn clean(text: &str) -> String {
 
 /// The score in the first match of `template` in `cleaned_text` (already passed through [`clean`]). The template
 /// is cleaned here. `{n}` matches a whole number or a decimal with a digit before its point (`4`, `4.5`, not `.5`),
-/// not starting right after a digit and read as far as it goes. Each space in the cleaned template matches zero or
-/// more spaces. None when nothing matches or the template has no single `{n}`.
+/// not starting right after a digit and read as far as it goes. Spacing doesn't matter: the text may have a space
+/// between any two parts of the template, with or without one in the template, so `{n}/5` reads "4 / 5". None when
+/// nothing matches or the template has no single `{n}`.
 pub fn find(cleaned_text: &str, template: &str) -> Option<f64> {
     validate(template).ok()?;
     let tokens: Vec<Token> = clean(&template.replace(SLOT, "").replace(N, &SLOT.to_string()))
         .chars()
+        .filter(|&c| c != ' ')
         .map(|c| match c {
-            ' ' => Token::Space,
             SLOT => Token::Number,
             c => Token::Char(c),
         })
@@ -110,27 +111,24 @@ pub fn find(cleaned_text: &str, template: &str) -> Option<f64> {
 /// One piece of a cleaned template.
 enum Token {
     Char(char),
-    /// Zero or more spaces. Cleaned text has at most one in a row, so taking it when present is always right.
-    Space,
     Number,
 }
 
-/// The number when `tokens` match `text` from `start`. Never backtracks: each token has one way to match.
+/// The number when `tokens` match `text` from `start`. A space in the text may come before any token but the
+/// first; cleaned text has at most one in a row, so skipping it when present never needs backtracking.
 fn match_at(text: &[char], start: usize, tokens: &[Token]) -> Option<f64> {
     let mut i = start;
     let mut number = None;
     for token in tokens {
+        if i > start && text.get(i) == Some(&' ') {
+            i += 1;
+        }
         match token {
             Token::Char(c) => {
                 if text.get(i) != Some(c) {
                     return None;
                 }
                 i += 1;
-            }
-            Token::Space => {
-                if text.get(i) == Some(&' ') {
-                    i += 1;
-                }
             }
             Token::Number => {
                 if i > 0 && text[i - 1].is_ascii_digit() {

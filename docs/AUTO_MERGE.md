@@ -169,7 +169,7 @@ Add `checks_passed: [names]`. A pending check means Waiting. A failed, cancelled
 - Depends on AM-04.
 
 **AM-11 · Bot score**
-Add `bot_score { from, find, at_least }`. It reads the newest post by that bot that speaks for the head: a review body, check run title or summary, or commit status description on the head commit, or a pull request comment last edited after the head arrived. `find` is a template with exactly one `{n}`, matched against the post with Markdown stripped, whitespace collapsed and case ignored; `{n}` is an integer or a decimal, and a space in the template matches any run of spaces.
+Add `bot_score { from, find, at_least }`. It reads the newest post by that bot that speaks for the head: a review body, check run title or summary, or commit status description on the head commit, or a pull request comment last edited after the head arrived. `find` is a template with exactly one `{n}`, matched against the post with Markdown stripped, whitespace collapsed and case ignored; `{n}` is an integer or a decimal, and spacing doesn't matter: the post may have a space between any two parts of the template, so `{n}/5` reads "4 / 5".
 - Done when: tests cover a score from an older push, two scores, an edited comment, no score yet (Waiting) and a template without exactly one `{n}` (a parse error).
 - Depends on AM-04.
 

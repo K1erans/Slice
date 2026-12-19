@@ -195,7 +195,14 @@ fn verdict_text(d: &Decision) -> String {
             clip(&rule.name, LONGEST_FIELD)
         ),
     };
-    let lines: Vec<String> = o.verdict.reasons().iter().map(|r| r.text.clone()).collect();
+    // Each line once: a required check the rule also names comes back from the floor and from the rule, as in
+    // Slice's queue.
+    let mut lines: Vec<String> = Vec::new();
+    for reason in o.verdict.reasons() {
+        if !lines.contains(&reason.text) {
+            lines.push(reason.text.clone());
+        }
+    }
     with_lines(head, &lines, "reasons")
 }
 

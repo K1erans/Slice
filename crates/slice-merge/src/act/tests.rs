@@ -722,3 +722,21 @@ fn a_reason_from_pull_request_content_cant_forge_summary_lines() {
         "{summary:?}"
     );
 }
+
+#[test]
+fn a_required_check_the_rule_also_names_is_listed_once() {
+    let mut snap = refactor_pr();
+    snap.checks = vec![CommitCheck {
+        required: true,
+        ..ci(CheckState::Pending)
+    }];
+    let decision = decide(&snap);
+    let all = bullets(&judged(&decision).summary)
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    let mut once = all.clone();
+    once.dedup();
+    assert!(!all.is_empty());
+    assert_eq!(all, once, "{all:?}");
+}

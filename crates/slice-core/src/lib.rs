@@ -11,6 +11,7 @@ pub mod inbox;
 pub mod job;
 pub mod protocol;
 pub mod read;
+pub mod rules;
 mod types;
 pub mod worktree;
 

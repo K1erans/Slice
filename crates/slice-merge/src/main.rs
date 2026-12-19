@@ -4,9 +4,10 @@
 //! slice-merge [--config <path> | --app <name>] run       poll and merge until stopped
 //! slice-merge [--config <path> | --app <name>] check     print the installations and repositories the App can see
 //! slice-merge [--config <path> | --app <name>] status [--json]   the service, last poll and pause
-//! slice-merge [--config <path> | --app <name>] pause  [<owner/name> | --all] [--by <name>]
+//! slice-merge [--config <path> | --app <name>] pause  [<owner/name> | --all] [--by <name>] [--keep-updating-branches]
 //! slice-merge [--config <path> | --app <name>] resume [<owner/name> | --all] [--by <name>]
 //! slice-merge [--config <path> | --app <name>] log    [<owner/name>]    print the decision log as JSON lines
+//! slice-merge [--config <path> | --app <name>] upgrade   install this build in place and restart every App (Slice runs this)
 //! slice-merge install                                    install or upgrade an App from a Grant on stdin (Slice runs this)
 //! slice-merge setup [--port <n>] [--owner <login> [--org]]   create an App on GitHub and install it here (AM-36)
 //! ```
@@ -17,11 +18,11 @@
 //! Exit status: 0 on success, 1 for any error (one sentence on stderr), 3 when `--app <name>` names no App installed
 //! on this server ("The merge App <name> isn't installed on this server.").
 
-use slice_merge::{auth, config, install, now, poll, setup, state, status};
+use slice_merge::{auth, config, install, now, poll, service, setup, state, status};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: slice-merge [--config <path> | --app <name>] <run | check | status [--json] | pause [<owner/name> | --all] [--by <name>] | resume [<owner/name> | --all] [--by <name>] | log [<owner/name>]> | slice-merge install | slice-merge setup [--port <n>] [--owner <login> [--org]]";
+const USAGE: &str = "usage: slice-merge [--config <path> | --app <name>] <run | check | status [--json] | pause [<owner/name> | --all] [--by <name>] [--keep-updating-branches] | resume [<owner/name> | --all] [--by <name>] | log [<owner/name>] | upgrade> | slice-merge install | slice-merge setup [--port <n>] [--owner <login> [--org]]";
 
 /// The exit status for `--app <name>` when no such App is installed here.
 const NO_SUCH_APP: u8 = 3;
@@ -68,12 +69,16 @@ enum Command {
     Pause {
         target: Option<String>,
         by: String,
+        /// The App still brings branches up to date while paused.
+        keep_updating_branches: bool,
     },
     Resume {
         target: Option<String>,
         by: String,
     },
     Log(Option<String>),
+    /// Installs this build in place for every App here and prints the App's status.
+    Upgrade,
 }
 
 fn run(mut args: Vec<String>) -> Result<(), Failed> {
@@ -113,14 +118,25 @@ fn run(mut args: Vec<String>) -> Result<(), Failed> {
     {
         return Err(Failed::NoSuchApp(app.clone()));
     }
-    let config = config::load(&config::path(explicit.as_deref(), app.as_ref())?)?;
-    Ok(run_command(command, config)?)
+    let config = config::load(&config::path(explicit.as_deref(), app.as_ref())?);
+    if let Command::Upgrade = command {
+        // Upgrade runs with the App's config broken too: the other Apps still get the build.
+        let status = install::upgrade(app.as_ref(), config, &service::Tools::system())?;
+        println!(
+            "{}",
+            serde_json::to_string(&status).map_err(|e| e.to_string())?
+        );
+        return Ok(());
+    }
+    Ok(run_command(command, config?)?)
 }
 
 /// Runs a command that needs the App's config.
 fn run_command(command: Command, config: config::Config) -> Result<(), String> {
     match command {
-        Command::Install | Command::Setup { .. } => unreachable!("handled above"),
+        Command::Install | Command::Setup { .. } | Command::Upgrade => {
+            unreachable!("handled above")
+        }
         Command::Run => poll::Poller::new(config)?.run(),
         Command::Status { json } => {
             let status = status::read(&config, now());
@@ -131,6 +147,9 @@ fn run_command(command: Command, config: config::Config) -> Result<(), String> {
                 );
             } else {
                 println!("{}", status.sentence("this server"));
+                for line in status::pause_lines(&status.pause) {
+                    println!("{line}");
+                }
             }
             Ok(())
         }
@@ -138,8 +157,18 @@ fn run_command(command: Command, config: config::Config) -> Result<(), String> {
             print!("{}", auth::check(&config, now())?);
             Ok(())
         }
-        Command::Pause { target, by } => {
-            state::pause(&config.state_dir, target.as_deref(), &by, now())?;
+        Command::Pause {
+            target,
+            by,
+            keep_updating_branches,
+        } => {
+            state::pause(
+                &config.state_dir,
+                target.as_deref(),
+                &by,
+                keep_updating_branches,
+                now(),
+            )?;
             println!("Paused {}", what(&target));
             log_change(&config.state_dir, target, state::Event::Pause { by })
         }
@@ -168,10 +197,21 @@ fn parse(args: &[String]) -> Result<Command, String> {
         ("status", []) => Ok(Command::Status { json: false }),
         ("status", [flag]) if flag == "--json" => Ok(Command::Status { json: true }),
         ("install", []) => Ok(Command::Install),
+        ("upgrade", []) => Ok(Command::Upgrade),
         ("setup", rest) => setup_args(rest),
         ("pause", rest) => {
-            let (target, by) = target_and_by(rest)?;
-            Ok(Command::Pause { target, by })
+            let keep = |a: &&String| *a == "--keep-updating-branches";
+            let flags = rest.iter().filter(keep).count();
+            if flags > 1 {
+                return Err(USAGE.into());
+            }
+            let rest: Vec<String> = rest.iter().filter(|a| !keep(a)).cloned().collect();
+            let (target, by) = target_and_by(&rest)?;
+            Ok(Command::Pause {
+                target,
+                by,
+                keep_updating_branches: flags == 1,
+            })
         }
         ("resume", rest) => {
             let (target, by) = target_and_by(rest)?;

@@ -1,4 +1,4 @@
-//! AM-22's reads: one repository's rules file and open pull requests, from GitHub into slice-core snapshots.
+//! AM-22's reads: one repository's rules file, review settings file and open pull requests, from GitHub into slice-core snapshots.
 //!
 //! Every REST read is conditional ([`Github::get`]), so an unchanged repository costs only 304s. GraphQL fills what
 //! REST lacks (review decision, unresolved threads, reviewers' write access, required checks, force pushes onto the
@@ -14,7 +14,7 @@
 
 use crate::github::{Auth, Error, Github, Token};
 use serde_json::Value;
-use slice_core::rules::{RulesFile, Snapshot, risk};
+use slice_core::rules::{RulesFile, SETTINGS_PATH, SettingsFile, Snapshot};
 use std::collections::HashMap;
 
 mod graphql;
@@ -37,6 +37,8 @@ pub struct RepoRead {
     pub default_branch: String,
     /// The rules file on the default branch.
     pub rules: RulesFile,
+    /// The review settings file on the default branch.
+    pub settings: SettingsFile,
     /// Open pull requests, by number, but those that couldn't be read.
     pub prs: Vec<PrRead>,
     /// Each pull request left out of `prs`: its number, and a line saying which and why.
@@ -94,7 +96,8 @@ impl Reader {
     }
 
     /// Reads `repo` (`owner/name`) as an installation. `bot_login` is the App's (`<slug>[bot]`), to tell its own check
-    /// run apart. An error reading the repository, its rules file (other than 404) or its pull request list is `Err`;
+    /// run apart. An error reading the repository, its rules or review settings file (other than 404) or its pull
+    /// request list is `Err`;
     /// the poller skips the repository this round. A pull request that can't be read is left out and named in
     /// `errors`.
     pub fn repo(
@@ -111,17 +114,20 @@ impl Reader {
             .as_str()
             .ok_or_else(|| Error::Decode(format!("{repo} has no default branch")))?
             .to_string();
-        let rules = match gh.get(
-            auth,
-            &format!(
-                "/repos/{repo}/contents/{RULES_PATH}?ref={}",
+        let contents = |path: &str| {
+            let at = format!(
+                "/repos/{repo}/contents/{path}?ref={}",
                 encode(&default_branch)
-            ),
-        ) {
-            Ok(reply) => rest::rules_file(&reply.body),
-            Err(Error::Status { status: 404, .. }) => RulesFile::Missing,
-            Err(e) => return Err(e),
+            );
+            match gh.get(auth, &at) {
+                Ok(reply) => Ok(Some(reply.body)),
+                Err(Error::Status { status: 404, .. }) => Ok(None),
+                Err(e) => Err(e),
+            }
         };
+        let rules = contents(RULES_PATH)?.map_or(RulesFile::Missing, |b| rest::rules_file(&b));
+        let settings =
+            contents(SETTINGS_PATH)?.map_or(SettingsFile::Missing, |b| rest::settings_file(&b));
         let (list, _) = gh.get_all(
             auth,
             &format!("/repos/{repo}/pulls?state=open&per_page=100"),
@@ -157,6 +163,7 @@ impl Reader {
         Ok(RepoRead {
             default_branch,
             rules,
+            settings,
             prs,
             errors,
         })
@@ -251,7 +258,6 @@ impl PrReader<'_> {
             unresolved_threads: extras.unresolved_threads,
             checks,
             comments: rest::comments(&comments),
-            sensitive: risk::defaults(),
             viewer: None,
             assessed: None,
             jev: Vec::new(),

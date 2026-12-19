@@ -1,28 +1,45 @@
-//! The rules file in `docs/AUTO_MERGE.md`, read from the doc itself and judged through the public interface only,
-//! the way Slice and the merge App call it.
+//! The rules file and review settings in `docs/AUTO_MERGE.md`, read from the doc itself and judged through the public
+//! interface only, the way Slice and the merge App call it.
 
 use slice_core::rules::{
     self, Applies, Changed, CheckKind, CheckState, ChunkScore, Comment, CommitCheck, Condition,
     DOOR_STATUS, Id, JevResult, JevState, MergeRule, Mergeable, Method, Mode, ParseOptions, Poster,
-    Review, ReviewState, RulesFile, Snapshot, Verdict, Viewer,
+    Review, ReviewState, RulesFile, SettingsFile, Snapshot, Verdict, Viewer,
 };
 
 const HEAD: &str = "4f2a9c1";
 
-/// The YAML block under the doc's "Rules file" heading.
-fn doc_rules() -> &'static str {
+/// The `nth` YAML block under the doc's "Rules file" heading, counted from 0.
+fn doc_block(nth: usize) -> &'static str {
     let doc = include_str!("../../../docs/AUTO_MERGE.md");
-    let section = &doc[doc
+    let mut rest = &doc[doc
         .find("## Rules file")
         .expect("the doc has a Rules file section")..];
-    let start = section.find("```yaml\n").expect("a yaml block") + "```yaml\n".len();
-    let end = start + section[start..].find("```").expect("the block ends");
-    &section[start..end]
+    for _ in 0..nth {
+        let start = rest.find("```yaml\n").expect("a yaml block") + "```yaml\n".len();
+        rest = &rest[start..];
+        rest = &rest[rest.find("```").expect("the block ends") + 3..];
+    }
+    let start = rest.find("```yaml\n").expect("a yaml block") + "```yaml\n".len();
+    let end = start + rest[start..].find("```").expect("the block ends");
+    &rest[start..end]
+}
+
+/// The rules file: the section's first block.
+fn doc_rules() -> &'static str {
+    doc_block(0)
 }
 
 fn file() -> RulesFile {
     RulesFile::Rules(
         rules::parse(doc_rules(), ParseOptions::default()).expect("the doc's example parses"),
+    )
+}
+
+/// The review settings: the section's second block.
+fn settings() -> SettingsFile {
+    SettingsFile::Settings(
+        rules::parse_settings(doc_block(1)).expect("the doc's review settings parse"),
     )
 }
 
@@ -114,7 +131,7 @@ fn refactor_pr() -> Snapshot {
 }
 
 fn verdict(snap: &Snapshot) -> Verdict {
-    rules::decide(&file(), &[], snap)
+    rules::decide(&file(), &settings(), &[], snap)
         .shared
         .expect("a shared rule applies")
         .verdict
@@ -140,7 +157,7 @@ fn the_docs_example_parses_and_round_trips() {
 
 #[test]
 fn a_docs_only_change_with_green_checks_is_ready_to_merge_on_its_own() {
-    let decision = rules::decide(&file(), &[], &docs_pr());
+    let decision = rules::decide(&file(), &settings(), &[], &docs_pr());
     let outcome = decision.shared.expect("Docs applies");
     assert_eq!(outcome.verdict, Verdict::Ready);
     let rule = outcome.rule.expect("from a rule");
@@ -157,7 +174,7 @@ fn a_refactor_waits_for_ci_then_is_ready_for_a_click() {
     assert!(matches!(waiting, Verdict::Waiting(_)), "{waiting:?}");
     assert_eq!(ids(&waiting), [Id::ChecksPassed]);
 
-    let decision = rules::decide(&file(), &[], &refactor_pr());
+    let decision = rules::decide(&file(), &settings(), &[], &refactor_pr());
     let outcome = decision.shared.expect("Small refactors applies");
     assert_eq!(outcome.verdict, Verdict::Ready);
     assert_eq!(outcome.rule.expect("from a rule").mode, Mode::Ask);
@@ -170,7 +187,7 @@ fn a_change_too_big_for_every_rule_gets_no_verdict_and_says_why() {
         files: Some(vec![changed("src/lib.rs", 400)]),
         ..refactor_pr()
     };
-    let decision = rules::decide(&file(), &[], &snap);
+    let decision = rules::decide(&file(), &settings(), &[], &snap);
     assert_eq!(decision.shared, None);
     let skipped: Vec<&str> = decision.skipped.iter().map(|s| s.rule.as_str()).collect();
     assert_eq!(skipped, ["Docs", "Small refactors"]);
@@ -259,7 +276,7 @@ fn a_personal_rule_adds_a_step_before_merge_but_never_changes_the_shared_verdict
         approvals: 0,
         conditions: vec![Condition::AllFilesReviewed],
     };
-    let decision = rules::decide(&file(), std::slice::from_ref(&mine), &snap);
+    let decision = rules::decide(&file(), &settings(), std::slice::from_ref(&mine), &snap);
     assert_eq!(
         decision.shared.expect("shared applies").verdict,
         Verdict::Ready
@@ -269,6 +286,7 @@ fn a_personal_rule_adds_a_step_before_merge_but_never_changes_the_shared_verdict
 
     let docs = rules::decide(
         &file(),
+        &settings(),
         &[mine],
         &Snapshot {
             viewer: snap.viewer,
@@ -286,7 +304,12 @@ fn a_broken_rules_file_blocks_every_pull_request_with_its_line() {
     let broken = format!("{}      whne: true\n", doc_rules());
     let error = rules::parse(&broken, ParseOptions::default()).expect_err("an unknown key");
     assert!(error.line > 20, "{error}");
-    let decision = rules::decide(&RulesFile::Broken(error.clone()), &[], &docs_pr());
+    let decision = rules::decide(
+        &RulesFile::Broken(error.clone()),
+        &settings(),
+        &[],
+        &docs_pr(),
+    );
     let verdict = decision.shared.expect("blocked").verdict;
     assert_eq!(ids(&verdict), [Id::RulesFile]);
     assert!(
@@ -301,12 +324,61 @@ fn one_rule_on_its_own_and_the_bot_matcher_for_the_editor() {
         unreachable!()
     };
     assert!(matches!(
-        rules::evaluate(&parsed.rules[0], &refactor_pr(), &parsed.trusted),
+        rules::evaluate(
+            &parsed.rules[0],
+            &refactor_pr(),
+            &parsed.trusted,
+            settings().in_force()
+        ),
         Applies::No(_)
     ));
     let cleaned = rules::bot::clean("**Confidence   score:** 4.5/5");
     assert_eq!(
         rules::bot::find(&cleaned, "Confidence score: {n}/5"),
         Some(4.5)
+    );
+}
+
+#[test]
+fn the_docs_review_settings_parse_round_trip_and_feed_the_rules() {
+    let SettingsFile::Settings(parsed) = settings() else {
+        unreachable!()
+    };
+    assert_eq!(parsed.sensitive, ["**/auth/**", "migrations/**"]);
+    assert_eq!(parsed.jev_skip, ["vendor/**"]);
+    assert_eq!(
+        parsed.template("greptile-apps[bot]"),
+        Some("Confidence score: {n}/5")
+    );
+    let yaml = rules::settings_to_yaml(&parsed).expect("the doc's settings can be written");
+    assert_eq!(rules::parse_settings(&yaml), Ok(parsed));
+
+    let decision = rules::decide(&file(), &SettingsFile::Missing, &[], &refactor_pr());
+    let blocked = decision.shared.expect("Small refactors applies").verdict;
+    assert_eq!(
+        ids(&blocked),
+        [Id::BotScore],
+        "no template without the settings"
+    );
+}
+
+#[test]
+fn a_ready_outcome_lists_what_the_rule_met_for_the_merge_comment() {
+    let outcome = rules::decide(&file(), &settings(), &[], &docs_pr())
+        .shared
+        .expect("Docs applies");
+    assert_eq!(outcome.verdict, Verdict::Ready);
+    let lines: Vec<&str> = outcome.met.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(
+        lines,
+        [
+            "Open and not a draft",
+            "Not from a fork",
+            "No conflicts, and branch protection is satisfied",
+            "No required checks",
+            "No changes requested",
+            "Not labelled do-not-merge",
+            "Only touches docs/** or **/*.md",
+        ]
     );
 }

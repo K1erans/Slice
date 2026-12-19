@@ -4,7 +4,9 @@
 //! [`JevServer::results`] never waits on Jev: scores already in the cache come back at once, the rest go to a worker
 //! thread and read as Pending until it finishes and wakes the poller. Scores are cached by
 //! [`slice_core::rules::jev::cache_key`] in `jev-cache.json`, so a restart doesn't pay for them again. Without a
-//! usable key file every statement is Unavailable with [`NOT_SET_UP`].
+//! usable key file every statement is Unavailable with [`NOT_SET_UP`]. A changed file Jev can't read (no diff, a diff
+//! that doesn't parse, no text from GitHub) that `jev.skip` doesn't leave out makes every statement Unreadable, with
+//! its path.
 //!
 //! A chunk Jev gave no score for (any failure but a refused key) isn't asked about again for [`RETRY_AFTER`]: its
 //! statement reads as Pending meanwhile, so a lasting failure costs one Jev call per ten minutes, not one per poll.
@@ -20,7 +22,7 @@ use base64::Engine;
 use serde_json::{Value, json};
 use slice_core::rules::jev::{Chunk, cache_key, chunks};
 use slice_core::rules::noise::noise;
-use slice_core::rules::{ChunkScore, JevResult, JevState};
+use slice_core::rules::{ChunkScore, JevResult, JevState, ReviewSettings};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,6 +66,8 @@ pub struct JevJob<'a> {
     pub statements: &'a [String],
     /// The head's changed files.
     pub patches: &'a [FilePatch],
+    /// The review settings in force: files they skip are left out.
+    pub settings: &'a ReviewSettings,
 }
 
 /// The Jev worker and its cache.
@@ -82,8 +86,8 @@ struct Running {
 struct Shared {
     cache: Mutex<Cache>,
     heads: Mutex<Heads>,
-    /// `(repo, head)` with a job queued or running.
-    busy: Mutex<HashSet<(String, String)>>,
+    /// Heads with a job queued or running.
+    busy: Mutex<HashSet<HeadId>>,
     /// Cache keys Jev gave no score for -> when they may be asked about again.
     failed: Mutex<HashMap<String, Instant>>,
     refused: AtomicBool,
@@ -106,12 +110,16 @@ impl Shared {
     }
 }
 
-/// Each head's chunks once the worker has read its files, or why they can't be read. Oldest dropped past
+/// What was read for a head: the repository, the head and the judged paths joined with `\0`. The paths are part of
+/// it because the review settings' `jev.skip` decides them: when it changes, the head is read again.
+type HeadId = (String, String, String);
+
+/// Each head's chunks once the worker has read its files, or the path of a file Jev can't read. Oldest dropped past
 /// [`KEPT_HEADS`].
 #[derive(Default)]
 struct Heads {
-    chunks: HashMap<(String, String), Result<Vec<Chunk>, String>>,
-    order: VecDeque<(String, String)>,
+    chunks: HashMap<HeadId, Result<Vec<Chunk>, String>>,
+    order: VecDeque<HeadId>,
 }
 
 /// Each judged file and the new-file line ranges (1-based, inclusive) its patch adds.
@@ -119,8 +127,7 @@ type Files = Vec<(String, Vec<(usize, usize)>)>;
 
 /// One queued job: what [`JevJob`] asked, owned.
 struct Work {
-    repo: String,
-    head: String,
+    id: HeadId,
     token: Token,
     /// Without duplicates.
     statements: Vec<String>,
@@ -200,14 +207,15 @@ impl JevServer {
         if running.shared.refused.load(Ordering::SeqCst) {
             return every(JevState::Unavailable(REFUSED.into()));
         }
-        let files = match judged_files(job.patches) {
+        let files = match judged_files(job.patches, job.settings) {
             Ok(files) => files,
-            Err(why) => return every(JevState::Unavailable(why)),
+            Err(path) => return every(JevState::Unreadable(path)),
         };
         if files.is_empty() || job.statements.is_empty() {
             return every(JevState::Scored(vec![]));
         }
-        let id = (job.repo.to_string(), job.head.to_string());
+        let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
+        let id = (job.repo.to_string(), job.head.to_string(), paths.join("\0"));
         let known = lock(&running.shared.heads).chunks.get(&id).cloned();
         // Whether a missing score is worth asking Jev for now.
         let mut ask = false;
@@ -216,7 +224,7 @@ impl JevServer {
                 ask = true;
                 every(JevState::Pending)
             }
-            Some(Err(why)) => return every(JevState::Unavailable(why)),
+            Some(Err(path)) => return every(JevState::Unreadable(path)),
             Some(Ok(chunks)) => {
                 let cache = lock(&running.shared.cache);
                 job.statements
@@ -254,7 +262,7 @@ impl JevServer {
 
 impl Running {
     /// Hands `job` to the worker unless a job for the same head is already queued or running.
-    fn queue(&self, job: &JevJob, files: Files, id: (String, String)) {
+    fn queue(&self, job: &JevJob, files: Files, id: HeadId) {
         if !lock(&self.shared.busy).insert(id.clone()) {
             return;
         }
@@ -265,8 +273,7 @@ impl Running {
             }
         }
         let work = Work {
-            repo: id.0.clone(),
-            head: id.1.clone(),
+            id: id.clone(),
             token: job.token.clone(),
             statements,
             files,
@@ -281,9 +288,9 @@ impl Worker {
     fn run(self, queue: Receiver<Work>) {
         for work in queue {
             let news = self.work(&work);
-            lock(&self.shared.busy).remove(&(work.repo.clone(), work.head.clone()));
+            lock(&self.shared.busy).remove(&work.id);
             if news {
-                let _ = self.wake.send(Wake::Repo(work.repo));
+                let _ = self.wake.send(Wake::Repo(work.id.0));
             }
         }
     }
@@ -292,7 +299,8 @@ impl Worker {
     /// changed that the poller should look at: files read, new scores, or the key refused. Never true for failures
     /// alone, so a failing Jev doesn't wake the poller into asking again in a loop.
     fn work(&self, work: &Work) -> bool {
-        let id = (work.repo.clone(), work.head.clone());
+        let id = work.id.clone();
+        let repo = &work.id.0;
         let known = lock(&self.shared.heads).chunks.get(&id).cloned();
         let mut news = false;
         let chunks = match known {
@@ -302,7 +310,7 @@ impl Worker {
                 let read = self.read_chunks(work);
                 let chunks = match read {
                     Read::Again(why) => {
-                        eprintln!("slice-merge: Jev: {}: {why}", work.repo);
+                        eprintln!("slice-merge: Jev: {repo}: {why}");
                         return false;
                     }
                     Read::Lasting(result) => result,
@@ -337,7 +345,7 @@ impl Worker {
                         eprintln!(
                             "slice-merge: Jev couldn't score {} in {}: {why}; asking again in 10 minutes",
                             chunk.label(),
-                            work.repo
+                            repo
                         );
                         self.shared.remember_failure(key);
                     }
@@ -355,20 +363,16 @@ impl Worker {
 
     /// The chunks of every judged file at the head.
     fn read_chunks(&self, work: &Work) -> Read {
+        let (repo, head, _) = &work.id;
         let mut found = Vec::new();
         for (path, ranges) in &work.files {
-            let at = format!(
-                "/repos/{}/contents/{}?ref={}",
-                work.repo,
-                encode(path),
-                work.head
-            );
+            let at = format!("/repos/{repo}/contents/{}?ref={head}", encode(path));
             let reply = match self.github.get(Auth::Token(&work.token), &at) {
                 Ok(reply) => reply,
                 Err(e) => return Read::Again(e.to_string()),
             };
             let Some(text) = file_text(&reply.body) else {
-                return Read::Lasting(Err(format!("GitHub didn't send the text of {path}")));
+                return Read::Lasting(Err(path.clone()));
             };
             found.extend(chunks(path, &text, ranges));
         }
@@ -424,7 +428,7 @@ impl Worker {
 }
 
 impl Heads {
-    fn keep(&mut self, id: (String, String), chunks: Result<Vec<Chunk>, String>) {
+    fn keep(&mut self, id: HeadId, chunks: Result<Vec<Chunk>, String>) {
         if self.chunks.insert(id.clone(), chunks).is_none() {
             self.order.push_back(id);
         }
@@ -440,7 +444,7 @@ impl Heads {
 enum Read {
     /// A network or GitHub error: try again on the next [`JevServer::results`] call.
     Again(String),
-    /// The chunks, or why this head can't be judged.
+    /// The chunks, or the path of a file GitHub didn't send the text of.
     Lasting(Result<Vec<Chunk>, String>),
 }
 
@@ -472,16 +476,17 @@ fn read_key(path: &Path) -> Result<String, String> {
     Ok(key.to_string())
 }
 
-/// The files Jev judges and the lines each adds: not noise, with added lines. Err when a file that would be judged
-/// came without a patch or with one that can't be read.
-fn judged_files(patches: &[FilePatch]) -> Result<Files, String> {
+/// The files Jev judges and the lines each adds: not noise, not skipped by the review `settings`, with added lines.
+/// Err with the path of the first one that would be judged but came without a patch (a binary) or with one that
+/// can't be read.
+fn judged_files(patches: &[FilePatch], settings: &ReviewSettings) -> Result<Files, String> {
     let mut files = Vec::new();
-    for p in patches.iter().filter(|p| !noise(&p.path)) {
-        let Some(patch) = &p.patch else {
-            return Err(format!("GitHub sent no diff for {}", p.path));
-        };
-        let Some(ranges) = added_ranges(patch) else {
-            return Err(format!("Can't read GitHub's diff of {}", p.path));
+    for p in patches
+        .iter()
+        .filter(|p| !noise(&p.path) && !settings.jev_skips(&p.path))
+    {
+        let Some(ranges) = p.patch.as_deref().and_then(added_ranges) else {
+            return Err(p.path.clone());
         };
         if !ranges.is_empty() {
             files.push((p.path.clone(), ranges));

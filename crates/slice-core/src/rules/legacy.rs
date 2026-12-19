@@ -110,12 +110,12 @@ pub(super) fn size_under(limit: usize, snap: &Snapshot) -> Check {
     )
 }
 
-/// The risk tier is one of `tiers`.
-pub(super) fn risk_tier(tiers: &[Tier], snap: &Snapshot) -> Check {
+/// The risk tier is one of `tiers`, with `sensitive` the review settings' sensitive globs.
+pub(super) fn risk_tier(tiers: &[Tier], snap: &Snapshot, sensitive: &[String]) -> Check {
     let Some(files) = snap.files.as_deref() else {
         return files_unknown(Id::RiskTier);
     };
-    let tier = risk::tier(files, &snap.sensitive);
+    let tier = risk::tier(files, sensitive);
     let (lines, count) = risk::size(files);
     let said = format!(
         "Risk tier {} ({}, {})",

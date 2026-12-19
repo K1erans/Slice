@@ -4,14 +4,16 @@
 //! It only draws [`crate::merge_app::MergeApps`] and calls its methods; SSH stays there.
 
 use super::{Ui, ui_mut};
-use crate::merge_app::{Reading, SetUp, viewer};
+use crate::merge_app::{Reading, SetUp, carried, outdated, version_line, viewer};
 use crate::state::{SettingsTab, State};
 use crate::theme::{colors, ty};
 use crate::views::review::dialogs::posted::ago;
 use crate::{icons, ui};
 use rune::{El, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Callout, IconButton, IconButtonVariant, Kit};
-use slice_core::merge_app::{EVERY_REPO, Entry, Event, Pauser, Status};
+use rune_kit::{
+    Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Switch,
+};
+use slice_core::merge_app::{AppName, EVERY_REPO, Entry, Event, Pauser, Status};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The History panel shows at most this many entries, newest first.
@@ -69,7 +71,8 @@ fn toggle_log(s: &mut State) {
     }
 }
 
-/// Pauses or resumes `repo` (`None`: everything) as the viewer.
+/// Pauses or resumes `repo` (`None`: everything) as the viewer; a pause keeps updating branches when the switch
+/// says so.
 fn send(s: &mut State, pause: bool, repo: Option<String>) {
     let Some((_, app)) = served(s) else {
         return;
@@ -79,7 +82,8 @@ fn send(s: &mut State, pause: bool, repo: Option<String>) {
         return;
     };
     if pause {
-        s.merge_apps.pause(&app, repo.as_deref(), by.as_str());
+        let keep = s.merge_apps.keeps_updating_branches(&app);
+        s.merge_apps.pause(&app, repo.as_deref(), by.as_str(), keep);
     } else {
         s.merge_apps.resume(&app, repo.as_deref(), by.as_str());
     }
@@ -132,16 +136,11 @@ fn button(label: &str, key: &str, busy: Busy, k: &Kit, press: impl Fn(&mut State
         .key(key.to_owned())
 }
 
-/// The line under the queue's description: the App's status sentence with History and the pause buttons, or a
-/// quiet Set up merge App link when no App serves this owner.
+/// The lines under the queue's description: the App's status sentence with History, then a row that wraps on a
+/// narrow window with its version (and Upgrade), Keep updating branches and the pause buttons; or a quiet Set up
+/// merge App link when no App serves this owner.
 pub(super) fn line(s: &State, ui: &Ui, k: &Kit) -> El {
     let m = colors();
-    let mut line = row()
-        .key("queue/app")
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .min_h(32.0);
     let Some((repo, app)) = served(s) else {
         let owner = s
             .github
@@ -156,7 +155,12 @@ pub(super) fn line(s: &State, ui: &Ui, k: &Kit) -> El {
             .on_press(|s: &mut State| crate::views::settings::open(s, SettingsTab::MergeApp))
             .build(k)
             .key("queue/app/setup");
-        return line
+        return row()
+            .key("queue/app")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .min_h(32.0)
             .child(ui::icon(&icons::GIT_MERGE, m.fg_muted))
             .child(plain(
                 format!("No merge App runs for {owner}, so automatic rules don't merge yet."),
@@ -180,48 +184,6 @@ pub(super) fn line(s: &State, ui: &Ui, k: &Kit) -> El {
             }
         }
     };
-    line = line
-        .child(ui::icon(icon, color))
-        .child(plain(words, m.fg_muted).key("queue/app/status"))
-        .child(spacer());
-    let sending = s.merge_apps.sending.as_ref();
-    if let Some(go) = sending {
-        let what = match (go.pause, go.repo.is_some()) {
-            (true, true) => "Pausing this repository",
-            (true, false) => "Pausing everything",
-            (false, true) => "Resuming this repository",
-            (false, false) => "Resuming everything",
-        };
-        line = line.child(
-            text(what)
-                .font(ty::META)
-                .color(m.fg_muted)
-                .key("queue/app/sending"),
-        );
-    }
-    let busy = sending.is_some();
-    let anonymous = viewer(s).is_none();
-    if let Some((status, _)) = status(s, app)
-        && status.pause.all.is_none()
-    {
-        if status.pause.for_repo(repo).is_none() {
-            let r = repo.to_owned();
-            line = line.child(button(
-                "Pause this repository",
-                "queue/app/pause",
-                Busy::of(busy, anonymous),
-                k,
-                move |s| send(s, true, Some(r.clone())),
-            ));
-        }
-        line = line.child(button(
-            "Pause everything",
-            "queue/app/pause-all",
-            Busy::of(busy, anonymous),
-            k,
-            |s| send(s, true, None),
-        ));
-    }
     let history = Button::new("History")
         .icon(&icons::HISTORY)
         .variant(if ui.log {
@@ -237,7 +199,133 @@ pub(super) fn line(s: &State, ui: &Ui, k: &Kit) -> El {
         .on_press(toggle_log)
         .build(k)
         .key("queue/app/history");
-    let mut out = col().w_full().gap(2.0).child(line.child(history));
+    let head = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .min_h(32.0)
+        .child(ui::icon(icon, color))
+        .child(plain(words, m.fg_muted).key("queue/app/status").grow(1.0))
+        .child(history);
+
+    // Under the sentence, lined up with it: what the App runs and what can be done to it.
+    let mut controls: Vec<El> = Vec::new();
+    if let Some((st, _)) = status(s, app) {
+        let old = outdated(st);
+        controls.push(
+            text(version_line(st))
+                .font(ty::META)
+                .color(if old { m.warning } else { m.fg_muted })
+                .key("queue/app/version"),
+        );
+    }
+    if s.merge_apps.upgrading.as_ref() == Some(&app.app) {
+        controls.push(
+            text("Upgrading the App")
+                .font(ty::META)
+                .color(m.fg_muted)
+                .key("queue/app/upgrading"),
+        );
+    } else if status(s, app).is_some_and(|(st, _)| outdated(st)) {
+        let name = app.app.clone();
+        controls.push(
+            Button::new("Upgrade")
+                .variant(ButtonVariant::Ghost)
+                .disabled(s.merge_apps.busy())
+                .help(format!(
+                    "Install the merge App {}, which this Slice carries, on {host}",
+                    carried()
+                ))
+                .on_press(move |s: &mut State| s.merge_apps.upgrade(&name))
+                .build(k)
+                .key("queue/app/upgrade"),
+        );
+    }
+    let sending = s.merge_apps.sending.as_ref();
+    if let Some(go) = sending {
+        let what = match (go.pause, go.repo.is_some()) {
+            (true, true) => "Pausing this repository",
+            (true, false) => "Pausing everything",
+            (false, true) => "Resuming this repository",
+            (false, false) => "Resuming everything",
+        };
+        controls.push(
+            text(what)
+                .font(ty::META)
+                .color(m.fg_muted)
+                .key("queue/app/sending"),
+        );
+    }
+    let busy = sending.is_some();
+    let anonymous = viewer(s).is_none();
+    let mut actions: Vec<El> = Vec::new();
+    if let Some((status, _)) = status(s, app)
+        && status.pause.all.is_none()
+    {
+        actions.push(keep_switch(
+            s,
+            &app.app,
+            k,
+            "queue/app/keep-updating".into(),
+            ty::LABEL,
+        ));
+        if status.pause.for_repo(repo).is_none() {
+            let r = repo.to_owned();
+            actions.push(button(
+                "Pause this repository",
+                "queue/app/pause",
+                Busy::of(busy, anonymous),
+                k,
+                move |s| send(s, true, Some(r.clone())),
+            ));
+        }
+        actions.push(button(
+            "Pause everything",
+            "queue/app/pause-all",
+            Busy::of(busy, anonymous),
+            k,
+            |s| send(s, true, None),
+        ));
+    }
+    // Two groups that wrap as wholes on a narrow window: what the App runs, then what can be done to it.
+    let group = |parts: Vec<El>| {
+        row()
+            .flex_wrap()
+            .gap(8.0)
+            .center_y()
+            .min_w(0.0)
+            .children(parts)
+    };
+    let mut out = col().key("queue/app").w_full().gap(2.0).child(head);
+    if !controls.is_empty() || !actions.is_empty() {
+        out = out.child(
+            row()
+                .key("queue/app/controls")
+                .w_full()
+                .flex_wrap()
+                .gaps(2.0, 20.0)
+                .center_y()
+                .min_h(32.0)
+                .pl(24.0)
+                .children((!controls.is_empty()).then(|| group(controls)))
+                .children((!actions.is_empty()).then(|| group(actions))),
+        );
+    }
+    if let Some((_, why)) = s
+        .merge_apps
+        .upgrade_error
+        .as_ref()
+        .filter(|(x, _)| *x == app.app)
+    {
+        out = out.child(
+            row()
+                .key("queue/app/upgrade-error")
+                .w_full()
+                .gap(8.0)
+                .child(ui::icon(&icons::CIRCLE_ALERT, m.danger).mt(2.0))
+                .child(plain(why.trim().to_owned(), m.danger)),
+        );
+    }
     if let Some(why) = &s.merge_apps.send_error {
         out = out.child(
             row()
@@ -249,6 +337,43 @@ pub(super) fn line(s: &State, ui: &Ui, k: &Kit) -> El {
         );
     }
     out
+}
+
+/// `app`'s Keep updating branches switch beside the pause buttons, keyed `key`: whether its next pause still lets the
+/// App bring branches up to date. Its label, set in `font` to match the controls around it, toggles it too. Settings
+/// shows it on that App's row as well.
+pub(crate) fn keep_switch(
+    s: &State,
+    app: &AppName,
+    k: &Kit,
+    key: String,
+    font: rune::TextStyle,
+) -> El {
+    let flip = {
+        let app = app.clone();
+        move |s: &mut State| s.merge_apps.flip_keep_updating_branches(&app)
+    };
+    let label = "Keep updating branches";
+    row()
+        .key(key.clone())
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(label)
+                .font(font)
+                .color(colors().fg_muted)
+                .on_press(flip.clone())
+                .key(format!("{key}/label")),
+        )
+        .child(
+            Switch::new(s.merge_apps.keeps_updating_branches(app))
+                .label(label)
+                .hide_label()
+                .control_size(ControlSize::Small)
+                .on_toggle(flip)
+                .build(k)
+                .key(format!("{key}/switch")),
+        )
 }
 
 /// "kk paused it 5 min ago".
@@ -279,16 +404,26 @@ pub(super) fn banner(s: &State, k: &Kit) -> Option<El> {
             Some(repo.to_owned()),
         )
     };
+    let obeyed = status.pause.for_repo(repo).unwrap_or(pauser);
     let resume = busy.apply(Button::new(label).icon(&icons::ROTATE_CCW), move |s| {
         send(s, false, target.clone())
     });
     Some(
         Callout::warning()
             .title(title)
-            .description(format!(
-                "{} The merge App doesn't merge or update branches until someone resumes it.",
-                who(pauser, now)
-            ))
+            // Branch updates follow the pause the App obeys here: a repository's own pause without them wins.
+            .description(if obeyed.keep_updating_branches {
+                format!(
+                    "{} The merge App doesn't merge until someone resumes it, but it still brings branches up to \
+                     date.",
+                    who(pauser, now)
+                )
+            } else {
+                format!(
+                    "{} The merge App doesn't merge or update branches until someone resumes it.",
+                    who(pauser, now)
+                )
+            })
             .action(resume.build(k).key(key))
             .build(k)
             .key("queue/app/paused"),
@@ -358,6 +493,7 @@ fn describe(e: &Entry) -> (&'static rune::Icon, rune::Color, String) {
             method,
             outcome,
             message,
+            ..
         } => match outcome.as_str() {
             "merged" => (
                 &icons::GIT_MERGE,
@@ -434,6 +570,30 @@ fn entry(i: usize, e: &Entry, now: i64) -> El {
     if let Some(head) = &e.head {
         meta.push(head.trim().chars().take(7).collect());
     }
+    // A merge lists what its rule checked, as the App's comment on the pull request does.
+    let met = match &e.event {
+        Event::Merge { outcome, met, .. } if outcome == "merged" => met.as_slice(),
+        _ => &[],
+    };
+    let mut lines = col().w_full().gap(2.0).pt(2.0);
+    for (j, line) in met.iter().filter(|l| !l.trim().is_empty()).enumerate() {
+        lines = lines.child(
+            row()
+                .key(format!("queue/log/{i}/met/{j}"))
+                .w_full()
+                .gap(6.0)
+                .child(rune::icon(&icons::CHECK, 12.0).color(m.success).mt(2.0))
+                .child(
+                    text(line.trim().to_owned())
+                        .font(ty::META)
+                        .color(m.fg_muted)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
+    }
     row()
         .key(format!("queue/log/{i}"))
         .w_full()
@@ -449,6 +609,7 @@ fn entry(i: usize, e: &Entry, now: i64) -> El {
                 .grow(1.0)
                 .gap(2.0)
                 .child(plain(words, m.fg))
+                .children((!met.is_empty()).then_some(lines))
                 .child(
                     text(meta.join("  ·  "))
                         .font(ty::META)

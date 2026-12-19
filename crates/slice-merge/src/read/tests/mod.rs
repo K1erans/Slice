@@ -4,7 +4,7 @@ use crate::testing::{FakeGithub, Response};
 use serde_json::{Value, json};
 use slice_core::rules::{
     Changed, CheckKind, CheckState, Comment, CommitCheck, Mergeable, Poster, PrState, Review,
-    ReviewDecision, ReviewState, risk,
+    ReviewDecision, ReviewState,
 };
 use std::collections::HashMap;
 
@@ -191,3 +191,4 @@ mod polling;
 mod pull;
 mod reviews;
 mod rules;
+mod settings;

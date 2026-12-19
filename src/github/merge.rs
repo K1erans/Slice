@@ -1,6 +1,7 @@
 //! GitHub reads and writes for merge rules: the rules file on the default branch (AM-14), every open pull request as
 //! a [`Snapshot`] for the queue (AM-15) and the Merge button (AM-20), a head's changed files, maintainers, recent bot
-//! posts for the bot score editor (AM-17), and saving the rules file as a commit or a pull request (AM-18).
+//! posts for the bot score editor (AM-17), and saving the rules file as a commit or a pull request (AM-18). The review
+//! settings file (`slice_core::rules::SETTINGS_PATH`) is read and saved the same way, by path.
 //!
 //! Reads only fill facts; judging stays in `slice_core::rules`.
 
@@ -15,12 +16,12 @@ mod snapshots;
 /// Where the shared rules live, from the repository root.
 pub const RULES_PATH: &str = ".github/slice-merge.yml";
 
-/// The rules file as read from the default branch.
+/// A repository file as read from the default branch: the rules file or the review settings file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RulesRead {
     /// The default branch it was read from.
     pub branch: String,
-    /// The file's text. `None`: the default branch has no rules file (GitHub answered 404).
+    /// The file's text. `None`: the default branch has no such file (GitHub answered 404).
     pub yaml: Option<String>,
     /// The file's blob sha, to save over exactly this version. `None` when there's no file.
     pub blob: Option<String>,
@@ -76,8 +77,14 @@ pub enum Saved {
 impl Repo {
     /// [`RULES_PATH`] on the default branch (`self.base`). A 404 is `yaml: None`, not an error.
     pub fn rules_file(&self) -> Result<RulesRead> {
+        self.repo_file(RULES_PATH)
+    }
+
+    /// The file at `path` (from the repository root) on the default branch (`self.base`). A 404 is `yaml: None`,
+    /// not an error.
+    pub fn repo_file(&self, path: &str) -> Result<RulesRead> {
         let endpoint = format!(
-            "repos/{}/contents/{RULES_PATH}?ref={}",
+            "repos/{}/contents/{path}?ref={}",
             self.name,
             encode(&self.base)
         );

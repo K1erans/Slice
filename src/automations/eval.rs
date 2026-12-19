@@ -5,7 +5,7 @@
 use super::{Changed, Condition, Rule};
 use crate::guide::DoorKind;
 use crate::state::{PrState, PullRequest};
-use slice_core::rules::{self, Check, Ctx, Snapshot, Viewer};
+use slice_core::rules::{self, Check, Ctx, ReviewSettings, Snapshot, Viewer};
 
 /// One-way if any chapter is; two-way if some chapter has a door and none is one-way; none otherwise.
 pub use slice_core::rules::doors::overall;
@@ -45,10 +45,18 @@ pub enum Need {
 /// known facts wins over one still waiting, so a rule never waits for a guide it can already rule out.
 pub fn evaluate(rule: &Rule, facts: &Facts) -> Verdict {
     let snap = snapshot(facts);
+    let settings = ReviewSettings {
+        sensitive: facts.sensitive.to_vec(),
+        ..ReviewSettings::NONE
+    };
+    let ctx = Ctx {
+        settings: &settings,
+        ..Ctx::default()
+    };
     let checks: Vec<(&Condition, Check)> = rule
         .conditions
         .iter()
-        .map(|c| (c, rules::check(c, &snap, &Ctx::default())))
+        .map(|c| (c, rules::check(c, &snap, &ctx)))
         .collect();
     if let Some(reason) = checks.iter().find_map(|(_, c)| match c {
         Check::Skips(reason) => Some(reason.clone()),
@@ -109,7 +117,6 @@ fn snapshot(facts: &Facts) -> Snapshot {
         labels: pr.labels.clone(),
         files: facts.files.map(<[Changed]>::to_vec),
         assessed: facts.assessed.map(<[Option<DoorKind>]>::to_vec),
-        sensitive: facts.sensitive.to_vec(),
         viewer: Some(Viewer {
             login: facts.me.to_owned(),
             unread_files: None,

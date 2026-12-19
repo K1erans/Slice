@@ -2,11 +2,13 @@
 //!
 //! Each pass lists the App's installations and their repositories, reads each repository ([`Reader::repo`], all
 //! conditional), and judges each open pull request again only when its evaluation key changed: its snapshot (with
-//! Jev's results), the rules file, or the repository's pause state. Unchanged pull requests cost nothing but 304s.
+//! Jev's results), the rules file, the review settings file, or the repository's pause state. Unchanged pull requests
+//! cost nothing but 304s.
 //!
 //! Judging a pull request: [`decide`] -> post or update the `Slice merge` check run -> log the verdict when it changed
 //! -> when an automatic rule makes it Ready, read the pause file once more and merge with the head pinned; when it's
-//! behind and an automatic zero-approval rule waits on that, update the branch once per head. A refused merge is
+//! behind and an automatic zero-approval rule waits on that, update the branch once per head. Once GitHub confirms a
+//! merge, one comment on the pull request says which rule merged it and every condition it met. A refused merge is
 //! shown on the check run and not sent again until the key changes. A pass that fails to write keeps no key, so the
 //! next pass tries again.
 //!
@@ -29,8 +31,8 @@ use crate::state::{self, EVERY_REPO, Entry, Event, Pauser};
 use crate::status::{self, PollRecord};
 use crate::webhook::{self, Listener};
 use slice_core::rules::{
-    Applies, Condition, Decision, Id, JevResult, Mergeable, Method, Mode, RulesFile, Severity,
-    Snapshot, Verdict, decide, evaluate,
+    Applies, Condition, Decision, Id, JevResult, Mergeable, Method, Mode, RulesFile, SettingsFile,
+    Severity, Snapshot, Verdict, decide, evaluate,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -45,7 +47,8 @@ mod tests;
 pub struct PollStats {
     /// Repositories read.
     pub repos: usize,
-    /// Pull requests whose verdict was worked out again (their snapshot, the rules or the pause state changed).
+    /// Pull requests whose verdict was worked out again (their snapshot, the rules, the review settings or the pause
+    /// state changed).
     pub evaluations: usize,
     /// Merge requests sent.
     pub merges: usize,
@@ -108,6 +111,7 @@ struct Seen {
 struct Key {
     snapshot: Snapshot,
     rules: RulesFile,
+    settings: SettingsFile,
     /// Who paused the repository; `Err` when the pause file can't be read.
     pause: Result<Option<Pauser>, String>,
 }
@@ -366,8 +370,9 @@ impl Poller {
                 || read.prs.iter().any(|p| p.number == *n)
                 || read.errors.iter().any(|(e, _)| e == n)
         });
+        let files = (&read.rules, &read.settings);
         for pr in read.prs {
-            self.judge(repo, &token, &read.rules, &pause, pr, stats);
+            self.judge(repo, &token, files, &pause, pr, stats);
         }
     }
 
@@ -376,7 +381,7 @@ impl Poller {
         &mut self,
         repo: &str,
         token: &Token,
-        rules: &RulesFile,
+        (rules, settings): (&RulesFile, &SettingsFile),
         pause: &Result<Option<Pauser>, String>,
         pr: PrRead,
         stats: &mut PollStats,
@@ -387,10 +392,11 @@ impl Poller {
             patches,
             own_check,
         } = pr;
-        snapshot.jev = self.jev_results(repo, token, rules, &snapshot, &patches);
+        snapshot.jev = self.jev_results(repo, token, rules, settings, &snapshot, &patches);
         let key = Key {
             snapshot,
             rules: rules.clone(),
+            settings: settings.clone(),
             pause: pause.clone(),
         };
         let id = (repo.to_string(), number);
@@ -416,20 +422,26 @@ impl Poller {
     }
 
     /// Jev's results for the statements of every shared rule that applies and asks Jev; none when no rule asks.
+    /// Files the review settings skip are left out.
     fn jev_results(
         &self,
         repo: &str,
         token: &Token,
         rules: &RulesFile,
+        settings: &SettingsFile,
         snap: &Snapshot,
         patches: &[FilePatch],
     ) -> Vec<JevResult> {
         let RulesFile::Rules(rules) = rules else {
             return vec![];
         };
+        let settings = settings.in_force();
         let mut statements: Vec<String> = vec![];
         for rule in &rules.rules {
-            if !matches!(evaluate(rule, snap, &rules.trusted), Applies::Yes(_)) {
+            if !matches!(
+                evaluate(rule, snap, &rules.trusted, settings),
+                Applies::Yes(_)
+            ) {
                 continue;
             }
             for condition in &rule.conditions {
@@ -451,14 +463,19 @@ impl Poller {
             token,
             statements: &statements,
             patches,
+            settings,
         })
     }
 
-    /// Why `repo` can't be merged into right now, reading the pause file again: who paused it, or why the file
-    /// can't be read.
-    fn paused_now(&self, repo: &str) -> Option<String> {
+    /// Why `repo` can't be merged into (or, `updating`, have a branch brought up to date) right now, reading the
+    /// pause file again: who paused it, or why the file can't be read. A pause that keeps updating branches holds
+    /// back merges only.
+    fn paused_now(&self, repo: &str, updating: bool) -> Option<String> {
         match state::read_pause(&self.config.state_dir) {
-            Ok(p) => p.for_repo(repo).map(|p| format!("paused by {}", p.by)),
+            Ok(p) => p
+                .for_repo(repo)
+                .filter(|p| !(updating && p.keep_updating_branches))
+                .map(|p| format!("paused by {}", p.by)),
             Err(e) => Some(e),
         }
     }
@@ -505,13 +522,14 @@ impl Judging<'_> {
     /// cancelled, so the next pass judges it again.
     fn act(&mut self, key: &Key) -> bool {
         let snap = &key.snapshot;
-        let decision = decide(&key.rules, &[], snap);
+        let decision = decide(&key.rules, &key.settings, &[], snap);
         let missing = key.rules == RulesFile::Missing;
         let pauser = match &key.pause {
             Ok(p) => p.clone(),
             Err(_) => Some(Pauser {
                 by: UNREADABLE_PAUSE.into(),
                 at: crate::now(),
+                keep_updating_branches: false,
             }),
         };
         let situation = Situation {
@@ -524,15 +542,23 @@ impl Judging<'_> {
             return false;
         }
         self.log_verdict(&snap.head, &decision);
-        if missing || pauser.is_some() {
+        // A pause holds back every merge, and branch updates too unless it keeps updating them.
+        let merging = match &pauser {
+            None => true,
+            Some(p) if p.keep_updating_branches => false,
+            Some(_) => return true,
+        };
+        if missing {
             return true;
         }
         let Some(outcome) = &decision.shared else {
             return true;
         };
         match &outcome.rule {
-            Some(rule) if rule.mode == Mode::Automatic && outcome.verdict == Verdict::Ready => {
-                self.merge(snap, &decision, rule.merge_method)
+            Some(rule)
+                if merging && rule.mode == Mode::Automatic && outcome.verdict == Verdict::Ready =>
+            {
+                self.merge(snap, &decision, &rule.name, rule.merge_method)
             }
             _ if snap.mergeable == Mergeable::Behind
                 && outcome
@@ -608,13 +634,19 @@ impl Judging<'_> {
         }
     }
 
-    /// Merges with the head pinned, unless the repository was paused since the verdict. False when cancelled or
-    /// failed.
-    fn merge(&mut self, snap: &Snapshot, decision: &Decision, method: Method) -> bool {
+    /// Merges with the head pinned, unless the repository was paused since the verdict, and once GitHub confirms the
+    /// merge comments on the pull request why. False when cancelled or failed.
+    fn merge(&mut self, snap: &Snapshot, decision: &Decision, rule: &str, method: Method) -> bool {
         let p = self.poller;
         let (repo, number, head) = (self.repo, self.number, snap.head.as_str());
         let method_name = method_name(method);
-        let log = |outcome: &str, message: String| {
+        let met: Vec<String> = decision
+            .shared
+            .iter()
+            .flat_map(|o| &o.met)
+            .map(|m| m.text.clone())
+            .collect();
+        let log = |outcome: &str, message: String, met: Vec<String>| {
             p.log(
                 repo,
                 Some(number),
@@ -623,12 +655,13 @@ impl Judging<'_> {
                     method: method_name.into(),
                     outcome: outcome.into(),
                     message,
+                    met,
                 },
             )
         };
-        if let Some(why) = p.paused_now(repo) {
+        if let Some(why) = p.paused_now(repo, false) {
             eprintln!("slice-merge: didn't merge {repo}#{number}: {why}");
-            log("cancelled", why);
+            log("cancelled", why, vec![]);
             return false;
         }
         self.stats.merges += 1;
@@ -639,17 +672,25 @@ impl Judging<'_> {
         match merged {
             Ok(Merge::Merged) => {
                 eprintln!("slice-merge: merged {repo}#{number} at {head} ({method_name})");
-                log("merged", String::new());
+                let body = act::merge_comment(rule, method, head, &met);
+                log("merged", String::new(), met);
+                // Once: the key is kept even when GitHub won't take the comment, and a merged pull request leaves the
+                // open list, so it is never judged again.
+                if let Err(e) = act::comment(&p.github, self.token, repo, number, &body) {
+                    let message = format!("Merged {repo}#{number} but can't comment on it: {e}");
+                    let at = (repo, Some(number), Some(head));
+                    record(p, &mut None, at, message, self.stats);
+                }
                 true
             }
             Ok(Merge::HeadMoved(message)) => {
                 eprintln!("slice-merge: {repo}#{number} moved past {head} during the merge");
-                log("head_moved", message);
+                log("head_moved", message, vec![]);
                 true
             }
             Ok(Merge::Refused(message)) => {
                 eprintln!("slice-merge: GitHub refused to merge {repo}#{number}: {message}");
-                log("refused", message.clone());
+                log("refused", message.clone(), vec![]);
                 let situation = Situation {
                     decision,
                     missing_rules: false,
@@ -663,7 +704,7 @@ impl Judging<'_> {
             }
             Err(e) => {
                 if self.action_failed(head, format!("Can't merge {repo}#{number}: {e}")) {
-                    log("failed", e.to_string());
+                    log("failed", e.to_string(), vec![]);
                 }
                 false
             }
@@ -685,7 +726,7 @@ impl Judging<'_> {
                 },
             )
         };
-        if let Some(why) = p.paused_now(repo) {
+        if let Some(why) = p.paused_now(repo, true) {
             log("cancelled", why);
             return false;
         }

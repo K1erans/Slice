@@ -1,5 +1,6 @@
-//! Recent bot posts on the connected repository, read once when a bot score row needs them: the From picker lists
-//! the bots, and the template is live-tested against each bot's posts (AM-17).
+//! Recent bot posts on the connected repository, read once when a bot score row or the review settings need them:
+//! the From picker lists the bots, and each bot template in the review settings is live-tested against its bot's
+//! posts (AM-17).
 //!
 //! The read runs on its own thread ([`want`]); [`poll`] takes its answer on a later frame. The page also keeps the
 //! bot score and Jev rows' second fields here (`fields`), since a condition has only one text in the editor.
@@ -74,7 +75,7 @@ impl Bots {
         out.into_iter().map(|(l, prs)| (l, prs.len())).collect()
     }
 
-    /// `bot`'s newest post on each pull request, newest first.
+    /// `bot`'s newest post on each pull request, newest first. Logins compare trimmed and ignoring case.
     pub(super) fn newest_by(&self, bot: &str) -> Vec<&BotPost> {
         let bot = bot.trim();
         let mut out: Vec<&BotPost> = Vec::new();

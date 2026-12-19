@@ -486,6 +486,8 @@ mod auto_merge_live;
 mod merge_app_settings;
 mod merge_app_queue;
 mod automations_merge;
+mod review_settings_ui;
+mod automations_share;
 mod scenes;
 pub(crate) mod guide_engine;
 mod guide_frame;

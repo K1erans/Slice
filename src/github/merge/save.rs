@@ -1,10 +1,11 @@
-//! Saving the shared rules file (AM-18): whether the default branch takes a direct commit, and the save itself, as a
-//! commit or as a pull request. Writes are never retried.
+//! Saving the shared rules file (AM-18), or any repository file by path (the review settings): whether the default
+//! branch takes a direct commit, and the save itself, as a commit or as a pull request. Writes are never retried.
 
 use serde_json::{Value, json};
 
 use super::super::{Repo, Result, api, encode, get};
 use super::{RULES_PATH, SaveHow, Saved};
+use slice_core::rules::SETTINGS_PATH;
 
 /// Ruleset rules that refuse a plain commit to the branch, or that Slice treats as doing so.
 const BLOCKING_RULES: [&str; 5] = [
@@ -27,12 +28,20 @@ impl Repo {
         Ok(protected || ruled(&rules)?)
     }
 
-    /// Writes `yaml` to [`RULES_PATH`]. `blob` is the sha of the version it replaces (`None`: creating the file);
-    /// GitHub refuses the write if the file changed since. A write: never retried.
-    pub fn save_rules_file(&self, yaml: &str, blob: Option<&str>, how: &SaveHow) -> Result<Saved> {
+    /// Writes `yaml` to the file at `path` (from the repository root): [`RULES_PATH`] or the review settings file.
+    /// `blob` is the sha of the version it replaces (`None`: creating the file); GitHub refuses the write if the file
+    /// changed since. A pull request's branch is named after the file (`slice/merge-rules-<time>`,
+    /// `slice/review-settings-<time>`). A write: never retried.
+    pub fn save_file(
+        &self,
+        path: &str,
+        yaml: &str,
+        blob: Option<&str>,
+        how: &SaveHow,
+    ) -> Result<Saved> {
         match how {
             SaveHow::Commit { message } => {
-                let commit = self.put_rules(yaml, blob, message, &self.base)?;
+                let commit = self.put_file(path, yaml, blob, message, &self.base)?;
                 let sha = commit["commit"]["sha"]
                     .as_str()
                     .ok_or("GitHub did not return the commit.")?;
@@ -52,7 +61,7 @@ impl Repo {
                 let secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
-                let branch = format!("slice/merge-rules-{secs}");
+                let branch = format!("slice/{}-{secs}", branch_name(path));
                 let reference = json!({"ref": format!("refs/heads/{branch}"), "sha": sha});
                 api(
                     "POST",
@@ -63,7 +72,8 @@ impl Repo {
                 let left = |e: String| {
                     format!("{e} Slice made the branch {branch} on GitHub and left it there.")
                 };
-                self.put_rules(yaml, blob, title, &branch).map_err(left)?;
+                self.put_file(path, yaml, blob, title, &branch)
+                    .map_err(left)?;
                 let pr = json!({"title": title, "body": body, "head": branch, "base": self.base});
                 let opened = api(
                     "POST",
@@ -85,9 +95,10 @@ impl Repo {
         }
     }
 
-    /// One contents PUT of the rules file on `branch`.
-    fn put_rules(
+    /// One contents PUT of the file at `path` on `branch`.
+    fn put_file(
         &self,
+        path: &str,
         yaml: &str,
         blob: Option<&str>,
         message: &str,
@@ -100,10 +111,19 @@ impl Repo {
         }
         api(
             "PUT",
-            &format!("repos/{}/contents/{RULES_PATH}", self.name),
+            &format!("repos/{}/contents/{path}", self.name),
             Some(body),
             false,
         )
+    }
+}
+
+/// A save's branch name for the file at `path`.
+fn branch_name(path: &str) -> &'static str {
+    match path {
+        RULES_PATH => "merge-rules",
+        SETTINGS_PATH => "review-settings",
+        _ => "file",
     }
 }
 

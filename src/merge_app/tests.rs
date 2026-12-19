@@ -1,6 +1,6 @@
 //! The merge Apps' model against fake calls: no browser, `gh` or ssh is reached.
 
-use super::calls::{self, Calls};
+use super::calls::{self, Calls, Change};
 use super::*;
 use crate::local::Result;
 use slice_core::merge_app::{Event, Grant, Login, Owner, Pause, Pauser, RepoName, Service};
@@ -23,6 +23,7 @@ struct Fake {
     wait_for_cancel: bool,
     org: bool,
     deploy_error: Option<String>,
+    upgrade_error: Option<String>,
     /// Answers to `status`, in order; the last one repeats.
     statuses: Mutex<Vec<Result<Status>>>,
     log_answer: Option<Result<Vec<Entry>>>,
@@ -86,6 +87,11 @@ impl Calls for Fake {
         }
     }
 
+    fn upgrade(&self, host: &Host, app: &AppName) -> Result<()> {
+        self.record(format!("upgrade {} {app}", host.as_str()));
+        self.upgrade_error.clone().map_or(Ok(()), Err)
+    }
+
     fn status(&self, host: &Host, app: &AppName) -> Result<Status> {
         self.record(format!("status {} {app}", host.as_str()));
         let mut answers = self.statuses.lock().unwrap();
@@ -102,9 +108,17 @@ impl Calls for Fake {
         app: &AppName,
         repo: Option<&RepoName>,
         by: &Login,
-        pause: bool,
+        change: Change,
     ) -> Result<()> {
-        let verb = if pause { "pause" } else { "resume" };
+        let verb = match change {
+            Change::Pause {
+                keep_updating_branches: false,
+            } => "pause",
+            Change::Pause {
+                keep_updating_branches: true,
+            } => "pause --keep-updating-branches",
+            Change::Resume => "resume",
+        };
         let repo = repo.map_or("--all", |r| r.as_str());
         self.record(format!(
             "{verb} {} {app} {repo} {}",
@@ -133,6 +147,7 @@ fn status(app: &str) -> Status {
         app: AppName::parse(app).unwrap(),
         app_id: 77,
         version: "0.1.0".into(),
+        build: None,
         service: Service::Running,
         interval_secs: 60,
         last_poll: Some(100),
@@ -524,7 +539,7 @@ fn pause_sends_then_reads_status_again() {
         ..MergeApps::default()
     };
     apps.send_error = Some("old".into());
-    apps.pause(&app(), Some("acme/web"), "sam");
+    apps.pause(&app(), Some("acme/web"), "sam", false);
     assert_eq!(apps.send_error, None);
     assert_eq!(
         apps.sending,
@@ -561,9 +576,9 @@ fn pause_while_sending_is_ignored() {
         ..MergeApps::default()
     };
     fake.hold.store(true, Ordering::SeqCst);
-    apps.pause(&app(), None, "sam");
+    apps.pause(&app(), None, "sam", false);
     apps.resume(&app(), None, "sam");
-    apps.pause(&app(), Some("acme/web"), "sam");
+    apps.pause(&app(), Some("acme/web"), "sam", false);
     assert!(
         apps.sending
             .as_ref()
@@ -593,7 +608,7 @@ fn pause_errors_are_kept_until_the_next_send() {
         list: vec![set_up("acme", "slice-merge-acme", "devbox")],
         ..MergeApps::default()
     };
-    apps.pause(&app(), Some("acme/web"), "sam");
+    apps.pause(&app(), Some("acme/web"), "sam", false);
     settle(&mut apps, |a| a.sending.is_none());
     assert_eq!(
         apps.send_error.as_deref(),
@@ -607,7 +622,7 @@ fn pause_errors_are_kept_until_the_next_send() {
         (None, ""),
         (None, "sam; reboot"),
     ] {
-        apps.pause(&app(), repo, by);
+        apps.pause(&app(), repo, by, false);
         assert!(apps.sending.is_none());
         assert!(apps.send_error.is_some(), "{repo:?} {by:?}");
     }
@@ -623,7 +638,7 @@ fn nothing_starts_without_fakes() {
     apps.start_setup("acme".into(), host("devbox"));
     apps.refresh(&app());
     apps.read_log(&app(), "acme/web");
-    apps.pause(&app(), None, "sam");
+    apps.pause(&app(), None, "sam", false);
     assert!(apps.setup.is_none());
     assert!(apps.status.is_empty());
     assert!(apps.logs.is_empty());
@@ -678,12 +693,16 @@ impl Calls for Server {
     fn deploy(&self, _: &Host, _: &Grant) -> Result<Status> {
         Err("no".into())
     }
+    fn upgrade(&self, _: &Host, _: &AppName) -> Result<()> {
+        Err("no".into())
+    }
     fn status(&self, _: &Host, app: &AppName) -> Result<Status> {
         let mut st = status(app.as_str());
         if self.paused.load(Ordering::SeqCst) {
             st.pause.all = Some(Pauser {
                 by: "kk".into(),
                 at: 1,
+                keep_updating_branches: false,
             });
         }
         *self.reads.lock().unwrap() += 1;
@@ -698,9 +717,10 @@ impl Calls for Server {
         _: &AppName,
         _: Option<&RepoName>,
         _: &Login,
-        pause: bool,
+        change: Change,
     ) -> Result<()> {
-        self.paused.store(pause, Ordering::SeqCst);
+        self.paused
+            .store(change != Change::Resume, Ordering::SeqCst);
         Ok(())
     }
     fn log(&self, _: &Host, _: &AppName, _: &RepoName, _: usize) -> Result<Vec<Entry>> {
@@ -732,7 +752,7 @@ fn a_pause_sent_during_a_status_read_shows_once_it_lands() {
         assert!(Instant::now() < until);
         std::thread::sleep(Duration::from_millis(2));
     }
-    apps.pause(&app(), None, "kk");
+    apps.pause(&app(), None, "kk", false);
     settle(&mut apps, |a| a.sending.is_none());
     server.gate.store(true, Ordering::SeqCst);
     settle(
@@ -787,4 +807,239 @@ fn a_log_is_keyed_by_the_trimmed_repository() {
     });
     assert_eq!(apps.logs.len(), 1);
     assert_eq!(fake.calls().len(), 1);
+}
+
+#[test]
+fn a_pause_that_keeps_updating_branches_says_so_to_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = install(Fake::new(&dir));
+    let mut apps = MergeApps {
+        list: vec![set_up("acme", "slice-merge-acme", "devbox")],
+        ..MergeApps::default()
+    };
+    assert!(!apps.keeps_updating_branches(&app()), "off at start");
+    apps.pause(&app(), None, "sam", true);
+    assert_eq!(apps.sending.as_ref().map(|s| s.pause), Some(true));
+    settle(&mut apps, |a| {
+        a.sending.is_none() && fake.calls().len() == 2 && a.work.status.is_empty()
+    });
+    assert_eq!(
+        fake.calls()[0],
+        "pause --keep-updating-branches devbox slice-merge-acme --all sam"
+    );
+}
+
+fn on_version(version: &str) -> Status {
+    Status {
+        version: version.into(),
+        ..status("slice-merge-acme")
+    }
+}
+
+#[test]
+fn an_app_on_another_version_offers_upgrade_and_one_on_slice_s_does_not() {
+    assert!(!outdated(&on_version(VERSION)));
+    assert!(outdated(&on_version("0.0.9")));
+    // Different words differ: no version arithmetic.
+    assert!(outdated(&on_version(&format!("{VERSION}-dev"))));
+    assert_eq!(
+        version_line(&on_version(VERSION)),
+        format!("App {VERSION}, same as Slice")
+    );
+    assert_eq!(
+        version_line(&on_version("0.0.9")),
+        format!("App 0.0.9 · Slice {VERSION}")
+    );
+}
+
+fn built(number: u64, sha: char) -> Build {
+    Build {
+        number,
+        sha: sha.to_string().repeat(40),
+    }
+}
+
+fn on_build(version: &str, build: Build) -> Status {
+    Status {
+        build: Some(build),
+        ..on_version(version)
+    }
+}
+
+#[test]
+fn builds_are_compared_by_commit_when_both_sides_have_one() {
+    let slice = built(413, 'b');
+    // Same version string, another commit: Upgrade.
+    let older = on_build(VERSION, built(412, 'a'));
+    assert!(differs(&older, Some(&slice)));
+    assert_eq!(
+        line(&older, Some(&slice)),
+        "App build 412 · Slice build 413"
+    );
+    // Another version string, same commit: no Upgrade.
+    let same = on_build("0.0.9", built(413, 'b'));
+    assert!(!differs(&same, Some(&slice)));
+    assert_eq!(line(&same, Some(&slice)), "App build 413, same as Slice");
+    // One number, two commits (a rerun): the commits tell them apart.
+    let rerun = on_build(VERSION, built(413, 'c'));
+    assert!(differs(&rerun, Some(&slice)));
+    assert_eq!(
+        line(&rerun, Some(&slice)),
+        "App build 413 (ccccccc) · Slice build 413 (bbbbbbb)"
+    );
+}
+
+#[test]
+fn without_a_build_on_either_side_versions_are_compared() {
+    // Two development builds (or an older server and a development Slice): their versions.
+    assert!(!differs(&on_version(VERSION), None));
+    assert_eq!(
+        line(&on_version(VERSION), None),
+        format!("App {VERSION}, same as Slice")
+    );
+    assert!(differs(&on_version("0.0.9"), None));
+    assert_eq!(
+        line(&on_version("0.0.9"), None),
+        format!("App 0.0.9 · Slice {VERSION}")
+    );
+}
+
+#[test]
+fn upgrade_deploys_then_reads_the_status_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = install(Fake::new(&dir));
+    *fake.statuses.lock().unwrap() = vec![Ok(on_version(VERSION))];
+    let mut apps = MergeApps {
+        list: vec![set_up("acme", "slice-merge-acme", "devbox")],
+        ..MergeApps::default()
+    };
+    apps.status.insert(
+        app(),
+        Reading::Read {
+            value: on_version("0.0.9"),
+            at: Instant::now(),
+            again: false,
+        },
+    );
+    apps.upgrade(&app());
+    assert_eq!(apps.upgrading, Some(app()));
+    // A second press while it runs does nothing.
+    apps.upgrade(&app());
+    settle(&mut apps, |a| {
+        a.upgrading.is_none()
+            && matches!(a.status.get(&app()), Some(Reading::Read { again: false, value, .. }) if !outdated(value))
+    });
+    assert_eq!(
+        fake.calls(),
+        [
+            "upgrade devbox slice-merge-acme",
+            "status devbox slice-merge-acme"
+        ]
+    );
+    assert_eq!(apps.upgrade_error, None);
+}
+
+#[test]
+fn a_failed_upgrade_says_why_and_keeps_the_last_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = install(Fake {
+        upgrade_error: Some("ssh: Could not resolve hostname devbox.".into()),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps {
+        list: vec![set_up("acme", "slice-merge-acme", "devbox")],
+        ..MergeApps::default()
+    };
+    apps.upgrade(&app());
+    settle(&mut apps, |a| a.upgrading.is_none());
+    assert_eq!(
+        apps.upgrade_error,
+        Some((app(), "ssh: Could not resolve hostname devbox.".into()))
+    );
+    assert_eq!(fake.calls(), ["upgrade devbox slice-merge-acme"]);
+    // The next upgrade clears the error.
+    apps.upgrade(&app());
+    assert_eq!(apps.upgrade_error, None);
+    settle(&mut apps, |a| a.upgrading.is_none());
+}
+
+#[test]
+fn setup_while_an_upgrade_runs_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = install(Fake::new(&dir));
+    fake.hold.store(true, Ordering::SeqCst);
+    let mut apps = MergeApps {
+        list: vec![set_up("acme", "slice-merge-acme", "devbox")],
+        ..MergeApps::default()
+    };
+    apps.upgrade(&app());
+    assert_eq!(apps.upgrading, Some(app()));
+    apps.start_setup("acme".into(), host("devbox"));
+    let started = apps.setup.is_some();
+    fake.hold.store(false, Ordering::SeqCst);
+    settle(&mut apps, |a| a.upgrading.is_none());
+    assert!(
+        !started,
+        "Set up again started a second install on devbox while the upgrade runs"
+    );
+    assert_eq!(
+        fake.calls(),
+        [
+            "upgrade devbox slice-merge-acme",
+            "status devbox slice-merge-acme"
+        ]
+    );
+}
+
+#[test]
+fn keep_updating_branches_is_kept_per_app() {
+    let acme = app();
+    let kk = AppName::parse("slice-merge-kk").unwrap();
+    let mut apps = MergeApps::default();
+    assert!(!apps.keeps_updating_branches(&acme));
+    apps.flip_keep_updating_branches(&acme);
+    assert!(apps.keeps_updating_branches(&acme));
+    assert!(
+        !apps.keeps_updating_branches(&kk),
+        "another App's switch stays off"
+    );
+    apps.flip_keep_updating_branches(&acme);
+    assert!(!apps.keeps_updating_branches(&acme));
+}
+
+#[test]
+fn a_build_on_only_one_side_offers_upgrade_and_says_which() {
+    let slice = built(413, 'b');
+    // A release Slice against an App from a development build or an older server, same version string.
+    assert!(differs(&on_version(VERSION), Some(&slice)));
+    assert_eq!(
+        line(&on_version(VERSION), Some(&slice)),
+        format!("App {VERSION} · Slice build 413")
+    );
+    // A development Slice against a release App.
+    let released = on_build(VERSION, built(412, 'a'));
+    assert!(differs(&released, None));
+    assert_eq!(
+        line(&released, None),
+        format!("App build 412 · Slice {VERSION}")
+    );
+}
+
+#[test]
+fn a_short_or_multi_byte_sha_from_the_server_never_panics() {
+    let slice = built(413, 'b');
+    for sha in ["abc", "ééééééééé", ""] {
+        let odd = on_build(
+            VERSION,
+            Build {
+                number: 413,
+                sha: sha.into(),
+            },
+        );
+        assert!(differs(&odd, Some(&slice)));
+        assert_eq!(
+            line(&odd, Some(&slice)),
+            format!("App build 413 ({sha}) · Slice build 413 (bbbbbbb)")
+        );
+    }
 }

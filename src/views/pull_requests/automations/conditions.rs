@@ -432,20 +432,6 @@ fn globs(ed: &Editor, i: usize, label: &str, means: &str, k: &Kit) -> El {
     c
 }
 
-/// The bot score's template, condition `i`'s own text.
-fn find_field(ed: &Editor, i: usize, k: &Kit) -> El {
-    TextInput::new(&ed.texts[i])
-        .label("Find")
-        .placeholder("Confidence score: {n}/5")
-        .spellcheck(false)
-        .width(None)
-        .leading(prefix("Find"))
-        .on_edit(move |s: &mut State| text_mut(s, i))
-        .on_change(move |s: &mut State, _: &mut Tx| typed(s, i))
-        .build(k)
-        .key(format!("automations/editor/condition/{i}/input"))
-}
-
 /// A short field and what it counts, on one line.
 fn number_row(ed: &Editor, i: usize, label: &str, placeholder: &str, means: &str, k: &Kit) -> El {
     row()
@@ -456,8 +442,9 @@ fn number_row(ed: &Editor, i: usize, label: &str, placeholder: &str, means: &str
         .child(col().grow(1.0).shrink().min_w(0.0).child(note(means)))
 }
 
-/// The bot score row: who (picked from bots that posted lately, or typed), the template, the minimum, and the
-/// template tried on that bot's newest post on each recent pull request.
+/// The bot score row: who (picked from bots that posted lately, or typed) and the minimum. The bot's template lives
+/// in the repository's review settings (`.github/slice-review.yml`); without one for this bot the row says the
+/// condition stays Blocked.
 fn bot_score(s: &State, ed: &Editor, i: usize, k: &Kit, layer: &mut Vec<El>) -> El {
     let m = colors();
     let key = format!("automations/editor/condition/{i}");
@@ -542,6 +529,24 @@ fn bot_score(s: &State, ed: &Editor, i: usize, k: &Kit, layer: &mut Vec<El>) -> 
         None
     };
     let mut c = col().w_full().gap(8.0).child(who);
+    if let Some(warning) = super::merge::template_warning(s, &score.from) {
+        c = c.child(
+            row()
+                .key(format!("{key}/no-template"))
+                .w_full()
+                .gap(6.0)
+                .child(crate::ui::icon(&icons::CIRCLE_ALERT, m.warning).mt(2.0))
+                .child(
+                    text(warning)
+                        .font(ty::META)
+                        .color(m.warning)
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
+    }
     if let Some((message, color)) = status {
         c = c.child(
             text(message)
@@ -552,103 +557,10 @@ fn bot_score(s: &State, ed: &Editor, i: usize, k: &Kit, layer: &mut Vec<El>) -> 
                 .w_full(),
         );
     }
-    c.child(find_field(ed, i, k))
-        .child(note(
-            "Put {n} where the score goes. Markdown, spacing and case don't matter.",
-        ))
-        .child(live_test(s, ed, i))
-        .on_mount(|s: &mut State, tx: &mut Tx| {
-            bots::want(s, tx);
-            bots::poll(s, tx);
-        })
-}
-
-/// The template tried on the bot's newest post on each recent pull request: "#142: 4" or "#137: no match".
-fn live_test(s: &State, ed: &Editor, i: usize) -> El {
-    let m = colors();
-    let key = format!("automations/editor/condition/{i}/test");
-    let Condition::BotScore(score) = &ed.draft.conditions[i] else {
-        return col();
-    };
-    let bots = &ui(s).bots;
-    let from = score.from.trim();
-    let mut c = col()
-        .key(key.clone())
-        .w_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(4.0)
-        .radius(size::RADIUS_MD)
-        .border(1.0, m.border);
-    let says = |message: String| {
-        text(message)
-            .key(format!("{key}/note"))
-            .font(ty::META)
-            .color(m.fg_muted)
-            .wrap()
-            .w_full()
-    };
-    if bots.posts.is_none() {
-        return c.child(says(
-            "The template is tried on recent posts once they're read.".into(),
-        ));
-    }
-    if from.is_empty() {
-        return c.child(says(
-            "Choose a bot to try the template on its recent posts.".into(),
-        ));
-    }
-    let posts = bots.newest_by(from);
-    if posts.is_empty() {
-        return c.child(says(format!(
-            "{from} hasn't posted on the last {} pull requests. The rule still works once it does.",
-            bots::RECENT
-        )));
-    }
-    if score.find.trim().is_empty() {
-        return c.child(says(
-            "Type the text around the score to try it on these posts.".into(),
-        ));
-    }
-    if let Some(why) = refused(&Condition::BotScore(score.clone())) {
-        return c.child(says(format!("{}{}.", why[..1].to_uppercase(), &why[1..])));
-    }
-    c = c.child(
-        text(format!("{from}'s newest post on each pull request"))
-            .font(ty::META)
-            .color(m.fg_muted),
-    );
-    for post in posts {
-        let found = rules::bot::find(&rules::bot::clean(&post.text), &score.find);
-        let (icon, color, line) = match found {
-            Some(n) => (
-                &icons::CIRCLE_CHECK,
-                m.success,
-                format!("#{}: {}", post.pr, number(n)),
-            ),
-            None => (&icons::MINUS, m.fg_faint, format!("#{}: no match", post.pr)),
-        };
-        let mut line = row()
-            .gap(6.0)
-            .center_y()
-            .child(rune::icon(icon, 14.0).color(color))
-            .child(
-                text(line)
-                    .key(format!("{key}/{}", post.pr))
-                    .font(ty::LABEL)
-                    .color(if found.is_some() { m.fg } else { m.fg_muted }),
-            );
-        if found.is_some_and(|n| n < score.at_least.0) {
-            line = line.child(
-                text(format!("under {}", number(score.at_least.0)))
-                    .key(format!("{key}/{}/under", post.pr))
-                    .font(ty::META)
-                    .color(m.fg_muted),
-            );
-        }
-        c = c.child(line);
-    }
-    c
+    c.on_mount(|s: &mut State, tx: &mut Tx| {
+        bots::want(s, tx);
+        bots::poll(s, tx);
+    })
 }
 
 /// The input that edits condition `i`.

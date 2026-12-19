@@ -50,7 +50,7 @@ fn line(label: &str, control: El, note: String) -> El {
         )
 }
 
-fn scope_line(s: &State, m: &Settings, k: &Kit) -> El {
+fn scope_line(s: &State, ed: &Editor, m: &Settings, k: &Kit) -> El {
     let branch = super::branch(s);
     let readable = matches!(shared(s), Shared::Missing | Shared::Rules(_));
     let existing = m.was.is_some();
@@ -82,6 +82,11 @@ fn scope_line(s: &State, m: &Settings, k: &Kit) -> El {
             "Slice can’t change the shared rules file until it can read it.",
         );
     }
+    let control = c.build(k).key("automations/merge/scope");
+    if let Some(status) = super::share::status(s, ed, m) {
+        let (control, note) = super::share::scope_control(s, status, control, k);
+        return line("Saved", control, note);
+    }
     let note = match m.scope {
         Scope::Shared => format!(
             "In .github/slice-merge.yml on {branch}. The merge App and your team follow it."
@@ -90,7 +95,7 @@ fn scope_line(s: &State, m: &Settings, k: &Kit) -> El {
             "Only on this device. It adds your own steps before you click Merge.".into()
         }
     };
-    line("Saved", c.build(k).key("automations/merge/scope"), note)
+    line("Saved", control, note)
 }
 
 fn mode_line(m: &Settings, k: &Kit) -> El {
@@ -254,7 +259,7 @@ pub(super) fn view(s: &State, ed: &Editor, m: &Settings, k: &Kit) -> El {
         .radius(size::RADIUS_LG)
         .fill(c.surface)
         .border(1.0, c.border)
-        .child(scope_line(s, m, k))
+        .child(scope_line(s, ed, m, k))
         .child(mode_line(m, k).border_sides([1.0, 0.0, 0.0, 0.0], c.border))
         .child(method_line(s, m, k).border_sides([1.0, 0.0, 0.0, 0.0], c.border))
         .child(approvals_line(m, k).border_sides([1.0, 0.0, 0.0, 0.0], c.border));

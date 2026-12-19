@@ -34,12 +34,14 @@ fn status_of(app: &AppName) -> Status {
         Pauser {
             by: "kk".into(),
             at: 5,
+            keep_updating_branches: false,
         },
     );
     Status {
         app: app.clone(),
         app_id: 42,
         version: "0.1.0".into(),
+        build: None,
         service: Service::Running,
         interval_secs: 60,
         last_poll: Some(100),
@@ -380,7 +382,7 @@ fn a_missing_binary_is_a_plain_sentence() {
     let missing = "The merge App isn't installed on merge-missing.";
     assert_eq!(status(&rig.host, &app()).unwrap_err(), missing);
     assert_eq!(
-        pause(&rig.host, &app(), Some(&repo), &by).unwrap_err(),
+        pause(&rig.host, &app(), Some(&repo), &by, false).unwrap_err(),
         missing
     );
     assert_eq!(resume(&rig.host, &app(), None, &by).unwrap_err(), missing);
@@ -398,7 +400,10 @@ fn an_app_missing_from_the_server_is_slice_s_sentence() {
     let by = Login::parse("kk").unwrap();
     let missing = "The merge App isn't installed on merge-no-app.";
     assert_eq!(status(&rig.host, &app()).unwrap_err(), missing);
-    assert_eq!(pause(&rig.host, &app(), None, &by).unwrap_err(), missing);
+    assert_eq!(
+        pause(&rig.host, &app(), None, &by, false).unwrap_err(),
+        missing
+    );
     assert_eq!(
         resume(&rig.host, &app(), Some(&repo), &by).unwrap_err(),
         missing
@@ -416,7 +421,10 @@ fn a_failing_command_says_its_last_line() {
     let by = Login::parse("kk").unwrap();
     let repo = RepoName::parse("kk/repo").unwrap();
     assert_eq!(status(&rig.host, &app()).unwrap_err(), said);
-    assert_eq!(pause(&rig.host, &app(), None, &by).unwrap_err(), said);
+    assert_eq!(
+        pause(&rig.host, &app(), None, &by, false).unwrap_err(),
+        said
+    );
     // A log's exit status is slice-merge's, not that of the tail after it.
     assert_eq!(log(&rig.host, &app(), &repo, 5).unwrap_err(), said);
 
@@ -446,7 +454,7 @@ fn ssh_failing_is_ssh_s_sentence() {
     );
     assert_eq!(status(&rig.host, &app()).unwrap_err(), sentence);
     assert_eq!(
-        pause(&rig.host, &app(), Some(&repo), &by).unwrap_err(),
+        pause(&rig.host, &app(), Some(&repo), &by, false).unwrap_err(),
         sentence
     );
     assert_eq!(
@@ -463,15 +471,15 @@ fn pause_and_resume_pass_checked_words() {
     rig.installed(&printing("Paused"));
     let repo = RepoName::parse("Kk-1/my.repo_x").unwrap();
     let by = Login::parse("k-k").unwrap();
-    pause(&rig.host, &app(), Some(&repo), &by).unwrap();
-    pause(&rig.host, &app(), None, &by).unwrap();
+    pause(&rig.host, &app(), Some(&repo), &by, false).unwrap();
+    pause(&rig.host, &app(), None, &by, true).unwrap();
     resume(&rig.host, &app(), Some(&repo), &by).unwrap();
     resume(&rig.host, &app(), None, &by).unwrap();
     assert_eq!(
         rig.argv(),
         [
             "--app slice-merge-kk pause Kk-1/my.repo_x --by k-k",
-            "--app slice-merge-kk pause --all --by k-k",
+            "--app slice-merge-kk pause --all --by k-k --keep-updating-branches",
             "--app slice-merge-kk resume Kk-1/my.repo_x --by k-k",
             "--app slice-merge-kk resume --all --by k-k",
         ]
@@ -504,7 +512,7 @@ fn hostile_names_are_refused_before_any_ssh() {
     let by = Login::parse("kk").unwrap();
     for merge in [
         Merge::Status,
-        Merge::Pause(Some(&repo), &by),
+        Merge::Pause(Some(&repo), &by, true),
         Merge::Resume(None, &by),
         Merge::Log(&repo, usize::MAX),
     ] {
@@ -608,4 +616,64 @@ fn the_merge_app_is_looked_for_in_its_own_folders() {
             assert_eq!(path.file_name().unwrap(), "slice-server");
         }
     }
+}
+
+/// Every place this Slice looks for `slice-merge`, then a file on disk for each platform: the dev fallback's place.
+/// The folder holding the files is deleted when the returned [`TempDir`] drops.
+fn with_one_on_disk() -> (TempDir, Vec<Candidate>) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut list = candidates();
+    for platform in Platform::ALL {
+        let path = dir.path().join(platform.dir());
+        fs::write(&path, b"slice-merge on disk").unwrap();
+        list.push(Candidate {
+            platform,
+            source: Source::File(path),
+        });
+    }
+    (dir, list)
+}
+
+#[cfg(feature = "embedded-merge-app")]
+#[test]
+fn the_built_in_merge_app_wins_over_one_on_disk() {
+    let (_dir, list) = with_one_on_disk();
+    for platform in Platform::ALL {
+        let built = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/merge-app")
+            .join(platform.dir())
+            .join("slice-merge");
+        let found = crate::remote::servers::find(platform, &list).unwrap();
+        assert_eq!(*found, fs::read(&built).unwrap()[..], "{}", platform.dir());
+    }
+}
+
+#[cfg(not(feature = "embedded-merge-app"))]
+#[test]
+fn without_a_built_in_merge_app_the_one_on_disk_is_used() {
+    let (_dir, list) = with_one_on_disk();
+    for platform in Platform::ALL {
+        let found = crate::remote::servers::find(platform, &list).unwrap();
+        assert_eq!(*found, b"slice-merge on disk"[..], "{}", platform.dir());
+    }
+}
+
+#[test]
+fn an_app_too_old_to_keep_updating_branches_says_to_upgrade_it_first() {
+    let rig = Rig::new("merge-old", "");
+    // What a slice-merge from before --keep-updating-branches prints for it.
+    rig.installed(&fake(
+        "echo 'slice-merge: usage: slice-merge [--config <path> | --app <name>] <run | check | status [--json] | pause [<owner/name> | --all] [--by <name>] | resume [<owner/name> | --all] [--by <name>] | log [<owner/name>]>' >&2\nexit 1",
+    ));
+    let by = Login::parse("kk").unwrap();
+    assert_eq!(
+        pause(&rig.host, &app(), None, &by, true).unwrap_err(),
+        "The merge App on merge-old is too old to keep updating branches while paused. Upgrade it, then pause again."
+    );
+    // Without the switch the same answer is slice-merge's own line.
+    assert!(
+        pause(&rig.host, &app(), None, &by, false)
+            .unwrap_err()
+            .starts_with("The merge App on merge-old said: usage: slice-merge")
+    );
 }

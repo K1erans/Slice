@@ -49,8 +49,6 @@ pub struct Snapshot {
     pub checks: Vec<CommitCheck>,
     /// Issue comments on the pull request, in any order. Review bodies are on [`Review`].
     pub comments: Vec<Comment>,
-    /// The repository's sensitive-path globs (risk tier).
-    pub sensitive: Vec<String>,
     /// The person looking, in Slice. `None` in the merge App.
     pub viewer: Option<Viewer>,
     /// Chapter doors a local guide assessed for this head, in chapter order. Automations only. `None`: no guide for
@@ -244,6 +242,9 @@ pub enum JevState {
     Pending,
     /// Jev can't score here; the text says why ("Jev isn't set up on the server").
     Unavailable(String),
+    /// A changed file Jev can't read (a binary, no diff) that `jev.skip` doesn't leave out: the path. Blocks until
+    /// someone acts.
+    Unreadable(String),
     /// One score per chunk of changed code.
     Scored(Vec<ChunkScore>),
 }

@@ -17,11 +17,17 @@
 //!
 //! Running it again for the same App upgrades in place. Nothing it prints or returns holds the code or the key. When
 //! `run` fails it still deletes the staging folders.
+//!
+//! `slice-merge --app <name> upgrade` ([`upgrade`]) is the in-place upgrade without a code: Slice uploads a build to
+//! staging and runs it, and it does only step 3, restarts every App's service when the binary changed (else the App's
+//! own), and returns step 5. It never touches an App's key, config or state, and runs even when the App's config is
+//! broken, reporting that last.
 
+use crate::config::Config;
 use crate::service::{self, Tools};
 use crate::state::{create_dir, replace};
 use serde_json::{Map, Value, json};
-use slice_core::merge_app::{BIN, Bundle, Grant, STAGING, Status};
+use slice_core::merge_app::{AppName, BIN, Bundle, Grant, STAGING, Status};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -133,9 +139,7 @@ pub fn install(bundle: &Bundle, tools: &Tools) -> Result<Status, String> {
     create_dir(&state_dir)
         .map_err(|e| format!("Can't create the state folder {}: {e}", state_dir.display()))?;
 
-    let exe =
-        std::env::current_exe().map_err(|e| format!("Can't find this program's file: {e}"))?;
-    let changed = copy_binary(&exe, &bin)?;
+    let changed = copy_binary(&current_exe()?, &bin)?;
     clear_staging(&home.join(STAGING));
 
     service::start(app, tools)?;
@@ -149,6 +153,61 @@ pub fn install(bundle: &Bundle, tools: &Tools) -> Result<Status, String> {
     }
     service::enable_linger(tools);
     Ok(crate::status::read_with(&parsed, crate::now(), tools))
+}
+
+/// Installs this program as the server's `slice-merge` when its bytes differ, deletes the staging folders, and then
+/// restarts services: every App's when the binary changed, as one binary serves them all, else only `app`'s, so a
+/// second upgrade fixes a service that didn't restart. `app` is the App asked for, or `None` to name it from `config`
+/// (`--config`). `config` is that App's config, or why it can't be read: that error comes after everything else has
+/// been done. Returns the App's status. A service of the App's that won't restart is the error too (after the
+/// config's, when both fail); another App's is only printed on stderr. Whatever happens, the staging folders are gone afterwards.
+pub fn upgrade(
+    app: Option<&AppName>,
+    config: Result<Config, String>,
+    tools: &Tools,
+) -> Result<Status, String> {
+    let home = service::home()?;
+    let bin = home.join(BIN);
+    let changed = service::holdable(&bin).and_then(|_| copy_binary(&current_exe()?, &bin));
+    clear_staging(&home.join(STAGING));
+    let changed = changed?;
+    let this = app
+        .cloned()
+        .or_else(|| config.as_ref().ok().map(crate::status::app_of));
+    let mut failed = None;
+    for app in crate::config::apps() {
+        let asked = this.as_ref() == Some(&app);
+        if !changed && !asked {
+            continue;
+        }
+        match service::restart(&app, tools) {
+            Err(e) if asked => failed = Some(e),
+            Err(e) => eprintln!("slice-merge: {e}"),
+            Ok(()) => {}
+        }
+    }
+    let installed = if changed {
+        "The new build is installed. "
+    } else {
+        ""
+    };
+    let restart = failed
+        .zip(this)
+        .map(|(e, this)| format!("{this}'s service didn't restart: {e}"));
+    match (config, restart) {
+        (Err(e), Some(restart)) => Err(format!(
+            "{installed}{}. {restart}",
+            e.trim_end().trim_end_matches('.')
+        )),
+        (Err(e), None) => Err(format!("{installed}{e}")),
+        (Ok(_), Some(restart)) => Err(format!("{installed}{restart}")),
+        (Ok(config), None) => Ok(crate::status::read_with(&config, crate::now(), tools)),
+    }
+}
+
+/// This program's file.
+fn current_exe() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|e| format!("Can't find this program's file: {e}"))
 }
 
 /// The config file at `path` as a JSON object; empty when it doesn't exist yet.

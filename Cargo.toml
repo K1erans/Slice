@@ -22,8 +22,9 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "140be42cbb9ae3aa8
 # linux-aarch64, macos-aarch64) into `slice`, so it can install them on repository hosts. Only
 # the Mac release build turns it on.
 embedded-server = []
-# Builds the merge App from target/merge-app/<platform>/slice-merge into `slice`, so Settings can
-# set it up on a server. Off until the release workflow builds those files.
+# Builds the merge App from target/merge-app/<platform>/slice-merge (linux-x86_64, linux-aarch64,
+# macos-aarch64) into `slice`, so Settings can set it up and upgrade it on a server. Only the Mac
+# release build turns it on; without it Slice looks for slice-merge on disk.
 embedded-merge-app = []
 
 [target.'cfg(target_os = "macos")'.dependencies]

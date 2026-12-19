@@ -200,11 +200,12 @@ pub(crate) fn file(yaml: Option<&str>) -> RulesFile {
 /// A queue judged from `file` and the scenes' snapshots, as a finished read leaves it.
 pub(crate) fn queue(file: RulesFile) -> MergeQueue {
     let personal = personal();
+    let settings = rules::SettingsFile::Missing.or_device(Vec::new());
     let entries = snapshots()
         .into_iter()
         .map(|(number, snap)| Entry {
             number,
-            decision: rules::decide(&file, &personal, &snap),
+            decision: rules::decide(&file, &settings, &personal, &snap),
             snap,
         })
         .collect();
@@ -266,7 +267,8 @@ pub(crate) fn status() -> Status {
     Status {
         app: set_up().app,
         app_id: 101,
-        version: "0.4.0".into(),
+        version: crate::merge_app::VERSION.into(),
+        build: None,
         service: Service::Running,
         interval_secs: 60,
         last_poll: Some(NOW - 12),
@@ -319,9 +321,40 @@ pub(crate) fn app_paused(s: &mut State) {
         Pauser {
             by: "kk".into(),
             at: NOW - 300,
+            keep_updating_branches: false,
         },
     );
     with_app(s, Some(read(st)));
+}
+
+/// kk paused acme/slice 5 minutes ago and kept branch updates on; the switch for the next pause is on too.
+pub(crate) fn app_paused_updating(s: &mut State) {
+    let mut st = status();
+    st.pause.repos.insert(
+        "acme/slice".into(),
+        Pauser {
+            by: "kk".into(),
+            at: NOW - 300,
+            keep_updating_branches: true,
+        },
+    );
+    with_app(s, Some(read(st)));
+    s.merge_apps.keep_updating_branches.insert(set_up().app);
+}
+
+/// The App runs an older version than this Slice's: its version in gold and Upgrade.
+pub(crate) fn app_upgrade(s: &mut State) {
+    let st = Status {
+        version: "0.0.9".into(),
+        ..status()
+    };
+    with_app(s, Some(read(st)));
+}
+
+/// The upgrade is on its way to the server.
+pub(crate) fn app_upgrading(s: &mut State) {
+    app_upgrade(s);
+    s.merge_apps.upgrading = Some(set_up().app);
 }
 
 /// No App serves `acme`: the quiet Set up merge App link.
@@ -374,6 +407,11 @@ pub(crate) fn log() -> Vec<LogEntry> {
                 method: text("squash"),
                 outcome: text("merged"),
                 message: String::new(),
+                met: vec![
+                    text("Required checks passed"),
+                    text("No changes requested"),
+                    text("Only touches docs/** or **/*.md"),
+                ],
             },
         ),
         e(1_800, None, Event::Pause { by: text("kk") }),
@@ -387,6 +425,7 @@ pub(crate) fn log() -> Vec<LogEntry> {
                 message: text(
                     "Pull request is not mergeable: the base branch has conflicting changes.",
                 ),
+                met: Vec::new(),
             },
         ),
         e(
@@ -402,6 +441,18 @@ pub(crate) fn log() -> Vec<LogEntry> {
 /// The History panel open on the App's log.
 pub(crate) fn app_log(s: &mut State) {
     app_running(s);
+    open_log(s);
+}
+
+/// The fullest App line: an older App to upgrade, with the History panel open beside the queue.
+#[cfg(test)]
+pub(crate) fn app_upgrade_log(s: &mut State) {
+    app_upgrade(s);
+    open_log(s);
+}
+
+/// The History panel open on [`log`].
+fn open_log(s: &mut State) {
     s.merge_apps
         .logs
         .insert((set_up().app, "acme/slice".into()), read(log()));

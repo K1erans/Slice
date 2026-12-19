@@ -19,7 +19,7 @@ macro_rules! one {
     };
 }
 
-const RULES: &str = "version: 1
+pub(super) const RULES: &str = "version: 1
 rules:
   - name: Backend
     mode: ask
@@ -31,9 +31,10 @@ rules:
 ";
 
 const RULES_FILE: &str = "rest/repos_test_project_contents_.github_slice-merge.yml_ref_main";
+const SETTINGS_FILE: &str = "rest/repos_test_project_contents_.github_slice-review.yml_ref_main";
 
 /// Hex heads, the fixture's pull requests and `yaml` as the rules file on main (`None`: GitHub answers 404).
-fn fixture(yaml: Option<&str>) {
+pub(super) fn fixture(yaml: Option<&str>) {
     let gh = fs::read_to_string("gh").unwrap();
     let gh = gh
         .replacen("sha=abc\n", "sha=abc1234\n", 1)
@@ -49,7 +50,7 @@ fn fixture(yaml: Option<&str>) {
 }
 
 /// The rules file on main from now on.
-fn rules_file(yaml: Option<&str>) {
+pub(super) fn rules_file(yaml: Option<&str>) {
     fs::create_dir_all("rest").unwrap();
     let _ = fs::remove_file(format!("{RULES_FILE}.json"));
     let _ = fs::remove_file(format!("{RULES_FILE}.err"));
@@ -62,8 +63,22 @@ fn rules_file(yaml: Option<&str>) {
     }
 }
 
+/// The review settings file on main from now on (`None`: GitHub answers 404).
+pub(super) fn settings_file(yaml: Option<&str>) {
+    fs::create_dir_all("rest").unwrap();
+    let _ = fs::remove_file(format!("{SETTINGS_FILE}.json"));
+    let _ = fs::remove_file(format!("{SETTINGS_FILE}.err"));
+    match yaml {
+        Some(yaml) => {
+            let reply = json!({"type": "file", "encoding": "base64", "sha": "5e77", "content": base64(yaml)});
+            fs::write(format!("{SETTINGS_FILE}.json"), reply.to_string()).unwrap();
+        }
+        None => fs::write(format!("{SETTINGS_FILE}.err"), "gh: Not Found (HTTP 404)").unwrap(),
+    }
+}
+
 /// The inbox list, the open numbers and the snapshot reply all give `prs`, in this order (newest first).
-fn prs(prs: &[(u32, Value)]) {
+pub(super) fn prs(prs: &[(u32, Value)]) {
     let rows: Vec<Value> = prs
         .iter()
         .map(|(_, p)| {
@@ -104,7 +119,7 @@ fn prs(prs: &[(u32, Value)]) {
 }
 
 /// A pull request as both the list and the snapshot query return it. `ci` is `ci / test`'s state on the head.
-fn pr(n: u32, head: &str, state: &str, labels: &[&str], ci: &str) -> Value {
+pub(super) fn pr(n: u32, head: &str, state: &str, labels: &[&str], ci: &str) -> Value {
     let (status, conclusion) = match ci {
         "PENDING" => ("IN_PROGRESS", Value::Null),
         done => ("COMPLETED", json!(done)),
@@ -125,7 +140,7 @@ fn pr(n: u32, head: &str, state: &str, labels: &[&str], ci: &str) -> Value {
     })
 }
 
-fn base64(text: &str) -> String {
+pub(super) fn base64(text: &str) -> String {
     const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in text.as_bytes().chunks(3) {
@@ -147,7 +162,7 @@ fn base64(text: &str) -> String {
 }
 
 /// Connects and waits for the queue's first read.
-fn open(opened: Opened) -> Runtime<State> {
+pub(super) fn open(opened: Opened) -> Runtime<State> {
     let mut rt = opened.rt;
     connect(&mut rt);
     wait(&mut rt);
@@ -155,7 +170,7 @@ fn open(opened: Opened) -> Runtime<State> {
 }
 
 /// Waits until no queue read or merge is running.
-fn wait(rt: &mut Runtime<State>) {
+pub(super) fn wait(rt: &mut Runtime<State>) {
     let until = Instant::now() + Duration::from_secs(10);
     run(rt, 0.1);
     while merge_queue::queue(&rt.state).is_some_and(|q| q.busy()) {
@@ -167,7 +182,7 @@ fn wait(rt: &mut Runtime<State>) {
 }
 
 /// Lets one auto-refresh interval pass and waits for the inbox and the queue to read again.
-fn tick(rt: &mut Runtime<State>) {
+pub(super) fn tick(rt: &mut Runtime<State>) {
     rt.frame(REFRESH_SECS + 1.0);
     let until = Instant::now() + Duration::from_secs(10);
     while rt.state.github.refreshing() {
@@ -178,12 +193,12 @@ fn tick(rt: &mut Runtime<State>) {
     wait(rt);
 }
 
-fn q(rt: &Runtime<State>) -> &merge_queue::MergeQueue {
+pub(super) fn q(rt: &Runtime<State>) -> &merge_queue::MergeQueue {
     merge_queue::queue(&rt.state).expect("connected")
 }
 
 /// Each entry's number and status, in queue order.
-fn statuses(rt: &Runtime<State>) -> Vec<(u32, Status)> {
+pub(super) fn statuses(rt: &Runtime<State>) -> Vec<(u32, Status)> {
     q(rt)
         .entries
         .iter()
@@ -192,7 +207,7 @@ fn statuses(rt: &Runtime<State>) -> Vec<(u32, Status)> {
 }
 
 /// The reasons' texts on pull request `n`.
-fn reasons(rt: &Runtime<State>, n: u32) -> Vec<String> {
+pub(super) fn reasons(rt: &Runtime<State>, n: u32) -> Vec<String> {
     let entry = q(rt).entry(n).unwrap();
     let outcome = entry.decision.shared.as_ref().expect("a verdict");
     outcome
@@ -203,7 +218,7 @@ fn reasons(rt: &Runtime<State>, n: u32) -> Vec<String> {
         .collect()
 }
 
-fn requests() -> String {
+pub(super) fn requests() -> String {
     fs::read_to_string("requests").unwrap_or_default()
 }
 
@@ -548,9 +563,13 @@ rules:
     mode: ask
     approvals: 0
     when:
-      bot_score: { from: \"greptile-apps[bot]\", find: \"Confidence score: {n}/5\", at_least: 4 }
+      bot_score: { from: \"greptile-apps[bot]\", at_least: 4 }
 ";
     fixture(Some(yaml));
+    // The template is the review settings file's, read by the queue itself.
+    settings_file(Some(
+        "bots:\n  \"greptile-apps[bot]\": { find: \"Confidence score: {n}/5\" }\n",
+    ));
     let scored = |n: u32, head: &str| {
         let mut p = pr(n, head, "OPEN", &[], "SUCCESS");
         // GitHub names a bot without `[bot]`; the rule spells it with.

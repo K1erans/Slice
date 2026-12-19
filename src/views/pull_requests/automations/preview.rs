@@ -92,9 +92,25 @@ enum Judged {
     No(String),
 }
 
-fn judge(rule: &MergeRule, snap: &rules::Snapshot, trusted: &[String]) -> Judged {
-    let first = |r: &[rules::Reason]| r.first().map_or_else(String::new, |r| r.text.clone());
-    match rules::evaluate(rule, snap, trusted) {
+/// `rule` on `snap`. `broken`: the review settings file can't be read, so a bot score without a template in the
+/// built-in defaults is blamed on the file rather than on a missing template.
+fn judge(
+    rule: &MergeRule,
+    snap: &rules::Snapshot,
+    trusted: &[String],
+    settings: &rules::ReviewSettings,
+    broken: bool,
+) -> Judged {
+    let first = |r: &[rules::Reason]| {
+        r.first().map_or_else(String::new, |r| {
+            if broken && r.id == rules::Id::BotScore && settings.template(&r.evidence).is_none() {
+                format!("Slice can’t read {}.", rules::SETTINGS_PATH)
+            } else {
+                r.text.clone()
+            }
+        })
+    };
+    match rules::evaluate(rule, snap, trusted, settings) {
         Applies::No(why) => Judged::No(why.first().cloned().unwrap_or_default()),
         Applies::Yes(rules::Verdict::Ready) => Judged::Ready,
         Applies::Yes(rules::Verdict::Waiting(r)) => Judged::Waiting(first(&r)),
@@ -154,11 +170,13 @@ fn merge_card(s: &State, n: u32, j: &Judged) -> El {
 fn merge_list(s: &State, rule: &MergeRule) -> (El, String) {
     let m = colors();
     let trusted = merge::trusted(s);
+    let settings = crate::merge_queue::review_settings(s);
     let queue = crate::merge_queue::queue(s);
+    let broken = queue.is_some_and(|q| matches!(q.settings, Some(rules::SettingsFile::Broken(_))));
     let entries = queue.map(|q| q.entries.as_slice()).unwrap_or(&[]);
     let judged: Vec<(u32, Judged)> = entries
         .iter()
-        .map(|e| (e.number, judge(rule, &e.snap, &trusted)))
+        .map(|e| (e.number, judge(rule, &e.snap, &trusted, &settings, broken)))
         .collect();
     let ready = judged.iter().filter(|(_, j)| matches!(j, Judged::Ready)).count();
     let mut list = col()

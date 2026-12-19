@@ -15,6 +15,16 @@ use std::time::{Duration, Instant};
 #[cfg_attr(test, allow(dead_code))] // Tests reach only their own calls.
 const CREATE_WAIT: Duration = Duration::from_secs(60 * 60);
 
+/// A pause or a resume, as sent to the App.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// Pause; with `keep_updating_branches` the App still brings branches up to date.
+    Pause {
+        keep_updating_branches: bool,
+    },
+    Resume,
+}
+
 pub(crate) trait Calls: Send + Sync {
     /// Whether the GitHub account `login` is an organization.
     fn org(&self, login: &str) -> Result<bool>;
@@ -23,15 +33,17 @@ pub(crate) trait Calls: Send + Sync {
     fn create(&self, owner: &Owner, url: &dyn Fn(String), cancel: &AtomicBool) -> Result<String>;
     /// Installs or upgrades the App on `host`: the server exchanges the grant's code for the App's key itself.
     fn deploy(&self, host: &Host, grant: &Grant) -> Result<Status>;
+    /// Upgrades `app` on `host` in place to the `slice-merge` this Slice carries, keeping its key and settings.
+    fn upgrade(&self, host: &Host, app: &AppName) -> Result<()>;
     fn status(&self, host: &Host, app: &AppName) -> Result<Status>;
-    /// Pauses (`pause`) or resumes `repo` (`None`: everything).
+    /// Pauses or resumes `repo` (`None`: everything), as `change` says.
     fn pause(
         &self,
         host: &Host,
         app: &AppName,
         repo: Option<&RepoName>,
         by: &Login,
-        pause: bool,
+        change: Change,
     ) -> Result<()>;
     fn log(&self, host: &Host, app: &AppName, repo: &RepoName, limit: usize) -> Result<Vec<Entry>>;
     /// Slice's config folder, where [`super::FILE`] lives.
@@ -79,6 +91,11 @@ impl Calls for Real {
         crate::remote::merge_app::deploy(host, grant, &crate::remote::merge_app::candidates())
     }
 
+    fn upgrade(&self, host: &Host, app: &AppName) -> Result<()> {
+        crate::remote::merge_app::upgrade(host, app, &crate::remote::merge_app::candidates())
+            .map(drop)
+    }
+
     fn status(&self, host: &Host, app: &AppName) -> Result<Status> {
         crate::remote::merge_app::status(host, app)
     }
@@ -89,12 +106,13 @@ impl Calls for Real {
         app: &AppName,
         repo: Option<&RepoName>,
         by: &Login,
-        pause: bool,
+        change: Change,
     ) -> Result<()> {
-        if pause {
-            crate::remote::merge_app::pause(host, app, repo, by)
-        } else {
-            crate::remote::merge_app::resume(host, app, repo, by)
+        match change {
+            Change::Pause {
+                keep_updating_branches,
+            } => crate::remote::merge_app::pause(host, app, repo, by, keep_updating_branches),
+            Change::Resume => crate::remote::merge_app::resume(host, app, repo, by),
         }
     }
 

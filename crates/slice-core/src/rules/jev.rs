@@ -2,6 +2,7 @@
 //! over the scores the caller got back. The model never calls Jev.
 
 use super::condition::{Check, Id, JevStatement};
+use super::settings::SETTINGS_PATH;
 use super::snapshot::{JevState, Snapshot};
 use super::verdict::{Reason, Severity};
 use super::words::and_list;
@@ -167,6 +168,13 @@ fn statement_unmet(statement: &JevStatement, snap: &Snapshot) -> Option<Reason> 
             ));
         }
         Some(JevState::Unavailable(why)) => return Some(Reason::waiting(Id::Jev, text, why)),
+        Some(JevState::Unreadable(path)) => {
+            return Some(Reason::blocked(
+                Id::Jev,
+                path,
+                format!("Jev can't read {path}: leave it out with jev.skip in {SETTINGS_PATH}"),
+            ));
+        }
         Some(JevState::Scored(scores)) => scores,
     };
     let at_least = statement.at_least.0;

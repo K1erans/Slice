@@ -265,6 +265,9 @@ local!(
 
 local!(sensitive_paths_save_and_reset, |opened| {
     let mut rt = open(opened);
+    // The repository's review settings sit above this device's paths: show the whole page.
+    rt.set_viewport((1440., 1600.), 1.);
+    run(&mut rt, 0.2);
     let defaults = crate::automations::risk::defaults();
     assert_eq!(engine::rules(&rt.state).sensitive, defaults);
     type_into(&mut rt, "automations/sensitive/input", "\nbilling/**");

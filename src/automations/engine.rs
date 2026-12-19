@@ -248,13 +248,14 @@ pub fn preview(s: &State, rule: &Rule) -> Vec<(u32, Verdict)> {
         return Vec::new();
     };
     let store = crate::views::review::job::pr_store(s);
+    let sensitive = crate::merge_queue::review_settings(s).sensitive;
     live.prs
         .iter()
         .map(|pr| {
             (
                 pr.number,
                 s.automations
-                    .evaluate(rule, pr, &live.repo.login, store.as_ref()),
+                    .evaluate(rule, pr, &live.repo.login, store.as_ref(), &sensitive),
             )
         })
         .collect()
@@ -472,6 +473,7 @@ fn consider(
         }
         return;
     }
+    let sensitive = crate::merge_queue::review_settings(s).sensitive;
     let Some(live) = &s.github.live else { return };
     let connectors = &s.connectors.list;
     let rt = &mut s.automations;
@@ -484,7 +486,7 @@ fn consider(
     {
         return;
     }
-    let verdict = rt.evaluate(rule, pr, &live.repo.login, ctx.store.as_ref());
+    let verdict = rt.evaluate(rule, pr, &live.repo.login, ctx.store.as_ref(), &sensitive);
     let wait = Pending {
         rule: rule.id.clone(),
         pr: pr.number,
@@ -531,7 +533,15 @@ fn consider(
 }
 
 impl Runtime {
-    fn evaluate(&self, rule: &Rule, pr: &PullRequest, me: &str, store: Option<&Store>) -> Verdict {
+    /// `rule` against `pr`, with `sensitive` the sensitive paths in force ([`crate::merge_queue::review_settings`]).
+    fn evaluate(
+        &self,
+        rule: &Rule,
+        pr: &PullRequest,
+        me: &str,
+        store: Option<&Store>,
+        sensitive: &[String],
+    ) -> Verdict {
         let files = self
             .files
             .get(&(pr.number, pr.head_sha.clone()))
@@ -542,7 +552,7 @@ impl Runtime {
             me,
             files,
             assessed: assessed.as_deref(),
-            sensitive: &self.rules.sensitive,
+            sensitive,
         };
         eval::evaluate(rule, &facts)
     }

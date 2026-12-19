@@ -1,9 +1,11 @@
 //! A review bot's score (AM-11). Judges: Waiting or Blocked.
 //!
-//! The bot's posts and the rule's template are both cleaned ([`clean`]), then the template is matched with a small
-//! hand-written matcher ([`find`]): no regular expressions, and linear in the post's length for a given template.
+//! The bot's posts and its template from the review settings are both cleaned ([`clean`]), then the template is
+//! matched with a small hand-written matcher ([`find`]): no regular expressions, and linear in the post's length for
+//! a given template.
 
 use super::condition::{BotScore, Check, Id};
+use super::settings::{ReviewSettings, SETTINGS_PATH};
 use super::snapshot::Snapshot;
 use super::verdict::Reason;
 use super::words::same_login;
@@ -15,7 +17,8 @@ const N: &str = "{n}";
 /// Stands in for `{n}` while a template is cleaned: a private-use character no template can contain.
 const SLOT: char = '\u{E000}';
 
-/// The newest current post by `score.from` that [`find`] reads a score from, at or above `score.at_least`.
+/// The newest current post by `score.from` that [`find`] reads a score from with the bot's template in `settings`,
+/// at or above `score.at_least`. No template for the bot: Blocked, with the login as evidence.
 ///
 /// Current posts: review bodies on the head, check run titles and summaries and commit status descriptions on the
 /// head, and issue comments last edited after `head_since`. Newest first across all of them, by the time GitHub set:
@@ -24,11 +27,18 @@ const SLOT: char = '\u{E000}';
 /// Posts with no score are skipped. None: Waiting, "<bot> hasn't scored the latest push
 /// yet". Under the minimum: Blocked, with the score as evidence. A check run counts only when the caller knows
 /// its poster.
-pub(super) fn check(score: &BotScore, snap: &Snapshot) -> Check {
+pub(super) fn check(score: &BotScore, snap: &Snapshot, settings: &ReviewSettings) -> Check {
     let bot = score.from.trim();
+    let Some(template) = settings.template(bot) else {
+        return Check::Unmet(Reason::blocked(
+            Id::BotScore,
+            bot,
+            format!("No template for {bot} in {SETTINGS_PATH}"),
+        ));
+    };
     let found = posts(bot, snap)
         .into_iter()
-        .find_map(|post| find(&clean(post), &score.find));
+        .find_map(|post| find(&clean(post), template));
     let min = score.at_least.0;
     match found {
         None => Check::Unmet(Reason::waiting(
@@ -45,7 +55,8 @@ pub(super) fn check(score: &BotScore, snap: &Snapshot) -> Check {
     }
 }
 
-/// Whether `find` is a usable template: text with exactly one `{n}` where the score goes. The parser calls it.
+/// Whether `find` is a usable template: text with exactly one `{n}` where the score goes. The settings parser calls
+/// it.
 pub(super) fn validate(find: &str) -> Result<(), String> {
     if find.matches(N).count() == 1 {
         Ok(())

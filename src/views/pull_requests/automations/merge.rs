@@ -3,17 +3,21 @@
 //! approvals, the floor as locked rows), the missing-status warning, and saving: personal rules to this device,
 //! shared rules as a commit or a pull request to the default branch after showing the diff ([`save`]).
 
-mod save;
+pub(super) mod save;
 mod settings;
+pub(super) mod share;
 
 pub(super) use save::{Canned, poll};
 
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Kit};
-use slice_core::rules::{Condition, MergeRule, MergeRules, Method, Mode, ParseError, RulesFile};
+use slice_core::rules::{
+    Condition, MergeRule, MergeRules, Method, Mode, ParseError, RulesFile, SettingsFile,
+};
 
 use super::editor::{self, Editor};
 use super::{card, describe, empty_row, section, ui, ui_mut};
+use crate::automations::store::same_name;
 use crate::automations::{Action, engine, store};
 use crate::github::{self, RULES_PATH};
 use crate::icons;
@@ -125,10 +129,6 @@ pub(crate) fn mode_label(m: Mode) -> &'static str {
         Mode::Ask => "Ask me",
         Mode::Automatic => "Merges automatically",
     }
-}
-
-fn same_name(a: &str, b: &str) -> bool {
-    a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
 /// "Squash · 1 approval · If base main, label backend".
@@ -331,8 +331,24 @@ pub(super) fn draft_rule(ed: &Editor) -> Option<MergeRule> {
     ed.merge.as_ref().map(|m| rule_of(ed, m))
 }
 
+/// Why the editor's saved personal rule can't be saved while a pull request shares it: the personal copy goes when
+/// that pull request merges, and edits made now with it. Delete stays allowed, and clears the mark.
+pub(super) fn sharing_lock(s: &State, m: &Settings) -> Option<String> {
+    let (Scope::Personal, name) = m.was.as_ref()? else {
+        return None;
+    };
+    let mark = engine::rules(s).share_of(name)?;
+    Some(format!(
+        "Being shared in pull request #{}. Change it there, or here once it merges.",
+        mark.pr
+    ))
+}
+
 /// Why the merge draft can't be saved yet, if it can't.
 fn problem(s: &State, ed: &Editor, m: &Settings) -> Option<String> {
+    if let Some(why) = sharing_lock(s, m) {
+        return Some(why);
+    }
     let name = ed.name.text.trim();
     if name.is_empty() {
         return Some("Name the merge rule.".into());
@@ -373,9 +389,12 @@ pub(super) fn save(s: &mut State, tx: &mut Tx) {
     let Some(m) = ed.merge.clone() else { return };
     let checked = problem(s, ed, &m).map_or_else(|| Ok(rule_of(ed, &m)), Err);
     let was = m.was.filter(|(scope, _)| *scope == m.scope).map(|(_, n)| n);
-    let done = checked.and_then(|rule| match m.scope {
-        Scope::Personal => save_personal(s, rule, was, tx),
-        Scope::Shared => save::start(s, save::Change::Put { rule, was }),
+    let done = checked.and_then(|rule| {
+        let warning = no_template(s, &rule.conditions);
+        match m.scope {
+            Scope::Personal => save_personal(s, rule, was, warning, tx),
+            Scope::Shared => save::start(s, save::Change::Put { rule, was }, warning),
+        }
     });
     if let Err(why) = done
         && let Some(ed) = ui_mut(s).editor.as_mut()
@@ -384,11 +403,47 @@ pub(super) fn save(s: &mut State, tx: &mut Tx) {
     }
 }
 
-/// Writes the personal rules with `rule` in place of `was` (or added) and judges the queue again.
+/// What a rule with `conditions` lacks in the review settings: [`template_warning`] for its first bot score that has
+/// one. Said on save.
+pub(super) fn no_template(s: &State, conditions: &[Condition]) -> Option<String> {
+    conditions.iter().find_map(|c| match c {
+        Condition::BotScore(score) => template_warning(s, &score.from),
+        _ => None,
+    })
+}
+
+/// Why a bot score reading `from` stays Blocked, said in its row and on save: the review settings file as read has no
+/// template for it (or there is no file), or Slice can't read the file. `None` while the file isn't read yet.
+pub(super) fn template_warning(s: &State, from: &str) -> Option<String> {
+    let from = from.trim();
+    if from.is_empty() {
+        return None;
+    }
+    match crate::merge_queue::queue(s)?.settings.as_ref()? {
+        SettingsFile::Settings(settings) if settings.template(from).is_some() => None,
+        SettingsFile::Settings(_) | SettingsFile::Missing => Some(no_template_words(from)),
+        SettingsFile::Broken(_) => Some(format!(
+            "Slice can’t read {}, so this rule stays Blocked until the file is fixed.",
+            slice_core::rules::SETTINGS_PATH
+        )),
+    }
+}
+
+/// "No template for greptile-apps[bot] in .github/slice-review.yml. …"
+pub(super) fn no_template_words(login: &str) -> String {
+    format!(
+        "No template for {login} in {}. This rule stays Blocked until one is added.",
+        slice_core::rules::SETTINGS_PATH
+    )
+}
+
+/// Writes the personal rules with `rule` in place of `was` (or added) and judges the queue again. `warning`: said
+/// with the toast.
 fn save_personal(
     s: &mut State,
     rule: MergeRule,
     was: Option<String>,
+    warning: Option<String>,
     tx: &mut Tx,
 ) -> Result<(), String> {
     let mut rules = engine::rules(s).clone();
@@ -399,7 +454,10 @@ fn save_personal(
     engine::save_rules(s, rules)?;
     crate::merge_queue::recompute(s);
     editor::close(s);
-    s.toast("Merge rule saved", false, tx);
+    match warning {
+        Some(warning) => s.toast(format!("Merge rule saved. {warning}"), false, tx),
+        None => s.toast("Merge rule saved", false, tx),
+    }
     Ok(())
 }
 
@@ -407,7 +465,7 @@ fn delete(s: &mut State, scope: Scope, name: String, tx: &mut Tx) {
     match scope {
         Scope::Personal => ui_mut(s).merge.deleting = Some(name),
         Scope::Shared => {
-            if let Err(why) = save::start(s, save::Change::Remove(name)) {
+            if let Err(why) = save::start(s, save::Change::Remove(name), None) {
                 s.toast(why, true, tx);
             }
         }
@@ -420,6 +478,7 @@ fn delete_personal(s: &mut State, tx: &mut Tx) {
     };
     let mut rules = engine::rules(s).clone();
     rules.merge.retain(|r| !same_name(&r.name, &name));
+    rules.shares.retain(|m| !same_name(&m.rule, &name));
     if super::save(s, rules, tx) {
         crate::merge_queue::recompute(s);
         s.toast("Merge rule deleted", false, tx);
@@ -500,6 +559,11 @@ fn rule_row(s: &State, scope: Scope, i: usize, rule: &MergeRule, k: &Kit) -> El 
                 .color(m.fg_muted)
                 .truncate(),
         );
+    if scope == Scope::Personal
+        && let Some(mark) = share::mark_line(s, &key, &rule.name, k)
+    {
+        info = info.child(mark);
+    }
     if door_missing(s, scope, &rule.conditions) {
         info = info.child(
             row()

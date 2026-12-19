@@ -111,6 +111,7 @@ fn status() -> Status {
         app: AppName::parse("slice-merge-kk").unwrap(),
         app_id: 1,
         version: "0.1.0".into(),
+        build: None,
         service: Service::Running,
         interval_secs: 60,
         last_poll: Some(1_000),
@@ -118,6 +119,49 @@ fn status() -> Status {
         pause: Pause::default(),
         linger: Some(true),
         now: 1_012,
+    }
+}
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[test]
+fn a_status_with_and_without_a_build_parses() {
+    let json = serde_json::to_string(&status()).unwrap();
+    assert!(!json.contains("build"), "no build, no field: {json}");
+    assert_eq!(Status::parse(&json).unwrap().build, None);
+    let built = Status {
+        build: Some(Build {
+            number: 412,
+            sha: SHA.into(),
+        }),
+        ..status()
+    };
+    let json = serde_json::to_string(&built).unwrap();
+    assert!(json.contains(r#""build":{"number":412,"#), "{json}");
+    assert_eq!(Status::parse(&json).unwrap(), built);
+}
+
+#[test]
+fn a_build_needs_a_number_and_a_full_sha() {
+    let upper = SHA.to_uppercase();
+    assert_eq!(
+        Build::from_env(Some(" 412 "), Some(&upper)),
+        Some(Build {
+            number: 412,
+            sha: SHA.into()
+        })
+    );
+    for (number, sha) in [
+        (None, Some(SHA)),
+        (Some("412"), None),
+        (Some("x"), Some(SHA)),
+        (Some("412"), Some(&SHA[1..])),
+        (
+            Some("412"),
+            Some("g123456789abcdef0123456789abcdef01234567"),
+        ),
+    ] {
+        assert_eq!(Build::from_env(number, sha), None, "{number:?} {sha:?}");
     }
 }
 
@@ -244,6 +288,7 @@ fn status_sentence_adds_the_pause_and_linger_notes() {
             all: Some(Pauser {
                 by: "kk".into(),
                 at: 1,
+                keep_updating_branches: false,
             }),
             repos: BTreeMap::new(),
         },
@@ -261,6 +306,7 @@ fn status_sentence_adds_the_pause_and_linger_notes() {
         Pauser {
             by: "kk".into(),
             at: 1,
+            keep_updating_branches: false,
         },
     );
     let one = Status {
@@ -310,6 +356,7 @@ fn healthy_is_exactly_when_the_sentence_is_the_plain_running_one() {
                         Some(Pauser {
                             by: "kk".into(),
                             at: 1,
+                            keep_updating_branches: false,
                         }),
                     ] {
                         let s = Status {
@@ -642,4 +689,45 @@ fn wait_gives_up_on_cancel_and_deadline() {
         .wait(PAGE, Instant::now() + Duration::from_millis(300), &never)
         .unwrap_err();
     assert!(at.elapsed() < Duration::from_secs(2), "{err}");
+}
+
+#[test]
+fn an_older_pause_file_loads_with_branch_updates_off_and_off_is_left_out() {
+    let old: Pause = serde_json::from_str(
+        r#"{"all": {"by": "kk", "at": 5}, "repos": {"o/r": {"by": "ann", "at": 6}}}"#,
+    )
+    .unwrap();
+    assert!(!old.all.as_ref().unwrap().keep_updating_branches);
+    assert!(!old.for_repo("o/r").unwrap().keep_updating_branches);
+    let text = serde_json::to_string(&old).unwrap();
+    assert!(!text.contains("keep_updating_branches"), "{text}");
+
+    let on = Pauser {
+        by: "kk".into(),
+        at: 5,
+        keep_updating_branches: true,
+    };
+    let text = serde_json::to_string(&on).unwrap();
+    assert_eq!(text, r#"{"by":"kk","at":5,"keep_updating_branches":true}"#);
+    assert_eq!(serde_json::from_str::<Pauser>(&text).unwrap(), on);
+}
+
+#[test]
+fn a_repository_pause_without_branch_updates_wins_over_a_pause_of_everything_with_them() {
+    let pauser = |by: &str, keep| Pauser {
+        by: by.into(),
+        at: 1,
+        keep_updating_branches: keep,
+    };
+    let mut p = Pause {
+        all: Some(pauser("b", true)),
+        repos: [("o/r".to_string(), pauser("a", false))].into(),
+    };
+    assert_eq!(p.for_repo("O/R"), Some(&pauser("a", false)));
+    assert_eq!(p.for_repo("o/other"), Some(&pauser("b", true)));
+    // Both keep updating, or only the repository does: everything's pause decides.
+    p.repos.insert("o/r".into(), pauser("a", true));
+    assert_eq!(p.for_repo("o/r"), Some(&pauser("b", true)));
+    p.all = Some(pauser("b", false));
+    assert_eq!(p.for_repo("o/r"), Some(&pauser("b", false)));
 }

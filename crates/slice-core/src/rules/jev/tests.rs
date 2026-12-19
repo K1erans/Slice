@@ -472,3 +472,22 @@ fn the_stand_in_jev_over_real_chunks_blocks_on_the_network_chunk() {
         ))
     );
 }
+
+#[test]
+fn an_unreadable_file_blocks_naming_it() {
+    let got = check(
+        &[statement(NET, 0.9)],
+        &snap(vec![result(
+            NET,
+            JevState::Unreadable("assets/logo.png".into()),
+        )]),
+    );
+    assert_eq!(
+        got,
+        Check::Unmet(Reason::blocked(
+            Id::Jev,
+            "assets/logo.png",
+            "Jev can't read assets/logo.png: leave it out with jev.skip in .github/slice-review.yml"
+        ))
+    );
+}

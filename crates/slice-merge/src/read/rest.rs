@@ -7,13 +7,13 @@ use base64::Engine;
 use serde_json::Value;
 use slice_core::rules::{
     Changed, CheckKind, CheckState, Comment, CommitCheck, Mergeable, ParseError, ParseOptions,
-    Poster, PrState, Review, ReviewState, RulesFile, parse,
+    Poster, PrState, Review, ReviewState, RulesFile, SettingsFile, parse, parse_settings,
 };
 use std::collections::{HashMap, HashSet};
 
 /// `compare` lists at most this many changed files; a list that long may be cut short.
 const MAX_FILES: usize = 300;
-/// The largest rules file read.
+/// The largest rules or review settings file read.
 const MAX_RULES_BYTES: usize = 1 << 20;
 
 /// The prefix of the statuses Slice posts, whose poster's role matters.
@@ -21,28 +21,44 @@ pub(super) const SLICE_STATUS_PREFIX: &str = "Slice /";
 
 /// `/repos/{r}/contents/{RULES_PATH}`'s body as a rules file.
 pub(super) fn rules_file(body: &Value) -> RulesFile {
-    match rules_text(body) {
+    match file_text(body, "The rules file") {
         Ok(text) => match parse(&text, ParseOptions::default()) {
             Ok(rules) => RulesFile::Rules(rules),
             Err(e) => RulesFile::Broken(e),
         },
-        Err(message) => RulesFile::Broken(ParseError {
-            line: 1,
-            column: 1,
-            message,
-        }),
+        Err(e) => RulesFile::Broken(e),
     }
 }
 
-fn rules_text(body: &Value) -> Result<String, String> {
+/// `/repos/{r}/contents/{SETTINGS_PATH}`'s body as a review settings file.
+pub(super) fn settings_file(body: &Value) -> SettingsFile {
+    match file_text(body, "The review settings file").and_then(|text| parse_settings(&text)) {
+        Ok(settings) => SettingsFile::Settings(settings),
+        Err(e) => SettingsFile::Broken(e),
+    }
+}
+
+/// A contents reply's text; an error at line 1 when it isn't a readable text file. `name` starts each message.
+fn file_text(body: &Value, name: &str) -> Result<String, ParseError> {
+    contents_text(body, name).map_err(|message| ParseError {
+        line: 1,
+        column: 1,
+        message,
+    })
+}
+
+fn contents_text(body: &Value, name: &str) -> Result<String, String> {
     if body.is_array() {
-        return Err("The rules file is a folder, not a file".into());
+        return Err(format!("{name} is a folder, not a file"));
     }
     if body["type"] != "file" {
-        return Err("The rules file isn't a plain file".into());
+        return Err(format!("{name} isn't a plain file"));
     }
     if body["encoding"] != "base64" {
-        return Err("GitHub didn't send the rules file's text; keep it under 1 MiB".into());
+        return Err(format!(
+            "GitHub didn't send the text of {}; keep it under 1 MiB",
+            name.to_lowercase()
+        ));
     }
     let encoded: Vec<u8> = text(&body["content"])
         .bytes()
@@ -50,11 +66,16 @@ fn rules_text(body: &Value) -> Result<String, String> {
         .collect();
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
-        .map_err(|_| "GitHub sent the rules file in a form that couldn't be decoded".to_string())?;
+        .map_err(|_| {
+            format!(
+                "GitHub sent {} in a form that couldn't be decoded",
+                name.to_lowercase()
+            )
+        })?;
     if bytes.len() > MAX_RULES_BYTES {
-        return Err("The rules file is over 1 MiB".into());
+        return Err(format!("{name} is over 1 MiB"));
     }
-    String::from_utf8(bytes).map_err(|_| "The rules file isn't UTF-8 text".into())
+    String::from_utf8(bytes).map_err(|_| format!("{name} isn't UTF-8 text"))
 }
 
 /// Draft, or open (the list holds open pull requests only).

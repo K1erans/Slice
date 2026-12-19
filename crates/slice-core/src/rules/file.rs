@@ -5,7 +5,6 @@
 //! `migrations/**` for everything under the folder. A glob that could never match (`migrations/`, `./x`, `a//b`,
 //! `!x`) is an error, never a condition that silently stops holding.
 
-use super::bot;
 use super::condition::{Authors, BotScore, Condition, JevStatement, Mode, Score};
 use super::risk::Tier;
 use serde::de::IgnoredAny;
@@ -61,7 +60,7 @@ pub struct ParseOptions {
     pub jev_automatic_allowed: bool,
 }
 
-/// Why a rules file can't be used. Every error names its line.
+/// Why a rules file or review settings file can't be used. Every error names its line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
     /// Counted from 1.
@@ -80,9 +79,10 @@ impl fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
-/// `yaml` as a rules file. Unknown keys, a key with no value, a glob that can never match, a bot pattern without
-/// exactly one `{n}`, an unknown version, a missing field, a personal-only condition, and a Jev condition in an
-/// automatic rule (unless `options` allow it) are each an error naming its line.
+/// `yaml` as a rules file. Unknown keys (`find` under `bot_score` among them: templates live in the review
+/// settings), a key with no value, a glob that can never match, an unknown version, a missing field, a
+/// personal-only condition, and a Jev condition in an automatic rule (unless `options` allow it) are each an error
+/// naming its line.
 ///
 /// Conditions come out in the order of the `when` keys (author, base_branch, head_branch, label, label_absent,
 /// touches, only_touches, never_touches, files_at_most, lines_under, risk_tier, approved_by, no_unresolved_threads,
@@ -259,7 +259,7 @@ struct RuleIn {
 
 /// A `when` key: `None` when absent, a `None` value when written with no value (`key:`, `key: ~`), which is an
 /// error rather than a condition quietly left out.
-type Given<T> = Option<Spanned<Option<T>>>;
+pub(super) type Given<T> = Option<Spanned<Option<T>>>;
 
 /// The strings of a [`List`], before the check that the list is there.
 type Items = Vec<Spanned<String>>;
@@ -312,7 +312,7 @@ struct WhenIn {
 }
 
 /// A key that is present, null or not. A plain `Option` field would read null as absent.
-fn given<'de, D, T>(deserializer: D) -> Result<Given<T>, D::Error>
+pub(super) fn given<'de, D, T>(deserializer: D) -> Result<Given<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -321,7 +321,7 @@ where
 }
 
 /// A present key's value, or an error on its line saying it `needs` one.
-fn needs<T>(key: Given<T>, needs: &str) -> Result<Option<Spanned<T>>, ParseError> {
+pub(super) fn needs<T>(key: Given<T>, needs: &str) -> Result<Option<Spanned<T>>, ParseError> {
     match key {
         None => Ok(None),
         Some(Spanned {
@@ -351,7 +351,6 @@ enum Doors {
 #[serde(deny_unknown_fields)]
 struct BotIn {
     from: Spanned<String>,
-    find: Spanned<String>,
     at_least: Spanned<f64>,
 }
 
@@ -383,10 +382,10 @@ fn conditions(
         out.push(Condition::Author(Authors::List(names(list, "author")?)));
     }
     if let Some(glob) = needs(when.base_branch, "base_branch needs a glob")? {
-        out.push(Condition::BaseBranch(checked_glob(glob)?));
+        out.push(Condition::BaseBranch(checked_glob(glob, KEEP_OUT)?));
     }
     if let Some(glob) = needs(when.head_branch, "head_branch needs a glob")? {
-        out.push(Condition::BranchPattern(checked_glob(glob)?));
+        out.push(Condition::BranchPattern(checked_glob(glob, KEEP_OUT)?));
     }
     if let Some(list) = needs(when.label, "label needs at least one label")? {
         out.extend(names(list, "label")?.into_iter().map(Condition::Label));
@@ -458,10 +457,7 @@ fn conditions(
         true_only(&on, "declared_door_matches")?;
         out.push(Condition::DeclaredDoorMatches);
     }
-    if let Some(bot_in) = needs(
-        when.bot_score,
-        "bot_score needs `from`, `find` and `at_least`",
-    )? {
+    if let Some(bot_in) = needs(when.bot_score, "bot_score needs `from` and `at_least`")? {
         let bot_in = bot_in.value;
         if bot_in.from.value.trim().is_empty() {
             return Err(at(
@@ -469,7 +465,6 @@ fn conditions(
                 "bot_score needs the bot's login in `from`".into(),
             ));
         }
-        bot::validate(&bot_in.find.value).map_err(|message| at(&bot_in.find, message))?;
         let at_least = score(&bot_in.at_least)?;
         if at_least.0 < 0.0 {
             return Err(at(
@@ -479,7 +474,6 @@ fn conditions(
         }
         out.push(Condition::BotScore(BotScore {
             from: bot_in.from.value,
-            find: bot_in.find.value,
             at_least,
         }));
     }
@@ -528,7 +522,7 @@ fn unknown_version(version: &Spanned<u32>) -> ParseError {
 
 /// The library's defaults, tightened for a small hand-written file: an alias bomb hits a limit within milliseconds,
 /// while a thousand rules still fit.
-fn options_for_rules() -> Options {
+pub(super) fn options_for_rules() -> Options {
     let mut budget = Budget::default();
     budget.max_nodes = 100_000;
     budget.max_recorded_anchor_events = 10_000;
@@ -558,19 +552,26 @@ fn globs(list: List, key: &str) -> Result<Vec<String>, ParseError> {
     if list.value.is_empty() {
         return Err(empty(&list, key));
     }
-    list.value.into_iter().map(checked_glob).collect()
+    list.value
+        .into_iter()
+        .map(|glob| checked_glob(glob, KEEP_OUT))
+        .collect()
 }
 
-/// A glob that [`super::glob::glob`] can match something with. The rest would silently never match.
-fn checked_glob(glob: Spanned<String>) -> Result<String, ParseError> {
-    match glob_problem(glob.value.trim()) {
+/// The rules file's advice for a glob starting with `!`.
+const KEEP_OUT: &str = "use never_touches for paths to keep out";
+
+/// A glob that [`super::glob::glob`] can match something with. The rest would silently never match. `exclude` is the
+/// advice for a glob starting with `!`, which depends on the file.
+pub(super) fn checked_glob(glob: Spanned<String>, exclude: &str) -> Result<String, ParseError> {
+    match glob_problem(glob.value.trim(), exclude) {
         Some(message) => Err(at(&glob, message)),
         None => Ok(glob.value),
     }
 }
 
 /// Why `pattern` (already trimmed) can never match a path, in words that say what to write instead.
-fn glob_problem(pattern: &str) -> Option<String> {
+fn glob_problem(pattern: &str, exclude: &str) -> Option<String> {
     let segments: Vec<&str> = pattern.split('/').collect();
     let without = |drop: &dyn Fn(&str) -> bool| {
         segments
@@ -592,7 +593,7 @@ fn glob_problem(pattern: &str) -> Option<String> {
         ))
     } else if pattern.starts_with('!') {
         Some(format!(
-            "glob `{pattern}` starts with `!`; globs here can't exclude: use never_touches for paths to keep out"
+            "glob `{pattern}` starts with `!`; globs here can't exclude: {exclude}"
         ))
     } else if pattern.ends_with('/') {
         let base = pattern.trim_end_matches('/');
@@ -663,7 +664,7 @@ fn empty<T>(value: &Spanned<T>, key: &str) -> ParseError {
     )
 }
 
-fn at<T>(value: &Spanned<T>, message: String) -> ParseError {
+pub(super) fn at<T>(value: &Spanned<T>, message: String) -> ParseError {
     located(Some(value.referenced), message)
 }
 
@@ -678,7 +679,7 @@ fn located(location: Option<Location>, message: String) -> ParseError {
 
 /// The YAML library's error in plain words, with its position moved into the fields. `yaml` gives the key the
 /// error is about, which the library's words often leave out.
-fn library(error: serde_saphyr::Error, yaml: &str) -> ParseError {
+pub(super) fn library(error: serde_saphyr::Error, yaml: &str) -> ParseError {
     let mut message = error.without_snippet().to_string();
     if let Some(cut) = message.rfind(" at line ") {
         message.truncate(cut);
@@ -873,7 +874,6 @@ struct WhenOut<'a> {
 #[derive(Serialize)]
 struct BotOut<'a> {
     from: &'a str,
-    find: &'a str,
     at_least: f64,
 }
 
@@ -916,7 +916,6 @@ fn rule_out(rule: &MergeRule) -> Result<RuleOut<'_>, String> {
                 .bot_score
                 .replace(BotOut {
                     from: &score.from,
-                    find: &score.find,
                     at_least: score.at_least.0,
                 })
                 .is_none(),

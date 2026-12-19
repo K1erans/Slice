@@ -79,6 +79,7 @@ fn rules_and_ledger_round_trip() {
         rules: vec![rule],
         sensitive: vec!["**/billing/**".into()],
         merge: Vec::new(),
+        shares: Vec::new(),
     };
     save_rules(&dir, &rules).unwrap();
     assert_eq!(load_rules(&dir), rules);

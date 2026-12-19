@@ -1,6 +1,6 @@
 //! The merge rule editor's GitHub reads and writes, against the fixture `gh`: recent bot posts, whether the default
 //! branch is protected, and saving the rules file as a commit or a pull request.
-use crate::github::{BotPost, Repo, SaveHow, Saved};
+use crate::github::{BotPost, RULES_PATH, Repo, SaveHow, Saved};
 use crate::local::Location;
 use serde_json::{Value, json};
 use std::{env, fs};
@@ -65,7 +65,9 @@ rig!(a_commit_save_puts_the_file_on_the_default_branch, || {
     let how = SaveHow::Commit {
         message: "Update merge rules".into(),
     };
-    let saved = repo().save_rules_file(YAML, Some("b1"), &how).unwrap();
+    let saved = repo()
+        .save_file(RULES_PATH, YAML, Some("b1"), &how)
+        .unwrap();
     assert_eq!(
         saved,
         Saved::Committed {
@@ -90,7 +92,7 @@ rig!(a_commit_save_creating_the_file_sends_no_sha, || {
         message: "Add merge rules".into(),
     };
     assert_eq!(
-        repo().save_rules_file(YAML, None, &how),
+        repo().save_file(RULES_PATH, YAML, None, &how),
         Ok(Saved::Committed {
             commit: "c0ffee".into()
         })
@@ -111,7 +113,9 @@ rig!(a_pull_request_save_branches_commits_and_opens, || {
         title: "Merge rules".into(),
         body: "Adds a rule.".into(),
     };
-    let saved = repo().save_rules_file(YAML, Some("b1"), &how).unwrap();
+    let saved = repo()
+        .save_file(RULES_PATH, YAML, Some("b1"), &how)
+        .unwrap();
     assert_eq!(
         saved,
         Saved::Opened {
@@ -155,7 +159,7 @@ rig!(a_stale_blob_returns_githubs_message, || {
         message: "Update merge rules".into(),
     };
     assert_eq!(
-        repo().save_rules_file(YAML, Some("b1"), &how),
+        repo().save_file(RULES_PATH, YAML, Some("b1"), &how),
         Err(message.into())
     );
     assert_eq!(requests().len(), 1, "a write is never retried");
@@ -174,7 +178,9 @@ rig!(a_failed_pull_request_step_names_the_branch_it_left, || {
         title: "Merge rules".into(),
         body: String::new(),
     };
-    let error = repo().save_rules_file(YAML, Some("b1"), &how).unwrap_err();
+    let error = repo()
+        .save_file(RULES_PATH, YAML, Some("b1"), &how)
+        .unwrap_err();
     assert!(error.contains("Validation Failed (HTTP 422)"), "{error}");
     assert!(error.contains("slice/merge-rules-"), "{error}");
     assert_eq!(requests().len(), 3, "nothing is deleted");
@@ -186,7 +192,7 @@ rig!(a_rejected_save_fails_cleanly, || {
         message: "Update merge rules".into(),
     };
     assert_eq!(
-        repo().save_rules_file(YAML, Some("b1"), &commit),
+        repo().save_file(RULES_PATH, YAML, Some("b1"), &commit),
         Err("Permission denied".into())
     );
     canned(
@@ -197,7 +203,9 @@ rig!(a_rejected_save_fails_cleanly, || {
         title: "Merge rules".into(),
         body: String::new(),
     };
-    let error = repo().save_rules_file(YAML, Some("b1"), &pr).unwrap_err();
+    let error = repo()
+        .save_file(RULES_PATH, YAML, Some("b1"), &pr)
+        .unwrap_err();
     assert_eq!(
         error, "Permission denied",
         "no branch was made, so none is named"
@@ -304,3 +312,106 @@ rig!(no_recent_pull_requests_means_no_posts, || {
     assert_eq!(repo().bot_posts(10), Ok(Vec::new()));
     assert_eq!(repo().bot_posts(0), Ok(Vec::new()));
 });
+
+// ---------------------------------------------------------------------------
+// The review settings file, read and saved by path.
+
+const SETTINGS: &str = "repos/test/project/contents/.github/slice-review.yml";
+const SETTINGS_YAML: &str = "risk:\n  sensitive: [billing/**]\n";
+
+rig!(
+    the_review_settings_file_is_read_from_the_default_branch,
+    || {
+        use slice_core::rules::SETTINGS_PATH;
+        let missing = repo().repo_file(SETTINGS_PATH).unwrap();
+        assert_eq!(
+            (missing.branch.as_str(), missing.yaml, missing.blob),
+            ("main", None, None),
+            "the fixture answers 404"
+        );
+        canned(
+            "rest/repos_test_project_contents_.github_slice-review.yml_ref_main.json",
+            &json!({"type": "file", "encoding": "base64", "sha": "5e77",
+            "content": "cmlzazoKICBzZW5zaXRpdmU6IFtiaWxsaW5nLyoqXQo="})
+            .to_string(),
+        );
+        let read = repo().repo_file(SETTINGS_PATH).unwrap();
+        assert_eq!(read.yaml.as_deref(), Some(SETTINGS_YAML));
+        assert_eq!(read.blob.as_deref(), Some("5e77"));
+        assert_eq!(requests(), Vec::<String>::new(), "reads write nothing");
+    }
+);
+
+rig!(
+    a_commit_save_puts_the_review_settings_on_the_default_branch,
+    || {
+        use slice_core::rules::SETTINGS_PATH;
+        canned(
+            "reply/PUT_repos_test_project_contents_.github_slice-review.yml.json",
+            r#"{"commit":{"sha":"5e7c0de"}}"#,
+        );
+        let how = SaveHow::Commit {
+            message: "Add Slice review settings".into(),
+        };
+        assert_eq!(
+            repo().save_file(SETTINGS_PATH, SETTINGS_YAML, None, &how),
+            Ok(Saved::Committed {
+                commit: "5e7c0de".into()
+            })
+        );
+        assert_eq!(requests(), [format!("PUT {SETTINGS}")]);
+        assert_eq!(
+            bodies(),
+            [json!({"message": "Add Slice review settings",
+            "content": "cmlzazoKICBzZW5zaXRpdmU6IFtiaWxsaW5nLyoqXQo=", "branch": "main"})],
+            "a new file: no sha"
+        );
+    }
+);
+
+rig!(
+    a_pull_request_save_of_the_review_settings_names_its_branch,
+    || {
+        use slice_core::rules::SETTINGS_PATH;
+        canned(
+            "rest/repos_test_project_git_ref_heads_main.json",
+            r#"{"object":{"sha":"base1"}}"#,
+        );
+        canned(
+            "reply/POST_repos_test_project_pulls.json",
+            r#"{"number":8,"html_url":"https://github.com/test/project/pull/8"}"#,
+        );
+        let how = SaveHow::PullRequest {
+            title: "Update Slice review settings".into(),
+            body: String::new(),
+        };
+        assert_eq!(
+            repo().save_file(SETTINGS_PATH, SETTINGS_YAML, Some("5e77"), &how),
+            Ok(Saved::Opened {
+                number: 8,
+                url: "https://github.com/test/project/pull/8".into()
+            })
+        );
+        assert_eq!(
+            requests(),
+            [
+                "POST repos/test/project/git/refs".to_owned(),
+                format!("PUT {SETTINGS}"),
+                "POST repos/test/project/pulls".to_owned()
+            ]
+        );
+        let bodies = bodies();
+        let reference = bodies[0]["ref"].as_str().unwrap();
+        assert!(
+            reference
+                .strip_prefix("refs/heads/slice/review-settings-")
+                .is_some_and(|secs| secs.parse::<u64>().is_ok()),
+            "{reference}"
+        );
+        assert_eq!(bodies[1]["sha"], "5e77");
+        assert_eq!(
+            bodies[1]["branch"],
+            reference.strip_prefix("refs/heads/").unwrap()
+        );
+    }
+);

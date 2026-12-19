@@ -9,13 +9,13 @@ use crate::automations::risk::Tier;
 use crate::automations::store::{LogEntry, Outcome, Rules};
 use crate::automations::{Action, Authors, Condition, Engine, Event, Job, Rule, engine};
 use crate::connectors::Connector;
-use crate::github::{RulesRead, Saved};
+use crate::github::{BotPost, RulesRead, Saved};
 use crate::merge_queue;
 use crate::state::State;
 use slice_core::harness::Harness;
 use slice_core::rules::{
-    self, CheckKind, CheckState, CommitCheck, Mergeable, MergeRule, MergeRules, Method, Mode, PrState, Review,
-    ReviewState, RulesFile, Snapshot,
+    self, BotTemplate, CheckKind, CheckState, CommitCheck, Mergeable, MergeRule, MergeRules, Method, Mode, PrState,
+    Review, ReviewSettings, ReviewState, RulesFile, Snapshot,
 };
 
 /// The demo pull requests as a connected inbox would list them: heads, labels and one draft.
@@ -305,11 +305,12 @@ fn merge_queue(s: &mut State, file: MergeRules) {
     );
     let file = RulesFile::Rules(file);
     let personal = merge_queue::personal(s);
+    let settings = merge_queue::settings_file(s);
     let entries = snapshots(s)
         .into_iter()
         .map(|(number, snap)| merge_queue::Entry {
             number,
-            decision: rules::decide(&file, &personal, &snap),
+            decision: rules::decide(&file, &settings, &personal, &snap),
             snap,
         })
         .collect();
@@ -392,4 +393,129 @@ pub fn scene_merge_save(s: &mut State) {
     super::merge::set(s, |m| m.approvals = 2);
     let mut tx = rune::Tx::default();
     super::merge::save(s, &mut tx);
+}
+
+// ---------------------------------------------------------------------------
+// Review settings (`.github/slice-review.yml`)
+
+/// The review settings the scenes read: two sensitive globs, a Jev skip and greptile's template.
+fn review_settings() -> ReviewSettings {
+    ReviewSettings {
+        sensitive: vec![
+            "**/auth/**".into(),
+            "billing/**".into(),
+            "migrations/**".into(),
+        ],
+        jev_skip: vec!["vendor/**".into()],
+        bots: vec![BotTemplate {
+            login: "greptile-apps[bot]".into(),
+            find: "Confidence score: {n}/5".into(),
+        }],
+    }
+}
+
+/// The review settings file as the queue read it: `yaml` (`None`: there is none), and the verdicts judged again.
+fn review_file(s: &mut State, yaml: Option<&str>) {
+    let file = merge_queue::parse_settings(yaml);
+    let Some(live) = s.github.live.as_mut() else {
+        return;
+    };
+    live.merge.settings = Some(file);
+    live.merge.settings_read = Some(RulesRead {
+        branch: "main".into(),
+        yaml: yaml.map(str::to_owned),
+        blob: yaml.map(|_| "7c3e91ab40".into()),
+    });
+    merge_queue::recompute(s);
+}
+
+/// Recent posts by greptile on four pull requests: three scores and one post without one.
+fn bot_posts(s: &mut State) {
+    let post = |pr: u32, text: &str, at: i64| BotPost {
+        pr,
+        author: "greptile-apps[bot]".into(),
+        text: text.into(),
+        at,
+    };
+    ui_mut(s).bots.posts = Some(vec![
+        post(
+            1482,
+            "**Confidence score: 4/5**\n\nSafe to merge after the nit.",
+            400,
+        ),
+        post(
+            1479,
+            "Confidence score: 2 / 5. The retry loop never backs off.",
+            300,
+        ),
+        post(1475, "Greptile is reviewing this pull request…", 200),
+        post(1471, "### Summary\nConfidence score: **5/5**", 100),
+    ]);
+}
+
+/// The page with the repository's review settings under the merge rules.
+pub fn scene_review(s: &mut State) {
+    scene_merge_list(s);
+    let yaml = rules::settings_to_yaml(&review_settings()).expect("the scene's settings write out");
+    review_file(s, Some(&yaml));
+}
+
+/// No review settings file: Slice says it uses this device's sensitive paths and offers to create the file.
+pub fn scene_review_missing(s: &mut State) {
+    scene_merge_list(s);
+    review_file(s, None);
+}
+
+/// A review settings file Slice can't read: its line, and no editing until it is fixed on GitHub.
+pub fn scene_review_broken(s: &mut State) {
+    scene_merge_list(s);
+    review_file(
+        s,
+        Some(
+            "risk:\n  sensitive: [\"**/auth/**\"]\nbots:\n  \"greptile-apps[bot]\": { find: \"Confidence score\" }\n",
+        ),
+    );
+}
+
+/// The editor open, greptile's template tried on its recent posts and a second bot being added.
+pub fn scene_review_editor(s: &mut State) {
+    scene_review(s);
+    bot_posts(s);
+    let mut tx = rune::Tx::default();
+    super::review::edit(s, &mut tx);
+    super::review::scene_change(s, "coderabbitai[bot]", "", None);
+}
+
+/// Saving the edited settings: the diff of `.github/slice-review.yml`.
+pub fn scene_review_save(s: &mut State) {
+    scene_review(s);
+    bot_posts(s);
+    let mut tx = rune::Tx::default();
+    super::review::edit(s, &mut tx);
+    super::review::scene_change(s, "coderabbitai[bot]", "Score: {n}/10", Some("payments/**"));
+    super::review::save(s);
+}
+
+/// A merge rule reading greptile's score while the review settings have no template for it.
+pub fn scene_merge_bot_template(s: &mut State) {
+    scene_review_missing(s);
+    let mut file = shared_rules();
+    file.rules[0]
+        .conditions
+        .push(Condition::BotScore(rules::BotScore {
+            from: "greptile-apps[bot]".into(),
+            at_least: rules::Score(4.0),
+        }));
+    merge_queue(s, file);
+    bot_posts(s);
+    super::merge::open(s, Some((Scope::Shared, 0)));
+}
+
+/// The same merge rule while the review settings file is broken: the row says Slice can't read the file.
+pub fn scene_merge_bot_template_broken(s: &mut State) {
+    scene_merge_bot_template(s);
+    review_file(
+        s,
+        Some("bots:\n  \"greptile-apps[bot]\": { find: \"Confidence score\" }\n"),
+    );
 }

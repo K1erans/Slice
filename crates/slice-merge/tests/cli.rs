@@ -88,6 +88,32 @@ fn pausing_a_repository_is_logged_as_json() {
 }
 
 #[test]
+fn keep_updating_branches_is_written_to_the_pause() {
+    let s = Setup::new();
+    s.ok(&["pause", "o/a", "--by", "kk"]);
+    s.ok(&["pause", "--keep-updating-branches", "--all", "--by", "kk"]);
+    let p = state::read_pause(&s.state()).unwrap();
+    assert!(p.all.unwrap().keep_updating_branches);
+    assert!(!p.repos["o/a"].keep_updating_branches);
+    for args in [
+        &[
+            "pause",
+            "o/r",
+            "--keep-updating-branches",
+            "--keep-updating-branches",
+        ][..],
+        &["resume", "o/r", "--keep-updating-branches"],
+    ] {
+        let out = s.run(args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(USAGE),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn by_defaults_to_the_user() {
     let s = Setup::new();
     s.ok(&["pause", "--by", "kk", "--all"]);
@@ -275,6 +301,7 @@ fn the_log_survives_a_restart() {
             method: "squash".into(),
             outcome: "merged".into(),
             message: "Merged".into(),
+            met: Vec::new(),
         },
     };
     state::append(&s.state(), &entries).unwrap();

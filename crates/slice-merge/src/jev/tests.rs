@@ -2,7 +2,7 @@ use super::*;
 use crate::testing::{FakeGithub, Response, config, private_file};
 use base64::Engine;
 use serde_json::{Value, json};
-use slice_core::rules::{ChunkScore, JevState};
+use slice_core::rules::{ChunkScore, JevState, ReviewSettings};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -88,6 +88,15 @@ fn statements(list: &[&str]) -> Vec<String> {
 }
 
 fn results(server: &JevServer, statements: &[String], patches: &[FilePatch]) -> Vec<JevResult> {
+    results_with(server, statements, patches, &ReviewSettings::default())
+}
+
+fn results_with(
+    server: &JevServer,
+    statements: &[String],
+    patches: &[FilePatch],
+    settings: &ReviewSettings,
+) -> Vec<JevResult> {
     let token = token();
     server.results(&JevJob {
         repo: REPO,
@@ -95,6 +104,7 @@ fn results(server: &JevServer, statements: &[String], patches: &[FilePatch]) -> 
         token: &token,
         statements,
         patches,
+        settings,
     })
 }
 
@@ -444,7 +454,7 @@ fn a_5xx_after_its_retry_is_remembered_too() {
 }
 
 #[test]
-fn a_hunk_header_that_doesnt_parse_makes_its_file_unavailable() {
+fn a_hunk_header_that_doesnt_parse_makes_its_file_unreadable() {
     let rig = Rig::new();
     let (server, _rx) = rig.start(Some(KEY));
     let stmts = statements(&["is correct"]);
@@ -453,10 +463,7 @@ fn a_hunk_header_that_doesnt_parse_makes_its_file_unavailable() {
         Some("@@ -1 +99999999999999999999999 @@\n+fn evil() {}"),
     )];
     let got = states(&results(&server, &stmts, &patches));
-    assert!(
-        matches!(&got[..], [JevState::Unavailable(why)] if why.contains("src/a.rs")),
-        "{got:?}"
-    );
+    assert!(got == [JevState::Unreadable("src/a.rs".into())], "{got:?}");
     assert_eq!(rig.jev_calls(), 0);
 }
 
@@ -492,7 +499,53 @@ fn a_file_without_a_patch_cannot_be_judged() {
     ];
     assert_eq!(
         states(&results(&server, &stmts, &patches)),
-        vec![JevState::Unavailable("GitHub sent no diff for img/logo.png".into()); 2]
+        vec![JevState::Unreadable("img/logo.png".into()); 2]
+    );
+}
+
+#[test]
+fn a_file_the_review_settings_skip_is_left_out_and_any_other_still_stops_jev() {
+    let rig = Rig::new();
+    serve_file(&rig.gh, "src/a.rs", A_RS);
+    let (server, rx) = rig.start(Some(KEY));
+    let stmts = statements(&["is correct"]);
+    let skip_vendor = ReviewSettings {
+        jev_skip: vec!["vendor/**".into()],
+        ..ReviewSettings::default()
+    };
+    let skipped = [
+        patch("src/a.rs", Some(A_PATCH)),
+        patch("vendor/logo.png", None),
+    ];
+    assert_eq!(
+        states(&results_with(&server, &stmts, &skipped, &skip_vendor)),
+        vec![JevState::Pending]
+    );
+    wait_wake(&rx);
+    let only_a = |r: &[JevResult]| match &r[0].state {
+        JevState::Scored(scores) => scores.iter().all(|s| s.chunk.starts_with("src/a.rs")),
+        _ => false,
+    };
+    let mut done = results_with(&server, &stmts, &skipped, &skip_vendor);
+    let until = Instant::now() + Duration::from_secs(10);
+    while matches!(done[0].state, JevState::Pending) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+        done = results_with(&server, &stmts, &skipped, &skip_vendor);
+    }
+    assert!(only_a(&done), "{done:?}");
+    // Only the contents of the judged file were read.
+    assert!(
+        rig.gh.requests().iter().all(|r| !r.path.contains("vendor")),
+        "the skipped file was read"
+    );
+
+    let other = [
+        patch("src/a.rs", Some(A_PATCH)),
+        patch("assets/logo.png", None),
+    ];
+    assert_eq!(
+        states(&results_with(&server, &stmts, &other, &skip_vendor)),
+        vec![JevState::Unreadable("assets/logo.png".into())]
     );
 }
 
@@ -590,7 +643,7 @@ fn long_code_is_cut_to_24000_characters() {
 }
 
 #[test]
-fn a_file_github_sends_no_text_for_is_unavailable() {
+fn a_file_github_sends_no_text_for_is_unreadable() {
     let rig = Rig::new();
     rig.gh.route(
         "GET",
@@ -605,9 +658,7 @@ fn a_file_github_sends_no_text_for_is_unavailable() {
     wait_wake(&rx);
     assert_eq!(
         states(&results(&server, &stmts, &patches)),
-        vec![JevState::Unavailable(
-            "GitHub didn't send the text of src/huge.rs".into()
-        )]
+        vec![JevState::Unreadable("src/huge.rs".into())]
     );
     assert_eq!(rig.jev_calls(), 0);
 }
@@ -666,5 +717,74 @@ fn the_cache_keeps_the_newest_entries_and_reads_back_in_order() {
     assert_eq!(
         cache::Cache::load(Path::new("/nonexistent/x.json")).get("a"),
         None
+    );
+}
+/// r1: a file the review settings stop skipping, at a head Jev already read, must be read and judged.
+#[test]
+fn r1_unskipping_a_file_at_a_known_head_judges_it() {
+    let rig = Rig::new();
+    serve_file(&rig.gh, "src/a.rs", A_RS);
+    serve_file(&rig.gh, "vendor/b.rs", A_RS);
+    let (server, rx) = rig.start(Some(KEY));
+    let stmts = statements(&["is correct"]);
+    let skip_vendor = ReviewSettings {
+        jev_skip: vec!["vendor/**".into()],
+        ..ReviewSettings::default()
+    };
+    let patches = [
+        patch("src/a.rs", Some(A_PATCH)),
+        patch("vendor/b.rs", Some(A_PATCH)),
+    ];
+    results_with(&server, &stmts, &patches, &skip_vendor);
+    wait_wake(&rx);
+    let mut done = results_with(&server, &stmts, &patches, &skip_vendor);
+    let until = Instant::now() + Duration::from_secs(10);
+    while matches!(done[0].state, JevState::Pending) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+        done = results_with(&server, &stmts, &patches, &skip_vendor);
+    }
+    assert!(matches!(done[0].state, JevState::Scored(_)), "{done:?}");
+    // The settings file drops the skip; same head.
+    let now = results_with(&server, &stmts, &patches, &ReviewSettings::default());
+    match &now[0].state {
+        JevState::Scored(scores) => assert!(
+            scores.iter().any(|s| s.chunk.starts_with("vendor/b.rs")),
+            "vendor/b.rs no longer skipped but Jev's verdict covers only {:?}",
+            scores.iter().map(|s| &s.chunk).collect::<Vec<_>>()
+        ),
+        other => assert!(matches!(other, JevState::Pending), "{other:?}"),
+    }
+}
+
+/// r1: a file Jev couldn't read at a head stops counting once the review settings skip it.
+#[test]
+fn skipping_an_unreadable_file_at_a_known_head_judges_the_rest() {
+    let rig = Rig::new();
+    serve_file(&rig.gh, "src/a.rs", A_RS);
+    rig.gh.route(
+        "GET",
+        &format!("/repos/{REPO}/contents/big.bin?ref={HEAD}"),
+        200,
+        json!({"type": "file", "encoding": "none", "content": ""}),
+    );
+    let (server, rx) = rig.start(Some(KEY));
+    let stmts = statements(&["is correct"]);
+    let patches = [
+        patch("src/a.rs", Some(A_PATCH)),
+        patch("big.bin", Some("@@ -1,1 +1,1 @@\n-a\n+b")),
+    ];
+    results(&server, &stmts, &patches);
+    wait_wake(&rx);
+    assert_eq!(
+        states(&results(&server, &stmts, &patches)),
+        vec![JevState::Unreadable("big.bin".into())]
+    );
+    let skip_big = ReviewSettings {
+        jev_skip: vec!["big.bin".into()],
+        ..ReviewSettings::default()
+    };
+    assert_eq!(
+        states(&results_with(&server, &stmts, &patches, &skip_big)),
+        vec![JevState::Pending]
     );
 }

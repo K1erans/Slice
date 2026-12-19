@@ -19,6 +19,9 @@ struct Pr {
     pull: Value,
     files: Value,
     runs: Value,
+    comments: Value,
+    /// When the head's check suite was created.
+    suite_at: String,
 }
 
 /// A docs-only pull request by `ann` at head `h<number>`, clean, with one check suite.
@@ -37,6 +40,8 @@ fn pr(number: u64) -> Pr {
             "patch": "@@ -1 +1 @@\n-a\n+b",
         }]),
         runs: json!({"total_count": 0, "check_runs": []}),
+        comments: json!([]),
+        suite_at: "2026-12-19T00:00:00Z".into(),
     }
 }
 
@@ -123,6 +128,12 @@ fn app_routes(fake: &FakeGithub) {
     fake.route_with("PUT", "/repos/o/r/pulls/1/merge", |_| {
         Response::json(200, json!({"merged": true}))
     });
+    fake.route(
+        "POST",
+        "/repos/o/r/issues/1/comments",
+        201,
+        json!({"id": 3}),
+    );
 }
 
 /// Routes `o/r`'s default branch, rules file and pull requests (replacing earlier ones).
@@ -158,7 +169,7 @@ fn serve(fake: &FakeGithub, rules: Option<&str>, prs: &[Pr]) {
             "GET",
             &format!("/repos/o/r/issues/{n}/comments"),
             200,
-            json!([]),
+            p.comments.clone(),
         );
         let commit = format!("/repos/o/r/commits/{head}");
         fake.route("GET", &format!("{commit}/check-runs"), 200, p.runs.clone());
@@ -167,7 +178,7 @@ fn serve(fake: &FakeGithub, rules: Option<&str>, prs: &[Pr]) {
             "GET",
             &format!("{commit}/check-suites"),
             200,
-            json!({"total_count": 1, "check_suites": [{"id": 1, "created_at": "2026-12-19T00:00:00Z"}]}),
+            json!({"total_count": 1, "check_suites": [{"id": 1, "created_at": p.suite_at}]}),
         );
         graphql.insert(n, head);
     }
@@ -192,6 +203,15 @@ fn serve(fake: &FakeGithub, rules: Option<&str>, prs: &[Pr]) {
             ),
         }
     });
+}
+
+/// Routes `o/r`'s review settings file on `main` (None: no file).
+fn serve_settings(fake: &FakeGithub, settings: Option<&str>) {
+    let path = "/repos/o/r/contents/.github/slice-review.yml?ref=main";
+    match settings {
+        Some(text) => fake.route("GET", path, 200, file_body(text)),
+        None => fake.unroute("GET", path),
+    }
 }
 
 fn file_body(text: &str) -> Value {
@@ -234,6 +254,14 @@ impl Fixture {
             })
             .collect()
     }
+    /// Comments posted on pull request `n`'s conversation: their bodies.
+    fn comments(&self, n: u64) -> Vec<String> {
+        self.fake
+            .requests_to("POST", &format!("/repos/o/r/issues/{n}/comments"))
+            .iter()
+            .map(|r| r.json()["body"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
     fn merges(&self, n: u64) -> Vec<Request> {
         self.fake
             .requests_to("PUT", &format!("/repos/o/r/pulls/{n}/merge"))
@@ -261,6 +289,8 @@ impl Fixture {
 #[test]
 fn a_settled_repository_costs_only_304s_and_one_change_one_evaluation() {
     let mut f = fixture(Some(AUTO_APPROVED), &[pr(1)]);
+    // A missing settings file is a 404 every pass (GitHub sends no ETag with one).
+    serve_settings(&f.fake, Some("{}\n"));
     let first = f.poll();
     assert_eq!(
         (first.repos, first.evaluations, first.errors.len()),
@@ -492,7 +522,7 @@ fn behind_with_an_approvals_rule_isnt_updated_and_the_check_says_behind() {
 #[test]
 fn a_paused_repository_says_so_and_merges_nothing_until_resumed() {
     let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
-    state::pause(&f.state(), Some(REPO), "kk", 1_766_000_000).unwrap();
+    state::pause(&f.state(), Some(REPO), "kk", false, 1_766_000_000).unwrap();
     f.poll();
     assert_eq!(f.checks()[0].0, "Paused by kk");
     assert!(f.merges(1).is_empty());
@@ -500,6 +530,51 @@ fn a_paused_repository_says_so_and_merges_nothing_until_resumed() {
     state::resume(&f.state(), Some(REPO)).unwrap();
     assert_eq!(f.poll().merges, 1);
     assert_eq!(f.merges(1).len(), 1);
+}
+
+#[test]
+fn a_pause_that_keeps_updating_branches_updates_a_behind_branch_and_merges_nothing() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1).with_state("behind"), pr(2)]);
+    f.fake
+        .route("PUT", "/repos/o/r/pulls/1/update-branch", 202, json!({}));
+    state::pause(&f.state(), Some(REPO), "kk", true, 1_766_000_000).unwrap();
+    f.poll();
+    assert_eq!(
+        f.updates(1).len(),
+        1,
+        "the behind branch is brought up to date"
+    );
+    assert!(f.merges(2).is_empty(), "a ready pull request isn't merged");
+    assert_eq!(f.log_kind("update_branch")[0]["outcome"], "requested");
+    assert!(f.log_kind("merge").is_empty());
+}
+
+#[test]
+fn a_pause_without_branch_updates_leaves_a_behind_branch_alone() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1).with_state("behind")]);
+    f.fake
+        .route("PUT", "/repos/o/r/pulls/1/update-branch", 202, json!({}));
+    state::pause(&f.state(), None, "kk", false, 1_766_000_000).unwrap();
+    f.poll();
+    assert!(f.updates(1).is_empty());
+    assert!(f.log_kind("update_branch").is_empty());
+}
+
+#[test]
+fn a_pause_without_branch_updates_after_the_verdict_cancels_the_update() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1).with_state("behind")]);
+    f.fake
+        .route("PUT", "/repos/o/r/pulls/1/update-branch", 202, json!({}));
+    state::pause(&f.state(), Some(REPO), "kk", true, 1_766_000_000).unwrap();
+    let state = f.state();
+    f.fake
+        .route_with("POST", "/repos/o/r/check-runs", move |_| {
+            state::pause(&state, Some(REPO), "kk", false, 1_766_000_001).unwrap();
+            Response::json(201, json!({"id": 900}))
+        });
+    f.poll();
+    assert!(f.updates(1).is_empty(), "the update wasn't sent");
+    assert_eq!(f.log_kind("update_branch")[0]["outcome"], "cancelled");
 }
 
 #[test]
@@ -518,7 +593,7 @@ fn a_pause_after_the_verdict_cancels_the_merge_and_resume_lets_it_through() {
     let state = f.state();
     f.fake
         .route_with("POST", "/repos/o/r/check-runs", move |_| {
-            state::pause(&state, Some(REPO), "kk", 1_766_000_000).unwrap();
+            state::pause(&state, Some(REPO), "kk", false, 1_766_000_000).unwrap();
             Response::json(201, json!({"id": 900}))
         });
     let stats = f.poll();
@@ -861,7 +936,7 @@ fn a_branch_update_that_keeps_failing_is_logged_once() {
 #[test]
 fn a_pause_typed_in_another_case_stops_the_merge() {
     let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
-    state::pause(&f.state(), Some("O/R"), "kk", 1_766_000_000).unwrap();
+    state::pause(&f.state(), Some("O/R"), "kk", false, 1_766_000_000).unwrap();
     f.poll();
     assert!(f.merges(1).is_empty());
     assert_eq!(f.checks()[0].0, "Paused by kk");
@@ -1055,4 +1130,268 @@ fn only_a_full_pass_records_the_poll() {
     let one = f.poller.poll_once(Some(REPO));
     assert_eq!(one.repos, 1);
     assert_eq!(recorded(), full, "the failing full pass still shows");
+}
+
+// ---- review settings ----
+
+const BOT_SCORE: &str = "version: 1\nrules:\n  - name: Scored\n    mode: ask\n    approvals: 0\n    when:\n      bot_score: { from: \"greptile-apps[bot]\", at_least: 4 }\n";
+const GREPTILE: &str = "bots:\n  \"greptile-apps[bot]\": { find: \"Confidence score: {n}/5\" }\n";
+
+#[test]
+fn without_a_settings_file_the_defaults_hold_and_with_one_its_templates_do() {
+    let mut f = fixture(Some(BOT_SCORE), &[pr(1)]);
+    f.poll();
+    let first = f.checks();
+    assert!(
+        first[0]
+            .2
+            .contains("No template for greptile-apps[bot] in .github/slice-review.yml"),
+        "{first:?}"
+    );
+    serve_settings(&f.fake, Some(GREPTILE));
+    assert_eq!(f.poll().evaluations, 1, "a settings change judges again");
+    let last = f.checks().last().cloned().expect("a check run");
+    assert!(!last.2.contains("No template"), "{last:?}");
+    assert!(last.2.contains("greptile-apps[bot]"), "{last:?}");
+    assert_eq!(f.poll().evaluations, 0);
+}
+
+#[test]
+fn a_settings_change_judges_every_pull_request_again() {
+    let mut f = fixture(Some(AUTO_APPROVED), &[pr(1), pr(2)]);
+    assert_eq!(f.poll().evaluations, 2);
+    assert_eq!(f.poll().evaluations, 0);
+    serve_settings(&f.fake, Some("jev:\n  skip: [\"vendor/**\"]\n"));
+    assert_eq!(f.poll().evaluations, 2);
+    assert_eq!(f.poll().evaluations, 0);
+    serve_settings(&f.fake, None);
+    assert_eq!(f.poll().evaluations, 2, "removing the file counts too");
+}
+
+#[test]
+fn a_broken_settings_file_fails_the_check_naming_the_file_and_merges_nothing() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+    serve_settings(&f.fake, Some("risk:\n  sensitive: oops\n"));
+    let stats = f.poll();
+    assert_eq!(stats.merges, 0);
+    assert!(f.merges(1).is_empty());
+    let checks = f.checks();
+    assert_eq!(checks.len(), 1);
+    let (title, state, summary) = &checks[0];
+    assert_eq!(state, "failure");
+    assert!(
+        title.starts_with(
+            "Blocked: The review settings file .github/slice-review.yml can't be read: line 2"
+        ),
+        "{title}"
+    );
+    assert!(summary.contains("`.github/slice-review.yml`"), "{summary}");
+    assert_eq!(f.log_kind("verdict")[0]["verdict"], "error");
+    // Fixed: judged again, and merged.
+    serve_settings(&f.fake, Some("risk:\n  sensitive: []\n"));
+    assert_eq!(f.poll().merges, 1);
+}
+
+// ---- Jev skips ----
+
+const PNG: &str = "vendor/logo.png";
+
+/// pr(1) with a binary file GitHub sent no diff for.
+fn with_binary() -> Pr {
+    let mut p = pr(1);
+    p.files.as_array_mut().expect("a list").push(json!({
+        "filename": PNG, "status": "added", "additions": 0, "deletions": 0,
+    }));
+    p
+}
+
+/// The App with a Jev key, Jev answering at the fake GitHub.
+fn jev_fixture(settings: Option<&str>) -> Fixture {
+    let f = fixture_with(Some(ASK_JEV), &[with_binary()], |c| {
+        let dir = c.key_path.parent().expect("a folder").to_path_buf();
+        c.jev_key_path = Some(private_file(&dir, "jev-key", "ts_test-key"));
+        c.jev_url = c.api_url.clone();
+    });
+    serve_settings(&f.fake, settings);
+    f
+}
+
+#[test]
+fn a_binary_jev_skips_is_left_out_and_one_it_doesnt_stops_jev_naming_the_file() {
+    let mut skipped = jev_fixture(Some("jev:\n  skip: [\"vendor/**\"]\n"));
+    skipped.poll();
+    let summary = &skipped.checks()[0].2;
+    assert!(!summary.contains(PNG), "{summary}");
+    assert!(summary.contains("Jev hasn't scored"), "{summary}");
+
+    let mut judged = jev_fixture(None);
+    judged.poll();
+    let (title, _, summary) = &judged.checks()[0];
+    let why =
+        format!("Jev can't read {PNG}: leave it out with jev.skip in .github/slice-review.yml");
+    assert!(title.starts_with("Blocked: "), "{title}");
+    assert!(summary.contains(&why), "{summary}");
+}
+
+// ---- the merge comment ----
+
+const DOCS_COMMENT: &str = "**Auto-merged** by Slice merge under rule **Docs** (squash, at h1).\n\n\
+- \u{2713} Open and not a draft\n\
+- \u{2713} Not from a fork\n\
+- \u{2713} No conflicts, and branch protection is satisfied\n\
+- \u{2713} No required checks\n\
+- \u{2713} No changes requested\n\
+- \u{2713} Not labelled do-not-merge\n\
+- \u{2713} Only touches docs/\\*\\*";
+
+#[test]
+fn a_confirmed_merge_posts_one_comment_saying_why_and_logs_the_met_lines() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+    f.poll();
+    assert_eq!(f.comments(1), vec![DOCS_COMMENT.to_string()]);
+    // The comment follows GitHub's confirmation.
+    let writes: Vec<String> = f
+        .fake
+        .requests()
+        .iter()
+        .filter(|r| r.method != "GET")
+        .map(|r| format!("{} {}", r.method, r.path_only()))
+        .collect();
+    let merged = writes
+        .iter()
+        .position(|w| w == "PUT /repos/o/r/pulls/1/merge");
+    let commented = writes
+        .iter()
+        .position(|w| w == "POST /repos/o/r/issues/1/comments");
+    assert!(merged < commented, "{writes:?}");
+    let log = f.log_kind("merge");
+    assert_eq!(log[0]["outcome"], "merged");
+    let met: Vec<&str> = log[0]["met"]
+        .as_array()
+        .expect("met lines")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(met.last(), Some(&"Only touches docs/**"));
+    assert_eq!(met.len(), 7);
+
+    // Never twice: not on the next pass, nor after a restart, once GitHub lists it as merged (no longer open).
+    f.poll();
+    assert_eq!(f.comments(1).len(), 1);
+    serve(&f.fake, Some(AUTO_DOCS), &[]);
+    let config = config_like(&f);
+    let mut restarted = Poller::new(config).expect("the poller starts again");
+    restarted.poll_once(None);
+    assert_eq!(f.comments(1).len(), 1);
+    assert_eq!(f.merges(1).len(), 1);
+}
+
+/// The config `f`'s poller runs with, for a second poller on the same state.
+fn config_like(f: &Fixture) -> Config {
+    f.poller.config.clone()
+}
+
+#[test]
+fn no_comment_for_a_refused_or_head_moved_or_cancelled_merge() {
+    for answer in [405, 409] {
+        let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+        f.fake
+            .route_with("PUT", "/repos/o/r/pulls/1/merge", move |_| {
+                Response::json(answer, json!({"message": "No"}))
+            });
+        f.poll();
+        assert_eq!(f.merges(1).len(), 1);
+        assert!(f.comments(1).is_empty(), "HTTP {answer}");
+        assert!(f.log_kind("merge")[0].get("met").is_none());
+    }
+    let mut failed = fixture(Some(AUTO_DOCS), &[pr(1)]);
+    failed
+        .fake
+        .route_with("PUT", "/repos/o/r/pulls/1/merge", |_| {
+            Response::json(500, json!({"message": "Server Error"}))
+        });
+    failed.poll();
+    assert!(failed.comments(1).is_empty());
+}
+
+#[test]
+fn a_comment_github_refuses_is_logged_as_an_error_and_not_sent_again() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+    f.fake.route(
+        "POST",
+        "/repos/o/r/issues/1/comments",
+        403,
+        json!({"message": "Resource not accessible by integration"}),
+    );
+    f.poll();
+    assert_eq!(f.comments(1).len(), 1);
+    assert_eq!(f.log_kind("merge")[0]["outcome"], "merged");
+    let errors = f.log_kind("error");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let message = errors[0]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("o/r#1"), "{message}");
+    assert!(message.contains("Resource not accessible"), "{message}");
+    assert_eq!(errors[0]["pr"], 1);
+    f.poll();
+    assert_eq!(f.comments(1).len(), 1, "not retried");
+    assert_eq!(f.merges(1).len(), 1);
+}
+
+// ---- parity with slice-core and Slice's queue ----
+
+#[test]
+fn the_parity_fixture_gives_the_expected_verdict_through_the_app() {
+    let mut p = pr(1);
+    p.pull = json!({
+        "number": 1, "state": "open", "draft": false,
+        "user": {"login": "sam"}, "body": "", "labels": [],
+        "base": {"ref": "main", "sha": "b0", "repo": {"full_name": REPO}},
+        "head": {"ref": "sam/invoice", "sha": "p4r1ty0", "repo": {"full_name": REPO}},
+        "mergeable_state": "clean",
+    });
+    p.files = json!([
+        {"filename": "billing/invoice.rs", "status": "modified", "additions": 3, "deletions": 1,
+         "patch": "@@ -1 +1,3 @@\n-a\n+b\n+c\n+d"},
+        {"filename": "vendor/lib/x.c", "status": "modified", "additions": 1, "deletions": 0,
+         "patch": "@@ -1 +1,2 @@\n a\n+b"},
+    ]);
+    p.suite_at = "1970-01-01T00:16:40Z".into(); // 1000
+    p.comments = json!([{
+        "user": {"login": "greptile-apps[bot]"}, "body": "**Confidence score: 3/5**",
+        "created_at": "1970-01-01T00:18:20Z", "updated_at": "1970-01-01T00:18:20Z",
+    }]); // 1100
+    let mut f = fixture(
+        Some(include_str!(
+            "../../../slice-core/tests/parity/slice-merge.yml"
+        )),
+        &[p],
+    );
+    serve_settings(
+        &f.fake,
+        Some(include_str!(
+            "../../../slice-core/tests/parity/slice-review.yml"
+        )),
+    );
+    let stats = f.poll();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    let verdict = &f.log_kind("verdict")[0];
+    let mut got = format!(
+        "{}\n{}\n",
+        match verdict["verdict"].as_str() {
+            Some("ready") => "Ready",
+            Some("waiting") => "Waiting",
+            Some("blocked") => "Blocked",
+            other => panic!("not a rule's verdict: {other:?}"),
+        },
+        verdict["rule"].as_str().unwrap_or_default()
+    );
+    for reason in verdict["reasons"].as_array().expect("reasons") {
+        got.push_str(reason.as_str().unwrap_or_default());
+        got.push('\n');
+    }
+    assert_eq!(
+        got,
+        include_str!("../../../slice-core/tests/parity/expected.txt")
+    );
+    assert!(f.merges(1).is_empty());
 }

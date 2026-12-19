@@ -81,7 +81,7 @@ fn status_never_fails_and_reports_what_it_could_not_read() {
     assert_eq!(status.linger, None);
     assert_eq!(status.pause, Pause::default());
 
-    crate::state::pause(&config.state_dir, Some("o/r"), "kk", 5).unwrap();
+    crate::state::pause(&config.state_dir, Some("o/r"), "kk", false, 5).unwrap();
     record_poll(
         &config.state_dir,
         &PollRecord {
@@ -130,5 +130,31 @@ fn a_broken_pause_file_shows_as_paused_and_leaves_the_polls_error_alone() {
     assert!(
         error.starts_with("The poll record ") && error.contains("status.json"),
         "{error}"
+    );
+}
+
+#[test]
+fn the_pause_lines_say_who_paused_what_and_whether_branches_are_still_updated() {
+    let mut pause = Pause::default();
+    assert!(pause_lines(&pause).is_empty());
+    pause.repos.insert(
+        "o/r".into(),
+        Pauser {
+            by: "ann".into(),
+            at: 1,
+            keep_updating_branches: true,
+        },
+    );
+    pause.all = Some(Pauser {
+        by: "kk".into(),
+        at: 2,
+        keep_updating_branches: false,
+    });
+    assert_eq!(
+        pause_lines(&pause),
+        [
+            "Every repository is paused by kk.",
+            "o/r is paused by ann. Branches are still brought up to date.",
+        ]
     );
 }

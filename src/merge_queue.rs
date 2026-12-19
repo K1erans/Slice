@@ -1,15 +1,21 @@
 //! The live merge queue for the connected repository (AM-14, AM-15, AM-20).
 //!
-//! After each inbox refresh, one background read takes the rules file from the default branch and every open pull
-//! request's facts, fills a [`Snapshot`] per pull request, and judges it with [`rules::decide`] against the shared
-//! rules and the viewer's personal merge rules. The Merge button re-reads its pull request at the latest head,
+//! After each inbox refresh, one background read takes the rules file and the review settings file from the default
+//! branch and every open pull request's facts, fills a [`Snapshot`] per pull request, and judges it with
+//! [`rules::decide`] against the shared rules and the viewer's personal merge rules.
+//!
+//! The review settings in force ([`review_settings`]) are the repository's `.github/slice-review.yml` when it exists
+//! and parses, and this device's sensitive paths otherwise. Every consumer reads them from here: the queue,
+//! Automations, the review tools' specialists. The Merge button re-reads its pull request at the latest head,
 //! judges it again, and merges with that head pinned.
 //!
 //! Tests never reach GitHub: under `cfg(test)` no read or merge starts outside the inbox fixture.
 
 use crate::github::{self, Repo, RulesRead};
 use crate::state::{PullRequest, State};
-use slice_core::rules::{self, Decision, MergeRule, Mode, RulesFile, Snapshot};
+use slice_core::rules::{
+    self, Decision, MergeRule, Mode, ReviewSettings, RulesFile, SettingsFile, Snapshot,
+};
 use std::thread::JoinHandle;
 
 mod facts;
@@ -23,6 +29,11 @@ pub struct MergeQueue {
     pub file: Option<RulesFile>,
     /// The file as read (text and blob sha), for the editor's diff and saving.
     pub read: Option<RulesRead>,
+    /// The review settings file as last read and parsed, before the device fallback. `None` until the first read
+    /// finishes.
+    pub settings: Option<SettingsFile>,
+    /// The review settings file as read (text and blob sha), for its editor's diff and saving.
+    pub settings_read: Option<RulesRead>,
     /// One per open pull request, drafts included, in inbox order.
     pub entries: Vec<Entry>,
     /// Why the last read failed, shown above the queue. A good read clears it.
@@ -46,11 +57,13 @@ pub(crate) struct Work {
     cache: Cache,
 }
 
-/// One queue read: the rules file and each open pull request's facts, read with or without a rules file so the
-/// editor's preview of a first rule judges real facts.
+/// One queue read: the rules file, the review settings file and each open pull request's facts, read with or without
+/// a rules file so the editor's preview of a first rule judges real facts.
 struct Read {
     rules: RulesRead,
     file: RulesFile,
+    settings_read: RulesRead,
+    settings: SettingsFile,
     prs: Vec<(u32, Snapshot)>,
     facts: Facts,
 }
@@ -229,12 +242,13 @@ pub fn poll(s: &mut State) -> bool {
         return false;
     }
     let personal = personal(s);
-    let sensitive = crate::automations::engine::rules(s).sensitive.clone();
+    let device = device_sensitive(s);
     let Some(live) = &mut s.github.live else {
         return false;
     };
     let q = &mut live.merge;
     let mut changed = false;
+    let mut read_ok = false;
     if landed(&q.work.read) {
         let result = q.work.read.take().unwrap().join();
         let result = result.unwrap_or_else(|_| {
@@ -244,16 +258,20 @@ pub fn poll(s: &mut State) -> bool {
         match result {
             Ok(read) => {
                 q.work.cache.keep(&read.facts);
+                let settings = read.settings.clone().or_device(device.clone());
                 let local = Local {
                     login: &live.repo.login,
-                    sensitive: &sensitive,
+                    settings: &settings,
                     personal: &personal,
                 };
                 q.entries = entries(&live.prs, &read, &q.work.cache, &local);
                 q.work.cache.only(&q.entries);
                 q.file = Some(read.file);
                 q.read = Some(read.rules);
+                q.settings = Some(read.settings);
+                q.settings_read = Some(read.settings_read);
                 q.error = None;
+                read_ok = true;
             }
             Err(e) => q.error = Some(e),
         }
@@ -267,9 +285,10 @@ pub fn poll(s: &mut State) -> bool {
         let step = step.unwrap_or_else(|_| {
             Step::Sent(Err("The merge stopped. Refresh to check the result.".into()))
         });
+        let settings = for_decide(q.settings.as_ref(), device);
         let local = Local {
             login: &live.repo.login,
-            sensitive: &sensitive,
+            settings: &settings,
             personal: &personal,
         };
         match step {
@@ -286,7 +305,45 @@ pub fn poll(s: &mut State) -> bool {
         }
         changed = true;
     }
+    if read_ok {
+        settle_shares(s);
+    }
     changed
+}
+
+/// After each good queue read: settles personal merge rules shared through a pull request (Share this rule). One
+/// whose name the default branch's rules file now holds is removed with its mark. A mark whose pull request is missing
+/// from the open ones two reads in a row (closed without merging) clears, and the rule stays personal. A mark whose
+/// personal rule is gone clears too. A broken rules file settles nothing.
+pub(crate) fn settle_shares(s: &mut State) {
+    use crate::automations::{engine, store::same_name};
+    let old = engine::rules(s);
+    let Some(q) = queue(s).filter(|_| !old.shares.is_empty()) else {
+        return;
+    };
+    let shared: Vec<&str> = match &q.file {
+        Some(RulesFile::Rules(r)) => r.rules.iter().map(|r| r.name.as_str()).collect(),
+        Some(RulesFile::Missing) => Vec::new(),
+        Some(RulesFile::Broken(_)) | None => return,
+    };
+    let landed = |name: &str| shared.iter().any(|n| same_name(n, name));
+    let mut rules = old.clone();
+    rules
+        .merge
+        .retain(|r| !(old.share_of(&r.name).is_some() && landed(&r.name)));
+    let personal = rules.merge.clone();
+    rules.shares.retain_mut(|m| {
+        if landed(&m.rule) || !personal.iter().any(|r| same_name(&r.name, &m.rule)) {
+            return false;
+        }
+        let open = q.entries.iter().any(|e| e.number == m.pr);
+        let keep = open || !m.missing;
+        m.missing = !open;
+        keep
+    });
+    if rules != *old && engine::save_rules(s, rules).is_ok() {
+        recompute(s);
+    }
 }
 
 /// A background job finished.
@@ -294,25 +351,59 @@ fn landed<T>(job: &Option<JoinHandle<T>>) -> bool {
     job.as_ref().is_some_and(JoinHandle::is_finished)
 }
 
-/// Judges every entry again from the facts already read: after the personal merge rules change.
+/// Judges every entry again from the facts already read: after the personal merge rules or this device's sensitive
+/// paths change.
 pub fn recompute(s: &mut State) {
     let personal = personal(s);
-    let sensitive = crate::automations::engine::rules(s).sensitive.clone();
+    let device = device_sensitive(s);
     let Some(live) = &mut s.github.live else {
         return;
     };
     let q = &mut live.merge;
     let Some(file) = &q.file else { return };
+    let settings = for_decide(q.settings.as_ref(), device);
     let local = Local {
         login: &live.repo.login,
-        sensitive: &sensitive,
+        settings: &settings,
         personal: &personal,
     };
     let statements = statements(file, &personal);
     for e in &mut q.entries {
         local.fill(&mut e.snap, &statements);
-        e.decision = rules::decide(file, &personal, &e.snap);
+        e.decision = rules::decide(file, &settings, &personal, &e.snap);
     }
+}
+
+/// This device's sensitive paths for the connected repository (the Automations store's `Rules::sensitive`): the
+/// fallback while the repository has no usable review settings file.
+fn device_sensitive(s: &State) -> Vec<String> {
+    crate::automations::engine::rules(s).sensitive.clone()
+}
+
+/// The review settings file as [`rules::decide`] takes it: the file as read, a missing one (or one not read yet)
+/// standing in as this device's sensitive paths. A broken file stays broken, so shared verdicts are Blocked.
+fn for_decide(file: Option<&SettingsFile>, device: Vec<String>) -> SettingsFile {
+    file.cloned()
+        .unwrap_or(SettingsFile::Missing)
+        .or_device(device)
+}
+
+/// The review settings file for [`rules::decide`] on the connected repository: the file as the queue last read it,
+/// with this device's sensitive paths when it is missing.
+pub fn settings_file(s: &State) -> SettingsFile {
+    for_decide(
+        queue(s).and_then(|q| q.settings.as_ref()),
+        device_sensitive(s),
+    )
+}
+
+/// The review settings in force, for everything but [`rules::decide`] (which takes [`settings_file`]): the
+/// connected repository's `.github/slice-review.yml` when it exists and parses; the built-in defaults when it is
+/// broken (as [`SettingsFile::in_force`] gives the queue's personal rules, so a pull request gets one risk tier);
+/// otherwise (missing, not read yet, no repository connected) this device's sensitive paths with no Jev skips and no
+/// bot templates.
+pub fn review_settings(s: &State) -> ReviewSettings {
+    settings_file(s).in_force().clone()
 }
 
 /// The Merge button (AM-20): reads pull request `n` at its latest head, judges it again, and merges with that head
@@ -348,9 +439,11 @@ pub fn personal(s: &State) -> Vec<MergeRule> {
     crate::automations::engine::rules(s).merge.clone()
 }
 
-/// The background read: the rules file, every open pull request and the facts not cached.
+/// The background read: the rules file, the review settings file, every open pull request and the facts not cached.
 fn read(repo: &Repo, cache: &Cache) -> github::Result<Read> {
     let rules = repo.rules_file()?;
+    let settings_read = repo.repo_file(rules::SETTINGS_PATH)?;
+    let settings = parse_settings(settings_read.yaml.as_deref());
     let file = match &rules.yaml {
         None => RulesFile::Missing,
         Some(yaml) => match rules::parse(yaml, rules::ParseOptions::default()) {
@@ -366,22 +459,35 @@ fn read(repo: &Repo, cache: &Cache) -> github::Result<Read> {
     Ok(Read {
         rules,
         file,
+        settings_read,
+        settings,
         prs,
         facts,
     })
 }
 
-/// What only this machine knows: who is looking, the sensitive globs and the personal rules.
+/// The review settings file's text as read (`None`: there is none) as a [`SettingsFile`].
+pub fn parse_settings(yaml: Option<&str>) -> SettingsFile {
+    match yaml {
+        None => SettingsFile::Missing,
+        Some(yaml) => match rules::parse_settings(yaml) {
+            Ok(settings) => SettingsFile::Settings(settings),
+            Err(error) => SettingsFile::Broken(error),
+        },
+    }
+}
+
+/// What only this machine knows: who is looking, the review settings with the device's fallback, and the personal
+/// rules.
 struct Local<'a> {
     login: &'a str,
-    sensitive: &'a [String],
+    settings: &'a SettingsFile,
     personal: &'a [MergeRule],
 }
 
 impl Local<'_> {
     /// Sets the facts that come from this machine rather than from GitHub.
     fn fill(&self, snap: &mut Snapshot, statements: &[String]) {
-        snap.sensitive = self.sensitive.to_vec();
         snap.jev = statements
             .iter()
             .map(|statement| rules::JevResult {
@@ -417,6 +523,7 @@ fn statements(file: &RulesFile, personal: &[MergeRule]) -> Vec<String> {
 /// first. Without a rules file each is listed with no verdict.
 fn entries(inbox: &[PullRequest], read: &Read, cache: &Cache, local: &Local) -> Vec<Entry> {
     let statements = statements(&read.file, local.personal);
+    let settings = local.settings;
     let snaps = read
         .prs
         .iter()
@@ -430,7 +537,7 @@ fn entries(inbox: &[PullRequest], read: &Read, cache: &Cache, local: &Local) -> 
     let mut out: Vec<Entry> = snaps
         .map(|(number, mut snap)| {
             local.fill(&mut snap, &statements);
-            let decision = rules::decide(&read.file, local.personal, &snap);
+            let decision = rules::decide(&read.file, settings, local.personal, &snap);
             Entry {
                 number,
                 snap,
@@ -461,7 +568,7 @@ fn checked(q: &mut MergeQueue, repo: &Repo, n: u32, snap: Snapshot, facts: &Fact
     };
     let mut snap = q.work.cache.fill(n, snap, facts, local.login);
     local.fill(&mut snap, &statements(&file, local.personal));
-    let decision = rules::decide(&file, local.personal, &snap);
+    let decision = rules::decide(&file, local.settings, local.personal, &snap);
     let verdict = button(&decision);
     let rule = decision.shared.as_ref().and_then(|o| o.rule.clone());
     let (head, base) = (snap.head.clone(), snap.base.clone());

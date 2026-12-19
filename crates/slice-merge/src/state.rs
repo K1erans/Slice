@@ -43,13 +43,20 @@ pub fn read_pause(dir: &Path) -> Result<Pause, String> {
     })
 }
 
-/// Pauses `repo`, or everything when `None`.
-pub fn pause(dir: &Path, repo: Option<&str>, by: &str, now: i64) -> Result<(), String> {
+/// Pauses `repo`, or everything when `None`; with `keep_updating_branches` the App still brings branches up to date.
+pub fn pause(
+    dir: &Path,
+    repo: Option<&str>,
+    by: &str,
+    keep_updating_branches: bool,
+    now: i64,
+) -> Result<(), String> {
     let _lock = lock(dir)?;
     let mut state = read_pause(dir)?;
     let pauser = Pauser {
         by: by.to_string(),
         at: now,
+        keep_updating_branches,
     };
     match repo {
         Some(repo) => {

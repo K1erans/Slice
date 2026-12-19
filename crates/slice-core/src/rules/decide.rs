@@ -4,6 +4,7 @@ use super::checks;
 use super::condition::{Check, Ctx, Id, Mode, check};
 use super::file::{MergeRule, MergeRules, Method, ParseError};
 use super::review;
+use super::settings::{ReviewSettings, SETTINGS_PATH, SettingsFile};
 use super::snapshot::{CheckState, Mergeable, PrState, ReviewDecision, ReviewState, Snapshot};
 use super::verdict::{Reason, Verdict};
 use super::words::has_label;
@@ -48,8 +49,20 @@ pub struct Decision {
 pub struct Outcome {
     /// Ready, Waiting or Blocked, with reasons.
     pub verdict: Verdict,
-    /// The rule it came from. `None` for a broken rules file.
+    /// The rule it came from. `None` for a broken rules or review settings file.
     pub rule: Option<RuleRef>,
+    /// What holds for that rule, in reason order: each floor item that holds, its approvals when it needs any, then
+    /// each of its conditions that holds. Empty for a broken file.
+    pub met: Vec<Met>,
+}
+
+/// One floor item, approval count or condition that holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Met {
+    /// Which one.
+    pub id: Id,
+    /// One plain-English line ("Required checks passed", "Only touches docs/**, *.md").
+    pub text: String,
 }
 
 /// The rule a verdict came from.
@@ -81,17 +94,54 @@ pub struct Step {
     pub verdict: Verdict,
 }
 
-/// `rule` against `snap`: the floor, then `approvals`, then each condition. `trusted` is the rules file's list.
-pub fn evaluate(rule: &MergeRule, snap: &Snapshot, trusted: &[String]) -> Applies {
+/// `rule` against `snap`: the floor, then `approvals`, then each condition. `trusted` is the rules file's list;
+/// `settings` are the review settings in force.
+pub fn evaluate(
+    rule: &MergeRule,
+    snap: &Snapshot,
+    trusted: &[String],
+    settings: &ReviewSettings,
+) -> Applies {
+    judged(rule, snap, trusted, settings).0
+}
+
+/// [`evaluate`], with what holds.
+fn judged(
+    rule: &MergeRule,
+    snap: &Snapshot,
+    trusted: &[String],
+    settings: &ReviewSettings,
+) -> (Applies, Vec<Met>) {
     let ctx = Ctx {
         mode: rule.mode,
         trusted,
+        settings,
     };
     judge(rule, snap, &ctx, floor(snap, rule))
 }
 
-/// Every shared rule in `file`, then `personal` rules, for `snap`.
-pub fn decide(file: &RulesFile, personal: &[MergeRule], snap: &Snapshot) -> Decision {
+/// Every shared rule in `file`, then `personal` rules, for `snap`, with the review `settings` file in force. A
+/// broken settings file blocks the shared verdict when there is a rules file, after a broken rules file's own reason.
+pub fn decide(
+    file: &RulesFile,
+    settings: &SettingsFile,
+    personal: &[MergeRule],
+    snap: &Snapshot,
+) -> Decision {
+    let in_force = settings.in_force();
+    let settings_broken = match settings {
+        SettingsFile::Broken(error) => Some(Reason::blocked(
+            Id::SettingsFile,
+            error.line.to_string(),
+            format!("The review settings file {SETTINGS_PATH} can't be read: {error}"),
+        )),
+        SettingsFile::Missing | SettingsFile::Settings(_) => None,
+    };
+    let blocked = |reasons: Vec<Reason>| Outcome {
+        verdict: Verdict::Blocked(reasons),
+        rule: None,
+        met: vec![],
+    };
     let (shared, skipped, trusted) = match file {
         RulesFile::Missing => {
             return Decision {
@@ -102,23 +152,23 @@ pub fn decide(file: &RulesFile, personal: &[MergeRule], snap: &Snapshot) -> Deci
             };
         }
         RulesFile::Broken(error) => {
-            let reason = Reason::blocked(
+            let mut reasons = vec![Reason::blocked(
                 Id::RulesFile,
                 error.line.to_string(),
                 format!("The rules file can't be read: {error}"),
-            );
-            let outcome = Outcome {
-                verdict: Verdict::Blocked(vec![reason]),
-                rule: None,
-            };
-            (Some(outcome), vec![], &[][..])
+            )];
+            reasons.extend(settings_broken);
+            (Some(blocked(reasons)), vec![], &[][..])
         }
         RulesFile::Rules(rules) => {
-            let (shared, skipped) = combine(rules, snap);
+            let (shared, skipped) = match settings_broken {
+                Some(reason) => (Some(blocked(vec![reason])), vec![]),
+                None => combine(rules, snap, in_force),
+            };
             (shared, skipped, rules.trusted.as_slice())
         }
     };
-    let (steps, warnings) = personal_steps(personal, shared.as_ref(), snap, trusted);
+    let (steps, warnings) = personal_steps(personal, shared.as_ref(), snap, trusted, in_force);
     Decision {
         shared,
         skipped,
@@ -128,11 +178,16 @@ pub fn decide(file: &RulesFile, personal: &[MergeRule], snap: &Snapshot) -> Deci
 }
 
 /// The best verdict among the shared rules that apply, and every rule that doesn't.
-fn combine(rules: &MergeRules, snap: &Snapshot) -> (Option<Outcome>, Vec<Skip>) {
+fn combine(
+    rules: &MergeRules,
+    snap: &Snapshot,
+    settings: &ReviewSettings,
+) -> (Option<Outcome>, Vec<Skip>) {
     let mut skipped = vec![];
     let mut best: Option<((u8, bool), Outcome)> = None;
     for rule in &rules.rules {
-        match evaluate(rule, snap, &rules.trusted) {
+        let (applies, met) = judged(rule, snap, &rules.trusted, settings);
+        match applies {
             Applies::No(lines) => skipped.push(Skip {
                 rule: rule.name.clone(),
                 text: lines.into_iter().next().unwrap_or_default(),
@@ -155,6 +210,7 @@ fn combine(rules: &MergeRules, snap: &Snapshot) -> (Option<Outcome>, Vec<Skip>) 
                         Outcome {
                             verdict,
                             rule: Some(rule),
+                            met,
                         },
                     ));
                 }
@@ -171,11 +227,13 @@ fn personal_steps(
     shared: Option<&Outcome>,
     snap: &Snapshot,
     trusted: &[String],
+    settings: &ReviewSettings,
 ) -> (Vec<Step>, Vec<String>) {
     let winner = shared.and_then(|o| o.rule.as_ref()).map(|r| r.mode);
     let ctx = Ctx {
         mode: Mode::Ask,
         trusted,
+        settings,
     };
     let mut steps = vec![];
     let mut warnings = vec![];
@@ -190,7 +248,7 @@ fn personal_steps(
         if winner == Some(Mode::Automatic) {
             continue;
         }
-        let Applies::Yes(verdict) = judge(rule, snap, &ctx, vec![]) else {
+        let (Applies::Yes(verdict), _) = judge(rule, snap, &ctx, Floor::default()) else {
             continue;
         };
         if winner.is_some() {
@@ -208,59 +266,118 @@ fn personal_steps(
     (steps, warnings)
 }
 
-/// `rule`'s conditions and approvals after the `first` reasons. Any condition that skips makes the rule not apply.
-fn judge(rule: &MergeRule, snap: &Snapshot, ctx: &Ctx, first: Vec<Reason>) -> Applies {
+/// `rule`'s conditions and approvals after the floor's. Any condition that skips makes the rule not apply.
+fn judge(rule: &MergeRule, snap: &Snapshot, ctx: &Ctx, floor: Floor) -> (Applies, Vec<Met>) {
     let mut skips = vec![];
     let mut unmet = vec![];
+    let mut held = vec![];
     for condition in &rule.conditions {
         match check(condition, snap, ctx) {
-            Check::Holds(_) => {}
+            Check::Holds(text) => held.push(Met {
+                id: condition.id(),
+                text,
+            }),
             Check::Skips(line) => skips.push(line),
             Check::Unmet(reason) => unmet.push(reason),
         }
     }
     if !skips.is_empty() {
-        return Applies::No(skips);
+        return (Applies::No(skips), vec![]);
     }
-    let mut reasons = first;
-    if let Check::Unmet(reason) = review::approvals(rule.approvals, snap, ctx.mode) {
-        reasons.push(reason);
+    let Floor {
+        mut reasons,
+        mut met,
+    } = floor;
+    match review::approvals(rule.approvals, snap, ctx.mode) {
+        Check::Unmet(reason) => reasons.push(reason),
+        Check::Holds(text) if rule.approvals > 0 => met.push(Met {
+            id: Id::Approvals,
+            text,
+        }),
+        Check::Holds(_) | Check::Skips(_) => {}
     }
     reasons.extend(unmet);
-    Applies::Yes(Verdict::from_reasons(reasons))
+    met.extend(held);
+    (Applies::Yes(Verdict::from_reasons(reasons)), met)
 }
 
-/// The floor (AM-05): what every merge rule needs and none can remove, in a fixed order.
-fn floor(snap: &Snapshot, rule: &MergeRule) -> Vec<Reason> {
-    let mut reasons = vec![];
+/// The floor's answer: a reason for each item that doesn't hold, a line for each that does.
+#[derive(Default)]
+struct Floor {
+    reasons: Vec<Reason>,
+    met: Vec<Met>,
+}
+
+impl Floor {
+    fn holds(&mut self, id: Id, text: &str) {
+        self.met.push(Met {
+            id,
+            text: text.into(),
+        });
+    }
+}
+
+/// The floor (AM-05): what every merge rule needs and none can remove, in a fixed order. Each item that holds says so
+/// in words, except the head being known: a verdict is always about the head, so that line would say nothing.
+fn floor(snap: &Snapshot, rule: &MergeRule) -> Floor {
+    let mut floor = Floor::default();
     let state = match (snap.state, snap.mergeable) {
         (PrState::Open, Mergeable::Draft) | (PrState::Draft, _) => Some((Id::Draft, "Draft")),
         (PrState::Open, _) => None,
         (PrState::Merged, _) => Some((Id::Closed, "Already merged")),
         (PrState::Closed, _) => Some((Id::Closed, "Closed")),
     };
-    reasons.extend(state.map(|(id, text)| Reason::blocked(id, "", text)));
+    match state {
+        Some((id, text)) => floor.reasons.push(Reason::blocked(id, "", text)),
+        None => floor.holds(Id::Draft, "Open and not a draft"),
+    }
     if snap.fork {
-        reasons.push(Reason::blocked(Id::Fork, "", "Opened from a fork"));
+        floor
+            .reasons
+            .push(Reason::blocked(Id::Fork, "", "Opened from a fork"));
+    } else {
+        floor.holds(Id::Fork, "Not from a fork");
     }
     if snap.head.is_empty() {
-        reasons.push(Reason::waiting(
+        floor.reasons.push(Reason::waiting(
             Id::Head,
             "",
             "The head commit isn't known yet",
         ));
     }
-    reasons.extend(mergeable(snap, rule));
-    reasons.extend(required_checks(snap));
-    reasons.extend(changes_requested(snap));
+    match mergeable(snap, rule) {
+        Some(reason) => floor.reasons.push(reason),
+        // Blocked with a required check pending says nothing yet; that check's own reason waits.
+        None if matches!(snap.mergeable, Mergeable::Clean | Mergeable::Unstable) => floor.holds(
+            Id::Mergeable,
+            "No conflicts, and branch protection is satisfied",
+        ),
+        None => {}
+    }
+    let required = required_checks(snap);
+    if !required.is_empty() {
+        floor.reasons.extend(required);
+    } else if checks::results_on_head(snap).iter().any(|r| r.required) {
+        floor.holds(Id::RequiredChecks, "Required checks passed");
+    } else {
+        floor.holds(Id::RequiredChecks, "No required checks");
+    }
+    let changes = changes_requested(snap);
+    if changes.is_empty() {
+        floor.holds(Id::ChangesRequested, "No changes requested");
+    } else {
+        floor.reasons.extend(changes);
+    }
     if has_label(snap, DO_NOT_MERGE) {
-        reasons.push(Reason::blocked(
+        floor.reasons.push(Reason::blocked(
             Id::DoNotMerge,
             DO_NOT_MERGE,
             "Labelled do-not-merge",
         ));
+    } else {
+        floor.holds(Id::DoNotMerge, "Not labelled do-not-merge");
     }
-    reasons
+    floor
 }
 
 const DO_NOT_MERGE: &str = "do-not-merge";

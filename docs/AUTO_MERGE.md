@@ -23,6 +23,8 @@ This spec replaces section 3 of the [implementation checklist](IMPLEMENTATION_CH
 | 13 | Slice sets up the App end to end: GitHub's manifest flow, then deploying to the server over SSH. A `slice-merge setup` command does the same from a terminal. |
 | 14 | Jev checks plain-language criteria on the App's server, using the App's own Typesafe key. Jev conditions are allowed only in **Ask me** rules until the Jev spike passes. |
 | 15 | A Slice status counts only if a trusted person posted it. A rules file that can't be read means no merges. Every PR gets a `Slice merge` check run with the reasons. |
+| 16 | Merge rules state only what a merge needs, and they read the results reviewers report. How a reviewer looks at code lives in `.github/slice-review.yml` on the default branch: the sensitive paths, the files Jev skips, and how each bot's score is read. When that file exists, it wins in the queue, the App, Automations and AI review. |
+| 17 | After each automatic merge, the App posts one comment on the PR with the rule, the merge method, the head and every condition the rule met. |
 
 ## User stories
 
@@ -56,6 +58,7 @@ The **maintainer** sets up the App and owns the shared rules. A **reviewer** app
 - **Floor:** the conditions every merge rule gets automatically.
 - **Verdict:** **Ready**, **Waiting** or **Blocked**, with a reason for each unmet condition. **Waiting** means the condition can still come true without anyone acting, for example pending checks, a status not yet posted, or a Jev check still running. **Blocked** means someone has to act.
 - **Head:** the PR's current head commit. Every verdict, approval, status and score is tied to the head.
+- **Review settings:** `.github/slice-review.yml`, read from the default branch. It says how reviewers look at code. Merge rules never hold these settings.
 
 ## Rules file
 
@@ -79,10 +82,70 @@ rules:
       lines_under: 250
       checks_passed: ["ci / test"]
       doors: two_way_only
-      bot_score: { from: "greptile-apps[bot]", find: "Confidence score: {n}/5", at_least: 4 }
+      bot_score: { from: "greptile-apps[bot]", at_least: 4 }
       jev:
         - { statement: "makes no network calls", at_least: 0.9 }
 ```
+
+How reviewers look at code lives in `.github/slice-review.yml`, next to it. The two files parse on their own, so an error in one never makes the other unreadable:
+
+```yaml
+risk:
+  sensitive: ["**/auth/**", "migrations/**"]
+jev:
+  skip: ["vendor/**"]
+bots:
+  "greptile-apps[bot]": { find: "Confidence score: {n}/5" }
+```
+
+## Review settings file
+
+Every section of `.github/slice-review.yml` is optional.
+
+| Key | Meaning | When it's left out |
+| --- | --- | --- |
+| `risk.sensitive` | Globs that make a change Full risk. `[]` means nothing is sensitive. | The built-in list: `**/auth/**`, `**/crypto/**`, `**/security/**` and `**/*secret*`. |
+| `jev.skip` | Globs of files Jev leaves out of its chunks. | Jev skips nothing beyond lock files, bundles and source maps. |
+| `bots.<login>.find` | The template for that bot's score, with exactly one `{n}`. It follows AM-11's matching rules. | No bot has a template. |
+
+What wins where:
+
+- When the file exists on the default branch, its settings apply everywhere: the queue, the App, Automations and the specialists of AI review.
+- When the file is missing, the App uses the built-in settings. Slice uses the sensitive paths saved on this device for that repository, with no Jev skips and no bot templates.
+- An empty file, a file of comments only, and a file that holds only `---` or `~` read as the built-in settings.
+- When the file is broken, every shared verdict is Blocked with the error and its line, as with a broken rules file, and the App merges nothing. The `Slice merge` check run names `.github/slice-review.yml`. Automations and AI review then use the built-in defaults, as the queue does for personal rules, so a pull request never gets two risk tiers. The device's sensitive paths are the fallback only when the file is absent.
+
+An unknown key (`version` too), a key without a value, a glob that can't match, a template without exactly one `{n}`, a blank login, and a bot listed twice (case and surrounding spaces ignored) are errors that name their line.
+
+A merge rule that names a bot with no template in the file doesn't break the rules file. That condition alone is Blocked with "No template for greptile-apps[bot] in .github/slice-review.yml". The editor warns about it when you save the rule. When `.github/slice-review.yml` is broken, the warning says Slice can't read the file instead; before the file is read, there is no warning.
+
+Slice edits the file under **Automations → Review settings**: the sensitive paths, the Jev skips, and each bot's template with the live test against recent PRs. Saving shows the diff of `.github/slice-review.yml`, then commits it to the default branch or opens a PR, the same way as the rules file (AM-18).
+
+## Merge comment
+
+When GitHub confirms an automatic merge, the App posts one comment on the PR:
+
+	**Auto-merged** by Slice merge under rule **Docs** (squash, at 4f2a1c9).
+
+	- ✓ Open and not a draft
+	- ✓ Not from a fork
+	- ✓ No conflicts, and branch protection is satisfied
+	- ✓ Required checks passed
+	- ✓ No changes requested
+	- ✓ Not labelled do-not-merge
+	- ✓ Only touches docs/** or **/*.md
+
+The first line has the rule's name as written, the merge method and the first seven characters of the head. Each line after it is one thing the rule met, in reason order: each floor item, the approvals when the rule needs any, then each condition. The App posts the comment once per merge, after the merge succeeds, and never for a merge GitHub refused, a head that moved or a pause. A comment GitHub refuses is logged as an error and not retried. The rule's name and each line show as written: the App escapes Markdown in them, so `docs/**` isn't bold and `@name` mentions no one. When the lines would pass GitHub's length limit for a comment, the last line says how many were left out. The decision log keeps the same lines with the merge, and Slice's queue history lists them under the merged entry.
+
+## Share a personal rule
+
+**Share this rule** in the editor of a saved personal merge rule copies the rule into `.github/slice-merge.yml`, through the same diff, commit or PR save as AM-18.
+
+- A direct commit removes the personal copy at once.
+- A PR keeps the personal copy, marked "Sharing in pull request #n" with a link. A personal rule only adds steps, so the copy does no harm. Slice removes it once the default branch's file holds a rule of that name. When the PR closes without merging, the mark clears and the rule stays personal. While the mark is on, the editor's Save is off with the reason: edits would be lost when the PR lands. Delete stays allowed and clears the mark.
+- Sharing goes one way. To make a shared rule personal, delete it and add it again.
+
+**Share this rule** is disabled, with the reason, while the editor has unsaved changes, when the rule uses a personal-only condition (all files reviewed, no unpublished comments), when the shared rules can't be read or saved, and when a shared rule already has the same name.
 
 ## Floor
 
@@ -105,7 +168,7 @@ Every merge rule also requires all of the following. The editor shows them as lo
 | Review | N approvals of the head, approved by a named person, no unresolved threads | New |
 | GitHub | Named checks passed | New |
 | Slice | Two-way doors only, declared door matches assessed door | Yes, plus the poster check |
-| Bots | Bot score: bot login, template with one `{n}`, minimum, current for the head | New |
+| Bots | Bot score: bot login and minimum, current for the head. The template with one `{n}` comes from the review settings. | New |
 | Jev | A statement about the changed code, scored at or above a minimum | New |
 | Personal **Ask me** only | All files reviewed, no unpublished comments | New |
 
@@ -144,7 +207,7 @@ Evaluate the floor before a rule's own conditions. It isn't stored in the file a
 - Depends on AM-04.
 
 **AM-06 · Path and size conditions**
-Add `only_touches`, `never_touches` and `files_at_most`. Lock and generated files are left out of the count, as `lines_under` already does.
+Add `only_touches`, `never_touches` and `files_at_most`. Noise files are left out of the count, as `lines_under` already does. Noise files are lock files such as `Cargo.lock`, minified and bundled files (`.min.js`, `.min.css`, `.bundle.js`) and source maps (`.map`), matched by file name (`crates/slice-core/src/rules/noise.rs`). Other generated files count.
 - Done when: tests cover a PR that only touches docs, one that also touches `src/`, renamed files (both paths count) and deleted files.
 - Depends on AM-04.
 
@@ -169,12 +232,12 @@ Add `checks_passed: [names]`. A pending check means Waiting. A failed, cancelled
 - Depends on AM-04.
 
 **AM-11 · Bot score**
-Add `bot_score { from, find, at_least }`. It reads the newest post by that bot that speaks for the head: a review body, check run title or summary, or commit status description on the head commit, or a pull request comment last edited after the head arrived. `find` is a template with exactly one `{n}`, matched against the post with Markdown stripped, whitespace collapsed and case ignored; `{n}` is an integer or a decimal, and spacing doesn't matter: the post may have a space between any two parts of the template, so `{n}/5` reads "4 / 5".
-- Done when: tests cover a score from an older push, two scores, an edited comment, no score yet (Waiting) and a template without exactly one `{n}` (a parse error).
+Add `bot_score { from, at_least }`. It reads the newest post by that bot that speaks for the head: a review body, check run title or summary, or commit status description on the head commit, or a pull request comment last edited after the head arrived. The bot's template is `bots.<from>.find` in the [review settings file](#review-settings-file). A template has exactly one `{n}`. It is matched against the post with Markdown stripped, whitespace collapsed and case ignored. `{n}` is an integer or a decimal, and spacing doesn't matter: the post may have a space between any two parts of the template, so `{n}/5` reads "4 / 5". The template lookup ignores case and surrounding spaces in the login. A `find` key under `bot_score` is an unknown key in the rules file.
+- Done when: tests cover a score from an older push, two scores, an edited comment, no score yet (Waiting), a template without exactly one `{n}` (a parse error in the review settings file) and a bot with no template (Blocked).
 - Depends on AM-04.
 
 **AM-12 · Jev condition**
-Add `jev [{ statement, at_least }]`. Split the changed code into function-sized chunks. The condition passes only if every chunk scores at or above the minimum. The reason names the lowest chunk and its score. Results are cached by statement, chunk text and Jev model.
+Add `jev [{ statement, at_least }]`. Split the changed code into function-sized chunks. Noise files and files that match `jev.skip` in the review settings are left out. A changed file that Jev can't read, such as a binary with no diff, makes the condition Blocked and names the file, unless `jev.skip` covers it. The condition passes only if every chunk scores at or above the minimum. The reason names the lowest chunk and its score. Results are cached by statement, chunk text and Jev model.
 - Done when: tests run against a local stand-in Jev. Until AM-01 passes, using this condition in an automatic rule is a parse error.
 - Depends on AM-01 and AM-04.
 
@@ -186,7 +249,7 @@ Given every shared and personal rule for a PR, pick the outcome. Automatic beats
 ### Phase 2: Slice desktop
 
 **AM-14 · Read shared rules**
-For a connected repository, read `.github/slice-merge.yml` from the default branch on each inbox refresh. Show parse errors where the rules appear.
+For a connected repository, read `.github/slice-merge.yml` and `.github/slice-review.yml` from the default branch on each inbox refresh. Show parse errors where the rules and the review settings appear.
 - Done when: editing the file on GitHub changes Slice's verdicts within one refresh. A rules file that exists only on a PR branch has no effect.
 - Depends on AM-03.
 
@@ -201,7 +264,7 @@ Each rule in the editor shows whether it's shared or personal, an **Ask me** / *
 - Depends on AM-13.
 
 **AM-17 · Editor: new conditions**
-Add editor rows for the conditions from AM-06 to AM-12, with plain-language summaries.
+Add editor rows for the conditions from AM-06 to AM-12, with plain-language summaries. The bot score row holds the bot and the minimum. When the review settings have no template for that bot, the row shows a gold line, and saving the rule warns. The live template test sits next to each bot's template in **Review settings**.
 - Done when: each condition can be added, edited and removed, and the preview updates.
 - Depends on AM-16.
 
@@ -237,13 +300,13 @@ Post or update a `Slice merge` check run on each PR's head with the verdict and 
 - Depends on AM-22 and AM-13.
 
 **AM-24 · Bad rules file**
-If the rules file is missing, unreadable or the wrong version, merge nothing in that repository, and put the error on every PR's check run.
+If the rules file is missing, unreadable or the wrong version, merge nothing in that repository, and put the error on every PR's check run. A review settings file that can't be read does the same, and the check run names `.github/slice-review.yml`. A missing review settings file is not an error.
 - Done when: tested.
 - Depends on AM-23.
 
 **AM-25 · Automatic merge**
-When an automatic rule's verdict is Ready, merge with the rule's merge method and the head SHA pinned. Record each attempt and its outcome.
-- Done when: tests cover a successful merge, a push during the merge (which fails safely), and GitHub refusing the merge (shown on the check run, not retried in a loop).
+When an automatic rule's verdict is Ready, merge with the rule's merge method and the head SHA pinned. Record each attempt and its outcome. After a successful merge, post the [merge comment](#merge-comment).
+- Done when: tests cover a successful merge, a push during the merge (which fails safely), and GitHub refusing the merge (shown on the check run, not retried in a loop). The comment is posted once, only after a successful merge.
 - Depends on AM-23.
 
 **AM-26 · Update behind branches**
@@ -252,7 +315,7 @@ For rules that need zero approvals, when GitHub reports a PR as behind its base,
 - Depends on AM-25.
 
 **AM-27 · Pause and resume**
-`slice-merge pause [repository | --all]` and `slice-merge resume …` write the state folder. The poller checks it before every merge, and a paused repository's check runs say "Paused".
+`slice-merge pause [repository | --all]` and `slice-merge resume …` write the state folder. The poller checks it before every merge, and a paused repository's check runs say "Paused". A pause also stops branch updates (AM-26), unless it was made with `--keep-updating-branches`.
 - Done when: a merge already decided but not yet sent is cancelled by a pause.
 - Depends on AM-25.
 
@@ -280,7 +343,7 @@ Settings → **Set up merge App** runs GitHub's manifest flow with the permissio
 
 **AM-32 · Deploy to the server**
 Over the existing SSH connection, copy the `slice-merge` binary for the host's platform and the private key (mode 0600), write the config, and start the App as a user service (`systemd --user` on Linux, `launchd` on macOS).
-- Done when: setup on a fresh host leaves the service running, and running it again upgrades in place.
+- Done when: setup on a fresh host leaves the service running, and running it again upgrades in place. **Upgrade** in Slice installs the `slice-merge` that Slice carries, with `slice-merge upgrade`, and keeps the App's key, config and state.
 - Depends on AM-21 and AM-31.
 - User docs: [What lands on the server](MERGE_APP.md#what-lands-on-the-server) and [Upgrade the App](MERGE_APP.md#upgrade-the-app).
 
@@ -291,13 +354,13 @@ Open GitHub's install page for the new App. The queue header shows "Merge App: r
 - User docs: [Check the App's status](MERGE_APP.md#check-the-apps-status).
 
 **AM-34 · Pause switch in Slice**
-The queue and Settings get **Pause** for one repository and for everything, sent over SSH (AM-27). A banner shows who paused and when.
+The queue and Settings get **Pause** for one repository and for everything, sent over SSH (AM-27), with a **Keep updating branches** switch that is off by default. A banner shows who paused and when.
 - Done when: pausing and resuming takes effect before the App's next merge.
 - Depends on AM-27 and AM-33.
 - User docs: [Pause the App](MERGE_APP.md#pause-the-app).
 
 **AM-35 · Log in Slice**
-Show the App's decision log for the repository in the queue's history panel.
+Show the App's decision log for the repository in the queue's history panel. A merge lists the lines of its merge comment.
 - Depends on AM-28 and AM-33.
 - User docs: [Read the decision log](MERGE_APP.md#read-the-decision-log).
 

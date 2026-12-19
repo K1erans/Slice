@@ -139,10 +139,9 @@ const MERGE_ONLY: [&str; 13] = [
 
 #[test]
 fn each_text_condition_is_added_edited_and_removed() {
-    let bot = |from: &str, find: &str, at_least| {
+    let bot = |from: &str, at_least| {
         Condition::BotScore(BotScore {
             from: from.into(),
-            find: find.into(),
             at_least: Score(at_least),
         })
     };
@@ -185,12 +184,8 @@ fn each_text_condition_is_added_edited_and_removed() {
         ),
         (
             "bot-score",
-            vec![
-                ("from", "greptile-apps[bot]"),
-                ("input", "Confidence score: {n}/5"),
-                ("at-least", "3.5"),
-            ],
-            bot("greptile-apps[bot]", "Confidence score: {n}/5", 3.5),
+            vec![("from", "greptile-apps[bot]"), ("at-least", "3.5")],
+            bot("greptile-apps[bot]", 3.5),
             "greptile-apps[bot] scores at least 3.5",
         ),
         (
@@ -424,26 +419,14 @@ fn save_refuses_blank_and_malformed_rows_in_the_files_words() {
 }
 
 #[test]
-fn save_refuses_a_bot_score_without_one_score_slot_a_bot_or_a_minimum() {
+fn save_refuses_a_bot_score_without_a_bot_or_a_minimum() {
     let bot = Condition::BotScore(BotScore {
         from: "greptile-apps[bot]".into(),
-        find: "Confidence score: {n}/5".into(),
         at_least: Score(4.0),
     });
     let mut rt = editor(Draft::Shared(Mode::Ask), vec![bot.clone()]);
     rt.update(|s, _| bot_posts(s, sample_posts()));
     run(&mut rt, 0.1);
-    retype(&mut rt, &format!("{ROW}/input"), "Confidence score: 4/5");
-    assert_eq!(
-        save_error(&mut rt),
-        "Bot score: the template needs exactly one {n}"
-    );
-    retype(&mut rt, &format!("{ROW}/input"), "{n} of {n}");
-    assert_eq!(
-        save_error(&mut rt),
-        "Bot score: the template needs exactly one {n}"
-    );
-    retype(&mut rt, &format!("{ROW}/input"), "Confidence score: {n}/5");
     retype(&mut rt, &format!("{ROW}/at-least"), "high");
     assert_eq!(
         save_error(&mut rt),
@@ -468,63 +451,6 @@ fn save_refuses_a_bot_score_without_one_score_slot_a_bot_or_a_minimum() {
         save_error(&mut rt),
         "Jev's minimum takes a number from 0 to 1."
     );
-}
-
-#[test]
-fn the_bot_score_row_tries_its_template_on_each_recent_pull_request() {
-    let mut rt = editor(Draft::Shared(Mode::Ask), Vec::new());
-    rt.update(|s, _| bot_posts(s, sample_posts()));
-    add(&mut rt, "bot-score");
-    let test = format!("{ROW}/test");
-    assert!(shows(&rt, "Choose a bot"), "nothing to try yet");
-
-    click(&mut rt, &format!("{ROW}/bots-trigger"));
-    click(&mut rt, &format!("{ROW}/bots/0"));
-    retype(&mut rt, &format!("{ROW}/input"), "Confidence score: {n}/5");
-    let line = |rt: &Runtime<State>, pr: u32| text_of(rt, &format!("{test}/{pr}"));
-    assert_eq!(
-        line(&rt, 1482),
-        "#1482: 4",
-        "markdown and case don't matter"
-    );
-    assert_eq!(line(&rt, 1479), "#1479: 2", "nor spacing");
-    assert_eq!(line(&rt, 1475), "#1475: 5");
-    assert_eq!(line(&rt, 1471), "#1471: no match");
-    assert_eq!(
-        text_of(&rt, &format!("{test}/1479/under")),
-        "under 4",
-        "a score under the minimum says so"
-    );
-    assert!(rt.find(&format!("{test}/1482/under")).is_none());
-    let y = |rt: &Runtime<State>, pr: u32| rt.find(&format!("{test}/{pr}")).expect("a line").1;
-    assert!(
-        y(&rt, 1482) < y(&rt, 1479) && y(&rt, 1479) < y(&rt, 1471),
-        "newest first"
-    );
-
-    retype(&mut rt, &format!("{ROW}/input"), "Confidence score: {n}/10");
-    assert_eq!(line(&rt, 1482), "#1482: no match", "follows the template");
-    retype(&mut rt, &format!("{ROW}/input"), "score: {n}");
-    assert_eq!(line(&rt, 1479), "#1479: 2");
-
-    click(&mut rt, &format!("{ROW}/bots-trigger"));
-    click(&mut rt, &format!("{ROW}/bots/1"));
-    let Condition::BotScore(score) = &draft(&rt)[0] else {
-        panic!()
-    };
-    assert_eq!(score.from, "coderabbitai[bot]");
-    assert_eq!(line(&rt, 1479), "#1479: no match");
-    assert!(
-        rt.find(&format!("{test}/1482")).is_none(),
-        "only that bot's posts"
-    );
-
-    retype(&mut rt, &format!("{ROW}/from"), "new-bot[bot]");
-    let Condition::BotScore(score) = &draft(&rt)[0] else {
-        panic!()
-    };
-    assert_eq!(score.from, "new-bot[bot]", "a bot that hasn't posted yet");
-    assert!(shows(&rt, "new-bot[bot] hasn't posted"));
 }
 
 #[test]
@@ -678,7 +604,7 @@ fn every_row_shows_its_values(rt: &Runtime<State>, what: &str) {
         &["test, lint"],
         &["two-way"],
         &["declares"],
-        &["greptile-apps[bot]", "Confidence score: {n}/5", "4"],
+        &["greptile-apps[bot]", "4"],
         &["Makes no network calls", "0.8"],
         &["viewed"],
         &["published"],

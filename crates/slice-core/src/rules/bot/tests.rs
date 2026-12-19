@@ -1,5 +1,6 @@
-use super::{check, clean, find, validate};
+use super::{clean, find, validate};
 use crate::rules::condition::{BotScore, Check, Id, Score};
+use crate::rules::settings::{BotTemplate, ReviewSettings};
 use crate::rules::snapshot::{
     CheckKind, CheckState, Comment, CommitCheck, Poster, Review, ReviewState, Snapshot,
 };
@@ -9,12 +10,32 @@ const BOT: &str = "greptile-apps[bot]";
 const HEAD: &str = "head-sha";
 const SINCE: i64 = 1_000;
 
-fn score(find: &str, at_least: f64) -> BotScore {
-    BotScore {
-        from: BOT.into(),
+/// A bot score condition and the template the review settings give its bot.
+struct Rule {
+    score: BotScore,
+    find: String,
+}
+
+fn score(find: &str, at_least: f64) -> Rule {
+    Rule {
+        score: BotScore {
+            from: BOT.into(),
+            at_least: Score(at_least),
+        },
         find: find.into(),
-        at_least: Score(at_least),
     }
+}
+
+/// The condition judged with review settings holding the rule's template for its bot.
+fn check(rule: &Rule, snap: &Snapshot) -> Check {
+    let settings = ReviewSettings {
+        bots: vec![BotTemplate {
+            login: rule.score.from.clone(),
+            find: rule.find.clone(),
+        }],
+        ..ReviewSettings::NONE
+    };
+    super::check(&rule.score, snap, &settings)
 }
 
 fn snap() -> Snapshot {
@@ -415,10 +436,8 @@ fn case_doesnt_matter_in_text_or_login() {
         SINCE + 1,
         SINCE + 1,
     )]);
-    let rule = BotScore {
-        from: "GREPTILE-apps[bot]".into(),
-        ..score("confidence Score: {n}/5", 4.0)
-    };
+    let mut rule = score("confidence Score: {n}/5", 4.0);
+    rule.score.from = "GREPTILE-apps[bot]".into();
     assert_eq!(
         check(&rule, &s),
         Check::Holds("GREPTILE-apps[bot] scored 4, at least 4".into())
@@ -592,4 +611,47 @@ fn find_without_a_match_is_none() {
 fn find_with_an_invalid_template_is_none() {
     assert_eq!(find(&clean("4/5"), "4/5"), None);
     assert_eq!(find(&clean("4/5 4/5"), "{n}/{n}"), None);
+}
+
+#[test]
+fn a_bot_with_no_template_in_the_review_settings_blocks_naming_the_file() {
+    let s = after("Confidence score: 5/5");
+    let rule = score("Confidence score: {n}/5", 4.0).score;
+    let other = ReviewSettings {
+        bots: vec![BotTemplate {
+            login: "coderabbitai[bot]".into(),
+            find: "{n}/5".into(),
+        }],
+        ..ReviewSettings::default()
+    };
+    for settings in [ReviewSettings::NONE, ReviewSettings::default(), other] {
+        assert_eq!(
+            super::check(&rule, &s, &settings),
+            Check::Unmet(Reason::blocked(
+                Id::BotScore,
+                BOT,
+                format!("No template for {BOT} in .github/slice-review.yml"),
+            ))
+        );
+    }
+}
+
+#[test]
+fn the_template_is_found_by_login_ignoring_case_and_spaces() {
+    let s = after("Confidence score: 5/5");
+    let rule = BotScore {
+        from: " Greptile-Apps[Bot] ".into(),
+        at_least: Score(4.0),
+    };
+    let settings = ReviewSettings {
+        bots: vec![BotTemplate {
+            login: BOT.into(),
+            find: "Confidence score: {n}/5".into(),
+        }],
+        ..ReviewSettings::NONE
+    };
+    assert!(matches!(
+        super::check(&rule, &s, &settings),
+        Check::Holds(_)
+    ));
 }

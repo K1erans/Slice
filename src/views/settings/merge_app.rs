@@ -12,7 +12,9 @@ use slice_core::merge_app::{AppName, Login, Service, Status, install_url};
 use super::{group, page_title};
 use crate::accounts::Provider;
 use crate::local::Location;
-use crate::merge_app::{Reading, SetUp, Setup, Step, viewer};
+use crate::merge_app::{
+    Reading, SetUp, Setup, Step, VERSION, carried, outdated, version_line, viewer,
+};
 use crate::remote::Host;
 use crate::state::*;
 use crate::theme::{colors, ty};
@@ -31,6 +33,8 @@ pub struct MergeAppUi {
 const FRESH: Duration = Duration::from_secs(30);
 /// At most this many of the user's servers are offered as choices; any other is typed.
 const HOST_CHOICES: usize = 6;
+/// Why Set up again and Create on GitHub are off while an upgrade runs.
+const UPGRADING: &str = "Wait for the upgrade to finish: both install the merge App on a server.";
 
 // ---------------------------------------------------------------------------
 // Reads of the rest of the app
@@ -88,14 +92,6 @@ fn host_input(ui: &MergeAppUi) -> Result<Option<Host>, String> {
     Host::parse(host).map(Some)
 }
 
-/// Whether a setup is on its way (not finished or failed).
-fn running(setup: Option<&Setup>) -> bool {
-    matches!(
-        setup.map(|s| &s.step),
-        Some(Step::Creating { .. } | Step::Deploying)
-    )
-}
-
 // ---------------------------------------------------------------------------
 // Actions
 
@@ -136,11 +132,11 @@ fn prefill(s: &mut State) {
     }
 }
 
-/// Create on GitHub: starts the setup when both fields hold something usable.
+/// Create on GitHub: starts the setup when both fields hold something usable and no setup or upgrade runs.
 fn create(s: &mut State) {
     let ui = &s.settings_ui.merge_app;
     if let (Ok(Some(owner)), Ok(Some(host))) = (owner_input(ui), host_input(ui))
-        && !running(s.merge_apps.setup.as_ref())
+        && !s.merge_apps.busy()
     {
         s.merge_apps.start_setup(owner, host);
     }
@@ -160,7 +156,8 @@ fn open_link(s: &mut State, url: &str, tx: &mut Tx) {
     }
 }
 
-/// Pause everything (`pause`) or resume it on `app`'s server, as the viewer.
+/// Pause everything (`pause`, keeping branches updated when the switch says so) or resume it on `app`'s server, as
+/// the viewer.
 fn send(s: &mut State, app: &AppName, pause: bool) {
     let Some(by) = viewer(s) else {
         return;
@@ -169,7 +166,8 @@ fn send(s: &mut State, app: &AppName, pause: bool) {
         return;
     }
     if pause {
-        s.merge_apps.pause(app, None, by.as_str());
+        let keep = s.merge_apps.keeps_updating_branches(app);
+        s.merge_apps.pause(app, None, by.as_str(), keep);
     } else {
         s.merge_apps.resume(app, None, by.as_str());
     }
@@ -178,11 +176,20 @@ fn send(s: &mut State, app: &AppName, pause: bool) {
 // ---------------------------------------------------------------------------
 // View
 
-/// "Paused by kk 5 min ago", on the server's clock.
+/// "Everything is paused by kk · 5 min ago", on the server's clock, then "· still updating branches" when the pause
+/// keeps them updated.
 fn paused_line(status: &Status) -> Option<String> {
     let p = status.pause.all.as_ref()?;
     let ago = crate::views::review::dialogs::posted::ago((status.now - p.at) as f64);
-    Some(format!("Everything is paused by {} · {ago}", p.by))
+    let updating = if p.keep_updating_branches {
+        " · still updating branches"
+    } else {
+        ""
+    };
+    Some(format!(
+        "Everything is paused by {} · {ago}{updating}",
+        p.by
+    ))
 }
 
 /// The App's status sentence and its colour: the read's sentence, "Reading…" while the first read runs, or the
@@ -206,13 +213,44 @@ fn status_text(s: &State, a: &SetUp) -> (String, rune::Color) {
     }
 }
 
+/// `b` with [`UPGRADING`] as its tooltip while an upgrade runs.
+fn upgrade_help(s: &State, b: Button) -> Button {
+    if s.merge_apps.upgrading.is_some() {
+        b.help(UPGRADING)
+    } else {
+        b
+    }
+}
+
 fn small(label: impl Into<String>, variant: ButtonVariant) -> Button {
     Button::new(label.into())
         .variant(variant)
         .control_size(ControlSize::Small)
 }
 
-/// One App: its name, owner and server, status sentence, who paused, and its buttons.
+/// Upgrade to this Slice's version, when the App runs another: "Upgrading…" while it runs, off while any upgrade or
+/// setup runs.
+fn upgrade_button(s: &State, a: &SetUp, status: Option<&Status>, k: &Kit, key: &str) -> Option<El> {
+    if !status.is_some_and(outdated) {
+        return None;
+    }
+    let this = s.merge_apps.upgrading.as_ref() == Some(&a.app);
+    let label = if this {
+        "Upgrading…".to_owned()
+    } else {
+        format!("Upgrade to {}", carried())
+    };
+    let app = a.app.clone();
+    Some(
+        small(label, ButtonVariant::Neutral)
+            .disabled(s.merge_apps.busy())
+            .on_press(move |s: &mut State| s.merge_apps.upgrade(&app))
+            .build(k)
+            .key(format!("{key}/upgrade")),
+    )
+}
+
+/// One App: its name, owner and server, its version next to Slice's, status sentence, who paused, and its buttons.
 fn app_row(s: &State, a: &SetUp, k: &Kit) -> El {
     let m = colors();
     let key = format!("settings/merge-app/app/{}", a.app);
@@ -236,19 +274,26 @@ fn app_row(s: &State, a: &SetUp, k: &Kit) -> El {
         .on_press(move |s: &mut State| send(s, &app, !paused))
         .build(k)
         .key(format!("{key}/pause"));
+    // Beside Pause everything while nothing is paused: whether that pause still lets the App update branches.
+    let keep = (status.is_some() && !paused).then(|| {
+        crate::views::pull_requests::auto_merge::live::app::keep_switch(
+            s,
+            &a.app,
+            k,
+            format!("{key}/keep-updating"),
+            ty::COUNT,
+        )
+    });
     let url = install_url(&a.app);
     let install = small("Install on repositories", ButtonVariant::Ghost)
         .on_press(move |s: &mut State, tx: &mut Tx| open_link(s, &url, tx))
         .build(k)
         .key(format!("{key}/install"));
     let (owner, host) = (a.owner.clone(), a.host.clone());
-    let again = small("Set up again", ButtonVariant::Ghost)
-        .disabled(running(s.merge_apps.setup.as_ref()))
-        .on_press(move |s: &mut State| {
-            if !running(s.merge_apps.setup.as_ref()) {
-                s.merge_apps.start_setup(owner.clone(), host.clone());
-            }
-        })
+    // Off while a setup or an upgrade runs: each installs slice-merge on a server.
+    let again = upgrade_help(s, small("Set up again", ButtonVariant::Ghost))
+        .disabled(s.merge_apps.busy())
+        .on_press(move |s: &mut State| s.merge_apps.start_setup(owner.clone(), host.clone()))
         .build(k)
         .key(format!("{key}/again"));
 
@@ -273,7 +318,17 @@ fn app_row(s: &State, a: &SetUp, k: &Kit) -> El {
                         .font(ty::META)
                         .color(m.fg_muted)
                         .truncate(),
-                ),
+                )
+                .children(status.map(|st| {
+                    let color = if outdated(st) { m.warning } else { m.fg_muted };
+                    row().gap(6.0).center_y().child(ui::meta_dot()).child(
+                        text(version_line(st))
+                            .key(format!("{key}/version"))
+                            .font(ty::META)
+                            .color(color)
+                            .truncate(),
+                    )
+                })),
         )
         .child(
             text(sentence)
@@ -283,6 +338,21 @@ fn app_row(s: &State, a: &SetUp, k: &Kit) -> El {
                 .wrap()
                 .w_full(),
         );
+    if let Some((_, e)) = s
+        .merge_apps
+        .upgrade_error
+        .as_ref()
+        .filter(|(x, _)| *x == a.app)
+    {
+        info = info.child(
+            text(e.clone())
+                .key(format!("{key}/upgrade-error"))
+                .font(ty::LABEL)
+                .color(m.danger)
+                .wrap()
+                .w_full(),
+        );
+    }
     if let Some(line) = status.and_then(paused_line) {
         info = info.child(
             text(line)
@@ -293,20 +363,35 @@ fn app_row(s: &State, a: &SetUp, k: &Kit) -> El {
                 .w_full(),
         );
     }
+    let upgrade = upgrade_button(s, a, status, k, &key);
+    // The App's own controls, then its setup links under them, both from the left on every row.
+    let controls = row()
+        .flex_wrap()
+        .gap(4.0)
+        .center_y()
+        .children(upgrade)
+        .child(pause)
+        .children(keep.map(|k| k.mx(8.0)));
+    let links = row()
+        .flex_wrap()
+        .gap(4.0)
+        .center_y()
+        .child(install)
+        .child(again);
     col()
-        .key(key)
+        .key(key.clone())
         .w_full()
         .px(16.0)
         .py(12.0)
         .gap(10.0)
         .child(info)
         .child(
-            row()
-                .gap(4.0)
-                .center_y()
-                .child(pause)
-                .child(install)
-                .child(again),
+            col()
+                .key(format!("{key}/actions"))
+                .w_full()
+                .gap(8.0)
+                .child(controls)
+                .child(links),
         )
 }
 
@@ -470,9 +555,9 @@ fn form(s: &State, k: &Kit) -> Vec<El> {
         );
     }
 
-    let ready = matches!((&owner, &host), (Ok(Some(_)), Ok(Some(_))));
+    let ready = matches!((&owner, &host), (Ok(Some(_)), Ok(Some(_)))) && !s.merge_apps.busy();
     let create_button = ui::primary_when_actionable(
-        Button::new("Create on GitHub")
+        upgrade_help(s, Button::new("Create on GitHub"))
             .disabled(!ready)
             .on_press(create),
         ready,
@@ -675,7 +760,8 @@ fn status(set_up: &SetUp) -> Status {
     Status {
         app: set_up.app.clone(),
         app_id: set_up.app_id,
-        version: "0.1.0".into(),
+        version: VERSION.into(),
+        build: None,
         service: Service::Running,
         interval_secs: 30,
         last_poll: Some(now - 12),
@@ -721,6 +807,7 @@ pub fn scene_list(s: &mut State) {
     paused.pause.all = Some(slice_core::merge_app::Pauser {
         by: "kk".into(),
         at: paused.now - 5 * 60,
+        keep_updating_branches: false,
     });
     let apps = &mut s.merge_apps;
     apps.status.insert(kk.app.clone(), read(status(&kk)));
@@ -783,4 +870,47 @@ pub fn scene_failed(s: &mut State) {
             "No slice-merge for Linux arm64 on this computer. Put one in ~/.config/slice/merge-app/linux-aarch64/.".into(),
         ),
     );
+}
+
+/// One App on `devbox`, read with `status`.
+fn one_app(s: &mut State, status: impl FnOnce(&SetUp) -> Status) {
+    let kk = app("kk", "slice-merge-kk", 101, "devbox");
+    s.merge_apps
+        .status
+        .insert(kk.app.clone(), read(status(&kk)));
+    s.merge_apps.list = vec![kk];
+    s.settings_ui.merge_app = MergeAppUi {
+        owner: TextEdit::new("kk"),
+        host: TextEdit::new("devbox"),
+    };
+    open(s);
+}
+
+/// The App runs this Slice's version: no Upgrade.
+pub fn scene_current(s: &mut State) {
+    one_app(s, status);
+}
+
+/// The App runs an older version than this Slice's: Upgrade to it.
+pub fn scene_upgrade(s: &mut State) {
+    one_app(s, |a| Status {
+        version: "0.0.9".into(),
+        ..status(a)
+    });
+}
+
+/// The upgrade is on its way to the server.
+pub fn scene_upgrading(s: &mut State) {
+    scene_upgrade(s);
+    s.merge_apps.upgrading = Some(s.merge_apps.list[0].app.clone());
+}
+
+/// The upgrade failed: its sentence under the status.
+pub fn scene_upgrade_failed(s: &mut State) {
+    scene_upgrade(s);
+    let app = s.merge_apps.list[0].app.clone();
+    s.merge_apps.upgrade_error = Some((
+        app,
+        "ssh: connect to host devbox port 22: Connection refused".into(),
+    ));
 }

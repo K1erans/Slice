@@ -29,7 +29,6 @@ fn a_docs_only_pull_request_fills_every_field() {
     assert_eq!(s.unresolved_threads, Some(0));
     assert!(s.checks.is_empty());
     assert!(s.comments.is_empty());
-    assert_eq!(s.sensitive, risk::defaults());
     assert_eq!(s.viewer, None);
     assert_eq!(s.assessed, None);
     assert!(s.jev.is_empty());

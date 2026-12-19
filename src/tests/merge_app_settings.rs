@@ -2,14 +2,20 @@
 //! form and its steps. The model's state is set directly; no click here reaches SSH, GitHub or a browser (links are
 //! only recorded by the headless runtime).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rune::{Runtime, TextEdit};
-use slice_core::merge_app::{AppName, Pauser, Service, Status, install_url};
+use slice_core::merge_app::{
+    AppName, Entry, Grant, Login, Owner, Pauser, RepoName, Service, Status, install_url,
+};
 
 use super::history_ui::{shows, texts};
 use super::{run, type_text};
 use crate::local::Location;
+use crate::local::Result as LocalResult;
+use crate::merge_app::calls::{self, Calls, Change};
 use crate::merge_app::{Reading, SetUp, Setup, Step};
 use crate::remote::Host;
 use crate::state::{SettingsTab, State};
@@ -40,6 +46,7 @@ fn status(app: &SetUp) -> Status {
         app: app.app.clone(),
         app_id: app.app_id,
         version: "0.1.0".into(),
+        build: None,
         service: Service::Running,
         interval_secs: 30,
         last_poll: Some(1_000 - 12),
@@ -330,6 +337,7 @@ fn a_paused_app_says_who_paused_and_offers_resume() {
     st.pause.all = Some(Pauser {
         by: "kk".into(),
         at: st.now - 5 * 60,
+        keep_updating_branches: false,
     });
     rt.update(|s, _| {
         s.merge_apps.status.insert(a.app.clone(), read(st));
@@ -343,6 +351,50 @@ fn a_paused_app_says_who_paused_and_offers_resume() {
     assert_eq!(
         text_at(&rt, "settings/merge-app/app/slice-merge-acme/pause").as_deref(),
         Some("Resume everything")
+    );
+}
+
+#[test]
+fn a_pause_that_keeps_updating_branches_says_so_and_the_switch_shows_only_while_running() {
+    let mut rt = app();
+    let a = set_up("acme", "slice-merge-acme", "devbox");
+    let mut st = status(&a);
+    st.pause.all = Some(Pauser {
+        by: "kk".into(),
+        at: st.now - 5 * 60,
+        keep_updating_branches: true,
+    });
+    rt.update(|s, _| {
+        s.merge_apps.status.insert(a.app.clone(), read(st));
+        s.merge_apps.list = vec![a];
+    });
+    open(&mut rt);
+    assert_eq!(
+        text_at(&rt, "settings/merge-app/app/slice-merge-acme/paused").as_deref(),
+        Some("Everything is paused by kk · 5 min ago · still updating branches")
+    );
+    assert!(text_at(&rt, "settings/merge-app/app/slice-merge-acme/keep-updating").is_none());
+
+    let mut rt = app();
+    let a = set_up("acme", "slice-merge-acme", "devbox");
+    let st = status(&a);
+    rt.update(|s, _| {
+        s.merge_apps.status.insert(a.app.clone(), read(st));
+        s.merge_apps.list = vec![a];
+    });
+    open(&mut rt);
+    let key = "settings/merge-app/app/slice-merge-acme/keep-updating";
+    assert!(
+        text_at(&rt, key).is_some(),
+        "the switch shows beside Pause everything"
+    );
+    let acme = AppName::parse("slice-merge-acme").unwrap();
+    assert!(!rt.state.merge_apps.keeps_updating_branches(&acme));
+    rt.click(&format!("{key}/label"));
+    run(&mut rt, 0.1);
+    assert!(
+        rt.state.merge_apps.keeps_updating_branches(&acme),
+        "the label toggles it too"
     );
 }
 
@@ -532,4 +584,197 @@ fn set_up_again_is_off_while_a_setup_runs() {
         rt.state.merge_apps.setup.as_ref().map(|s| &s.step),
         Some(Step::Creating { .. })
     ));
+}
+
+/// Fake merge App calls for pressing Upgrade: an upgrade (and a status read) waits until `go` is set, then succeeds
+/// (the read fails); setups fail. Each call is recorded.
+#[derive(Default)]
+pub(super) struct Upgrades {
+    pub(super) go: AtomicBool,
+    pub(super) calls: Mutex<Vec<String>>,
+}
+
+impl Upgrades {
+    /// Installs a new one as this test thread's calls.
+    pub(super) fn install() -> Arc<Upgrades> {
+        let fake = Arc::new(Upgrades::default());
+        calls::install(fake.clone());
+        fake
+    }
+
+    fn wait(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+        while !self.go.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    pub(super) fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl Calls for Upgrades {
+    fn org(&self, login: &str) -> LocalResult<bool> {
+        self.calls.lock().unwrap().push(format!("org {login}"));
+        Err("no".into())
+    }
+    fn create(&self, _: &Owner, _: &dyn Fn(String), _: &AtomicBool) -> LocalResult<String> {
+        Err("no".into())
+    }
+    fn deploy(&self, _: &Host, _: &Grant) -> LocalResult<Status> {
+        Err("no".into())
+    }
+    fn upgrade(&self, host: &Host, app: &AppName) -> LocalResult<()> {
+        self.wait(format!("upgrade {} {app}", host.as_str()));
+        Ok(())
+    }
+    fn status(&self, host: &Host, app: &AppName) -> LocalResult<Status> {
+        self.wait(format!("status {} {app}", host.as_str()));
+        Err("no".into())
+    }
+    fn pause(
+        &self,
+        _: &Host,
+        _: &AppName,
+        _: Option<&RepoName>,
+        _: &Login,
+        _: Change,
+    ) -> LocalResult<()> {
+        Err("no".into())
+    }
+    fn log(&self, _: &Host, _: &AppName, _: &RepoName, _: usize) -> LocalResult<Vec<Entry>> {
+        Err("no".into())
+    }
+    fn dir(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
+/// Lets `fake`'s calls answer and waits until no upgrade runs.
+pub(super) fn finish(rt: &mut Runtime<State>, fake: &Upgrades) {
+    fake.go.store(true, Ordering::SeqCst);
+    for _ in 0..200 {
+        if rt.state.merge_apps.upgrading.is_none() {
+            return;
+        }
+        run(rt, 0.02);
+    }
+    panic!("the upgrade never finished");
+}
+
+#[test]
+fn upgrade_shows_only_when_the_app_runs_another_version_and_pressing_it_starts_the_upgrade() {
+    use crate::views::settings::merge_app as page;
+    let fake = Upgrades::install();
+    let mut rt = app();
+    let key = "settings/merge-app/app/slice-merge-kk/upgrade";
+    rt.update(|s, _| page::scene_current(s));
+    run(&mut rt, 0.2);
+    assert!(rt.find(key).is_none(), "same version: no Upgrade");
+    rt.update(|s, _| page::scene_upgrade(s));
+    run(&mut rt, 0.2);
+    assert!(rt.find(key).is_some());
+    rt.click(key);
+    run(&mut rt, 0.1);
+    let kk = AppName::parse("slice-merge-kk").unwrap();
+    assert_eq!(rt.state.merge_apps.upgrading, Some(kk));
+    assert_eq!(text_at(&rt, key).as_deref(), Some("Upgrading…"));
+    // Neither Set up again nor Create on GitHub starts a second install while it runs.
+    rt.click("settings/merge-app/app/slice-merge-kk/again");
+    run(&mut rt, 0.1);
+    rt.click("settings/merge-app/create");
+    run(&mut rt, 0.1);
+    assert!(rt.state.merge_apps.setup.is_none(), "no setup started");
+    finish(&mut rt, &fake);
+    assert_eq!(fake.calls()[0], "upgrade devbox slice-merge-kk");
+    assert!(!fake.calls().iter().any(|c| c.starts_with("org")));
+}
+
+#[test]
+fn each_app_row_has_its_own_keep_updating_branches_switch() {
+    let mut rt = app();
+    rt.update(|s, _| crate::views::settings::merge_app::scene_list(s));
+    run(&mut rt, 0.2);
+    let kk = AppName::parse("slice-merge-kk").unwrap();
+    let acme = AppName::parse("slice-merge-acme").unwrap();
+    rt.click("settings/merge-app/app/slice-merge-kk/keep-updating/label");
+    run(&mut rt, 0.1);
+    assert!(rt.state.merge_apps.keeps_updating_branches(&kk));
+    assert!(
+        !rt.state.merge_apps.keeps_updating_branches(&acme),
+        "the other App's switch stays off"
+    );
+}
+
+#[test]
+fn an_app_row_s_buttons_stay_inside_its_card_at_both_window_sizes() {
+    for size in [(1440.0, 900.0), (960.0, 600.0)] {
+        let mut rt =
+            rune::App::new(crate::spec()).headless_runtime(size, rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| crate::views::settings::merge_app::scene_upgrade(s));
+        run(&mut rt, 0.3);
+        let all = rt.elements();
+        let rect = |key: &str| {
+            all.iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} at {size:?}"))
+                .rect
+        };
+        let card = rect("settings/merge-app/app/slice-merge-kk");
+        assert!(
+            card[0] + card[2] <= size.0 + 0.5,
+            "the card fits the window at {size:?}"
+        );
+        for part in ["upgrade", "pause", "keep-updating", "install", "again"] {
+            let r = rect(&format!("settings/merge-app/app/slice-merge-kk/{part}"));
+            assert!(
+                r[0] >= card[0] - 0.5 && r[0] + r[2] <= card[0] + card[2] + 0.5,
+                "{part} at {size:?}: {r:?} outside {card:?}"
+            );
+        }
+        let actions = all
+            .iter()
+            .find(|e| e.key.as_deref() == Some("settings/merge-app/app/slice-merge-kk/actions"))
+            .map(|e| format!("{}/", e.path))
+            .expect("the action row");
+        let cut: Vec<_> = all
+            .iter()
+            .filter(|e| !e.exiting && e.text_cut && e.path.starts_with(&actions))
+            .map(|e| e.text.clone())
+            .collect();
+        assert!(cut.is_empty(), "cut labels at {size:?}: {cut:?}");
+    }
+}
+
+/// p1: every App row lines its buttons up the same way, a paused App's too: the setup links start under its own
+/// controls at both window sizes.
+#[test]
+fn every_app_row_lines_its_buttons_up_on_the_left() {
+    for size in [(1440.0, 900.0), (960.0, 600.0)] {
+        let mut rt =
+            rune::App::new(crate::spec()).headless_runtime(size, rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| crate::views::settings::merge_app::scene_list(s));
+        run(&mut rt, 0.3);
+        let all = rt.elements();
+        let x = |key: &str| {
+            all.iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} at {size:?}"))
+                .rect[0]
+        };
+        for app in [
+            "slice-merge-kk",
+            "slice-merge-acme",
+            "slice-merge-acme-labs",
+        ] {
+            let key = format!("settings/merge-app/app/{app}");
+            assert!(
+                (x(&format!("{key}/install")) - x(&format!("{key}/pause"))).abs() < 0.5,
+                "{app} at {size:?}"
+            );
+        }
+    }
 }

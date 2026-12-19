@@ -252,6 +252,9 @@ impl Calls for Through {
     fn deploy(&self, host: &Host, grant: &Grant) -> crate::local::Result<Status> {
         super::deploy(host, grant, &real_binaries())
     }
+    fn upgrade(&self, host: &Host, app: &AppName) -> crate::local::Result<()> {
+        super::upgrade(host, app, &real_binaries()).map(drop)
+    }
     fn status(&self, host: &Host, app: &AppName) -> crate::local::Result<Status> {
         Real.status(host, app)
     }
@@ -261,9 +264,9 @@ impl Calls for Through {
         app: &AppName,
         repo: Option<&RepoName>,
         by: &Login,
-        pause: bool,
+        change: crate::merge_app::calls::Change,
     ) -> crate::local::Result<()> {
-        Real.pause(host, app, repo, by, pause)
+        Real.pause(host, app, repo, by, change)
     }
     fn log(
         &self,
@@ -441,7 +444,7 @@ fn am34_a_pause_from_slice_lands_in_the_app_s_state_and_its_log() {
     let server = Host2::new("merge-real-pause");
     let config = tempfile::tempdir().unwrap();
     let mut apps = set_up_through_slice(&server, config.path());
-    apps.pause(&kk(), Some("kk/repo"), "kk");
+    apps.pause(&kk(), Some("kk/repo"), "kk", false);
     settle(&mut apps, |a| {
         a.sending.is_none() && read_status(a).is_some()
     });
@@ -453,11 +456,13 @@ fn am34_a_pause_from_slice_lands_in_the_app_s_state_and_its_log() {
     let status = read_status(&apps).unwrap();
     assert_eq!(status.pause.repos["kk/repo"].by, "kk");
 
-    apps.pause(&kk(), None, "kk");
+    apps.pause(&kk(), None, "kk", true);
     settle(&mut apps, |a| {
         a.sending.is_none() && read_status(a).is_some()
     });
-    assert!(read_status(&apps).unwrap().pause.all.is_some());
+    let all = read_status(&apps).unwrap().pause.all.clone().unwrap();
+    assert!(all.keep_updating_branches, "the flag reaches the server");
+    assert!(!read_status(&apps).unwrap().pause.repos["kk/repo"].keep_updating_branches);
 
     // The log round trip: both pauses, oldest first.
     apps.read_log(&kk(), "kk/repo");
@@ -487,6 +492,99 @@ fn am34_a_pause_from_slice_lands_in_the_app_s_state_and_its_log() {
     assert!(
         status.pause.all.is_none() && status.pause.repos.is_empty(),
         "{status:?}"
+    );
+}
+
+/// Every file under `dir` with its bytes, sorted by path.
+fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = all_files(dir)
+        .into_iter()
+        .map(|f| {
+            let bytes = fs::read(dir.join(&f)).unwrap_or_default();
+            (f, bytes)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn upgrade_installs_another_build_in_place_and_keeps_the_app_s_key_config_and_state() {
+    let server = Host2::new("merge-real-upgrade");
+    let config = tempfile::tempdir().unwrap();
+    let mut apps = set_up_through_slice(&server, config.path());
+    apps.pause(&kk(), None, "kk", false);
+    settle(&mut apps, |a| {
+        a.sending.is_none() && read_status(a).is_some()
+    });
+    let kept = (
+        contents(&server.home().join(".config/slice-merge")),
+        contents(&server.home().join(".local/state/slice-merge")),
+    );
+    let exchanged = server.github.requests().len();
+
+    // Another build: the same program with bytes after its end, which still runs and hashes to another build id.
+    let other = tempfile::tempdir().unwrap();
+    let path = other.path().join("slice-merge");
+    let mut bytes = fs::read(merge_binary()).unwrap();
+    bytes.extend_from_slice(b"another build");
+    fs::write(&path, &bytes).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let newer = [Candidate {
+        platform: native(),
+        source: Source::File(path),
+    }];
+    let unit = "systemctl --user restart slice-merge-slice-merge-kk.service";
+    let restarts = server.calls().matches(unit).count();
+
+    let status = upgrade(&server.host, &kk(), &newer).unwrap();
+    assert_eq!(status.app, kk());
+    assert_eq!(status.service, Service::Running);
+    assert_eq!(
+        status.pause.all.unwrap().by,
+        "kk",
+        "the state is the App's own"
+    );
+    let bin = server.home().join(slice_core::merge_app::BIN);
+    assert_eq!(fs::read(&bin).unwrap(), bytes);
+    assert_eq!(mode(&bin), 0o700);
+    assert_eq!(server.calls().matches(unit).count(), restarts + 1);
+    assert_eq!(
+        server.github.requests().len(),
+        exchanged,
+        "no code is exchanged"
+    );
+    assert_eq!(
+        (
+            contents(&server.home().join(".config/slice-merge")),
+            contents(&server.home().join(".local/state/slice-merge")),
+        ),
+        kept,
+        "the key, config and state are untouched"
+    );
+    let staging = server.home().join(slice_core::merge_app::STAGING);
+    assert_eq!(
+        fs::read_dir(&staging)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .count(),
+        0,
+        "the staging folder is gone"
+    );
+
+    // The same build again restarts only the App asked for; Slice's Upgrade lands and reads the status again.
+    upgrade(&server.host, &kk(), &newer).unwrap();
+    assert_eq!(server.calls().matches(unit).count(), restarts + 2);
+    apps.upgrade(&kk());
+    settle(&mut apps, |a| {
+        a.upgrading.is_none() && read_status(a).is_some()
+    });
+    assert_eq!(apps.upgrade_error, None);
+    assert_eq!(
+        fs::read(&bin).unwrap(),
+        fs::read(merge_binary()).unwrap(),
+        "Slice's own build is back"
     );
 }
 
@@ -536,7 +634,7 @@ fn merge_app_over_real_ssh() {
     assert_eq!(fs::read_to_string(&pem).unwrap(), PEM);
     let repo = RepoName::parse("kk/repo").unwrap();
     let by = Login::parse("kk").unwrap();
-    pause(&host, &kk(), Some(&repo), &by).unwrap();
+    pause(&host, &kk(), Some(&repo), &by, false).unwrap();
     assert!(
         super::status(&host, &kk())
             .unwrap()
@@ -546,6 +644,9 @@ fn merge_app_over_real_ssh() {
     );
     resume(&host, &kk(), Some(&repo), &by).unwrap();
     assert!(super::status(&host, &kk()).unwrap().pause.repos.is_empty());
+    let upgraded = upgrade(&host, &kk(), &real_binaries()).unwrap();
+    assert_eq!(upgraded.app, kk());
+    assert_eq!(fs::read_to_string(&pem).unwrap(), PEM);
     let log = log(&host, &kk(), &repo, 10).unwrap();
     assert_eq!(log.len(), 2, "{log:?}");
     assert!(matches!(log[0].event, Event::Pause { .. }));
@@ -555,4 +656,29 @@ fn merge_app_over_real_ssh() {
         assert!(!text.contains(PEM_LINE), "{}", file.display());
     }
     drop(sshd);
+}
+
+/// The release build: setup uploads the `slice-merge` built into Slice (here the static musl build the workflow
+/// makes for `linux-x86_64`), not one on disk, and it installs and runs.
+#[cfg(feature = "embedded-merge-app")]
+#[test]
+fn setup_installs_the_built_in_merge_app() {
+    let server = Host2::new("merge-real-embedded");
+    let built = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/merge-app")
+            .join(native().dir())
+            .join("slice-merge"),
+    )
+    .unwrap();
+    let mut binaries = candidates();
+    // A different build on disk, where the dev fallback would find it: never used while one is built in.
+    binaries.extend(real_binaries());
+    let status = deploy(&server.host, &grant("code-one"), &binaries).unwrap();
+    assert_eq!(status.app, kk());
+    assert_eq!(status.service, Service::Running);
+    assert_eq!(
+        fs::read(server.home().join(slice_core::merge_app::BIN)).unwrap(),
+        built
+    );
 }

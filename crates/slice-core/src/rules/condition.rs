@@ -6,6 +6,7 @@
 
 use super::doors::DoorKind;
 use super::risk::Tier;
+use super::settings::ReviewSettings;
 use super::snapshot::Snapshot;
 use super::verdict::Reason;
 use super::{bot, checks, jev, legacy, paths, review};
@@ -76,15 +77,12 @@ pub enum Authors {
     List(Vec<String>),
 }
 
-/// A review bot's score: the newest current post by `from`, read with the template `find` (AM-11).
+/// A review bot's score: the newest current post by `from`, read with that bot's template in the review settings
+/// ([`ReviewSettings::template`]) (AM-11). Older saved rules with a `find` field still load: it is ignored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotScore {
     /// The bot's login (`greptile-apps[bot]`).
     pub from: String,
-    /// A template with exactly one `{n}` where the score goes (`Confidence score: {n}/5`). Not a regular expression:
-    /// post and template are compared after markdown is stripped, whitespace collapsed and case ignored, and spacing
-    /// between parts doesn't matter (`{n}/5` reads "4 / 5"). `{n}` is a whole number or a decimal (`4`, `4.5`).
-    pub find: String,
     /// The lowest score that holds.
     pub at_least: Score,
 }
@@ -178,6 +176,8 @@ pub enum Id {
     NoUnpublishedComments,
     /// The rules file can't be read.
     RulesFile,
+    /// The review settings file can't be read.
+    SettingsFile,
 }
 
 /// How a rule counts approvals: its mode.
@@ -192,12 +192,28 @@ pub enum Mode {
 }
 
 /// What a check needs besides the snapshot.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Ctx<'a> {
     /// The rule's mode.
     pub mode: Mode,
     /// Logins whose `Slice / door` statuses count, besides maintainers (the rules file's `trusted`).
     pub trusted: &'a [String],
+    /// The review settings in force: sensitive paths for the risk tier, bot templates for bot scores.
+    pub settings: &'a ReviewSettings,
+}
+
+/// [`ReviewSettings::NONE`] with a static home, for [`Ctx::default`].
+static NO_SETTINGS: ReviewSettings = ReviewSettings::NONE;
+
+impl Default for Ctx<'_> {
+    /// Ask me, nobody trusted, and [`ReviewSettings::NONE`]: nothing sensitive, no bot templates.
+    fn default() -> Self {
+        Self {
+            mode: Mode::default(),
+            trusted: &[],
+            settings: &NO_SETTINGS,
+        }
+    }
 }
 
 /// One condition's answer.
@@ -255,7 +271,7 @@ pub fn check(condition: &Condition, snap: &Snapshot, ctx: &Ctx) -> Check {
         C::Label(label) => legacy::label(label, snap),
         C::ChangedPaths(patterns) => legacy::changed_paths(patterns, snap),
         C::SizeUnder(limit) => legacy::size_under(*limit, snap),
-        C::RiskTier(tiers) => legacy::risk_tier(tiers, snap),
+        C::RiskTier(tiers) => legacy::risk_tier(tiers, snap, &ctx.settings.sensitive),
         C::DeclaredDoor(want) => legacy::declared_door(*want, snap),
         C::AnyOneWay => legacy::any_one_way(snap),
         C::DoorsDisagree => legacy::doors_disagree(snap),
@@ -270,7 +286,7 @@ pub fn check(condition: &Condition, snap: &Snapshot, ctx: &Ctx) -> Check {
         C::ChecksPassed(names) => checks::checks_passed(names, snap),
         C::TwoWayDoorsOnly => checks::two_way_doors_only(snap, ctx.trusted),
         C::DeclaredDoorMatches => checks::declared_door_matches(snap, ctx.trusted),
-        C::BotScore(score) => bot::check(score, snap),
+        C::BotScore(score) => bot::check(score, snap, ctx.settings),
         C::Jev(statements) => jev::check(statements, snap),
     }
 }

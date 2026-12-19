@@ -5,7 +5,7 @@ use crate::config::Config;
 use crate::service::{self, Tools};
 use crate::state::{self, Pause, Pauser};
 use serde::{Deserialize, Serialize};
-use slice_core::merge_app::{AppName, Status};
+use slice_core::merge_app::{AppName, Build, Status};
 use std::path::Path;
 
 #[cfg(test)]
@@ -73,6 +73,7 @@ pub(crate) fn read_with(config: &Config, now: i64, tools: &Tools) -> Status {
         all: Some(Pauser {
             by: UNREADABLE_PAUSE.into(),
             at: now,
+            keep_updating_branches: false,
         }),
         ..Pause::default()
     });
@@ -81,6 +82,7 @@ pub(crate) fn read_with(config: &Config, now: i64, tools: &Tools) -> Status {
         app,
         app_id: config.app_id,
         version: env!("CARGO_PKG_VERSION").into(),
+        build: build(),
         interval_secs: config.interval_secs,
         last_poll,
         last_error,
@@ -90,15 +92,40 @@ pub(crate) fn read_with(config: &Config, now: i64, tools: &Tools) -> Status {
     }
 }
 
+/// The release build this program came from (`SLICE_BUILD_NUMBER` and `SLICE_BUILD_SHA` when it was compiled, as the
+/// release workflow sets them for Slice too); `None` for a development build.
+pub fn build() -> Option<Build> {
+    Build::from_env(
+        option_env!("SLICE_BUILD_NUMBER"),
+        option_env!("SLICE_BUILD_SHA"),
+    )
+}
+
 /// Who [`read`] names as pausing everything when the pause file can't be read (the poller's words).
 const UNREADABLE_PAUSE: &str = "an unreadable pause file";
 
 /// The App `config` belongs to: its state folder's name when `install` made it (`.../apps/<app>`), else
 /// `slice-merge` for a config made by hand.
-fn app_of(config: &Config) -> AppName {
+pub(crate) fn app_of(config: &Config) -> AppName {
     let dir = &config.state_dir;
     dir.parent()
         .filter(|p| p.file_name().is_some_and(|n| n == "apps"))
         .and_then(|_| AppName::parse(dir.file_name()?.to_str()?).ok())
         .unwrap_or_else(|| AppName::parse("slice-merge").expect("a valid App name"))
+}
+
+/// One line per pause in `pause`, everything first: who paused what, and whether branches are still brought up to
+/// date. `status` prints them after the sentence, which never mentions a pause.
+pub fn pause_lines(pause: &Pause) -> Vec<String> {
+    let line = |what: &str, p: &Pauser| {
+        let updating = if p.keep_updating_branches {
+            " Branches are still brought up to date."
+        } else {
+            ""
+        };
+        format!("{what} is paused by {}.{updating}", p.by)
+    };
+    let all = pause.all.iter().map(|p| line("Every repository", p));
+    all.chain(pause.repos.iter().map(|(repo, p)| line(repo, p)))
+        .collect()
 }

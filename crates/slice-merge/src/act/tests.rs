@@ -4,7 +4,7 @@ use crate::testing::{FakeGithub, Response};
 use serde_json::{Value, json};
 use slice_core::rules::{
     self, Changed, CheckKind, CheckState, CommitCheck, Mergeable, ParseOptions, PrState, Review,
-    ReviewState, RulesFile, Snapshot, Verdict,
+    ReviewState, RulesFile, SettingsFile, Snapshot, Verdict,
 };
 
 const HEAD: &str = "4f2a9c1";
@@ -85,7 +85,7 @@ fn refactor_pr() -> Snapshot {
 }
 
 fn decide(snap: &Snapshot) -> Decision {
-    rules::decide(&file(), &[], snap)
+    rules::decide(&file(), &SettingsFile::Missing, &[], snap)
 }
 
 fn judged(decision: &Decision) -> CheckOutput {
@@ -211,7 +211,12 @@ fn no_rule_applying_is_neutral_and_lists_each_skipped_rule_and_why() {
 fn a_rules_file_with_no_rules_says_so() {
     let empty = rules::parse("version: 1\nrules: []\n", ParseOptions::default())
         .expect("an empty rules list parses");
-    let d = rules::decide(&RulesFile::Rules(empty), &[], &docs_pr());
+    let d = rules::decide(
+        &RulesFile::Rules(empty),
+        &SettingsFile::Missing,
+        &[],
+        &docs_pr(),
+    );
     let out = judged(&d);
     assert_eq!(out.title, "No merge rule applies");
     assert_eq!(out.status, Status::Completed(Conclusion::Neutral));
@@ -222,7 +227,12 @@ fn a_rules_file_with_no_rules_says_so() {
 fn a_broken_rules_file_is_a_failure_with_the_parse_error() {
     let error = rules::parse("version: 9\nrules: []\n", ParseOptions::default())
         .expect_err("version 9 is unknown");
-    let d = rules::decide(&RulesFile::Broken(error), &[], &docs_pr());
+    let d = rules::decide(
+        &RulesFile::Broken(error),
+        &SettingsFile::Missing,
+        &[],
+        &docs_pr(),
+    );
     let out = judged(&d);
     assert_eq!(out.status, Status::Completed(Conclusion::Failure));
     let texts = reason_texts(&d);
@@ -231,8 +241,93 @@ fn a_broken_rules_file_is_a_failure_with_the_parse_error() {
 }
 
 #[test]
+fn a_broken_settings_file_is_a_failure_that_names_the_file() {
+    let error = rules::parse_settings("jev:\n  skip: oops\n").expect_err("skip needs a list");
+    let d = rules::decide(&file(), &SettingsFile::Broken(error), &[], &docs_pr());
+    let out = judged(&d);
+    assert_eq!(out.status, Status::Completed(Conclusion::Failure));
+    assert!(
+        out.title
+            .starts_with("Blocked: The review settings file .github/slice-review.yml"),
+        "{}",
+        out.title
+    );
+    assert!(
+        out.summary.starts_with(
+            "**Blocked**: the review settings file `.github/slice-review.yml` can't be used"
+        ),
+        "{}",
+        out.summary
+    );
+    assert_eq!(bullets(&out.summary), reason_texts(&d));
+}
+
+#[test]
+fn a_broken_rules_file_and_settings_file_name_both() {
+    let rules_error = rules::parse("version: 9\nrules: []\n", ParseOptions::default())
+        .expect_err("version 9 is unknown");
+    let settings_error = rules::parse_settings("bots: 3\n").expect_err("bots needs a map");
+    let d = rules::decide(
+        &RulesFile::Broken(rules_error),
+        &SettingsFile::Broken(settings_error),
+        &[],
+        &docs_pr(),
+    );
+    let out = judged(&d);
+    assert_eq!(out.status, Status::Completed(Conclusion::Failure));
+    assert!(
+        out.summary.starts_with(
+            "**Blocked**: the rules file `.github/slice-merge.yml` and the review settings file \
+             `.github/slice-review.yml` can't be used"
+        ),
+        "{}",
+        out.summary
+    );
+    assert_eq!(bullets(&out.summary).len(), 2);
+}
+
+#[test]
+fn the_merge_comment_names_the_rule_method_head_and_each_met_line() {
+    let met = vec![
+        "Required checks passed".to_string(),
+        "No changes requested".to_string(),
+    ];
+    assert_eq!(
+        merge_comment("Docs", Method::Squash, "4f2a1c9e0b", &met),
+        "**Auto-merged** by Slice merge under rule **Docs** (squash, at 4f2a1c9).\n\n\
+         - \u{2713} Required checks passed\n- \u{2713} No changes requested"
+    );
+    assert_eq!(
+        merge_comment("Docs", Method::Rebase, "abc", &[]),
+        "**Auto-merged** by Slice merge under rule **Docs** (rebase, at abc)."
+    );
+}
+
+#[test]
+fn a_comment_is_posted_on_the_pull_requests_conversation() {
+    let (fake, gh, token) = setup();
+    fake.route(
+        "POST",
+        "/repos/o/r/issues/12/comments",
+        201,
+        json!({"id": 5}),
+    );
+    assert_eq!(comment(&gh, &token, REPO, 12, "hello"), Ok(()));
+    let sent = fake.requests_to("POST", "/repos/o/r/issues/12/comments");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].json(), json!({"body": "hello"}));
+    fake.route(
+        "POST",
+        "/repos/o/r/issues/12/comments",
+        403,
+        json!({"message": "Resource not accessible by integration"}),
+    );
+    assert!(comment(&gh, &token, REPO, 12, "hello").is_err());
+}
+
+#[test]
 fn a_missing_rules_file_is_neutral_and_names_the_file() {
-    let d = rules::decide(&RulesFile::Missing, &[], &docs_pr());
+    let d = rules::decide(&RulesFile::Missing, &SettingsFile::Missing, &[], &docs_pr());
     let out = output(&Situation {
         decision: &d,
         missing_rules: true,
@@ -257,6 +352,7 @@ fn a_paused_repository_is_neutral_says_who_and_when_and_keeps_the_verdict_below(
     let by = Pauser {
         by: "kk".into(),
         at: 1_766_110_500, // 2025-12-19 02:15:00 UTC
+        keep_updating_branches: false,
     };
     let out = output(&Situation {
         decision: &d,
@@ -276,6 +372,36 @@ fn a_paused_repository_is_neutral_says_who_and_when_and_keeps_the_verdict_below(
 }
 
 #[test]
+fn a_pause_that_keeps_updating_branches_says_branches_are_still_brought_up_to_date() {
+    let d = decide(&docs_pr());
+    let out = |keep_updating_branches| {
+        let by = Pauser {
+            by: "kk".into(),
+            at: 0,
+            keep_updating_branches,
+        };
+        output(&Situation {
+            decision: &d,
+            missing_rules: false,
+            paused: Some(&by),
+            refused: None,
+        })
+    };
+    let on = out(true);
+    assert_eq!(on.status, Status::Completed(Conclusion::Neutral));
+    assert_eq!(on.title, "Paused by kk, still updating branches");
+    assert!(
+        on.summary
+            .contains("Branches are still brought up to date."),
+        "{}",
+        on.summary
+    );
+    let off = out(false);
+    assert_eq!(off.title, "Paused by kk");
+    assert!(!off.summary.contains("Branches are"), "{}", off.summary);
+}
+
+#[test]
 fn pause_times_format_across_the_calendar() {
     for (at, text) in [
         (0, "1970-01-01 00:00 UTC"),
@@ -288,6 +414,7 @@ fn pause_times_format_across_the_calendar() {
         let by = Pauser {
             by: "kk".into(),
             at,
+            keep_updating_branches: false,
         };
         let out = output(&Situation {
             decision: &d,
@@ -325,6 +452,7 @@ fn a_pause_outranks_a_refusal() {
     let by = Pauser {
         by: "kk".into(),
         at: 0,
+        keep_updating_branches: false,
     };
     let out = output(&Situation {
         decision: &d,
@@ -395,6 +523,7 @@ fn a_huge_refusal_message_and_pauser_still_fit() {
     let by = Pauser {
         by: "k".repeat(100_000),
         at: 0,
+        keep_updating_branches: false,
     };
     let out = output(&Situation {
         decision: &d,
@@ -739,4 +868,35 @@ fn a_required_check_the_rule_also_names_is_listed_once() {
     once.dedup();
     assert!(!all.is_empty());
     assert_eq!(all, once, "{all:?}");
+}
+
+#[test]
+fn the_merge_comment_shows_rule_names_and_met_lines_literally_and_mentions_no_one() {
+    let met = vec!["Only touches docs/** and @someone's <b>files</b>".to_string()];
+    let got = merge_comment("@someone *now*\nhi", Method::Squash, "4f2a1c9e0b", &met);
+    assert_eq!(
+        got,
+        "**Auto-merged** by Slice merge under rule **\\@\u{2060}someone \\*now\\* hi** (squash, at 4f2a1c9).\n\n\
+         - \u{2713} Only touches docs/\\*\\* and \\@\u{2060}someone's \\<b\\>files\\</b\\>"
+    );
+}
+
+#[test]
+fn a_merge_comment_fits_githubs_limit() {
+    let met: Vec<String> = (0..20_000)
+        .map(|i| format!("Only touches dir{i}/**"))
+        .collect();
+    let got = merge_comment(&"r".repeat(100_000), Method::Merge, "abc", &met);
+    assert!(got.chars().count() <= 65_536, "{}", got.chars().count());
+    assert!(
+        got.ends_with("left out: GitHub limits a comment's length"),
+        "{}",
+        &got[got.len() - 200..]
+    );
+    let shown = got.matches("\n- \u{2713} ").count();
+    assert!(shown > 1_000, "{shown}");
+    assert!(
+        got.contains(&format!("…and {} more", met.len() - shown)),
+        "{shown}"
+    );
 }

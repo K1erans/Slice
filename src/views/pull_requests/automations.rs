@@ -1,6 +1,7 @@
 //! The connected repository's automations (Route::Automations): the merge rules, shared and personal ([`merge`]),
-//! the rule list with an on / off switch for each rule, the rule editor with its live preview ([`editor`]), the run
-//! log ([`log`]) and the sensitive paths the risk tier reads. Rules are saved through [`engine::save_rules`]; this
+//! the repository's review settings ([`review`]), the rule list with an on / off switch for each rule, the rule
+//! editor with its live preview ([`editor`]), the run log ([`log`]) and this device's sensitive paths, which the
+//! risk tier reads while the repository has no review settings file. Rules are saved through [`engine::save_rules`]; this
 //! page never runs anything itself.
 
 mod actions;
@@ -12,11 +13,20 @@ mod editor;
 mod log;
 mod merge;
 mod preview;
+mod review;
 mod scenes;
 
 pub use scenes::{
     scene_editor, scene_empty, scene_list, scene_merge_editor, scene_merge_list, scene_merge_save,
     scene_merge_warning,
+};
+pub use scenes::{
+    scene_merge_bot_template, scene_merge_bot_template_broken, scene_review, scene_review_broken, scene_review_editor,
+    scene_review_missing, scene_review_save,
+};
+pub use merge::share::{
+    scene_merge_share, scene_merge_share_broken, scene_merge_share_personal_only, scene_merge_share_save,
+    scene_merge_share_taken, scene_merge_sharing, scene_merge_sharing_editor,
 };
 #[cfg(test)]
 pub use scenes::{scene_merge_draft, scene_merge_github};
@@ -50,6 +60,8 @@ pub struct AutomationsUi {
     bots: bots::Bots,
     /// Merge rules on this page: the shared file's and the personal ones, and the save dialog (AM-16, AM-18).
     merge: merge::MergeUi,
+    /// The repository's review settings and their editor.
+    review: review::ReviewUi,
 }
 
 #[derive(Default)]
@@ -75,6 +87,7 @@ pub fn show(s: &mut State) {
     // A new visit reads the recent bot posts again.
     ui.bots = Default::default();
     merge::shown(s);
+    review::shown(s);
     s.navigate(Route::Automations);
 }
 
@@ -144,6 +157,8 @@ fn save_sensitive(s: &mut State, globs: Vec<String>, tx: &mut Tx) {
     rules.sensitive = globs;
     let text = rules.sensitive.join("\n");
     if save(s, rules, tx) {
+        // The queue falls back to these paths while the repository has no review settings file.
+        crate::merge_queue::recompute(s);
         ui_mut(s).sensitive = TextEdit::new(&text);
         s.toast("Sensitive paths saved", false, tx);
     }
@@ -369,10 +384,26 @@ fn sensitive(s: &State, k: &Kit) -> El {
                 .child(reset)
                 .child(apply),
         );
+    let file = matches!(
+        crate::merge_queue::queue(s).and_then(|q| q.settings.as_ref()),
+        Some(slice_core::rules::SettingsFile::Settings(_))
+    );
+    let hint = if file {
+        format!(
+            "Not in use: the repository's {} sets the sensitive paths. Slice falls back to these if the file goes.",
+            slice_core::rules::SETTINGS_PATH
+        )
+    } else {
+        format!(
+            "A pull request that changes a matching file is Full risk, so risk-tier conditions and AI review passes \
+             treat it with care. Used until the repository has {}.",
+            slice_core::rules::SETTINGS_PATH
+        )
+    };
     section(
         "automations/sensitive",
-        "Sensitive paths",
-        "A pull request that changes a matching file is Full risk, so risk-tier conditions and AI review passes treat it with care.",
+        "Sensitive paths on this device",
+        &hint,
         None,
         card(vec![body]),
     )
@@ -432,6 +463,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .max_w(880.0)
         .gap(32.0)
         .child(merge::section_view(s, k))
+        .child(review::section_view(s, k))
         .child(rules(s, &live.repo.name, k))
         .child(log::view(s, k))
         .child(sensitive(s, k));

@@ -92,7 +92,6 @@ pub(super) fn not_allowed(condition: &Condition, target: Target) -> Option<Strin
 pub(super) fn condition_kinds() -> [(&'static str, &'static str, Condition); 24] {
     let bot = BotScore {
         from: String::new(),
-        find: String::new(),
         at_least: Score(4.0),
     };
     [

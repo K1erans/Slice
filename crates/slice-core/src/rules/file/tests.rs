@@ -53,7 +53,7 @@ rules:
       lines_under: 250
       checks_passed: ["ci / test"]
       doors: two_way_only
-      bot_score: { from: "greptile-apps[bot]", find: "Confidence score: {n}/5", at_least: 4 }
+      bot_score: { from: "greptile-apps[bot]", at_least: 4 }
       jev:
         - { statement: "makes no network calls", at_least: 0.9 }
 "#;
@@ -85,7 +85,6 @@ fn the_design_docs_example_parses_to_the_expected_rules_and_round_trips() {
                     Condition::TwoWayDoorsOnly,
                     Condition::BotScore(BotScore {
                         from: "greptile-apps[bot]".into(),
-                        find: "Confidence score: {n}/5".into(),
                         at_least: Score(4.0),
                     }),
                     Condition::Jev(vec![JevStatement {
@@ -104,7 +103,7 @@ fn the_design_docs_example_parses_to_the_expected_rules_and_round_trips() {
 fn every_condition_comes_out_in_key_order_whatever_the_file_order_and_round_trips() {
     let rules = ok(&one_rule(
         r#"      jev: [{ statement: "no network", at_least: 1 }]
-      bot_score: { from: "bot", find: "{n}/5", at_least: 4.5 }
+      bot_score: { from: "bot", at_least: 4.5 }
       declared_door_matches: true
       doors: two_way_only
       checks_passed: [ci, lint]
@@ -146,7 +145,6 @@ fn every_condition_comes_out_in_key_order_whatever_the_file_order_and_round_trip
             Condition::DeclaredDoorMatches,
             Condition::BotScore(BotScore {
                 from: "bot".into(),
-                find: "{n}/5".into(),
                 at_least: Score(4.5),
             }),
             Condition::Jev(vec![JevStatement {
@@ -218,8 +216,7 @@ fn text_that_needs_quoting_round_trips() {
                 Condition::Label("null".into()),
                 Condition::ChecksPassed(strings(&["ci / test", "true", "~"])),
                 Condition::BotScore(BotScore {
-                    from: "greptile-apps[bot]".into(),
-                    find: "Score: {n} / 5 'x'".into(),
+                    from: "it's \"greptile\": [bot] #1".into(),
                     at_least: Score(0.1),
                 }),
             ],
@@ -243,9 +240,9 @@ fn an_unknown_key_names_its_line_wherever_it_is() {
     assert!(e.message.contains("touchez"), "{e}");
 
     let e = err(&one_rule(
-        "      bot_score:\n        from: b\n        find: \"{n}\"\n        at_least: 1\n        at_most: 2\n",
+        "      bot_score:\n        from: b\n        at_least: 1\n        at_most: 2\n",
     ));
-    assert_eq!(e.line, 11);
+    assert_eq!(e.line, 10);
 
     let e = err(&one_rule(
         "      jev:\n        - statement: s\n          at_least: 0.5\n          model: x\n",
@@ -272,9 +269,9 @@ fn a_missing_field_names_its_line() {
     assert_eq!(e.line, 1);
     assert!(e.message.contains("version"), "{e}");
 
-    let e = err(&one_rule("      bot_score: { from: b, at_least: 1 }\n"));
+    let e = err(&one_rule("      bot_score: { from: b }\n"));
     assert_eq!(e.line, 7);
-    assert!(e.message.contains("find"), "{e}");
+    assert!(e.message.contains("at_least"), "{e}");
 }
 
 #[test]
@@ -386,7 +383,7 @@ fn a_blank_or_duplicate_rule_name_names_its_line() {
 fn scores_must_be_finite_and_jev_minimums_within_zero_and_one() {
     for bad in [".nan", ".inf", "-.inf"] {
         let e = err(&one_rule(&format!(
-            "      bot_score: {{ from: b, find: \"{{n}}\", at_least: {bad} }}\n"
+            "      bot_score: {{ from: b, at_least: {bad} }}\n"
         )));
         assert_eq!(e.line, 7, "{bad}: {e}");
     }
@@ -400,21 +397,34 @@ fn scores_must_be_finite_and_jev_minimums_within_zero_and_one() {
         "      jev:\n        - { statement: \" \", at_least: 0.5 }\n",
     ));
     assert_eq!(e.line, 8);
-    let e = err(&one_rule(
-        "      bot_score: { from: \"\", find: \"{n}\", at_least: 1 }\n",
-    ));
+    let e = err(&one_rule("      bot_score: { from: \"\", at_least: 1 }\n"));
     assert_eq!(e.line, 7);
 }
 
 #[test]
-fn a_bot_pattern_the_bot_lane_refuses_names_its_line() {
+fn a_bot_template_under_bot_score_is_an_unknown_key_naming_its_line() {
     let e = err(&one_rule(
-        "      lines_under: 3\n      bot_score:\n        from: b\n        find: \"Confidence score: /5\"\n        at_least: 4\n",
+        "      lines_under: 3\n      bot_score:\n        from: b\n        find: \"Confidence score: {n}/5\"\n        at_least: 4\n",
     ));
     assert_eq!(e.line, 10);
+    assert!(e.message.contains("unknown key `find`"), "{e}");
+    let e = err(&one_rule(
+        "      bot_score: { from: b, find: \"{n}/5\", at_least: 4 }\n",
+    ));
+    assert_eq!(e.line, 7);
+    assert!(e.message.contains("find"), "{e}");
+}
+
+#[test]
+fn a_saved_bot_score_with_a_template_still_loads() {
+    let old = r#"{"from":"greptile-apps[bot]","find":"Confidence score: {n}/5","at_least":4.0}"#;
+    let score: BotScore = serde_json::from_str(old).expect("an older rules.json entry");
     assert_eq!(
-        Err(e.message),
-        super::super::bot::validate("Confidence score: /5")
+        score,
+        BotScore {
+            from: "greptile-apps[bot]".into(),
+            at_least: Score(4.0),
+        }
     );
 }
 
@@ -713,7 +723,9 @@ fn every_glob_that_can_match_is_still_accepted() {
 /// r1's scenario: an automatic rule meant to keep migrations out merged one because its glob could never match.
 #[test]
 fn a_never_touches_glob_that_cannot_match_no_longer_lets_an_automatic_rule_merge() {
-    use crate::rules::{Changed, Mergeable, RulesFile, Snapshot, Verdict, decide, parse};
+    use crate::rules::{
+        Changed, Mergeable, RulesFile, SettingsFile, Snapshot, Verdict, decide, parse,
+    };
     let snap = Snapshot {
         author: "sam".into(),
         base: "main".into(),
@@ -738,7 +750,7 @@ fn a_never_touches_glob_that_cannot_match_no_longer_lets_an_automatic_rule_merge
     for glob in ["migrations/", "./migrations/**", "migrations//**", "**/"] {
         let file = file(glob);
         assert!(matches!(file, RulesFile::Broken(_)), "{glob} parsed");
-        let shared = decide(&file, &[], &snap)
+        let shared = decide(&file, &SettingsFile::Missing, &[], &snap)
             .shared
             .expect("a broken file blocks");
         assert!(
@@ -748,7 +760,10 @@ fn a_never_touches_glob_that_cannot_match_no_longer_lets_an_automatic_rule_merge
         );
     }
     // The right spelling keeps the rule off this pull request.
-    assert_eq!(decide(&file("migrations/**"), &[], &snap).shared, None);
+    assert_eq!(
+        decide(&file("migrations/**"), &SettingsFile::Missing, &[], &snap).shared,
+        None
+    );
 }
 
 #[test]
@@ -779,7 +794,7 @@ fn a_when_key_with_no_value_names_its_line() {
             "declared_door_matches",
             "declared_door_matches needs `true`",
         ),
-        ("bot_score", "bot_score needs `from`, `find` and `at_least`"),
+        ("bot_score", "bot_score needs `from` and `at_least`"),
         ("jev", "jev needs at least one statement"),
     ] {
         // Another condition first, so the line points at the key and not the start of `when`.
@@ -863,10 +878,7 @@ fn library_wording_becomes_plain_english_and_keeps_line_and_column() {
             "lines_under must be a whole number 0 or more",
         ),
         (
-            rule(
-                "1",
-                "      bot_score: { from: b, find: \"{n}\", at_least: \"4\" }\n",
-            ),
+            rule("1", "      bot_score: { from: b, at_least: \"4\" }\n"),
             7,
             "at_least must be a number",
         ),
@@ -936,13 +948,11 @@ fn a_repeated_risk_tier_is_an_error() {
 #[test]
 fn a_negative_bot_minimum_is_an_error() {
     let e = err(&one_rule(
-        "      lines_under: 3\n      bot_score: { from: b, find: \"{n}/5\", at_least: -5 }\n",
+        "      lines_under: 3\n      bot_score: { from: b, at_least: -5 }\n",
     ));
     assert_eq!(e.line, 8);
     assert_eq!(e.message, "a bot score minimum can't be below 0, not -5");
-    ok(&one_rule(
-        "      bot_score: { from: b, find: \"{n}/5\", at_least: 0 }\n",
-    ));
+    ok(&one_rule("      bot_score: { from: b, at_least: 0 }\n"));
 }
 
 fn single(conditions: Vec<Condition>) -> MergeRules {
@@ -974,12 +984,10 @@ fn to_yaml_refuses_what_parse_would_refuse_or_read_back_differently() {
         single(vec![Condition::NeverTouches(strings(&["migrations/"]))]),
         single(vec![Condition::BotScore(BotScore {
             from: "b".into(),
-            find: "{n}".into(),
             at_least: Score(f64::NAN),
         })]),
         single(vec![Condition::BotScore(BotScore {
-            from: "b".into(),
-            find: "no template".into(),
+            from: " ".into(),
             at_least: Score(1.0),
         })]),
         single(vec![Condition::ApprovedBy(strings(&["kk", " "]))]),

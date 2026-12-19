@@ -57,6 +57,7 @@ mod threads;
 #[path = "automations_ui.rs"]
 mod automations_ui;
 #[path = "github_inbox/merge_queue.rs"] mod merge_queue;
+#[path = "github_inbox/review_settings.rs"] mod review_settings;
 
 fn script(path: &Path, body: &str) {
     fs::write(path, body).unwrap();
@@ -265,6 +266,8 @@ case "$endpoint" in
   */reviews\?per_page=100) echo '[[{"user":{"login":"alex"},"state":"APPROVED"}]]' ;;
   */comments\?per_page=100) echo '[[]]' ;;
   */git/ref/heads/topic/one) echo '{"object":{"sha":"'$(/usr/bin/git rev-parse HEAD)'"}}' ;;
+  # No review settings file unless a test writes rest/<its endpoint>.json.
+  */contents/.github/slice-review.yml\?ref=*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
   *) echo "Unexpected endpoint $endpoint" >&2; exit 1 ;;
 esac
 "#,

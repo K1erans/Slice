@@ -226,6 +226,46 @@ fn a_paused_repository_shows_who_and_when_with_resume_and_hides_its_pause_button
 }
 
 #[test]
+fn a_pause_that_keeps_updating_branches_says_so_in_the_banner() {
+    let rt = open(scenes::app_paused_updating);
+    assert!(shows(&rt, "Auto-merge is paused for acme/slice"));
+    assert!(shows(
+        &rt,
+        "kk paused it 5 min ago. The merge App doesn't merge until someone resumes it, but it still brings \
+         branches up to date."
+    ));
+    let off = open(scenes::app_paused);
+    assert!(!shows(&off, "still brings branches up to date"));
+}
+
+#[test]
+fn the_keep_updating_branches_switch_starts_off_and_sets_the_next_pause() {
+    let mut rt = open(scenes::app_running);
+    assert!(has(&rt, "queue/app/keep-updating"));
+    let app = scenes::set_up().app;
+    assert!(!rt.state.merge_apps.keeps_updating_branches(&app));
+    rt.click("queue/app/keep-updating/switch");
+    run(&mut rt, 0.1);
+    assert!(rt.state.merge_apps.keeps_updating_branches(&app));
+    let everything = open(|s| {
+        scenes::app_running(s);
+        let app = scenes::set_up().app;
+        let Some(Reading::Read { value: st, .. }) = s.merge_apps.status.get_mut(&app) else {
+            unreachable!()
+        };
+        st.pause.all = Some(Pauser {
+            by: "kk".into(),
+            at: scenes::NOW,
+            keep_updating_branches: false,
+        });
+    });
+    assert!(
+        !has(&everything, "queue/app/keep-updating"),
+        "no switch while there's nothing left to pause"
+    );
+}
+
+#[test]
 fn a_pause_matches_the_repository_whatever_its_case() {
     let mut st = scenes::status();
     st.pause.repos.insert(
@@ -233,6 +273,7 @@ fn a_pause_matches_the_repository_whatever_its_case() {
         Pauser {
             by: "  priya ".into(),
             at: scenes::NOW - 7_200,
+            keep_updating_branches: false,
         },
     );
     let rt = open(with_status(st));
@@ -248,6 +289,7 @@ fn another_repositorys_pause_doesnt_show_here() {
         Pauser {
             by: "kk".into(),
             at: scenes::NOW,
+            keep_updating_branches: false,
         },
     );
     let rt = open(with_status(st));
@@ -261,12 +303,14 @@ fn when_everything_is_paused_the_banner_offers_resume_everything_and_no_pause_sh
     st.pause.all = Some(Pauser {
         by: "sam".into(),
         at: scenes::NOW - 30,
+        keep_updating_branches: false,
     });
     st.pause.repos.insert(
         "acme/slice".into(),
         Pauser {
             by: "kk".into(),
             at: scenes::NOW - 300,
+            keep_updating_branches: false,
         },
     );
     let rt = open(with_status(st));
@@ -420,6 +464,7 @@ fn each_kind_of_entry_reads_plainly_even_when_padded_empty_or_unknown() {
                 method: "squash".into(),
                 outcome: "head_moved".into(),
                 message: String::new(),
+                met: Vec::new(),
             },
         ),
         entry(
@@ -428,6 +473,7 @@ fn each_kind_of_entry_reads_plainly_even_when_padded_empty_or_unknown() {
                 method: "squash".into(),
                 outcome: "cancelled".into(),
                 message: String::new(),
+                met: Vec::new(),
             },
         ),
         entry(
@@ -436,6 +482,7 @@ fn each_kind_of_entry_reads_plainly_even_when_padded_empty_or_unknown() {
                 method: "merge".into(),
                 outcome: "failed".into(),
                 message: "   ".into(),
+                met: Vec::new(),
             },
         ),
         entry(
@@ -577,4 +624,110 @@ fn an_inbox_refresh_without_an_app_for_the_owner_reads_nothing() {
     run(&mut rt, 0.1);
     assert!(rt.state.merge_apps.status.is_empty());
     assert!(rt.state.merge_apps.logs.is_empty());
+}
+
+#[test]
+fn upgrade_shows_only_when_the_app_runs_another_version_and_pressing_it_starts_the_upgrade() {
+    use super::merge_app_settings::{Upgrades, finish};
+    let fake = Upgrades::install();
+    let same = open(scenes::app_running);
+    assert!(!has(&same, "queue/app/upgrade"), "same version: no Upgrade");
+    let mut rt = open(scenes::app_upgrade);
+    assert!(has(&rt, "queue/app/upgrade"));
+    rt.click("queue/app/upgrade");
+    run(&mut rt, 0.1);
+    assert_eq!(rt.state.merge_apps.upgrading, Some(scenes::set_up().app));
+    assert!(has(&rt, "queue/app/upgrading"));
+    assert!(!has(&rt, "queue/app/upgrade"));
+    finish(&mut rt, &fake);
+    assert_eq!(fake.calls()[0], "upgrade devbox slice-merge-acme");
+}
+
+/// rc1: everything paused with branch updates on, this repository paused without them: the App doesn't update this
+/// repository's branches (Pause::for_repo), so the banner mustn't say it does.
+#[test]
+fn rc1_banner_follows_the_pause_the_app_obeys() {
+    let rt = open(|s| {
+        scenes::app_paused(s);
+        let app = scenes::set_up().app;
+        let Some(Reading::Read { value: st, .. }) = s.merge_apps.status.get_mut(&app) else {
+            unreachable!()
+        };
+        st.pause.all = Some(Pauser {
+            by: "lee".into(),
+            at: scenes::NOW,
+            keep_updating_branches: true,
+        });
+        assert!(
+            !st.pause
+                .for_repo("acme/slice")
+                .unwrap()
+                .keep_updating_branches
+        );
+    });
+    assert!(
+        !shows(&rt, "still brings branches up to date"),
+        "{:?}",
+        texts_in(&rt, "queue/app/paused")
+    );
+}
+
+/// p1: the App line reads well in a small window with History open: every part sits inside the queue, left of the
+/// History panel, none overlaps another, and the status sentence isn't crushed to a word per line.
+#[test]
+fn the_app_line_s_parts_stay_inside_the_queue_at_both_window_sizes_with_history_open() {
+    for size in [(1440.0, 900.0), (960.0, 600.0)] {
+        let mut rt =
+            rune::App::new(crate::spec()).headless_runtime(size, rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| scenes::app_upgrade_log(s));
+        run(&mut rt, 0.3);
+        let all = rt.elements();
+        let el = |key: &str| {
+            all.iter()
+                .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("{key} at {size:?}"))
+        };
+        let line = el("queue/app").rect;
+        let history = el("queue/log").rect;
+        assert!(
+            line[0] + line[2] <= history[0] + 0.5,
+            "the line ends left of History at {size:?}: {line:?} {history:?}"
+        );
+        let parts = [
+            "status",
+            "version",
+            "upgrade",
+            "keep-updating",
+            "pause",
+            "pause-all",
+            "history",
+        ]
+        .map(|p| (p, el(&format!("queue/app/{p}")).rect));
+        for (p, r) in parts {
+            assert!(
+                r[0] >= line[0] - 0.5 && r[0] + r[2] <= line[0] + line[2] + 0.5,
+                "{p} at {size:?}: {r:?} outside {line:?}"
+            );
+        }
+        for (i, (a, ra)) in parts.iter().enumerate() {
+            for (b, rb) in &parts[i + 1..] {
+                let apart = ra[0] + ra[2] <= rb[0] + 0.5
+                    || rb[0] + rb[2] <= ra[0] + 0.5
+                    || ra[1] + ra[3] <= rb[1] + 0.5
+                    || rb[1] + rb[3] <= ra[1] + 0.5;
+                assert!(apart, "{a} {ra:?} overlaps {b} {rb:?} at {size:?}");
+            }
+        }
+        let status = el("queue/app/status");
+        let one_line = status
+            .text_style
+            .as_ref()
+            .map_or(24.0, |t| t.line_height * 1.5);
+        assert!(
+            status.rect[3] <= one_line,
+            "the status sentence fits one line at {size:?}: {:?}",
+            status.rect
+        );
+    }
 }

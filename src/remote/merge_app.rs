@@ -6,6 +6,8 @@
 //!   check as the Slice server's upload, then runs it as `slice-merge install` with the [`Grant`] (GitHub's one-time
 //!   code) as JSON on stdin. The code travels only on that stdin; the server exchanges it for the App's key, so the
 //!   key never reaches this computer.
+//! - [`upgrade`]: uploads the same way, then runs it as `slice-merge --app <name> upgrade`, which installs that build
+//!   in place for every App on the server and restarts their services, keeping keys, configs and state.
 //! - [`status`], [`pause`], [`resume`], [`log`]: run `~/` + [`slice_core::merge_app::BIN`] `--app <name> ...`.
 //!
 //! Scripts stay fixed text, as in [`super::script`]: the only values put into them are checked [`AppName`],
@@ -31,8 +33,8 @@ const PROGRAM: Program = Program {
     embedded,
 };
 
-/// Where this build of Slice looks for `slice-merge`, in order: built in (feature `embedded-merge-app`, off until
-/// the release workflow builds it), then `<config dir>/merge-app/<platform>/slice-merge`, then
+/// Where this build of Slice looks for `slice-merge`, in order: built in (feature `embedded-merge-app`, which the
+/// release workflow turns on), then `<config dir>/merge-app/<platform>/slice-merge`, then
 /// `<exe dir>/merge-app/<platform>/slice-merge`, then a `slice-merge` next to `slice` for a host of Slice's own
 /// platform (a development build).
 pub fn candidates() -> Vec<Candidate> {
@@ -68,25 +70,7 @@ fn embedded(_: Platform) -> Option<&'static [u8]> {
 /// one sentence: no binary for the host's platform (naming the folder to put one in), ssh failing, or install's
 /// own message. Never includes the code.
 pub fn deploy(host: &Host, grant: &Grant, binaries: &[Candidate]) -> Result<Status> {
-    let client = Client::get(host);
-    let transport = &client.transport;
-    let platform = client.probe()?;
-    let binary = servers::find(platform, binaries).ok_or_else(|| {
-        format!(
-            "This build of Slice has no merge App for {} on {}, which {} runs. Put a {} build of slice-merge in {}, then try again.",
-            platform.os.name(),
-            platform.arch.name(),
-            host.as_str(),
-            platform.os.name(),
-            PROGRAM.manual_text(platform)
-        )
-    })?;
-    let id = BuildId::of(&binary);
-    let upload = command(Script::MergeUpload(&id));
-    let done = ssh::once(transport, host, &upload, &script::upload(&binary), UPLOAD)?;
-    if done.code != Some(0) {
-        return Err(failure(host, done.code, &done.stderr));
-    }
+    let id = stage(host, binaries)?;
     let mut stdin =
         serde_json::to_vec(grant).map_err(|_| "Slice couldn't write the merge App's settings.")?;
     let done = run(host, &command(Script::MergeInstall(&id)), &stdin);
@@ -108,15 +92,78 @@ pub fn deploy(host: &Host, grant: &Grant, binaries: &[Candidate]) -> Result<Stat
     }
 }
 
+/// Probes `host`'s platform and uploads the `slice-merge` for it from `binaries` to its staging folder, checked by
+/// `cksum`. Returns the upload's build id.
+fn stage(host: &Host, binaries: &[Candidate]) -> Result<BuildId> {
+    let client = Client::get(host);
+    let transport = &client.transport;
+    let platform = client.probe()?;
+    let binary = servers::find(platform, binaries).ok_or_else(|| {
+        format!(
+            "This build of Slice has no merge App for {} on {}, which {} runs. Put a {} build of slice-merge in {}, then try again.",
+            platform.os.name(),
+            platform.arch.name(),
+            host.as_str(),
+            platform.os.name(),
+            PROGRAM.manual_text(platform)
+        )
+    })?;
+    let id = BuildId::of(&binary);
+    let upload = command(Script::MergeUpload(&id));
+    let done = ssh::once(transport, host, &upload, &script::upload(&binary), UPLOAD)?;
+    match done.code {
+        Some(0) => Ok(id),
+        code => Err(failure(host, code, &done.stderr)),
+    }
+}
+
+/// Upgrades `app` on `host` in place to the `slice-merge` for its platform from `binaries`, and returns its status:
+/// uploads it as [`deploy`] does, then runs it as `slice-merge --app <app> upgrade`. That installs the build for every
+/// App on the server and restarts their services when it differs, and never touches a key, config or state. Errors
+/// are [`deploy`]'s sentences.
+pub fn upgrade(host: &Host, app: &AppName, binaries: &[Candidate]) -> Result<Status> {
+    let id = stage(host, binaries)?;
+    let done = run(host, &command(Script::MergeUpgrade(&id, app)), &[])?;
+    match done.code {
+        Some(0) => parsed(host, app, &done.stdout),
+        code => Err(failure(host, code, &done.stderr)),
+    }
+}
+
 /// `status --json` for `app` on `host`.
 pub fn status(host: &Host, app: &AppName) -> Result<Status> {
     let done = merge(host, app, Merge::Status)?;
     parsed(host, app, &done.stdout)
 }
 
-/// Pauses `repo` (`None`: everything) for `app` on `host`, as `by`.
-pub fn pause(host: &Host, app: &AppName, repo: Option<&RepoName>, by: &Login) -> Result<()> {
-    merge(host, app, Merge::Pause(repo, by)).map(drop)
+/// Pauses `repo` (`None`: everything) for `app` on `host`, as `by`; with `keep_updating_branches` the App still
+/// brings branches up to date while paused. A `slice-merge` older than that switch answers it with its usage line:
+/// then the sentence says to upgrade the App first.
+pub fn pause(
+    host: &Host,
+    app: &AppName,
+    repo: Option<&RepoName>,
+    by: &Login,
+    keep_updating_branches: bool,
+) -> Result<()> {
+    let what = Merge::Pause(repo, by, keep_updating_branches);
+    let done = run(host, &command(Script::Merge(app, what)), &[])?;
+    match done.code {
+        Some(0) => Ok(()),
+        Some(c)
+            if keep_updating_branches
+                && c != 255
+                && !script::refused(c)
+                && ssh::last_line(&done.stderr)
+                    .is_some_and(|line| line.starts_with("slice-merge: usage:")) =>
+        {
+            Err(format!(
+                "The merge App on {} is too old to keep updating branches while paused. Upgrade it, then pause again.",
+                host.as_str()
+            ))
+        }
+        code => Err(failure(host, code, &done.stderr)),
+    }
 }
 
 /// Resumes `repo` (`None`: everything) for `app` on `host`, as `by`.

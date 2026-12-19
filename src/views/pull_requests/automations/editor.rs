@@ -32,8 +32,8 @@ pub(super) struct Editor {
     pub(super) merge: Option<super::merge::Settings>,
 }
 
-/// The text a condition is edited as. A bot score's is its template and a Jev condition's its statements, one per
-/// line; their other fields live beside the editor (`bots::Field`).
+/// The text a condition is edited as. A Jev condition's is its statements, one per line; its minimum, and a bot
+/// score's fields, live beside the editor (`bots::Field`).
 pub(super) fn text_of(c: &Condition) -> String {
     match c {
         Condition::Author(Authors::List(who)) => who.join(", "),
@@ -47,7 +47,6 @@ pub(super) fn text_of(c: &Condition) -> String {
         | Condition::ApprovedBy(list)
         | Condition::ChecksPassed(list) => list.join(", "),
         Condition::SizeUnder(n) | Condition::FilesAtMost(n) => n.to_string(),
-        Condition::BotScore(bot) => bot.find.clone(),
         Condition::Jev(statements) => statements
             .iter()
             .map(|s| s.statement.as_str())
@@ -85,7 +84,6 @@ pub(super) fn apply_text(c: &mut Condition, text: &str) {
                 *n = v;
             }
         }
-        Condition::BotScore(bot) => bot.find = text.trim().to_owned(),
         Condition::Jev(statements) => {
             let first = statements
                 .first()
@@ -458,11 +456,16 @@ pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let quiet = |words: &str| text(words.to_owned()).font(ty::META).color(m.fg_muted);
     // A condition the merge settings don't allow blocks Save, so it shows for as long as the draft holds it.
     let error = ed.error.clone().or_else(|| ed.merge.as_ref().and_then(|_| merge::misfit(ed)));
+    // A personal rule a pull request is sharing can't be saved until it merges or closes.
+    let locked = ed.merge.as_ref().and_then(|settings| merge::sharing_lock(s, settings));
     let lead = match (error, &ed.merge) {
         (Some(e), _) => text(e)
             .key("automations/editor/error")
             .font(ty::LABEL)
             .color(m.danger)
+            .wrap(),
+        (None, Some(_)) if locked.is_some() => quiet(locked.as_deref().unwrap_or_default())
+            .key("automations/editor/locked")
             .wrap(),
         (None, Some(settings)) if settings.scope == merge::Scope::Shared => {
             quiet("You see the change to the rules file before it’s sent.")
@@ -500,6 +503,7 @@ pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     .description(description)
     .child(row().w_full().gap(18.0).child(preview::view(s, ed, k)).child(rule))
     .footer_lead(lead)
+    .enabled(locked.is_none())
     .on_confirm(save)
     .build(close, k, layer);
 }

@@ -84,7 +84,6 @@ pub fn bot_error(s: &mut State, error: &str) {
 fn bot() -> BotScore {
     BotScore {
         from: "greptile-apps[bot]".into(),
-        find: "Confidence score: {n}/5".into(),
         at_least: Score(4.0),
     }
 }

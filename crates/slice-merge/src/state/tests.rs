@@ -48,7 +48,7 @@ fn a_missing_folder_or_file_pauses_nothing() {
 fn pausing_a_repository_creates_a_private_folder_and_file() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("state/deep");
-    pause(&dir, Some("o/r"), "kk", 100).unwrap();
+    pause(&dir, Some("o/r"), "kk", false, 100).unwrap();
     assert_eq!(mode(&dir), 0o700);
     assert_eq!(mode(&dir.join("pause.json")), 0o600);
     assert_eq!(
@@ -61,6 +61,7 @@ fn pausing_a_repository_creates_a_private_folder_and_file() {
     let kk = Pauser {
         by: "kk".into(),
         at: 100,
+        keep_updating_branches: false,
     };
     assert_eq!(p.for_repo("o/r"), Some(&kk));
     assert_eq!(p.for_repo("o/other"), None);
@@ -71,7 +72,7 @@ fn pausing_a_repository_creates_a_private_folder_and_file() {
 #[test]
 fn the_file_matches_the_contracts_shape() {
     let dir = tempfile::tempdir().unwrap();
-    pause(dir.path(), Some("o/r"), "kk", 5).unwrap();
+    pause(dir.path(), Some("o/r"), "kk", false, 5).unwrap();
     let v: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(dir.path().join("pause.json")).unwrap()).unwrap();
     assert_eq!(
@@ -83,8 +84,8 @@ fn the_file_matches_the_contracts_shape() {
 #[test]
 fn pausing_everything_wins_over_a_repository() {
     let dir = tempfile::tempdir().unwrap();
-    pause(dir.path(), Some("o/r"), "a", 1).unwrap();
-    pause(dir.path(), None, "b", 2).unwrap();
+    pause(dir.path(), Some("o/r"), "a", false, 1).unwrap();
+    pause(dir.path(), None, "b", false, 2).unwrap();
     let p = read_pause(dir.path()).unwrap();
     assert_eq!(p.for_repo("o/r").unwrap().by, "b");
     assert_eq!(p.for_repo("any/thing").unwrap().by, "b");
@@ -94,15 +95,16 @@ fn pausing_everything_wins_over_a_repository() {
 #[test]
 fn pausing_twice_keeps_the_latest_pauser() {
     let dir = tempfile::tempdir().unwrap();
-    pause(dir.path(), Some("o/r"), "a", 1).unwrap();
-    pause(dir.path(), Some("o/r"), "b", 2).unwrap();
+    pause(dir.path(), Some("o/r"), "a", false, 1).unwrap();
+    pause(dir.path(), Some("o/r"), "b", false, 2).unwrap();
     let p = read_pause(dir.path()).unwrap();
     assert_eq!(p.repos.len(), 1);
     assert_eq!(
         p.for_repo("o/r"),
         Some(&Pauser {
             by: "b".into(),
-            at: 2
+            at: 2,
+            keep_updating_branches: false,
         })
     );
 }
@@ -110,14 +112,14 @@ fn pausing_twice_keeps_the_latest_pauser() {
 #[test]
 fn resuming_a_repository_leaves_the_others_and_everything_paused() {
     let dir = tempfile::tempdir().unwrap();
-    pause(dir.path(), Some("o/a"), "kk", 1).unwrap();
-    pause(dir.path(), Some("o/b"), "kk", 1).unwrap();
+    pause(dir.path(), Some("o/a"), "kk", false, 1).unwrap();
+    pause(dir.path(), Some("o/b"), "kk", false, 1).unwrap();
     resume(dir.path(), Some("o/a")).unwrap();
     let p = read_pause(dir.path()).unwrap();
     assert_eq!(p.for_repo("o/a"), None);
     assert!(p.for_repo("o/b").is_some());
 
-    pause(dir.path(), None, "kk", 2).unwrap();
+    pause(dir.path(), None, "kk", false, 2).unwrap();
     resume(dir.path(), Some("o/b")).unwrap();
     assert!(
         read_pause(dir.path()).unwrap().for_repo("o/b").is_some(),
@@ -128,8 +130,8 @@ fn resuming_a_repository_leaves_the_others_and_everything_paused() {
 #[test]
 fn resuming_everything_clears_every_pause() {
     let dir = tempfile::tempdir().unwrap();
-    pause(dir.path(), Some("o/a"), "kk", 1).unwrap();
-    pause(dir.path(), None, "kk", 1).unwrap();
+    pause(dir.path(), Some("o/a"), "kk", false, 1).unwrap();
+    pause(dir.path(), None, "kk", false, 1).unwrap();
     resume(dir.path(), None).unwrap();
     assert_eq!(read_pause(dir.path()).unwrap(), Pause::default());
 }
@@ -158,7 +160,7 @@ fn a_broken_pause_file_isnt_overwritten_by_pause_or_a_repository_resume() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("pause.json");
     fs::write(&file, "{").unwrap();
-    assert!(pause(dir.path(), Some("o/r"), "kk", 1).is_err());
+    assert!(pause(dir.path(), Some("o/r"), "kk", false, 1).is_err());
     assert!(resume(dir.path(), Some("o/r")).is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), "{");
     resume(dir.path(), None).unwrap();
@@ -216,6 +218,7 @@ fn every_event_round_trips() {
             method: "squash".into(),
             outcome: "merged".into(),
             message: "ok".into(),
+            met: Vec::new(),
         },
         Event::UpdateBranch {
             outcome: "requested".into(),
@@ -360,7 +363,7 @@ fn two_writers_pausing_at_once_lose_no_pause() {
             s.spawn(move || {
                 barrier.wait();
                 for i in 0..50 {
-                    pause(dir, Some(&format!("o/r{t}-{i}")), "kk", 1).unwrap();
+                    pause(dir, Some(&format!("o/r{t}-{i}")), "kk", false, 1).unwrap();
                 }
             });
         }
@@ -371,7 +374,7 @@ fn two_writers_pausing_at_once_lose_no_pause() {
 #[test]
 fn a_resume_racing_pauses_removes_only_its_repository() {
     let dir = tempfile::tempdir().unwrap();
-    pause(dir.path(), Some("o/gone"), "kk", 1).unwrap();
+    pause(dir.path(), Some("o/gone"), "kk", false, 1).unwrap();
     let barrier = std::sync::Barrier::new(2);
     std::thread::scope(|s| {
         let d = dir.path();
@@ -379,7 +382,7 @@ fn a_resume_racing_pauses_removes_only_its_repository() {
         s.spawn(move || {
             b.wait();
             for i in 0..50 {
-                pause(d, Some(&format!("o/r{i}")), "kk", 1).unwrap();
+                pause(d, Some(&format!("o/r{i}")), "kk", false, 1).unwrap();
             }
         });
         s.spawn(move || {
@@ -395,7 +398,7 @@ fn a_resume_racing_pauses_removes_only_its_repository() {
 #[test]
 fn repository_names_match_whatever_their_case() {
     let dir = tempfile::tempdir().unwrap();
-    pause(dir.path(), Some("K1erans/Mila"), "kk", 1).unwrap();
+    pause(dir.path(), Some("K1erans/Mila"), "kk", false, 1).unwrap();
     let state = read_pause(dir.path()).unwrap();
     assert_eq!(
         state.for_repo("k1erans/mila").map(|p| p.by.as_str()),
@@ -411,7 +414,7 @@ fn repository_names_match_whatever_their_case() {
         "a Cyrillic а is another name"
     );
     // Stored lowercased, and a second pause in another case replaces the first.
-    pause(dir.path(), Some("k1erans/MILA"), "ann", 2).unwrap();
+    pause(dir.path(), Some("k1erans/MILA"), "ann", false, 2).unwrap();
     let state = read_pause(dir.path()).unwrap();
     assert_eq!(state.repos.keys().collect::<Vec<_>>(), ["k1erans/mila"]);
     assert_eq!(state.repos["k1erans/mila"].by, "ann");
@@ -448,4 +451,23 @@ fn the_log_for_a_repository_ignores_case() {
         .map(|e| e.at)
         .collect();
     assert_eq!(ats, [1, 2, 4]);
+}
+
+#[test]
+fn a_pause_that_keeps_updating_branches_says_so_in_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    pause(dir.path(), None, "kk", true, 5).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("pause.json")).unwrap()).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"all": {"by": "kk", "at": 5, "keep_updating_branches": true}, "repos": {}})
+    );
+    assert!(
+        read_pause(dir.path())
+            .unwrap()
+            .for_repo("o/r")
+            .unwrap()
+            .keep_updating_branches
+    );
 }

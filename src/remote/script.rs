@@ -99,6 +99,9 @@ pub enum Script<'a> {
     MergeUpload(&'a BuildId),
     /// Runs the staged build's `slice-merge install`, which reads a Bundle on stdin.
     MergeInstall(&'a BuildId),
+    /// Runs the staged build's `slice-merge --app <name> upgrade`: installs that build in place for every App on
+    /// the host, keeping their keys, configs and state.
+    MergeUpgrade(&'a BuildId, &'a AppName),
     /// Runs the installed `slice-merge` for one App.
     Merge(&'a AppName, Merge<'a>),
 }
@@ -108,8 +111,9 @@ pub enum Script<'a> {
 pub enum Merge<'a> {
     /// `status --json`.
     Status,
-    /// `pause <repo> --by <login>`, or `pause --all` without a repository.
-    Pause(Option<&'a RepoName>, &'a Login),
+    /// `pause <repo> --by <login>`, or `pause --all` without a repository; `--keep-updating-branches` when the
+    /// flag is set.
+    Pause(Option<&'a RepoName>, &'a Login, bool),
     /// `resume`, as `Pause`.
     Resume(Option<&'a RepoName>, &'a Login),
     /// `log <repo>`, keeping its last `limit` lines.
@@ -178,9 +182,10 @@ const RUN: &str = r#"[ -e "$HOME/.local/share/slice/server/@ID@/slice-server" ] 
 /// and ends soon after it, so an app that quits is seen to quit.
 const RUN_APP: &str = r#"[ -e "@APP@" ] || exit 3; safe "$HOME/Applications"; cd "$HOME/Applications" || exit 3; safe .; for p in Slice.app Contents MacOS; do safe "$p"; cd "$p" || exit 3; safe .; done; safe ./slice; stop() { sleep 1; kill $a 2>/dev/null; }; trap stop USR1; exec 3<&0; { cat <&3 3<&-; kill -USR1 $$; } 2>/dev/null | ./slice --slice-server-stdio 3<&- & a=$!; exec 3<&-; while kill -0 $a 2>/dev/null; do sleep 1; done"#;
 
-/// Runs the staged `slice-merge` of build `@ID@` (written by [`Script::MergeUpload`]) as
-/// `install`, after the run script's checks on every folder from `~/.local/share/slice` down.
-const MERGE_INSTALL: &str = r#"[ -e "$HOME/.local/share/slice/merge/@ID@/slice-merge" ] || exit 3; cd "$HOME/.local/share" || exit 7; for p in slice merge @ID@; do safe "$p"; cd "$p" || exit 7; safe .; done; safe ./slice-merge; ./slice-merge install"#;
+/// Goes to the staged `slice-merge` of build `@ID@` (written by [`Script::MergeUpload`]) after
+/// the run script's checks on every folder from `~/.local/share/slice` down, for `install` or
+/// `upgrade` to run.
+const MERGE_STAGED: &str = r#"[ -e "$HOME/.local/share/slice/merge/@ID@/slice-merge" ] || exit 3; cd "$HOME/.local/share" || exit 7; for p in slice merge @ID@; do safe "$p"; cd "$p" || exit 7; safe .; done; safe ./slice-merge; "#;
 
 /// Goes to the installed `slice-merge` ([`slice_core::merge_app::BIN`]) with the same checks,
 /// for [`merge_command`] to run. Without it, exit 3.
@@ -198,8 +203,16 @@ fn merge_command(app: &AppName, merge: Merge) -> String {
     let app = app.as_str();
     match merge {
         Merge::Status => format!("./slice-merge --app {app} status --json"),
-        Merge::Pause(repo, by) => {
-            format!("./slice-merge --app {app} {}", change("pause", repo, by))
+        Merge::Pause(repo, by, keep_updating_branches) => {
+            let keep = if keep_updating_branches {
+                " --keep-updating-branches"
+            } else {
+                ""
+            };
+            format!(
+                "./slice-merge --app {app} {}{keep}",
+                change("pause", repo, by)
+            )
         }
         Merge::Resume(repo, by) => {
             format!("./slice-merge --app {app} {}", change("resume", repo, by))
@@ -226,7 +239,16 @@ pub fn command(script: Script) -> String {
         Script::RunApp => home(MISSING) + SAFE + &RUN_APP.replace("@APP@", APP),
         Script::MergeUpload(id) => install(id, "merge", "slice-merge"),
         Script::MergeInstall(id) => {
-            home(NO_HOME) + SAFE + &MERGE_INSTALL.replace("@ID@", id.as_str())
+            home(NO_HOME)
+                + SAFE
+                + &MERGE_STAGED.replace("@ID@", id.as_str())
+                + "./slice-merge install"
+        }
+        Script::MergeUpgrade(id, app) => {
+            home(NO_HOME)
+                + SAFE
+                + &MERGE_STAGED.replace("@ID@", id.as_str())
+                + &format!("./slice-merge --app {} upgrade", app.as_str())
         }
         Script::Merge(app, merge) => home(NO_HOME) + SAFE + MERGE + &merge_command(app, merge),
     };

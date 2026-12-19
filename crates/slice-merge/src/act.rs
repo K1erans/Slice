@@ -1,4 +1,5 @@
-//! AM-23, AM-25 and AM-26's writes: the `Slice merge` check run, merges with the head pinned, and branch updates.
+//! AM-23, AM-25 and AM-26's writes: the `Slice merge` check run, merges with the head pinned, the comment saying why
+//! the App merged, and branch updates.
 //!
 //! [`output`] is pure: a verdict in, the check run's status, title and summary out. Its reason lines are the same
 //! [`slice_core::rules::Reason::text`] Slice's queue shows.
@@ -7,7 +8,7 @@ use crate::github::{Auth, Error, Github, Reply, Token, status_error};
 use crate::read::{CHECK_NAME, OwnCheck, RULES_PATH};
 use crate::state::Pauser;
 use serde_json::json;
-use slice_core::rules::{Decision, Method, Mode, Outcome, Verdict};
+use slice_core::rules::{Decision, Id, Method, Mode, Outcome, SETTINGS_PATH, Verdict};
 
 /// A check run's state on GitHub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,12 +67,21 @@ pub fn output(s: &Situation) -> CheckOutput {
             ),
         ),
         Headline::Paused(p) => (
-            format!("Paused by {}", p.by),
+            if p.keep_updating_branches {
+                format!("Paused by {}, still updating branches", p.by)
+            } else {
+                format!("Paused by {}", p.by)
+            },
             format!(
                 "**Paused** by {} since {}. The App merges nothing here until it's resumed; the verdict below \
-                 applies once it is.\n\n{}",
+                 applies once it is.{}\n\n{}",
                 clip(&p.by, LONGEST_FIELD),
                 utc(p.at),
+                if p.keep_updating_branches {
+                    " Branches are still brought up to date."
+                } else {
+                    ""
+                },
                 verdict_text(s.decision)
             ),
         ),
@@ -120,8 +130,8 @@ fn headline<'a>(s: &Situation<'a>) -> Headline<'a> {
     }
 }
 
-/// The check run's colour for each headline (Q1): never red for waiting on a person; red only for a broken rules
-/// file, which stops every merge.
+/// The check run's colour for each headline (Q1): never red for waiting on a person; red only for a broken rules or
+/// review settings file, which stops every merge.
 fn conclusion(h: &Headline) -> Status {
     use Conclusion::*;
     match h {
@@ -140,6 +150,8 @@ fn conclusion(h: &Headline) -> Status {
 /// GitHub's limits: a title we keep to one short line, and a summary of at most 65,535 characters.
 const MAX_TITLE: usize = 100;
 const MAX_SUMMARY: usize = 65_535;
+/// GitHub's limit on a comment's body, in characters; counted here in bytes, which is never fewer.
+const MAX_COMMENT: usize = 65_536;
 /// Room kept for the "left out" line.
 const FOOTER_ROOM: usize = 100;
 /// The most of a pauser's name or GitHub's message the summary repeats.
@@ -183,7 +195,8 @@ fn verdict_text(d: &Decision) -> String {
     };
     let head = match &o.rule {
         None => format!(
-            "**{word}**: the rules file can't be used, so the App merges nothing in this repository."
+            "**{word}**: {} can't be used, so the App merges nothing in this repository.",
+            broken_files(o)
         ),
         Some(rule) if rule.mode == Mode::Automatic => format!(
             "**{word}** under rule **{}**, which merges automatically ({}).",
@@ -204,6 +217,18 @@ fn verdict_text(d: &Decision) -> String {
         }
     }
     with_lines(head, &lines, "reasons")
+}
+
+/// Which files a verdict without a rule blames, by path: the rules file, the review settings file, or both.
+fn broken_files(o: &Outcome) -> String {
+    let blames = |id: Id| o.verdict.reasons().iter().any(|r| r.id == id);
+    let rules = format!("the rules file `{RULES_PATH}`");
+    let settings = format!("the review settings file `{SETTINGS_PATH}`");
+    match (blames(Id::RulesFile), blames(Id::SettingsFile)) {
+        (true, true) => format!("{rules} and {settings}"),
+        (false, true) => settings,
+        _ => rules,
+    }
 }
 
 /// `head`, then one `- ` line per item, cut to fit [`MAX_SUMMARY`] with a last line counting the `noun` left out.
@@ -409,6 +434,76 @@ pub fn merge(
         409 => Ok(Merge::HeadMoved(refusal(&reply))),
         403 | 405 | 422 => Ok(Merge::Refused(refusal(&reply))),
         _ => Err(status_error(reply.status, &reply.body)),
+    }
+}
+
+/// The comment posted once GitHub confirms a merge: the rule, the merge method, the merged head (7 characters) and a
+/// line for each thing the rule checked that held (`met`). The rule's name and the lines come from the rules file and
+/// pull request content, so they show as written ([`literal`]) and the comment is cut to GitHub's limit, with a last
+/// line counting the lines left out.
+pub fn merge_comment(rule: &str, method: Method, head: &str, met: &[String]) -> String {
+    let short: String = head.chars().take(7).collect();
+    let mut out = format!(
+        "**Auto-merged** by Slice merge under rule **{}** ({}, at {short}).",
+        literal(&clip(rule, LONGEST_FIELD)),
+        method_name(method)
+    );
+    let lines: Vec<String> = met.iter().map(|line| literal(line)).collect();
+    let total: usize = out.len() + lines.iter().map(|l| l.len() + 7).sum::<usize>();
+    let budget = if total <= MAX_COMMENT {
+        MAX_COMMENT
+    } else {
+        MAX_COMMENT - FOOTER_ROOM
+    };
+    for (i, line) in lines.iter().enumerate() {
+        let gap = if i == 0 { "\n\n" } else { "\n" };
+        // `- ✓ ` is 6 bytes.
+        if out.len() + gap.len() + 6 + line.len() > budget {
+            out.push_str(&format!(
+                "\n- …and {} more left out: GitHub limits a comment's length",
+                lines.len() - i
+            ));
+            return out;
+        }
+        out.push_str(gap);
+        out.push_str("- \u{2713} ");
+        out.push_str(line);
+    }
+    out
+}
+
+/// `text` as Markdown that renders it as written, on one line, and mentions no one: control characters and line
+/// breaks become spaces, each character Markdown or GitHub reads specially gets a backslash, and an invisible word
+/// joiner follows each `@` so GitHub doesn't turn `@name` into a mention (a backslash doesn't stop that).
+fn literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\u{2028}' | '\u{2029}' => out.push(' '),
+            c if c.is_control() => out.push(' '),
+            '@' => out.push_str("\\@\u{2060}"),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '#' | '!' | '|' | '~' | '&' | '$'
+            | ':' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `POST /repos/{repo}/issues/{pr}/comments`: one comment on the pull request's conversation.
+pub fn comment(gh: &Github, token: &Token, repo: &str, pr: u64, body: &str) -> Result<(), Error> {
+    let reply = gh.send(
+        Auth::Token(token),
+        "POST",
+        &format!("/repos/{repo}/issues/{pr}/comments"),
+        &json!({ "body": body }),
+    )?;
+    match reply.status {
+        200..=299 => Ok(()),
+        status => Err(status_error(status, &reply.body)),
     }
 }
 

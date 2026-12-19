@@ -283,6 +283,28 @@ pub enum Service {
     },
 }
 
+/// A release build: the release workflow's run number and commit (`SLICE_BUILD_NUMBER` and `SLICE_BUILD_SHA` at
+/// compile time). Slice and the `slice-merge` it carries share one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Build {
+    pub number: u64,
+    /// The commit, 40 hex digits.
+    pub sha: String,
+}
+
+impl Build {
+    /// The build named by `number` and `sha` as the release workflow sets them: `None` when either is missing, the
+    /// number isn't one, or the sha isn't 40 hex digits.
+    pub fn from_env(number: Option<&str>, sha: Option<&str>) -> Option<Build> {
+        let number = number?.trim().parse().ok()?;
+        let sha = sha?.trim();
+        (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Build {
+            number,
+            sha: sha.to_ascii_lowercase(),
+        })
+    }
+}
+
 /// What `slice-merge --app <name> status --json` prints (one line) and `install` prints when it's done.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
@@ -290,6 +312,10 @@ pub struct Status {
     pub app_id: u64,
     /// `slice-merge`'s version.
     pub version: String,
+    /// The release build `slice-merge` came from; `None` for a development build, or from a server older than the
+    /// field. Slice compares builds when both sides have one, else versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<Build>,
     pub service: Service,
     /// Seconds between polls.
     pub interval_secs: u64,
@@ -587,6 +613,14 @@ pub struct Pauser {
     pub by: String,
     /// Unix seconds.
     pub at: i64,
+    /// The App still brings branches up to date while this pause holds; it never merges. Off unless asked for
+    /// (`slice-merge pause --keep-updating-branches`), and left out of the file when off, so older files read the same.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keep_updating_branches: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// `pause.json`.
@@ -599,15 +633,22 @@ pub struct Pause {
 }
 
 impl Pause {
-    /// Who paused `repo`: `all` first, then the repository itself, whatever the case of either name (GitHub's names
-    /// ignore case).
+    /// The pause `repo` obeys: `all` first, then the repository itself, whatever the case of either name (GitHub's
+    /// names ignore case). When `all` keeps updating branches and the repository's own pause doesn't, the stricter
+    /// repository pause is the one obeyed: branches are updated only when every pause covering `repo` allows it.
     pub fn for_repo(&self, repo: &str) -> Option<&Pauser> {
-        self.all.as_ref().or_else(|| {
-            self.repos
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(repo))
-                .map(|(_, pauser)| pauser)
-        })
+        let own = self
+            .repos
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(repo))
+            .map(|(_, pauser)| pauser);
+        match (&self.all, own) {
+            (Some(all), Some(own)) if all.keep_updating_branches && !own.keep_updating_branches => {
+                Some(own)
+            }
+            (Some(all), _) => Some(all),
+            (None, own) => own,
+        }
     }
 }
 
@@ -644,6 +685,9 @@ pub enum Event {
         method: String,
         outcome: String,
         message: String,
+        /// For `merged`: one line per thing the rule checked that held, as the PR comment lists them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        met: Vec<String>,
     },
     /// A branch update. `outcome`: requested, refused, failed or cancelled.
     UpdateBranch { outcome: String, message: String },

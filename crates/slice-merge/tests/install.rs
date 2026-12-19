@@ -24,6 +24,7 @@ d=$(dirname "$0")
 echo "systemctl $*" >> "$d/calls"
 case "$*" in
   *" show "*) if [ -e "$d/show" ]; then cat "$d/show"; else printf 'ActiveState=active\nResult=success\n'; fi ;;
+  *" restart "*) if [ -e "$d/restart-fails" ]; then echo "Job failed." >&2; exit 1; fi ;;
 esac
 exit 0
 "#;
@@ -665,4 +666,174 @@ fn a_refusal_that_needs_no_app_name_comes_before_the_code_is_spent() {
     let e = s.err(&["install"], &s.grant("app-a", 1));
     assert!(e.contains("symbolic link"), "{e}");
     assert_eq!(s.exchanges(), 0, "the code is still unused");
+}
+
+/// Every file under `dir` with its bytes, sorted by path.
+fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                todo.push(entry.path());
+            } else {
+                files.push((entry.path(), std::fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+#[test]
+fn upgrade_installs_the_staged_build_restarts_every_app_and_keeps_their_key_config_and_state() {
+    let s = Server::new(false);
+    s.install("app-a", 1);
+    s.install("app-b", 2);
+    assert!(
+        s.run(&["--app", "app-a", "pause", "--all", "--by", "kk"], "")
+            .status
+            .success()
+    );
+    let path = s.app_dir("app-a").join("config.json");
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    config["interval_secs"] = json!(300);
+    std::fs::write(&path, config.to_string()).unwrap();
+    let kept = (
+        snapshot(&s.config_root().join("slice-merge")),
+        snapshot(&s.state_root().join("slice-merge")),
+    );
+
+    // An older build runs; Slice uploads this one to a staging folder and runs upgrade from there.
+    std::fs::write(s.home.join(BIN), "the old build").unwrap();
+    let staging = s.home.join(".local/share/slice/merge");
+    let id = "fedcba9876543210".repeat(4);
+    let upload = staging.join(&id).join("slice-merge");
+    std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), &upload).unwrap();
+    let exchanges = s.exchanges();
+    s.clear_calls();
+
+    let out = s.run_exe(&upload, &["--app", "app-a", "upgrade"], "");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1, "one line: {stdout}");
+    let status: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(status["app"], "app-a");
+    assert_eq!(status["app_id"], 1);
+    assert_eq!(status["interval_secs"], 300);
+    assert_eq!(status["pause"]["all"]["by"], "kk");
+    assert_eq!(
+        std::fs::read(s.home.join(BIN)).unwrap(),
+        std::fs::read(env!("CARGO_BIN_EXE_slice-merge")).unwrap()
+    );
+    assert_eq!(mode(&s.home.join(BIN)), 0o700);
+    assert!(!staging.join(&id).exists(), "the staging folder is gone");
+    let calls = s.calls();
+    for app in ["app-a", "app-b"] {
+        let restart = format!("systemctl --user restart slice-merge-{app}.service");
+        assert!(calls.contains(&restart), "{restart} in {calls:?}");
+    }
+    assert!(
+        !calls.iter().any(|c| c.contains("enable")),
+        "the service files stay as they are: {calls:?}"
+    );
+    assert_eq!(s.exchanges(), exchanges, "no code is exchanged");
+    assert_eq!(
+        (
+            snapshot(&s.config_root().join("slice-merge")),
+            snapshot(&s.state_root().join("slice-merge")),
+        ),
+        kept,
+        "keys, configs and state are untouched"
+    );
+
+    // The same build again: nothing to install; only the App asked for restarts, so a second Upgrade fixes a service
+    // that didn't restart the first time.
+    std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), &upload).unwrap();
+    s.clear_calls();
+    let again = s.run_exe(&upload, &["--app", "app-a", "upgrade"], "");
+    assert!(again.status.success());
+    let restarts: Vec<String> = s
+        .calls()
+        .into_iter()
+        .filter(|c| c.contains("restart"))
+        .collect();
+    assert_eq!(
+        restarts,
+        ["systemctl --user restart slice-merge-app-a.service"]
+    );
+    assert!(!staging.join(&id).exists());
+}
+
+#[test]
+fn upgrade_with_the_apps_config_broken_still_installs_restarts_and_clears_staging_then_says_why() {
+    let s = Server::new(false);
+    s.install("app-a", 1);
+    s.install("app-b", 2);
+    std::fs::write(s.app_dir("app-a").join("config.json"), "garbage").unwrap();
+    std::fs::write(s.home.join(BIN), "the old build").unwrap();
+    let staging = s.home.join(".local/share/slice/merge");
+    let id = "0123456789abcdef".repeat(4);
+    let upload = staging.join(&id).join("slice-merge");
+    std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), &upload).unwrap();
+    s.clear_calls();
+
+    let out = s.run_exe(&upload, &["--app", "app-a", "upgrade"], "");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is invalid"), "{stderr}");
+    assert!(
+        std::fs::read(s.home.join(BIN)).unwrap()
+            == std::fs::read(env!("CARGO_BIN_EXE_slice-merge")).unwrap(),
+        "the new build is installed"
+    );
+    assert!(!staging.join(&id).exists(), "the staging folder is gone");
+    let calls = s.calls();
+    for app in ["app-a", "app-b"] {
+        let restart = format!("systemctl --user restart slice-merge-{app}.service");
+        assert!(calls.contains(&restart), "{restart} in {calls:?}");
+    }
+}
+
+/// rc1: the App's config broken and its service not restarting: upgrade says both, not only the config.
+#[test]
+fn upgrade_with_the_apps_config_broken_and_its_service_not_restarting_says_both() {
+    let s = Server::new(false);
+    s.install("app-a", 1);
+    std::fs::write(s.app_dir("app-a").join("config.json"), "garbage").unwrap();
+    std::fs::write(s.tools().join("restart-fails"), "").unwrap();
+    s.clear_calls();
+    let out = s.run(&["--app", "app-a", "upgrade"], "");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is invalid"), "{stderr}");
+    assert!(
+        stderr.contains("app-a's service didn't restart"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn upgrade_of_an_app_this_server_doesnt_have_changes_nothing() {
+    let s = Server::new(true);
+    s.install("app-a", 1);
+    std::fs::write(s.home.join(BIN), "the old build").unwrap();
+    s.clear_calls();
+    let out = s.run(&["--app", "app-c", "upgrade"], "");
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(std::fs::read(s.home.join(BIN)).unwrap(), b"the old build");
+    assert!(s.calls().is_empty(), "{:?}", s.calls());
+    for args in [
+        &["upgrade", "now"][..],
+        &["--config", "/x", "upgrade", "--all"],
+    ] {
+        assert!(s.err(args, "").contains("usage"), "{args:?}");
+    }
 }

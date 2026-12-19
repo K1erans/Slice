@@ -5,13 +5,13 @@
 //! reader never sees half a file. The log is JSON lines, capped at two files of 4 MiB. Writers (the App and any
 //! number of CLI calls) take the folder's `lock` file in turn, so a pause or the older log is never lost to a race.
 
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+pub use slice_core::merge_app::{EVERY_REPO, Entry, Event, Pause, Pauser};
 
 #[cfg(test)]
 mod tests;
@@ -26,40 +26,6 @@ const OLD_LOG: &str = "log.1.jsonl";
 const LOCK: &str = "lock";
 /// The size at which the current log is moved over the previous one.
 const LOG_CAP: u64 = 4 * 1024 * 1024;
-/// The repository name of log entries about every repository: a pause or resume of everything, or an error that
-/// isn't about one repository.
-pub const EVERY_REPO: &str = "*";
-
-/// Who paused, and when.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Pauser {
-    /// Their name, as given to `slice-merge pause --by`, else `$USER`.
-    pub by: String,
-    /// Unix seconds.
-    pub at: i64,
-}
-
-/// `pause.json`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Pause {
-    /// Everything is paused.
-    pub all: Option<Pauser>,
-    /// Paused repositories, `owner/name`, lowercased (an older file may hold other cases; they match too).
-    pub repos: BTreeMap<String, Pauser>,
-}
-
-impl Pause {
-    /// Who paused `repo`: `all` first, then the repository itself, whatever the case of either name (GitHub's names
-    /// ignore case).
-    pub fn for_repo(&self, repo: &str) -> Option<&Pauser> {
-        self.all.as_ref().or_else(|| {
-            self.repos
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(repo))
-                .map(|(_, pauser)| pauser)
-        })
-    }
-}
 
 /// The pause file in `dir`. Missing: nothing paused. Unreadable or invalid: `Err`, which callers treat as paused.
 pub fn read_pause(dir: &Path) -> Result<Pause, String> {
@@ -170,50 +136,6 @@ pub(crate) fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     result
-}
-
-/// One line of the decision log.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Entry {
-    /// Unix seconds.
-    pub at: i64,
-    /// `owner/name`.
-    pub repo: String,
-    /// The pull request, when there is one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pr: Option<u64>,
-    /// The head commit judged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub head: Option<String>,
-    /// What happened.
-    #[serde(flatten)]
-    pub event: Event,
-}
-
-/// What a log line records.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Event {
-    /// A pull request's verdict changed. `verdict`: ready, waiting, blocked, none (no rule applies) or error.
-    Verdict {
-        verdict: String,
-        rule: Option<String>,
-        reasons: Vec<String>,
-    },
-    /// A merge attempt. `outcome`: merged, head_moved, refused, failed or cancelled (paused).
-    Merge {
-        method: String,
-        outcome: String,
-        message: String,
-    },
-    /// A branch update. `outcome`: requested, refused, failed or cancelled.
-    UpdateBranch { outcome: String, message: String },
-    /// Someone paused the repository (or everything: repo [`EVERY_REPO`]).
-    Pause { by: String },
-    /// Someone resumed it.
-    Resume { by: String },
-    /// Something went wrong reading or writing GitHub.
-    Error { message: String },
 }
 
 /// Appends `entry` to `dir/log.jsonl`, first moving a full log (4 MiB) over `log.1.jsonl`.

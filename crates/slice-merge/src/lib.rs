@@ -11,6 +11,9 @@
 //! - [`read`]: GitHub -> snapshots; [`act`]: check runs, merges, branch updates.
 //! - [`state`]: the pause file and the decision log; [`jev`]: Jev on the server; [`webhook`]: optional deliveries.
 //! - [`poll`]: the loop that ties them together.
+//! - [`install`]: installs or upgrades an App on this server from a bundle Slice sends (AM-32); [`service`]: its
+//!   `systemd --user` unit or launchd agent; [`status`]: what `status` prints and what the poller records;
+//!   [`setup`]: `slice-merge setup` from a terminal (AM-36).
 //!
 //! Building for a server: `cargo build --release -p slice-merge --target x86_64-unknown-linux-musl` gives one static
 //! binary. `ring` (TLS, the App's JWT, webhook signatures) compiles C, and Rust's build tools look for a musl C
@@ -21,10 +24,14 @@ pub mod act;
 pub mod auth;
 pub mod config;
 pub mod github;
+pub mod install;
 pub mod jev;
 pub mod poll;
 pub mod read;
+pub mod service;
+pub mod setup;
 pub mod state;
+pub mod status;
 pub mod webhook;
 
 #[cfg(test)]

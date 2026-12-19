@@ -9,6 +9,7 @@ pub mod fixture;
 pub mod harness;
 pub mod inbox;
 pub mod job;
+pub mod merge_app;
 pub mod protocol;
 pub mod read;
 pub mod rules;

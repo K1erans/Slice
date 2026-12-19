@@ -913,3 +913,146 @@ fn one_pass_that_cant_read_a_behind_pull_request_doesnt_update_its_branch_again(
     f.poll();
     assert_eq!(f.updates(1).len(), 1);
 }
+
+/// What the poll records while GitHub's rate limit holds until `until`.
+fn waiting(until: i64) -> String {
+    crate::github::Error::RateLimited { until }.to_string()
+}
+
+#[test]
+fn a_rate_limited_installation_waits_for_the_reset_and_logs_one_error() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+    let reset = crate::now() + 600;
+    f.fake.route_headers(
+        "GET",
+        "/repos/o/r",
+        403,
+        json!({"message": "API rate limit exceeded for installation ID 1."}),
+        &[
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", &reset.to_string()),
+        ],
+    );
+    let stats = f.poll();
+    assert_eq!(stats.errors, vec![waiting(reset)]);
+    assert!(stats.errors[0].starts_with("GitHub's rate limit: waiting until "));
+    assert!(stats.errors[0].ends_with(" UTC"));
+    f.fake.clear_requests();
+    for _ in 0..3 {
+        let stats = f.poll();
+        assert_eq!(stats.errors, vec![waiting(reset)]);
+    }
+    // The installation sent nothing more: no repository list, no token, no reads, no writes.
+    let sent: Vec<String> = f
+        .fake
+        .requests()
+        .iter()
+        .map(|r| r.path_only().to_string())
+        .collect();
+    assert!(sent.iter().all(|p| p == "/app/installations"), "{sent:?}");
+    let errors = f.log_kind("error");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0]["message"], json!(waiting(reset)));
+    assert!(f.checks().is_empty() && f.merges(1).is_empty());
+}
+
+#[test]
+fn a_rate_limit_hit_reading_one_pull_request_stops_the_rest_of_the_repository() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1), pr(2)]);
+    let reset = crate::now() + 600;
+    f.fake.route_headers(
+        "GET",
+        "/repos/o/r/pulls/1",
+        403,
+        json!({"message": "API rate limit exceeded"}),
+        &[
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", &reset.to_string()),
+        ],
+    );
+    let stats = f.poll();
+    assert_eq!(stats.errors, vec![waiting(reset)]);
+    assert!(f.fake.requests_to("GET", "/repos/o/r/pulls/2").is_empty());
+    assert!(f.checks().is_empty() && f.merges(1).is_empty() && f.merges(2).is_empty());
+    assert_eq!(f.poll().errors, vec![waiting(reset)]);
+    assert_eq!(f.log_kind("error").len(), 1);
+}
+
+#[test]
+fn a_rate_limit_on_the_apps_own_requests_waits_too() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+    f.fake.route_headers(
+        "GET",
+        "/app/installations",
+        429,
+        json!({"message": "You have exceeded a secondary rate limit."}),
+        &[("retry-after", "600")],
+    );
+    let stats = f.poll();
+    assert_eq!(stats.errors.len(), 1);
+    let Some(text) = stats.errors.last() else {
+        unreachable!()
+    };
+    assert!(
+        text.starts_with("GitHub's rate limit: waiting until "),
+        "{text}"
+    );
+    f.fake.clear_requests();
+    assert_eq!(f.poll().errors, stats.errors);
+    assert!(f.fake.requests().is_empty());
+    assert_eq!(f.log_kind("error").len(), 1);
+}
+
+#[test]
+fn once_the_wait_is_over_the_installation_is_polled_again() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+    f.fake.route_headers(
+        "GET",
+        "/repos/o/r",
+        429,
+        json!({"message": "slow down"}),
+        &[("retry-after", "1")],
+    );
+    assert_eq!(f.poll().errors.len(), 1);
+    f.fake
+        .route("GET", "/repos/o/r", 200, json!({"default_branch": "main"}));
+    std::thread::sleep(Duration::from_millis(2100));
+    let stats = f.poll();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    assert_eq!(stats.merges, 1);
+}
+
+#[test]
+fn the_last_error_of_a_poll_is_what_it_records() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+    assert_eq!(last_error(&f.poll()), None);
+    f.fake
+        .route("GET", "/repos/o/r", 500, json!({"message": "Server Error"}));
+    let stats = f.poll();
+    assert_eq!(last_error(&stats), stats.errors.last().cloned());
+    assert!(last_error(&stats).is_some_and(|e| e.contains("o/r")));
+}
+
+#[test]
+fn only_a_full_pass_records_the_poll() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+    f.poll();
+    f.fake.route(
+        "GET",
+        "/app/installations",
+        500,
+        json!({"message": "Server Error"}),
+    );
+    let failing = f.poll();
+    let path = f.state().join("status.json");
+    let recorded = || {
+        let text = std::fs::read_to_string(&path).unwrap();
+        serde_json::from_str::<status::PollRecord>(&text).unwrap()
+    };
+    let full = recorded();
+    assert!(full.error.is_some(), "{:?}", failing.errors);
+    // A webhook wakes one repository the poller already knows; that poll goes fine.
+    let one = f.poller.poll_once(Some(REPO));
+    assert_eq!(one.repos, 1);
+    assert_eq!(recorded(), full, "the failing full pass still shows");
+}

@@ -105,3 +105,25 @@ fn urls_must_be_https_unless_they_name_this_machine() {
         }
     }
 }
+
+#[test]
+fn apps_are_the_named_folders_with_a_config_sorted() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(apps_in(&dir.path().join("missing")).is_empty());
+    for (name, config) in [
+        ("zeta", true),
+        ("alpha", true),
+        ("empty", false),
+        ("Bad Name", true),
+        ("-x", true),
+    ] {
+        let app = dir.path().join(name);
+        std::fs::create_dir(&app).unwrap();
+        if config {
+            std::fs::write(app.join("config.json"), "{}").unwrap();
+        }
+    }
+    std::fs::write(dir.path().join("file"), "").unwrap();
+    let names: Vec<_> = apps_in(dir.path()).iter().map(|a| a.to_string()).collect();
+    assert_eq!(names, ["alpha", "zeta"]);
+}

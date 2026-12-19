@@ -10,6 +10,10 @@
 //! shown on the check run and not sent again until the key changes. A pass that fails to write keeps no key, so the
 //! next pass tries again.
 //!
+//! An installation GitHub rate-limits is left alone until the limit lifts: its repositories aren't listed or read,
+//! each pass records "GitHub's rate limit: waiting until <time> UTC", and the log gets one error per episode.
+//! After every full pass the poller records when it finished and its last error ([`status::record_poll`]).
+//!
 //! [`Poller::run`] polls everything every interval, and a repository early when a webhook delivery or a finished Jev
 //! score sends a [`Wake`] for it. Wakes never put off the next full pass, and wake-driven polls of one repository are
 //! at least [`WAKE_GAP`] apart: wakes in between wait and are polled together.
@@ -18,10 +22,11 @@ use crate::Wake;
 use crate::act::{self, Merge, Situation, method_name};
 use crate::auth::{AppKey, Apps};
 use crate::config::{self, Config};
-use crate::github::{Github, Token};
+use crate::github::{self, Auth, Github, Token};
 use crate::jev::{JevJob, JevServer};
 use crate::read::{FilePatch, OwnCheck, PrRead, Reader};
 use crate::state::{self, EVERY_REPO, Entry, Event, Pauser};
+use crate::status::{self, PollRecord};
 use crate::webhook::{self, Listener};
 use slice_core::rules::{
     Applies, Condition, Decision, Id, JevResult, Mergeable, Method, Mode, RulesFile, Severity,
@@ -79,6 +84,8 @@ pub struct Poller {
     prs: HashMap<(String, u64), Seen>,
     /// Where the last pass failed (a repository, or [`EVERY_REPO`]) -> the error text, logged once per change.
     errors: HashMap<String, String>,
+    /// Installations GitHub rate-limited -> when the limit lifts, Unix seconds.
+    limited: HashMap<u64, i64>,
 }
 
 /// What the poller remembers about one open pull request.
@@ -157,6 +164,7 @@ impl Poller {
             installations: HashMap::new(),
             prs: HashMap::new(),
             errors: HashMap::new(),
+            limited: HashMap::new(),
         })
     }
 
@@ -187,7 +195,22 @@ impl Poller {
             stats.repos += 1;
             self.poll_repo(&repo, installation, now, &mut stats);
         }
+        // Only a full pass speaks for the App: a webhook's poll of one repository mustn't hide a failing full pass.
+        if only.is_none() {
+            let record = PollRecord {
+                at: crate::now(),
+                error: last_error(&stats),
+            };
+            // Best effort: a status that can't be written doesn't stop the polling.
+            let _ = status::record_poll(&self.config.state_dir, &record);
+        }
         stats
+    }
+
+    /// When `installation`'s rate limit lifts, while it holds at `now`.
+    fn waiting(&mut self, installation: u64, now: i64) -> Option<i64> {
+        self.limited.retain(|_, until| *until > now);
+        self.limited.get(&installation).copied()
     }
 
     /// Polls forever: everything every interval, and woken repositories in between.
@@ -255,6 +278,9 @@ impl Poller {
     fn list_repos(&mut self, now: i64, stats: &mut PollStats) {
         let installations = match self.apps.installations(now) {
             Ok(i) => i,
+            Err(e @ github::Error::RateLimited { .. }) => {
+                return self.failed(EVERY_REPO, e.to_string(), stats);
+            }
             Err(e) => {
                 let message = format!("Can't list the App's installations: {e}");
                 self.failed(EVERY_REPO, message, stats);
@@ -264,15 +290,24 @@ impl Poller {
         let mut listed = HashMap::new();
         let mut trouble = vec![];
         for installation in &installations {
-            match self.apps.repos(installation.id, now) {
+            let repos = match self.waiting(installation.id, now) {
+                Some(until) => Err(github::Error::RateLimited { until }),
+                None => self.apps.repos(installation.id, now),
+            };
+            match repos {
                 Ok(repos) => {
                     listed.extend(repos.into_iter().map(|r| (r, installation.id)));
                 }
                 Err(e) => {
-                    trouble.push(format!(
-                        "Can't list the repositories of the installation on {}: {e}",
-                        installation.account
-                    ));
+                    if let github::Error::RateLimited { until } = e {
+                        // Its repositories say so when polled; until then they keep what they had.
+                        self.limited.insert(installation.id, until);
+                    } else {
+                        trouble.push(format!(
+                            "Can't list the repositories of the installation on {}: {e}",
+                            installation.account
+                        ));
+                    }
                     listed.extend(
                         self.installations
                             .iter()
@@ -293,14 +328,29 @@ impl Poller {
     }
 
     fn poll_repo(&mut self, repo: &str, installation: u64, now: i64, stats: &mut PollStats) {
+        if let Some(until) = self.waiting(installation, now) {
+            // Already logged by the repository that hit the limit: one error per episode.
+            stats
+                .errors
+                .push(github::Error::RateLimited { until }.to_string());
+            return;
+        }
         let read = self.apps.token(installation, now).and_then(|token| {
             let read = self
                 .reader
-                .repo(&self.github, &token, repo, &self.bot_login, now)?;
-            Ok((token, read))
+                .repo(&self.github, &token, repo, &self.bot_login, now);
+            // A pull request that hit the limit is only one of `read.errors`: ask the client.
+            if let Some(until) = self.github.limited(Auth::Token(&token)) {
+                return Err(github::Error::RateLimited { until });
+            }
+            Ok((token, read?))
         });
         let (token, read) = match read {
             Ok(r) => r,
+            Err(e @ github::Error::RateLimited { until }) => {
+                self.limited.insert(installation, until);
+                return self.failed(repo, e.to_string(), stats);
+            }
             Err(e) => return self.failed(repo, format!("Can't read {repo}: {e}"), stats),
         };
         if read.errors.is_empty() {
@@ -712,6 +762,11 @@ fn record(
         );
         *last = Some(message);
     }
+}
+
+/// The error a poll records in `status.json`: its last.
+fn last_error(stats: &PollStats) -> Option<String> {
+    stats.errors.last().cloned()
 }
 
 /// The webhook secret: a private file, whitespace trimmed, not empty.

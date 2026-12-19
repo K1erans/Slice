@@ -5,6 +5,10 @@
 //! rate limit. It keeps the 20,000 most recently used URLs, and at most 64 MiB of their bodies, so a service running
 //! for months stays bounded. Writes ([`Github::send`]) and GraphQL are never cached.
 //!
+//! When GitHub says a credential hit its rate limit (403 or 429 with `x-ratelimit-remaining: 0` or `retry-after`),
+//! the client sends nothing more with that credential (the App's JWT, or one installation's token) until the reset,
+//! at most an hour: each such request fails at once with [`Error::RateLimited`].
+//!
 //! Secrets (the App's JWT, installation tokens) only ever travel in the `Authorization` header. No error, log line
 //! or `Debug` output holds one: [`Error`] carries GitHub's own `message`, never a request header.
 
@@ -28,12 +32,18 @@ const MAX_PAGES: usize = 50;
 const MAX_CACHED: usize = 20_000;
 /// Bytes of kept bodies (as GitHub sent them); past this the least recently used are dropped.
 const MAX_CACHED_BYTES: usize = 64 << 20;
+/// The longest the client waits out a rate limit before trying again.
+const MAX_WAIT: i64 = 3600;
+/// The wait when GitHub signals a rate limit without saying until when.
+const DEFAULT_WAIT: i64 = 60;
 
 /// The HTTP client for one GitHub (`https://api.github.com`, or a test's fake).
 pub struct Github {
     base: String,
     agent: ureq::Agent,
     cache: Mutex<Cache>,
+    /// Credential (see [`credential`]) -> when its rate limit lifts, Unix seconds.
+    limits: Mutex<HashMap<String, i64>>,
     sent: AtomicU64,
     not_modified: AtomicU64,
 }
@@ -100,6 +110,8 @@ pub enum Error {
     Graphql(String),
     /// The reply wasn't the JSON expected.
     Decode(String),
+    /// GitHub's rate limit for this credential holds until `until` (Unix seconds); nothing is sent before then.
+    RateLimited { until: i64 },
 }
 
 impl fmt::Display for Error {
@@ -114,6 +126,9 @@ impl fmt::Display for Error {
             }
             Error::Graphql(e) => write!(f, "GitHub's GraphQL API said: {e}"),
             Error::Decode(e) => write!(f, "Couldn't read GitHub's reply: {e}"),
+            Error::RateLimited { until } => {
+                write!(f, "GitHub's rate limit: waiting until {}", utc(*until))
+            }
         }
     }
 }
@@ -136,6 +151,7 @@ impl Github {
             base: base.trim_end_matches('/').to_string(),
             agent: agent(TIMEOUT),
             cache: Mutex::new(Cache::default()),
+            limits: Mutex::new(HashMap::new()),
             sent: AtomicU64::new(0),
             not_modified: AtomicU64::new(0),
         }
@@ -233,7 +249,7 @@ impl Github {
     }
 
     /// POST, PATCH or PUT `body` to `path`. Never cached. Every HTTP status is `Ok`: callers decide what a 409 or a
-    /// 422 means. Only a broken connection or a body that isn't JSON is an error.
+    /// 422 means. Only a broken connection, a body that isn't JSON or a rate limit is an error.
     pub fn send(&self, auth: Auth, method: &str, path: &str, body: &Value) -> Result<Reply, Error> {
         let url = self.url(path)?;
         let (status, _, text) = self.call(method, &url, auth, None, Some(body))?;
@@ -274,6 +290,21 @@ impl Github {
         }
     }
 
+    /// When `auth`'s rate limit lifts, while it holds.
+    pub fn limited(&self, auth: Auth) -> Option<i64> {
+        let now = crate::now();
+        let mut limits = self.limits.lock().unwrap_or_else(|e| e.into_inner());
+        let key = credential(auth);
+        match limits.get(&key) {
+            Some(&until) if until > now => Some(until),
+            Some(_) => {
+                limits.remove(&key);
+                None
+            }
+            None => None,
+        }
+    }
+
     /// Requests sent so far.
     pub fn requests(&self) -> Stats {
         Stats {
@@ -308,6 +339,9 @@ impl Github {
         etag: Option<&str>,
         body: Option<&Value>,
     ) -> Result<(u16, Headers, String), Error> {
+        if let Some(until) = self.limited(auth) {
+            return Err(Error::RateLimited { until });
+        }
         let authorization = match auth {
             Auth::Jwt(jwt) => Some(format!("Bearer {jwt}")),
             Auth::Token(token) => Some(format!("token {}", token.secret())),
@@ -346,12 +380,33 @@ impl Github {
             etag: header("etag"),
             next: header("link").and_then(|l| next_link(&l)),
         };
+        let (remaining, reset, retry_after) = (
+            header("x-ratelimit-remaining"),
+            header("x-ratelimit-reset"),
+            header("retry-after"),
+        );
         let text = response
             .body_mut()
             .with_config()
             .limit(MAX_REPLY)
             .read_to_string()
             .map_err(|e| Error::Network(e.to_string()))?;
+        if matches!(status, 403 | 429) {
+            let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let message = body["message"].as_str().unwrap_or_default();
+            if let Some(until) = rate_limit_until(
+                status,
+                remaining.as_deref(),
+                reset.as_deref(),
+                retry_after.as_deref(),
+                message,
+                crate::now(),
+            ) {
+                let mut limits = self.limits.lock().unwrap_or_else(|e| e.into_inner());
+                limits.insert(credential(auth), until);
+                return Err(Error::RateLimited { until });
+            }
+        }
         Ok((status, headers, text))
     }
 }
@@ -499,6 +554,84 @@ impl Cache {
 struct Headers {
     etag: Option<String>,
     next: Option<String>,
+}
+
+/// When a `status` reply with these rate-limit headers and GitHub's `message` lets the credential send again, or
+/// `None` when it isn't a rate limit. `retry-after` (seconds) wins, then `x-ratelimit-reset` (Unix seconds) when
+/// `x-ratelimit-remaining` is 0; a limit GitHub signals without a usable time waits [`DEFAULT_WAIT`]. Always at least
+/// a second ahead of `now`, at most [`MAX_WAIT`].
+pub(crate) fn rate_limit_until(
+    status: u16,
+    remaining: Option<&str>,
+    reset: Option<&str>,
+    retry_after: Option<&str>,
+    message: &str,
+    now: i64,
+) -> Option<i64> {
+    if !matches!(status, 403 | 429) {
+        return None;
+    }
+    let exhausted = remaining.is_some_and(|r| r.trim() == "0");
+    let retry_after = retry_after.and_then(|r| {
+        let r = r.trim();
+        // Seconds; a number too long to parse is "a long time".
+        match r.parse::<u64>() {
+            Ok(secs) => Some(i64::try_from(secs).unwrap_or(i64::MAX)),
+            Err(_) if !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()) => Some(i64::MAX),
+            Err(_) => None,
+        }
+    });
+    let reset = reset.and_then(|r| r.trim().parse::<i64>().ok());
+    let until = if let Some(secs) = retry_after {
+        now.saturating_add(secs)
+    } else if exhausted {
+        reset.unwrap_or(now + DEFAULT_WAIT)
+    } else if status == 429
+        || message
+            .to_ascii_lowercase()
+            .contains("secondary rate limit")
+    {
+        now + DEFAULT_WAIT
+    } else {
+        return None;
+    };
+    Some(until.clamp(now + 1, now + MAX_WAIT))
+}
+
+/// Unix seconds as `2026-12-19 03:04:05 UTC`.
+fn utc(secs: i64) -> String {
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
+/// A credential's key for its rate limit: the App, one installation (its token's hash: the token itself is never
+/// kept outside [`Token`]), or anonymous.
+fn credential(auth: Auth) -> String {
+    use std::hash::{Hash, Hasher};
+    match auth {
+        Auth::Jwt(_) => "app".into(),
+        Auth::Token(token) => {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            token.secret().hash(&mut hasher);
+            format!("installation {:x}", hasher.finish())
+        }
+        Auth::None => "anonymous".into(),
+    }
 }
 
 /// Cache keys keep the App's and installations' reads apart: the same URL can answer differently.

@@ -9,6 +9,7 @@
 //! and the webhook secret each live in their own file that only the service user can read ([`read_private`]).
 
 use serde::Deserialize;
+use slice_core::merge_app::AppName;
 use std::path::{Path, PathBuf};
 
 #[cfg(test)]
@@ -68,6 +69,11 @@ fn default_state_dir() -> PathBuf {
     }
 }
 
+/// One App's state folder, which `install` writes into its config: `<default state folder>/apps/<app>`.
+pub fn app_state_dir(app: &AppName) -> PathBuf {
+    default_state_dir().join("apps").join(app.as_str())
+}
+
 fn default_interval() -> u64 {
     INTERVAL_SECS
 }
@@ -86,19 +92,81 @@ fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// The config file to read: `explicit` (from `--config`), else `$SLICE_MERGE_CONFIG`, else
-/// `$XDG_CONFIG_HOME/slice-merge/config.json`, else `~/.config/slice-merge/config.json`.
-pub fn path(explicit: Option<&Path>) -> PathBuf {
+/// The config file to read, in order: `explicit` (`--config`); `app`'s, `<root>/apps/<app>/config.json`
+/// ([`app_dir`]); `$SLICE_MERGE_CONFIG`; the only App's when [`apps`] finds exactly one; else
+/// `<root>/config.json` (a hand-made single-App setup, as before). With several Apps and no `app`: an error naming
+/// them and `--app <name>`. `<root>` is [`root`].
+pub fn path(explicit: Option<&Path>, app: Option<&AppName>) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
-        return p.to_path_buf();
+        return Ok(p.to_path_buf());
+    }
+    if let Some(app) = app {
+        let path = app_dir(app).join("config.json");
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(match apps().as_slice() {
+            [] => {
+                format!("There's no merge App named {app} on this server, and none is installed.")
+            }
+            apps => format!(
+                "There's no merge App named {app} on this server. Its Apps are: {}.",
+                names(apps)
+            ),
+        });
     }
     if let Some(p) = std::env::var_os("SLICE_MERGE_CONFIG").filter(|v| !v.is_empty()) {
-        return PathBuf::from(p);
+        return Ok(PathBuf::from(p));
     }
+    match apps().as_slice() {
+        [] => Ok(root().join("config.json")),
+        [only] => Ok(app_dir(only).join("config.json")),
+        apps => Err(format!(
+            "This server runs several merge Apps ({}); pick one with --app <name>.",
+            names(apps)
+        )),
+    }
+}
+
+fn names(apps: &[AppName]) -> String {
+    apps.iter()
+        .map(AppName::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `$XDG_CONFIG_HOME/slice-merge`, else `~/.config/slice-merge`.
+pub fn root() -> PathBuf {
     match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join("slice-merge/config.json"),
-        None => home().join(".config/slice-merge/config.json"),
+        Some(dir) => PathBuf::from(dir).join("slice-merge"),
+        None => home().join(".config/slice-merge"),
     }
+}
+
+/// One App's folder: `<root>/apps/<app>`, holding `config.json`, `app.pem` and `webhook-secret`.
+pub fn app_dir(app: &AppName) -> PathBuf {
+    root().join("apps").join(app.as_str())
+}
+
+/// The Apps installed here: every `<root>/apps/<name>` with a `config.json`, sorted.
+pub fn apps() -> Vec<AppName> {
+    apps_in(&root().join("apps"))
+}
+
+/// The folders in `dir` named like an App that hold a `config.json`, sorted.
+fn apps_in(dir: &Path) -> Vec<AppName> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut apps: Vec<AppName> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let app = AppName::parse(entry.file_name().to_str()?).ok()?;
+            entry.path().join("config.json").is_file().then_some(app)
+        })
+        .collect();
+    apps.sort();
+    apps
 }
 
 /// Reads and checks the config at `path`. The error names the file and what's wrong with it.

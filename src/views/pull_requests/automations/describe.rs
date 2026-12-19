@@ -73,6 +73,20 @@ pub(super) fn condition(c: &Condition) -> String {
         Condition::DeclaredDoor(None) => "declares no door".into(),
         Condition::AnyOneWay => "a chapter is one-way".into(),
         Condition::DoorsDisagree => "declared and assessed doors disagree".into(),
+        // Merge rules' own conditions: Automations can't hold them yet.
+        Condition::LabelAbsent(_)
+        | Condition::OnlyTouches(_)
+        | Condition::NeverTouches(_)
+        | Condition::FilesAtMost(_)
+        | Condition::ApprovedBy(_)
+        | Condition::NoUnresolvedThreads
+        | Condition::ChecksPassed(_)
+        | Condition::TwoWayDoorsOnly
+        | Condition::DeclaredDoorMatches
+        | Condition::BotScore(_)
+        | Condition::Jev(_)
+        | Condition::AllFilesReviewed
+        | Condition::NoUnpublishedComments => String::new(),
     }
 }
 

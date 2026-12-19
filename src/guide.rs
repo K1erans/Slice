@@ -27,22 +27,7 @@ use serde::{Deserialize, Serialize};
 // ---------------------------------------------------------------------------
 // The guide (what the agent writes)
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DoorKind {
-    /// Cheap and easy to reverse.
-    TwoWay,
-    /// Destructive or hard to reverse.
-    OneWay,
-}
-
-impl DoorKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            DoorKind::OneWay => "One-way",
-            DoorKind::TwoWay => "Two-way",
-        }
-    }
-}
+pub use slice_core::rules::DoorKind;
 
 /// Per-chapter "merge danger" call.
 #[derive(Clone, Debug, Serialize, Deserialize)]

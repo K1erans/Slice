@@ -191,6 +191,20 @@ fn control(ed: &Editor, i: usize, k: &Kit) -> El {
         Condition::DoorsDisagree => note(
             "The door the description declares differs from the one the guide assessed. Waits for that guide.",
         ),
+        // Merge rules' own conditions: the editor can't add them, so there is nothing to edit.
+        Condition::LabelAbsent(_)
+        | Condition::OnlyTouches(_)
+        | Condition::NeverTouches(_)
+        | Condition::FilesAtMost(_)
+        | Condition::ApprovedBy(_)
+        | Condition::NoUnresolvedThreads
+        | Condition::ChecksPassed(_)
+        | Condition::TwoWayDoorsOnly
+        | Condition::DeclaredDoorMatches
+        | Condition::BotScore(_)
+        | Condition::Jev(_)
+        | Condition::AllFilesReviewed
+        | Condition::NoUnpublishedComments => col(),
     }
 }
 

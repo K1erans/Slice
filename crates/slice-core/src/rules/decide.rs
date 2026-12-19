@@ -4,7 +4,7 @@ use super::checks;
 use super::condition::{Check, Ctx, Id, Mode, check};
 use super::file::{MergeRule, MergeRules, Method, ParseError};
 use super::review;
-use super::snapshot::{Mergeable, PrState, ReviewDecision, ReviewState, Snapshot};
+use super::snapshot::{CheckState, Mergeable, PrState, ReviewDecision, ReviewState, Snapshot};
 use super::verdict::{Reason, Verdict};
 use super::words::has_label;
 
@@ -270,6 +270,18 @@ fn mergeable(snap: &Snapshot, rule: &MergeRule) -> Option<Reason> {
     let base = snap.base.as_str();
     match snap.mergeable {
         Mergeable::Clean | Mergeable::Unstable | Mergeable::Draft => None,
+        // GitHub says BLOCKED while a required check still runs; that check's own reason waits. Reviews it still
+        // wants are someone's to give, so those stay blocked.
+        Mergeable::Blocked
+            if !matches!(
+                snap.review_decision,
+                Some(ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested)
+            ) && checks::results_on_head(snap)
+                .iter()
+                .any(|r| r.required && r.state == CheckState::Pending) =>
+        {
+            None
+        }
         Mergeable::Blocked => Some(Reason::blocked(
             Id::Mergeable,
             "",

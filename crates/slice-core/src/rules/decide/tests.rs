@@ -157,6 +157,46 @@ fn unsatisfied_branch_protection_is_blocked() {
 }
 
 #[test]
+fn branch_protection_waiting_only_on_required_checks_waits() {
+    // GitHub says BLOCKED while a required check still runs: the check's own reason says so, and it waits.
+    let snap = Snapshot {
+        mergeable: Mergeable::Blocked,
+        checks: vec![check("ci / test", CheckState::Pending, true, "h2")],
+        ..pr()
+    };
+    let reasons = floor(&snap, Mode::Ask);
+    assert_eq!(
+        reasons,
+        vec![Reason::waiting(
+            Id::RequiredChecks,
+            "ci / test",
+            "ci / test is still running"
+        )]
+    );
+    assert!(matches!(
+        Verdict::from_reasons(reasons),
+        Verdict::Waiting(_)
+    ));
+    // Reviews GitHub still wants are someone's to give: blocked.
+    let snap = Snapshot {
+        review_decision: Some(ReviewDecision::ReviewRequired),
+        ..snap
+    };
+    assert!(
+        texts(&floor(&snap, Mode::Ask)).contains(&"GitHub's branch protection isn't satisfied")
+    );
+    // With every required check done, BLOCKED is someone else's to fix.
+    let snap = Snapshot {
+        mergeable: Mergeable::Blocked,
+        checks: vec![check("ci / test", CheckState::Passed, true, "h2")],
+        ..pr()
+    };
+    assert!(
+        texts(&floor(&snap, Mode::Ask)).contains(&"GitHub's branch protection isn't satisfied")
+    );
+}
+
+#[test]
 fn behind_the_base_waits_for_an_automatic_rule_without_approvals_and_blocks_otherwise() {
     let snap = Snapshot {
         mergeable: Mergeable::Behind,

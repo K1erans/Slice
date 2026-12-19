@@ -6,9 +6,9 @@ The App runs as the `slice-merge` program, one user service per App. Slice creat
 
 What the App does on each poll, every 30 seconds by default:
 
-- It reads the rules file from the default branch of every repository it is installed on.
+- It reads the rules file and the review settings file from the default branch of every repository it is installed on.
 - It posts a `Slice merge` check run on each pull request's head commit with the verdict and its reasons.
-- It merges a Ready pull request under an automatic rule, with the head commit pinned.
+- It merges a Ready pull request under an automatic rule, with the head commit pinned, then comments on the pull request with what the rule checked.
 - For rules that need zero approvals, it asks GitHub to update a branch that is behind its base.
 - It writes every verdict change, merge and pause to its decision log.
 
@@ -106,16 +106,19 @@ From Slice:
 - In the merge queue, click **Pause this repository** or **Pause everything**. A banner shows who paused it and when. Click **Resume** or **Resume everything** in the banner to undo it.
 - In **Settings → Merge App**, click **Pause everything** on the App. Click **Resume everything** to undo it.
 
+By default a paused App also stops updating branches. To keep pull requests up to date with their base while nothing merges, turn on **Keep updating branches** next to the pause buttons before you pause. The switch is off when Slice starts. The banner, or the paused line in Settings, says when a pause keeps updating branches.
+
 Slice records your GitHub login as the person who paused. Connect GitHub in Slice to pause or resume, from the queue or from Settings.
 
 From a terminal on the server:
 
 	~/.local/share/slice/merge/slice-merge --app <app> pause acme/slice --by kk
 	~/.local/share/slice/merge/slice-merge --app <app> pause --all --by kk
+	~/.local/share/slice/merge/slice-merge --app <app> pause --all --by kk --keep-updating-branches
 	~/.local/share/slice/merge/slice-merge --app <app> resume acme/slice --by kk
 	~/.local/share/slice/merge/slice-merge --app <app> resume --all --by kk
 
-Without `--by`, the App records `$USER`. While a repository is paused, its check runs say so, and the App merges nothing and updates no branch there.
+Without `--by`, the App records `$USER`. While a repository is paused, its check runs say so, and the App merges nothing there. It updates no branch either, unless the pause was made with `--keep-updating-branches`. Then the check run's title reads "Paused by kk, still updating branches", and its summary adds "Branches are still brought up to date." When everything and a repository are both paused, the pause of everything decides, except that branches are updated only when both pauses keep updating them. `slice-merge status` lists each pause and whether it keeps updating branches. `pause.json` and `status --json` store it as `keep_updating_branches`. The field is left out when it is off, so older pause files still load. In Slice, the Keep updating branches switch is kept per App. An App too old to know the flag makes Slice say to upgrade it first, then pause again.
 
 `--app <app>` picks the App. You can leave it out when the server runs one App.
 
@@ -123,7 +126,7 @@ Without `--by`, the App records `$USER`. While a repository is paused, its check
 
 The App logs every verdict change, merge, branch update, pause, resume and error.
 
-In Slice, click **History** in the merge queue. A panel opens on the right with the newest 200 entries for the connected repository, newest first.
+In Slice, click **History** in the merge queue. A panel opens on the right with the newest 200 entries for the connected repository, newest first. A merge lists each condition its rule met, the same lines as the [merge comment](#what-the-app-posts-when-it-merges).
 
 From a terminal on the server, print the log as JSON lines, for one repository or for all of them:
 
@@ -131,6 +134,22 @@ From a terminal on the server, print the log as JSON lines, for one repository o
 	~/.local/share/slice/merge/slice-merge --app <app> log
 
 The log is capped in size and survives restarts.
+
+## What the App posts when it merges
+
+When GitHub confirms a merge, the App posts one comment on the pull request:
+
+	**Auto-merged** by Slice merge under rule **Docs** (squash, at 4f2a1c9).
+
+	- ✓ Open and not a draft
+	- ✓ Not from a fork
+	- ✓ No conflicts, and branch protection is satisfied
+	- ✓ Required checks passed
+	- ✓ No changes requested
+	- ✓ Not labelled do-not-merge
+	- ✓ Only touches docs/** or **/*.md
+
+It names the rule, the merge method and the head commit, then lists each floor item, the approvals when the rule needs any, and each condition the rule met. The App comments once per merge. It doesn't comment when GitHub refuses the merge, when the head moves during the merge, or when a pause cancels it. When GitHub refuses the comment, the App logs the error and doesn't try again. The rule's name and each line show as written: the App escapes Markdown in them, so `docs/**` isn't bold and `@name` mentions no one. When the lines would pass GitHub's length limit for a comment, the last line says how many were left out. The App's **Pull requests: read and write** permission covers the comment.
 
 ## Set up the App from a terminal
 
@@ -152,9 +171,20 @@ The log is capped in size and survives restarts.
 
 ## Upgrade the App
 
-Run the setup again. In Slice, click **Set up again** on the App in **Settings → Merge App**. On the server, run `slice-merge setup` again.
+Slice shows each App's build next to its own: in **Settings → Merge App** next to the App's name, and in the queue's App line. A release of Slice and the `slice-merge` it carries share one build, the release workflow's run number and commit. "App build 413, same as Slice" means there is nothing to do. When a side has no build, such as a development build or a server from before builds were reported, that side shows its version string instead: "App 0.1.0 · Slice build 413", or "App 0.1.0, same as Slice" when neither has a build and the versions match.
 
-The upgrade replaces the program, key and service, and keeps the state folder. It keeps the fields you added to `config.json`: `interval_secs`, `jev_key_path`, `webhook`, `api_url` and `jev_url`. In Slice, setting up again for the same owner replaces that owner's entry.
+Slice offers Upgrade when the App's version or build differs from its own, older or newer. A build that only one side reports counts as a difference. Then the line turns gold, for example "App build 412 · Slice build 413", and Slice shows **Upgrade to build 413** in Settings and **Upgrade** in the queue.
+
+Upgrade needs no code from GitHub and changes nothing on GitHub. Over SSH, Slice uploads the `slice-merge` it carries to the server's staging folder, with the same check as setup, and runs it as `slice-merge --app <name> upgrade`. That command:
+
+1. installs itself as `~/.local/share/slice/merge/slice-merge` when its bytes differ from the one there;
+2. deletes the staging folders;
+3. when it installed a new program, restarts the service of every App on the server, because one program serves them all, and otherwise restarts the service of the App it was asked for;
+4. prints the App's status, which Slice shows.
+
+It never touches an App's key, `config.json`, state folder or service file. If the App's own service won't restart, Upgrade shows that error, and the new program stays installed. Another App's restart error is printed on the server only. When the App's `config.json` is broken, Upgrade still installs the program, restarts the services and deletes the staging folders, then shows the config error.
+
+Running the setup again also upgrades: **Set up again** in **Settings → Merge App**, or `slice-merge setup` on the server. That replaces the program, key and service, and keeps the state folder. It keeps the fields you added to `config.json`: `interval_secs`, `jev_key_path`, `webhook`, `api_url` and `jev_url`. In Slice, setting up again for the same owner replaces that owner's entry. While an upgrade runs, **Set up again** and **Create on GitHub** are off, so two installs never race on one server.
 
 ## Turn on webhooks
 
@@ -180,7 +210,7 @@ The App rejects deliveries without a valid signature and ignores duplicates.
 
 Slice needs a `slice-merge` build for the server's platform. It looks in these places, in order:
 
-1. Built into Slice. Release builds don't include it yet.
+1. Built into Slice. The Mac release build carries `slice-merge` for all three platforms, built by the release workflow.
 2. `~/.config/slice/merge-app/<platform>/slice-merge`, in Slice's config folder.
 3. `merge-app/<platform>/slice-merge` next to the `slice` program.
 4. `slice-merge` next to `slice`, when the server has the same platform as this computer. A development build puts it there after `cargo build -p slice-merge`.
@@ -206,6 +236,8 @@ The binary is `target/<arch>-unknown-linux-musl/release/slice-merge`. Copy it to
 ## Write merge rules
 
 The App and Slice read the same rules from `.github/slice-merge.yml` on the default branch. A rules file on another branch has no effect. Edit the rules in Slice under **Automations → Merge rules**, or by hand. [The spec's rules file](AUTO_MERGE.md#rules-file) has a full example.
+
+A personal merge rule lives on your device. To move it into the shared file, open it in the editor and click **Share this rule**. Slice shows the diff, then commits the file or opens a pull request. After a commit, Slice removes the personal copy. After a pull request, the personal rule stays, marked "Sharing in pull request #n", until the default branch's file holds a rule of that name. See [Share a personal rule](AUTO_MERGE.md#share-a-personal-rule).
 
 	version: 1
 	trusted: [kk]
@@ -251,16 +283,16 @@ Every rule also needs the floor, which you can't remove:
 | `touches` | Any changed file matches one of the globs. |
 | `only_touches` | Every changed file matches one of the globs. |
 | `never_touches` | No changed file matches any of the globs. |
-| `files_at_most` | At most this many files changed. Lock and generated files don't count. |
-| `lines_under` | Fewer than this many lines changed. Lock and generated files don't count. |
-| `risk_tier` | Slice's risk tier is one of `trivial`, `lite` and `full`. |
+| `files_at_most` | At most this many files changed. Noise files don't count: lock files, minified and bundled files (`.min.js`, `.min.css`, `.bundle.js`) and source maps (`.map`). Other generated files count. |
+| `lines_under` | Fewer than this many lines changed. Noise files don't count. |
+| `risk_tier` | Slice's risk tier is one of `trivial`, `lite` and `full`. A change that touches a sensitive path from the [review settings](#review-settings) is `full`. |
 | `approved_by` | One of the listed logins approved. |
 | `no_unresolved_threads: true` | No review thread is unresolved. |
 | `checks_passed` | Every named check passed on the head. A pending check is Waiting. A failed, cancelled or missing check is Blocked. |
 | `doors: two_way_only` | Slice's door assessment says every change is a two-way door. |
 | `declared_door_matches: true` | The door the author declared matches Slice's assessment. |
-| `bot_score` | A bot's newest score for the head is at least `at_least`. `from` is the bot's login. `find` is a template with exactly one `{n}`, such as `"Confidence score: {n}/5"`. |
-| `jev` | Every function-sized chunk of the changed code scores at least `at_least` (0 to 1) for each `statement`. Allowed only in `ask` rules for now. |
+| `bot_score` | A bot's newest score for the head is at least `at_least`. `from` is the bot's login. The bot's template is in the [review settings](#review-settings). Without one, the condition is Blocked. |
+| `jev` | Every function-sized chunk of the changed code scores at least `at_least` (0 to 1) for each `statement`. Noise files and files that match `jev.skip` in the review settings are left out. Any other changed file that Jev can't read, such as a binary, makes the condition Blocked and names the file. Allowed only in `ask` rules for now. |
 
 Door conditions count a `Slice / door` status only from a maintainer or someone in `trusted`. Renamed files count under both paths.
 
@@ -277,3 +309,27 @@ A bot score counts from a review on the head, a check run or commit status on th
 ### When the rules file is broken
 
 A missing, unreadable or wrong-version rules file stops all merges in that repository. The error shows on every pull request's `Slice merge` check run and above Slice's queue. Errors name the line.
+
+## Review settings
+
+Merge rules say only what a merge needs. How reviewers look at code is in `.github/slice-review.yml`, read from the default branch by the App and by Slice:
+
+	risk:
+	  sensitive: ["**/auth/**", "migrations/**"]
+	jev:
+	  skip: ["vendor/**"]
+	bots:
+	  "greptile-apps[bot]": { find: "Confidence score: {n}/5" }
+
+| Key | Meaning |
+| --- | --- |
+| `risk.sensitive` | Globs that make a change Full risk. Left out, the built-in list applies: `**/auth/**`, `**/crypto/**`, `**/security/**` and `**/*secret*`. `[]` means nothing is sensitive. |
+| `jev.skip` | Globs of files Jev leaves out, such as vendored binaries. |
+| `bots.<login>.find` | Where the bot's score sits in its posts: a template with exactly one `{n}`, such as `"Confidence score: {n}/5"`. Markdown, spacing and case don't matter. |
+
+Every section is optional. Edit the file in Slice under **Automations → Review settings**, which shows the diff and then commits the file or opens a pull request, or edit it by hand.
+
+- Without the file, the App uses the built-in settings: the built-in sensitive paths, no Jev skips and no bot templates. Slice uses the sensitive paths saved on your device for the repository instead of the built-in ones.
+- An empty file, or one with only comments, `---` or `~`, means the built-in settings.
+- With the file, its settings win in the App, the queue, Automations and AI review.
+- A broken file stops every merge in the repository, as a broken rules file does. The error and its line show on every `Slice merge` check run, which names `.github/slice-review.yml`.

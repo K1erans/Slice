@@ -1001,3 +1001,112 @@ fn every_app_row_lines_its_buttons_up_on_the_left() {
         }
     }
 }
+
+/// Fake merge App calls for a setup whose install stops after GitHub made the App: the server has its key, and its
+/// service is stopped. Each call is recorded.
+struct Unfinishes {
+    dir: tempfile::TempDir,
+    calls: Mutex<Vec<String>>,
+}
+
+impl Unfinishes {
+    fn record(&self, call: String) {
+        self.calls.lock().unwrap().push(call);
+    }
+}
+
+impl Calls for Unfinishes {
+    fn org(&self, _: &str) -> LocalResult<bool> {
+        Ok(false)
+    }
+    fn create(&self, _: &Owner, _: &dyn Fn(String), _: &AtomicBool) -> LocalResult<String> {
+        Ok("code".into())
+    }
+    fn stage(&self, _: &Host) -> LocalResult<BuildId> {
+        Ok(BuildId::of(b"staged"))
+    }
+    fn install(&self, _: &Host, _: &BuildId, _: &Grant) -> Result<Status, InstallFailed> {
+        Err(InstallFailed {
+            error: "The service didn't restart.".into(),
+            code_spent: true,
+            app: Some((AppName::parse("slice-merge-acme").unwrap(), 7)),
+            key_saved: true,
+            unsure: false,
+        })
+    }
+    fn apps(&self, _: &Host, _: &BuildId) -> LocalResult<Vec<OnServer>> {
+        Ok(Vec::new())
+    }
+    fn uninstall(&self, _: &Host, _: &AppName) -> LocalResult<()> {
+        Err("no".into())
+    }
+    fn upgrade(&self, _: &Host, _: &AppName) -> LocalResult<()> {
+        Err("no".into())
+    }
+    fn status(&self, host: &Host, app: &AppName) -> LocalResult<Status> {
+        self.record(format!("status {} {app}", host.as_str()));
+        Ok(Status {
+            service: Service::Stopped,
+            ..status(&set_up("acme", app.as_str(), host.as_str()))
+        })
+    }
+    fn pause(
+        &self,
+        _: &Host,
+        _: &AppName,
+        _: Option<&RepoName>,
+        _: &Login,
+        _: Change,
+    ) -> LocalResult<()> {
+        Err("no".into())
+    }
+    fn log(&self, _: &Host, _: &AppName, _: &RepoName, _: usize) -> LocalResult<Vec<Entry>> {
+        Err("no".into())
+    }
+    fn dir(&self) -> Option<std::path::PathBuf> {
+        Some(self.dir.path().to_path_buf())
+    }
+}
+
+/// A setup that stops after GitHub made the App, while Settings is open: closing its step shows the App's row with
+/// Finish install, without opening Settings again.
+#[test]
+fn an_unfinished_setup_closed_on_an_open_page_offers_finish_install_on_its_row() {
+    let fake = Arc::new(Unfinishes {
+        dir: tempfile::tempdir().unwrap(),
+        calls: Mutex::new(Vec::new()),
+    });
+    calls::install(fake.clone());
+    let mut rt = app();
+    open(&mut rt);
+    rt.update(|s, _| {
+        s.merge_apps
+            .start_setup("acme".into(), Host::parse("devbox").unwrap())
+    });
+    for _ in 0..200 {
+        if matches!(
+            rt.state.merge_apps.setup,
+            Some(Setup {
+                step: Step::Unfinished { .. },
+                ..
+            })
+        ) {
+            break;
+        }
+        run(&mut rt, 0.02);
+    }
+    assert!(rt.find("settings/merge-app/finish").is_some());
+    rt.click("settings/merge-app/close");
+    let key = "settings/merge-app/app/slice-merge-acme/finish";
+    for _ in 0..200 {
+        if rt.find(key).is_some() {
+            break;
+        }
+        run(&mut rt, 0.02);
+    }
+    assert!(rt.find(key).is_some(), "{:?}", texts(&rt));
+    assert_eq!(
+        fake.calls.lock().unwrap().clone(),
+        ["status devbox slice-merge-acme"]
+    );
+}

@@ -101,8 +101,12 @@ const NEW_STATEMENT: Bound = Bound::AtLeast(Score(WHEN_TRUE));
 
 /// Reads `text` into `c`. A number that isn't one leaves the number as it was; Save says so. A Jev statement keeps
 /// its direction and number while its words stay, or, while the number of statements stays, while it stays on its
-/// line (an edit in place); any other starts as [`NEW_STATEMENT`].
+/// line (an edit in place); any other starts as [`NEW_STATEMENT`]. Text that still reads as `c` ([`text_of`]) leaves
+/// it as it is, so Save never rewrites a condition the user didn't edit (a check named `build, deploy` stays one).
 pub(super) fn apply_text(c: &mut Condition, text: &str) {
+    if text == text_of(c) {
+        return;
+    }
     match c {
         Condition::Author(Authors::List(list))
         | Condition::ChangedPaths(list)

@@ -361,6 +361,25 @@ fn personal_only_conditions_cant_be_saved_in_a_shared_rule() {
     assert!(personal(&rt).iter().any(|r| r.name == "Draft rule v2"));
 }
 
+/// Save rewrites no condition the user left alone: a check named `build, deploy` stays one check when only the
+/// rule's name changed.
+#[test]
+fn saving_keeps_a_check_name_with_a_comma_when_only_the_name_changed() {
+    let checks = Condition::ChecksPassed(vec!["build, deploy".into()]);
+    let mut rt = app();
+    rt.set_viewport((1440., 900.), 1.);
+    let draft = vec![checks.clone()];
+    rt.update(move |s, _| page::scene_merge_draft(s, true, draft));
+    run(&mut rt, 0.3);
+    type_into(&mut rt, "automations/editor/name", " v2");
+    click(&mut rt, "automations/editor/confirm");
+    let rule = personal(&rt)
+        .into_iter()
+        .find(|r| r.name == "Draft rule v2")
+        .expect("saved");
+    assert_eq!(rule.conditions, vec![checks]);
+}
+
 #[test]
 fn a_door_condition_with_no_publishing_automation_warns_until_one_is_on() {
     let mut rt = open(page::scene_merge_warning);

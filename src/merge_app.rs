@@ -737,11 +737,15 @@ impl MergeApps {
                     // never run, so it doesn't replace the App that serves the owner now.
                     self.work.setup = None;
                     let step = match self.remember(set_up.clone(), key_saved) {
-                        Ok(()) => Step::Unfinished {
-                            set_up,
-                            error,
-                            key_saved,
-                        },
+                        Ok(()) => {
+                            // Its row needs a status for Finish install (or Remove) once the step closes.
+                            self.refresh(&set_up.app);
+                            Step::Unfinished {
+                                set_up,
+                                error,
+                                key_saved,
+                            }
+                        }
                         Err(e) => Step::Failed(format!("{error} {e}")),
                     };
                     if let Some(setup) = &mut self.setup {

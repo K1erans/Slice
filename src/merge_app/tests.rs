@@ -1528,6 +1528,67 @@ fn a_lost_answer_with_no_new_app_on_the_server_keeps_the_code_and_try_again_chec
     assert_eq!(apps.list.len(), 1);
 }
 
+/// Past [`KEEP_CODE`] the code can't install, but the server may still run the App it made: Try again asks the
+/// server first and adopts that App rather than creating a second one on GitHub.
+#[test]
+fn a_lost_answer_is_checked_on_the_server_even_after_the_code_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    install(Fake {
+        deploy_error: Some(lost()),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    apps.work.kept.as_mut().unwrap().expires = Instant::now();
+    assert!(!apps.keeps_code("acme"), "an expired code can't install");
+
+    let found = install(Fake {
+        apps: Mutex::new(vec![Ok(vec![made_by_the_code("slice-merge-acme", 77)])]),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(
+        matches!(step(&apps), Some(Step::Done { .. })),
+        "{:?}",
+        apps.setup
+    );
+    assert_eq!(
+        found.calls(),
+        [
+            "stage devbox",
+            "apps devbox",
+            "status devbox slice-merge-acme"
+        ],
+        "nothing created on GitHub"
+    );
+    assert_eq!(apps.list.len(), 1);
+
+    // With no such App there, the expired code is dropped and GitHub creates a new App.
+    let mut apps = MergeApps::default();
+    install(Fake {
+        deploy_error: Some(lost()),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    apps.work.kept.as_mut().unwrap().expires = Instant::now();
+    let none = install(Fake::new(&dir));
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert_eq!(
+        none.calls(),
+        [
+            "stage devbox",
+            "apps devbox",
+            "org acme",
+            "create acme org=false",
+            &format!("deploy devbox acme {CODE}"),
+        ]
+    );
+}
+
 #[test]
 fn a_lost_answer_the_server_cant_be_asked_about_keeps_the_code_and_says_so() {
     let dir = tempfile::tempdir().unwrap();

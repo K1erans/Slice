@@ -291,6 +291,44 @@ fn the_preview_judges_each_pull_request_with_its_first_reason() {
     );
 }
 
+/// While `.github/slice-review.yml` is broken the queue blocks every shared verdict: a shared draft's preview does
+/// too, with the queue's own reason, even on the pull request the draft alone makes Ready.
+#[test]
+fn a_shared_drafts_preview_is_blocked_while_the_review_settings_file_is_broken() {
+    use slice_core::rules::{ParseError, SettingsFile};
+    let mut rt = open(page::scene_merge_editor);
+    assert_eq!(
+        text_of(&rt, "automations/preview/1482/verdict").as_deref(),
+        Some("Ready")
+    );
+    let error = ParseError {
+        line: 2,
+        column: 3,
+        message: "unknown key `bots2`".into(),
+    };
+    rt.update(move |s, _| {
+        s.github.live.as_mut().unwrap().merge.settings = Some(SettingsFile::Broken(error.clone()));
+    });
+    run(&mut rt, 0.2);
+    let why = "The review settings file .github/slice-review.yml can't be read: line 2: unknown key `bots2`";
+    for n in [1482, 1479, 1475, 1471] {
+        assert_eq!(
+            text_of(&rt, &format!("automations/preview/{n}/verdict")).as_deref(),
+            Some("Blocked"),
+            "#{n}"
+        );
+        assert_eq!(
+            text_of(&rt, &format!("automations/preview/{n}/why")).as_deref(),
+            Some(why),
+            "#{n}"
+        );
+    }
+    assert_eq!(
+        text_of(&rt, "automations/preview/count").as_deref(),
+        Some("0 of 4 ready now")
+    );
+}
+
 #[test]
 fn personal_only_conditions_cant_be_saved_in_a_shared_rule() {
     let mut rt = app();

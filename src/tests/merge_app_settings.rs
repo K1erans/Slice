@@ -871,6 +871,47 @@ fn upgrade_shows_only_when_the_app_runs_another_version_and_pressing_it_starts_t
     assert!(!fake.calls().iter().any(|c| c.starts_with("org")));
 }
 
+/// A same-build App whose service isn't running (an unfinished setup closed, or a stopped service) gets Finish
+/// install on its row, which upgrades it in place; a running one doesn't.
+#[test]
+fn a_stopped_app_of_this_build_offers_finish_install_on_its_row() {
+    use crate::views::settings::merge_app as page;
+    let fake = Upgrades::install();
+    let mut rt = app();
+    let key = "settings/merge-app/app/slice-merge-kk/finish";
+    let kk = AppName::parse("slice-merge-kk").unwrap();
+    rt.update(|s, _| page::scene_current(s));
+    run(&mut rt, 0.2);
+    assert!(rt.find(key).is_none(), "running: nothing to finish");
+    for service in [
+        Service::Stopped,
+        Service::NotInstalled,
+        Service::Failed {
+            detail: "exit-code".into(),
+        },
+    ] {
+        let (kk, set) = (kk.clone(), service.clone());
+        rt.update(move |s, _| {
+            page::scene_current(s);
+            if let Some(Reading::Read { value, .. }) = s.merge_apps.status.get_mut(&kk) {
+                value.service = set.clone();
+            }
+        });
+        run(&mut rt, 0.2);
+        assert!(rt.find(key).is_some(), "{service:?}");
+        assert!(
+            rt.find("settings/merge-app/app/slice-merge-kk/upgrade")
+                .is_none()
+        );
+    }
+    rt.click(key);
+    run(&mut rt, 0.1);
+    assert_eq!(rt.state.merge_apps.upgrading, Some(kk));
+    assert_eq!(text_at(&rt, key).as_deref(), Some("Finishing…"));
+    finish(&mut rt, &fake);
+    assert_eq!(fake.calls()[0], "upgrade devbox slice-merge-kk");
+}
+
 #[test]
 fn each_app_row_has_its_own_keep_updating_branches_switch() {
     let mut rt = app();
@@ -939,20 +980,22 @@ fn every_app_row_lines_its_buttons_up_on_the_left() {
         rt.update(|s, _| crate::views::settings::merge_app::scene_list(s));
         run(&mut rt, 0.3);
         let all = rt.elements();
-        let x = |key: &str| {
+        let at = |key: &str| {
             all.iter()
                 .find(|e| !e.exiting && e.key.as_deref() == Some(key))
-                .unwrap_or_else(|| panic!("{key} at {size:?}"))
-                .rect[0]
+                .map(|e| e.rect[0])
         };
+        let x = |key: &str| at(key).unwrap_or_else(|| panic!("{key} at {size:?}"));
         for app in [
             "slice-merge-kk",
             "slice-merge-acme",
             "slice-merge-acme-labs",
         ] {
             let key = format!("settings/merge-app/app/{app}");
+            // The first control: Finish install on the stopped App, else Pause everything.
+            let first = at(&format!("{key}/finish")).unwrap_or_else(|| x(&format!("{key}/pause")));
             assert!(
-                (x(&format!("{key}/install")) - x(&format!("{key}/pause"))).abs() < 0.5,
+                (x(&format!("{key}/install")) - first).abs() < 0.5,
                 "{app} at {size:?}"
             );
         }

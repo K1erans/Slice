@@ -1832,6 +1832,56 @@ fn personal_jev_pure_rename(opened: Opened) {
 }
 
 one!(
+    a_new_jev_skip_reads_personal_jev_heads_again_without_the_skipped_files,
+    personal_jev_skip_changed
+);
+
+/// #42 changes src/a.rs and src/gen.rs, and gen.rs scores low. Once the review settings skip gen.rs, Slice reads the
+/// head again without it, so its low score stops counting.
+fn personal_jev_skip_changed(opened: Opened) {
+    fixture(Some(RULES));
+    settings_file(None);
+    prs(&[(42, pr(42, "@SHA@", "OPEN", &["backend"], "SUCCESS"))]);
+    fs::write(
+        "rest/repos_test_project_pulls_42_files_per_page_100.json",
+        json!([[
+            {"filename": "src/a.rs", "status": "modified", "additions": 1, "deletions": 0,
+             "patch": "@@ -1 +1,2 @@\n a\n+b"},
+            {"filename": "src/gen.rs", "status": "modified", "additions": 1, "deletions": 0,
+             "patch": "@@ -1 +1,2 @@\n g\n+gen"},
+        ]])
+        .to_string(),
+    )
+    .unwrap();
+    file_at("src/a.rs", "abc1234", "a\nb\n");
+    file_at("src/gen.rs", "abc1234", "g\ngen\n");
+    let mut detail = detail_42("main");
+    detail["changed_files"] = json!(2);
+    fs::write("rest/repos_test_project_pulls_42.json", detail.to_string()).unwrap();
+    let mut gql_detail: Value =
+        serde_json::from_str(&fs::read_to_string("gql/PullRequest.json").unwrap()).unwrap();
+    gql_detail["data"]["repository"]["pullRequest"]["changedFiles"] = json!(2);
+    gql("PullRequest", gql_detail);
+    let jev = fake(vec![Reply::Answer(|code| {
+        if code.contains("gen") { 0.2 } else { 0.95 }
+    })]);
+    let mut rt = open(opened);
+    use_jev(&mut rt, &jev, true);
+    personal_rules(&mut rt, vec![jev_rule(&[("makes network calls", 0.7)])]);
+    assert_eq!(asked(&jev).len(), 2);
+    let low = "Your rule Careful: “makes network calls”: src/gen.rs:1-2 scored 0.2, needs 0.7";
+    assert_eq!(
+        q(&rt).entry(42).unwrap().button(),
+        MergeButton::Disabled(low.into())
+    );
+    settings_file(Some("jev:\n  skip: [\"src/gen.rs\"]\n"));
+    tick(&mut rt);
+    wait(&mut rt);
+    assert_eq!(asked(&jev).len(), 2, "a.rs's score is cached");
+    assert_eq!(q(&rt).entry(42).unwrap().button(), MergeButton::Ready);
+}
+
+one!(
     personal_jev_reads_removed_lines_at_the_merge_base_and_keeps_its_work_when_the_base_moves,
     personal_jev_merge_base
 );

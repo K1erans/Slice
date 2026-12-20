@@ -318,21 +318,43 @@ fn a_broken_or_unread_settings_file_is_never_blamed_on_a_missing_template() {
 }
 
 /// f2's leftover: with the settings file broken, the editor's preview says on each pull request that Slice can't read
-/// the file, not that its bot has no template.
+/// the file, not that its bot has no template: a shared draft in the queue's words, a personal one briefly.
 #[test]
 fn the_preview_blames_a_broken_settings_file_not_a_missing_template() {
-    let rt = open(page::scene_merge_bot_template_broken);
-    let whys: Vec<String> = rt
-        .elements()
-        .into_iter()
-        .filter(|e| {
-            !e.exiting
-                && e.key
-                    .as_deref()
-                    .is_some_and(|k| k.starts_with("automations/preview/") && k.ends_with("/why"))
-        })
-        .filter_map(|e| e.text)
-        .collect();
+    let mut rt = open(page::scene_merge_bot_template_broken);
+    let whys = |rt: &Runtime<State>| -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| {
+                !e.exiting
+                    && e.key.as_deref().is_some_and(|k| {
+                        k.starts_with("automations/preview/") && k.ends_with("/why")
+                    })
+            })
+            .filter_map(|e| e.text)
+            .collect()
+    };
+    let shared = whys(&rt);
+    assert!(!shared.is_empty(), "the preview shows its reasons");
+    let file = format!("The review settings file {SETTINGS_PATH} can't be read: ");
+    assert!(shared.iter().all(|w| w.starts_with(&file)), "{shared:?}");
+    // A personal draft with the same condition: the queue doesn't block personal rules on the file.
+    rt.update(|s, _| {
+        let broken = s.github.live.as_ref().unwrap().merge.settings.clone();
+        page::scene_merge_draft(
+            s,
+            true,
+            vec![slice_core::rules::Condition::BotScore(
+                slice_core::rules::BotScore {
+                    from: "greptile-apps[bot]".into(),
+                    at_least: slice_core::rules::Score(4.0),
+                },
+            )],
+        );
+        s.github.live.as_mut().unwrap().merge.settings = broken;
+    });
+    run(&mut rt, 0.2);
+    let whys = whys(&rt);
     assert!(!whys.is_empty(), "the preview shows its reasons");
     assert!(whys.iter().all(|w| !w.contains("No template")), "{whys:?}");
     assert!(

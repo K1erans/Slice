@@ -242,25 +242,30 @@ fn small(label: impl Into<String>, variant: ButtonVariant) -> Button {
         .control_size(ControlSize::Small)
 }
 
-/// Upgrade to this Slice's version, when the App runs another: "Upgrading…" while it runs, off while any upgrade or
-/// setup runs.
+/// Upgrade to this Slice's version, when the App runs another: "Upgrading…" while it runs. Otherwise Finish install
+/// when its service isn't running (an install closed before it finished, or a service that stopped):
+/// "Finishing…" while it runs. Both upgrade in place, which writes a missing service and starts it. Off while any
+/// upgrade or setup runs.
 fn upgrade_button(s: &State, a: &SetUp, status: Option<&Status>, k: &Kit, key: &str) -> Option<El> {
-    if !status.is_some_and(outdated) {
-        return None;
-    }
+    let status = status?;
     let this = s.merge_apps.upgrading.as_ref() == Some(&a.app);
-    let label = if this {
-        "Upgrading…".to_owned()
-    } else {
-        format!("Upgrade to {}", carried())
+    let (label, name) = match (outdated(status), this) {
+        (true, true) => ("Upgrading…".to_owned(), "upgrade"),
+        (true, false) => (format!("Upgrade to {}", carried()), "upgrade"),
+        (false, _) if status.service == Service::Running => return None,
+        (false, true) => ("Finishing…".to_owned(), "finish"),
+        (false, false) => ("Finish install".to_owned(), "finish"),
     };
     let app = a.app.clone();
     Some(
         small(label, ButtonVariant::Neutral)
             .disabled(s.merge_apps.busy())
-            .on_press(move |s: &mut State| s.merge_apps.upgrade(&app))
+            .on_press(move |s: &mut State| match name {
+                "finish" => s.merge_apps.finish_install(&app),
+                _ => s.merge_apps.upgrade(&app),
+            })
             .build(k)
-            .key(format!("{key}/upgrade")),
+            .key(format!("{key}/{name}")),
     )
 }
 

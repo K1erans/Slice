@@ -92,8 +92,9 @@ enum Judged {
     No(String),
 }
 
-/// `rule` on `snap`. `broken`: the review settings file can't be read, so a bot score without a template in the
-/// built-in defaults is blamed on the file rather than on a missing template.
+/// `rule` on `snap`. `broken`: the review settings file can't be read (a personal draft: a shared one is Blocked on
+/// the file before it gets here), so a bot score without a template in the built-in defaults is blamed on the file
+/// rather than on a missing template.
 fn judge(
     rule: &MergeRule,
     snap: &rules::Snapshot,
@@ -181,10 +182,27 @@ fn merge_list(s: &State, rule: &MergeRule, shared: bool) -> (El, String) {
         crate::merge_queue::review_settings(s)
     };
     let broken = queue.is_some_and(|q| matches!(q.settings, Some(rules::SettingsFile::Broken(_))));
+    // The queue blocks every shared verdict while the review settings file is broken, whatever the rule says: a
+    // shared draft is judged the same, in the queue's own words.
+    let file_blocks = queue
+        .and_then(|q| q.settings.as_ref())
+        .filter(|file| shared && matches!(file, rules::SettingsFile::Broken(_)))
+        .and_then(|file| {
+            let draft = rules::RulesFile::Rules(rules::MergeRules {
+                version: rules::VERSION,
+                trusted: trusted.clone(),
+                rules: vec![rule.clone()],
+            });
+            rules::decide(&draft, file, &[], &rules::Snapshot::default()).shared
+        })
+        .and_then(|o| o.verdict.reasons().first().map(|r| r.text.clone()));
     let entries = queue.map(|q| q.entries.as_slice()).unwrap_or(&[]);
     let judged: Vec<(u32, Judged)> = entries
         .iter()
-        .map(|e| (e.number, judge(rule, &e.snap, &trusted, &settings, broken)))
+        .map(|e| match &file_blocks {
+            Some(why) => (e.number, Judged::Blocked(why.clone())),
+            None => (e.number, judge(rule, &e.snap, &trusted, &settings, broken)),
+        })
         .collect();
     let ready = judged.iter().filter(|(_, j)| matches!(j, Judged::Ready)).count();
     let mut list = col()

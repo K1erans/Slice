@@ -310,6 +310,11 @@ pub fn poll(s: &mut State) -> bool {
             Ok(read) => {
                 q.work.cache.keep(&read.facts);
                 let mine = for_decide(Some(&read.settings), device.clone());
+                // `jev.skip` picks the files personal Jev reads: under a new list every head is read again.
+                let before = for_decide(q.settings.as_ref(), device.clone());
+                if before.in_force().jev_skip != mine.in_force().jev_skip {
+                    q.work.jev.skip_changed();
+                }
                 let local = Local {
                     login: &live.repo.login,
                     shared: &read.settings,

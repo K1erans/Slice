@@ -14,7 +14,8 @@ pub struct Facts<'a> {
     pub pr: &'a PullRequest,
     /// The viewer's GitHub login.
     pub me: &'a str,
-    /// Changed files at this head, noise included (evaluation leaves noise out of counts).
+    /// Changed files at this head, noise included: the line count and the risk tier leave noise out, the file count
+    /// takes every file.
     /// `None`: not read yet.
     pub files: Option<&'a [Changed]>,
     /// Chapter doors a guide assessed for this head, in chapter order. `None`: no guide for this head yet.

@@ -253,8 +253,10 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             settings.git_email = email;
             let repos = std::mem::take(&mut s.repos);
             let accounts = std::mem::take(&mut s.accounts);
+            let merge_apps = std::mem::take(&mut s.merge_apps);
             *s = *demo;
             s.accounts = accounts;
+            s.merge_apps = merge_apps;
             s.settings = settings;
             s.repos = repos;
             local.target = None;
@@ -292,6 +294,8 @@ fn activate(s: &mut State, location: Location) {
     let mut local = std::mem::take(&mut s.local);
     let mut fresh = State::new();
     fresh.accounts = std::mem::take(&mut s.accounts);
+    // The merge Apps belong to this Slice, not the repository: a setup, upgrade or removal in progress carries on.
+    fresh.merge_apps = std::mem::take(&mut s.merge_apps);
     fresh.settings = s.settings.clone();
     fresh.diff_mode = s.diff_mode;
     fresh.sidebar_visible = s.sidebar_visible;

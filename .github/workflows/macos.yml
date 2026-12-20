@@ -111,7 +111,8 @@ jobs:
       - name: Build the merge App for macOS hosts
         run: |
           cargo build --release --locked -p slice-merge
-          install -D -m 755 target/release/slice-merge target/merge-app/macos-aarch64/slice-merge
+          mkdir -p target/merge-app/macos-aarch64
+          install -m 755 target/release/slice-merge target/merge-app/macos-aarch64/slice-merge
       # embedded-server and embedded-merge-app build the Slice servers and merge Apps into
       # `slice` itself, so the bundle keeps the four files the updater accepts
       # (src/updates/install.rs).

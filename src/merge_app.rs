@@ -269,8 +269,9 @@ enum Outcome {
 /// GitHub's code from a setup whose install failed, kept for Try again.
 struct Kept {
     grant: Grant,
-    /// When GitHub gave it: it's kept for [`KEEP_CODE`].
-    at: Instant,
+    /// [`KEEP_CODE`] after GitHub gave it: past this it can't install, but an `unsure` server may still have the App
+    /// it made.
+    expires: Instant,
     /// The server Slice couldn't tell the install's outcome on: Try again first asks it for the App the code made
     /// ([`made`]). `None` when the server said the code is unspent, so no App can have it.
     unsure: Option<Host>,
@@ -279,7 +280,16 @@ struct Kept {
 impl Kept {
     /// Whether it's `owner`'s and still good.
     fn serves(&self, owner: &str) -> bool {
-        self.grant.owner.eq_ignore_ascii_case(owner) && self.at.elapsed() < KEEP_CODE
+        self.owned_by(owner) && self.fresh()
+    }
+
+    fn owned_by(&self, owner: &str) -> bool {
+        self.grant.owner.eq_ignore_ascii_case(owner)
+    }
+
+    /// Whether the code is still good to install with.
+    fn fresh(&self) -> bool {
+        Instant::now() < self.expires
     }
 }
 
@@ -328,7 +338,9 @@ impl MergeApps {
 
     /// Starts Set up merge App for `owner` on `host`: checks the server and uploads `slice-merge` there, opens
     /// GitHub's Create page in the browser, then installs. With a code kept from a failed setup for `owner`
-    /// ([`MergeApps::keeps_code`]) it installs that App instead of opening GitHub. Replaces a finished or failed
+    /// ([`MergeApps::keeps_code`]) it installs that App instead of opening GitHub; when the server's answer to that
+    /// install was lost, it first asks the server for the App the code made, even once the code has expired.
+    /// Replaces a finished or failed
     /// setup; ignored while one runs, including a cancelled one whose deploy hasn't returned yet (its App must still
     /// be remembered), and while an upgrade or a removal runs (two installs would race on one server).
     pub fn start_setup(&mut self, owner: String, host: Host) {
@@ -345,7 +357,10 @@ impl MergeApps {
             });
             return;
         }
-        let kept = self.work.kept.take().filter(|kept| kept.serves(&owner));
+        // An expired code can't install, but while Slice couldn't tell whether the server used it, the server may run
+        // the App it made: `set_up` asks before it creates another.
+        let kept = (self.work.kept.take())
+            .filter(|kept| kept.serves(&owner) || (kept.owned_by(&owner) && kept.unsure.is_some()));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         self.work.setup = Some(SetupWork {
@@ -510,7 +525,7 @@ impl MergeApps {
         };
         self.work.kept = Some(Kept {
             grant,
-            at: Instant::now(),
+            expires: Instant::now() + KEEP_CODE,
             unsure,
         });
     }
@@ -867,8 +882,9 @@ fn set_up(
             }
         }
     }
-    let (grant, at) = match kept {
-        Some(kept) => (kept.grant, kept.at),
+    // An expired code that made no App there is dropped: GitHub creates a new one.
+    let (grant, expires) = match kept.filter(Kept::fresh) {
+        Some(kept) => (kept.grant, kept.expires),
         None => {
             let org = match calls.org(owner) {
                 Ok(org) => org,
@@ -887,7 +903,7 @@ fn set_up(
                         code: Secret::new(code),
                         owner: owner.login,
                     },
-                    Instant::now(),
+                    Instant::now() + KEEP_CODE,
                 ),
                 Err(e) => return failed(e),
             }
@@ -924,7 +940,7 @@ fn set_up(
                 error,
                 Some(Kept {
                     grant,
-                    at,
+                    expires,
                     unsure: Some(host.clone()),
                 }),
             )
@@ -946,7 +962,7 @@ fn set_up(
                 f.error,
                 Some(Kept {
                     grant,
-                    at,
+                    expires,
                     unsure: None,
                 }),
             ),

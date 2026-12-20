@@ -7,7 +7,8 @@
 //!
 //! Only statements a personal rule names and no shared rule that applies to the pull request names, and only on
 //! pull requests where that rule is one of the viewer's steps, are ever sent. Scores are cached on this device by [`cache_key`] in `jev-scores.json` (mode 0600, in Slice's
-//! config folder), so reopening a pull request or restarting Slice asks nothing again.
+//! config folder), so reopening a pull request or restarting Slice asks nothing again. A queue read that brings a
+//! different `jev.skip` reads every head's files again, since the skipped files decide which chunks are judged.
 //!
 //! One job runs at a time, off the UI thread. A failure other than a refused key (a rate limit, an overload, no
 //! connection) is shown on the step and not asked about again until the head changes or the viewer chooses Re-run.
@@ -65,6 +66,8 @@ struct Known {
 
 struct Job {
     heads: HashSet<HeadKey>,
+    /// Started before the review settings' `jev.skip` changed: what it read is dropped when it lands.
+    stale: bool,
     /// Heads asked again ignoring the cache.
     forced: HashSet<HeadKey>,
     handle: JoinHandle<Done>,
@@ -218,6 +221,7 @@ impl Personal {
             std::thread::spawn(move || run(&repo, asks, &base, &scores, path.as_deref(), refused));
         self.job = Some(Job {
             heads,
+            stale: false,
             forced,
             handle,
         });
@@ -245,6 +249,10 @@ impl Personal {
         } else if done.key_worked {
             self.refused = None;
         }
+        // Its scores still hold (they are keyed by the code), but not which files it read.
+        if job.stale {
+            return true;
+        }
         for (head, chunks) in done.chunks {
             let known = self.heads.entry(head).or_default();
             known.chunks = Some(chunks);
@@ -254,6 +262,15 @@ impl Personal {
             self.heads.entry(head).or_default().failed = Some(why);
         }
         true
+    }
+
+    /// The review settings' `jev.skip` changed, so which files are judged may have too: every head is read again,
+    /// and a job running now is stale.
+    pub(super) fn skip_changed(&mut self) {
+        self.heads.clear();
+        if let Some(job) = &mut self.job {
+            job.stale = true;
+        }
     }
 
     /// Forgets heads no pull request is at any more.

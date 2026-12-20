@@ -692,7 +692,7 @@ fn control(s: &State, ed: &Editor, i: usize, k: &Kit, layer: &mut Vec<El>) -> El
             i,
             "Files",
             "10",
-            "changed files at most, noise files left out",
+            "changed files at most, every changed file counts",
             k,
         ),
         Condition::Draft(draft) => segmented(

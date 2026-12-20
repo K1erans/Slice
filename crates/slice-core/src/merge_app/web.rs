@@ -328,20 +328,11 @@ pub(super) fn form_page(action: &str, manifest_json: &str) -> String {
     )
 }
 
-/// 32 hex digits from `/dev/urandom`, else a hash of the time, the process and a stack address.
-pub(super) fn random_state() -> String {
+/// 32 hex digits from `/dev/urandom`. There is no weaker fallback: the state is the setup callback's only CSRF guard.
+pub(super) fn random_state() -> Result<String, String> {
     let mut bytes = [0u8; 16];
-    let urandom = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
-    if urandom.is_err() {
-        let mut h = blake3::Hasher::new();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        h.update(&now.to_le_bytes());
-        h.update(&std::process::id().to_le_bytes());
-        h.update(&(&bytes as *const _ as usize).to_le_bytes());
-        bytes.copy_from_slice(&h.finalize().as_bytes()[..16]);
-    }
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| format!("Slice can't read random bytes from /dev/urandom ({e})."))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }

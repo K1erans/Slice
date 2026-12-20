@@ -252,6 +252,19 @@ fn an_unknown_key_names_its_line_wherever_it_is() {
 }
 
 #[test]
+fn a_key_with_a_multibyte_separator_is_an_error_naming_its_line() {
+    let e = err(
+        "version: 1\nrules:\n  - name: A\n    mode: ask\n    approvals: 0\n    risk–tier: lite\n",
+    );
+    assert_eq!(e.line, 6);
+    assert!(e.message.contains("risk–tier"), "{e}");
+
+    let e = err(&one_rule("      “touches”: [a]\n"));
+    assert_eq!(e.line, 7);
+    assert!(e.message.contains("touches"), "{e}");
+}
+
+#[test]
 fn a_missing_field_names_its_line() {
     let e = err("version: 1\nrules:\n  - name: A\n    mode: ask\n");
     assert_eq!(e.line, 3);

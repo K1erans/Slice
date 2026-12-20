@@ -250,6 +250,16 @@ fn a_number_needs_a_digit_before_its_point() {
 }
 
 #[test]
+fn a_template_starting_with_the_number_needs_a_digit_before_a_point() {
+    assert_eq!(find(&clean(".5/5"), "{n}/5"), None);
+    assert_eq!(find(&clean("Score: .5/5"), "{n}/5"), None);
+    assert_eq!(find(&clean("5/5"), "{n}/5"), Some(5.0));
+    assert_eq!(find(&clean("0.5/5"), "{n}/5"), Some(0.5));
+    assert_eq!(find(&clean("Score: 4/5"), "{n}/5"), Some(4.0));
+    assert_eq!(find(&clean("Looks good.4/5"), "{n}/5"), Some(4.0));
+}
+
+#[test]
 fn a_comment_edited_after_the_push_counts() {
     let s = with_comments(vec![comment(
         BOT,

@@ -826,8 +826,9 @@ fn match_at(text: &[char], start: usize, tokens: &[Token]) -> Option<f64> {
                 if i > 0 && (text[i - 1].is_ascii_digit() || text[i - 1] == '-') {
                     return None;
                 }
-                // Nor the digits after another number's point: "4.5" holds no score 5.
-                if i > 1 && text[i - 1] == '.' && text[i - 2].is_ascii_digit() {
+                // Nor digits after a point unless the point ends a word ("good.5/5"): "4.5" holds no score 5,
+                // and ".5" isn't one either.
+                if i > 0 && text[i - 1] == '.' && !(i > 1 && text[i - 2].is_alphabetic()) {
                     return None;
                 }
                 let end = number_end(text, i)?;

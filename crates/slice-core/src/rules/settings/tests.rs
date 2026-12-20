@@ -132,6 +132,18 @@ fn unknown_keys_are_errors_naming_their_line() {
 }
 
 #[test]
+fn a_key_with_a_multibyte_separator_is_an_error_naming_its_line() {
+    for (yaml, line, key) in [
+        ("risk:\n  sensitive–paths: []\n", 2, "sensitive–paths"),
+        ("jev:\n  “skip”: []\n", 2, "skip"),
+    ] {
+        let e = err(yaml);
+        assert_eq!(e.line, line, "{yaml:?}: {e}");
+        assert!(e.message.contains(key), "{yaml:?}: {e}");
+    }
+}
+
+#[test]
 fn a_key_with_no_value_is_an_error_naming_its_line() {
     let cases = [
         ("risk:\n", 1, "risk"),

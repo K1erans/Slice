@@ -59,7 +59,7 @@ pub(super) fn files_at_most(n: usize, snap: &Snapshot) -> Check {
 }
 
 /// Every changed path, noise included, then every old path of a renamed file. `None`: files not read yet.
-fn touched(snap: &Snapshot) -> Option<impl Iterator<Item = &str>> {
+pub(super) fn touched(snap: &Snapshot) -> Option<impl Iterator<Item = &str>> {
     let files = snap.files.as_deref()?;
     Some(
         files

@@ -846,8 +846,10 @@ fn key_before(yaml: &str, location: Location) -> Option<&str> {
     let colon = before.rfind(':').or_else(|| line.find(':'))?;
     let before = line[..colon].trim_end();
     let start = before
-        .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .map_or(0, |i| i + 1);
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| !(c.is_alphanumeric() || c == '_'))
+        .map_or(0, |(i, c)| i + c.len_utf8());
     let key = &before[start..];
     (!key.is_empty()).then_some(key)
 }

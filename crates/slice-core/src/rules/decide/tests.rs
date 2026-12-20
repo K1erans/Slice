@@ -1636,6 +1636,25 @@ fn a_rename_out_of_a_sensitive_folder_is_not_trivial() {
 }
 
 #[test]
+fn a_rename_out_of_a_touches_folder_matches_the_rule() {
+    let snap = Snapshot {
+        moved_from: vec!["src/check.rs".into()],
+        ..touching(&["lib/check.rs"])
+    };
+    let moves = rule(
+        "Moves",
+        Mode::Ask,
+        vec![Condition::ChangedPaths(vec!["src/**".into()])],
+    );
+    let decision = decide(&file(vec![moves]), &SettingsFile::Missing, &[], &snap);
+    assert!(
+        shared(&decision)
+            .met
+            .contains(&met(Id::ChangedPaths, "Changes src/check.rs"))
+    );
+}
+
+#[test]
 fn capitalised_sensitive_folders_are_not_trivial() {
     let trivial = rule(
         "Trivial",

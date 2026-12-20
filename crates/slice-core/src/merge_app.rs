@@ -517,7 +517,7 @@ impl Callback {
             .map_err(|e| format!("Slice can't listen on 127.0.0.1:{port} ({e})."))?;
         Ok(Callback {
             listener,
-            state: web::random_state(),
+            state: web::random_state()?,
         })
     }
 

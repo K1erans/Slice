@@ -4,6 +4,7 @@
 use super::condition::{Authors, Check, Id};
 use super::doors::{self, DoorKind, overall};
 use super::glob::glob;
+use super::paths::touched;
 use super::risk::{self, Tier};
 use super::snapshot::{PrState, Snapshot};
 use super::verdict::Reason;
@@ -83,16 +84,13 @@ pub(super) fn label(label: &str, snap: &Snapshot) -> Check {
     )
 }
 
-/// A changed file matches one of `patterns`.
+/// A changed path, or an old path of a renamed file, matches one of `patterns`.
 pub(super) fn changed_paths(patterns: &[String], snap: &Snapshot) -> Check {
-    let Some(files) = snap.files.as_deref() else {
+    let Some(mut paths) = touched(snap) else {
         return files_unknown(Id::ChangedPaths, snap);
     };
-    let hit = files
-        .iter()
-        .find(|f| patterns.iter().any(|p| glob(p, &f.path)));
-    match hit {
-        Some(f) => Check::Holds(format!("Changes {}", f.path)),
+    match paths.find(|path| patterns.iter().any(|p| glob(p, path))) {
+        Some(path) => Check::Holds(format!("Changes {path}")),
         None => Check::Skips(format!("No changed file matches {}", or_list(patterns))),
     }
 }

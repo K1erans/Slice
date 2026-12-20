@@ -17,7 +17,9 @@ The reviewer can comment at four levels: on a line, on a range, on a chapter, or
 
 How a chapter is read depends on its door ("read by risk"):
 - **Two-way door** chapters are cheap to undo. They show pseudocode and the whiteboard decisions with the code folded, then one multiple-choice check.
-- **One-way door** chapters get a call stack, before/after evidence, pseudocode, the code in full, and then 1–2 questions the reviewer answers in their own words. Jev grades those answers; in Slice it's a mock.
+- **One-way door** chapters get a call stack, before/after evidence, pseudocode, the code in full, and then 1–2 questions the reviewer answers in their own words. Jev grades those answers with the Typesafe key connected in Settings → Guided review → Connect Jev (`src/jev.rs`, `views/review/deep_read/jev.rs`). The demo guide grades with `mock_grade` instead.
+  - Every Jev call asks `jev-1.16.0`, TypeSafe's long-term support release, through `slice_core::rules::jev::MODEL`. The grading thresholds in `src/jev.rs` (`verdict`: miss below 0.4, generic below +0.3 specificity, partial below 0.7) were measured on an older model. Check them against live answers on `jev-1.16.0` before relying on them.
+  - The same key also scores the Jev statements of your personal merge rules ([MERGE_APP.md](MERGE_APP.md#jev-statements)).
 
 The **whiteboard** holds the decisions (stated, inferred, default or guess), "look here first", the hardest question, failures, things not verified and any plan deviations. It is a tab of the guide column, so it can sit beside the code. **Defend it** is a quiz on the whiteboard (a dialog).
 
@@ -168,7 +170,8 @@ Letters work with Caps Lock on. Keys route through `app::on_key` → `review::on
   - Account manages GitHub, Codex and Claude Code connections and the preferred harness. Sign out returns to Welcome.
   - Git includes identity, default branch, clone folder and discard confirmation.
   - Guided review includes model, standing instructions, sample plan context,
-    simulated Jev grading and folding generated files.
+    Jev grading (Connect Jev, and a switch to grade written answers) and
+    folding generated files.
   - Automatic fetch, force-push confirmation, review effort and test placement
     are visible with a “Coming later” badge and remain disabled.
   - Appearance includes navigation layout, compact file rows, built-in and

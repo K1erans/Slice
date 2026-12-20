@@ -4,13 +4,16 @@ pub mod actions;
 mod command;
 pub mod context;
 pub mod exec;
+pub mod fingerprint;
 #[cfg(any(test, feature = "fixture"))]
 pub mod fixture;
 pub mod harness;
 pub mod inbox;
 pub mod job;
+pub mod merge_app;
 pub mod protocol;
 pub mod read;
+pub mod rules;
 mod types;
 pub mod worktree;
 

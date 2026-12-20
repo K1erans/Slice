@@ -1,0 +1,7 @@
+version: 1
+rules:
+  - name: Small changes
+    mode: automatic
+    approvals: 0
+    when:
+      risk_tier: [trivial, lite]

@@ -1,0 +1,7 @@
+version: 1
+rules:
+  - name: Docs
+    mode: ask
+    approvals: 0
+    when:
+      only_touches: ["docs/**"]

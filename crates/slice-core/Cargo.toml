@@ -7,8 +7,10 @@ license = "MIT"
 
 [dependencies]
 blake3 = "1"
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+serde-saphyr = { version = "3", default-features = false, features = ["serialize", "deserialize"] }
 
 [features]
 # The temporary test repository and fixture harness tools, for tests in crates that use this one.

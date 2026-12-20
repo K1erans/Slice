@@ -1,0 +1,1 @@
+<!-- slice-merge-report v1 {"head":"abc1234","head_seen":1000,"jev":[{"statement":"makes no network calls","state":{"Scored":[{"chunk":"src/net.rs:1-1","score":0.2}]}}]} -->

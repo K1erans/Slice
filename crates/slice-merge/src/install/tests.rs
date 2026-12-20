@@ -1,0 +1,167 @@
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+const KEY: &str = "-----BEGIN RSA PRIVATE KEY-----\nSECRETBYTES\n-----END RSA PRIVATE KEY-----\n";
+
+const CODE: &str = "SECRETCODE123";
+
+#[test]
+fn a_grant_parses_with_whitespace_around_it() {
+    let text = format!("  \n{}\n", json!({"code": CODE, "owner": "o"}));
+    let grant = read_grant(text.as_bytes()).unwrap();
+    assert_eq!(grant.code.expose(), CODE);
+    assert_eq!(grant.owner, "o");
+}
+
+#[test]
+fn a_bad_grant_is_refused_without_quoting_it() {
+    for text in [
+        "null".to_string(),
+        "[]".into(),
+        json!({"code": 5, "owner": CODE}).to_string(),
+        json!({"code": CODE, "owner": "o", CODE: 1}).to_string(),
+        json!({"code": CODE}).to_string(),
+        json!({"app": "octo", "app_id": 3, "owner": "o", "key": KEY}).to_string(),
+        format!(
+            "{} {}",
+            json!({"code": CODE, "owner": "o"}),
+            json!({"code": CODE, "owner": "o"})
+        ),
+    ] {
+        let e = read_grant(text.as_bytes()).unwrap_err();
+        assert!(!e.contains("SECRET") && !e.contains("BEGIN"), "{e}");
+        assert!(e.contains("invalid"), "{e}");
+    }
+}
+
+#[test]
+fn a_grant_cut_off_says_it_didnt_arrive_whole() {
+    let whole = json!({"code": CODE, "owner": "o"}).to_string();
+    for cut in ["", "  ", &whole[..whole.len() - 1], &whole[..10]] {
+        assert_eq!(
+            read_grant(cut.as_bytes()).unwrap_err(),
+            "The setup data from Slice didn't arrive whole.",
+            "{cut:?}"
+        );
+    }
+}
+
+#[test]
+fn too_much_stdin_is_refused_before_parsing() {
+    let e = read_grant(std::io::repeat(b' ').take(MAX_GRANT as u64 + 10)).unwrap_err();
+    assert!(e.contains("too big"), "{e}");
+}
+
+#[test]
+fn the_config_keeps_added_fields_and_install_sets_its_own() {
+    let existing =
+        json!({"app_id": 1, "key_path": "/old", "interval_secs": 5, "webhook": {"listen": "x"}});
+    let Value::Object(existing) = existing else {
+        unreachable!()
+    };
+    let merged = merge_config(existing, 2, Path::new("/k.pem"), Path::new("/state"));
+    assert_eq!(
+        Value::Object(merged),
+        json!({"app_id": 2, "key_path": "/k.pem", "state_dir": "/state", "interval_secs": 5, "webhook": {"listen": "x"}})
+    );
+}
+
+#[test]
+fn the_binary_is_copied_0700_only_when_its_bytes_differ() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("exe");
+    std::fs::write(&exe, "build 2").unwrap();
+    let bin = dir.path().join("a/b/slice-merge");
+    assert_eq!(copy_binary(&exe, &bin), Ok(true));
+    assert_eq!(std::fs::read(&bin).unwrap(), b"build 2");
+    assert_eq!(
+        std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(copy_binary(&exe, &bin), Ok(false));
+    std::fs::write(&exe, "build 3").unwrap();
+    assert_eq!(copy_binary(&exe, &bin), Ok(true));
+    assert_eq!(std::fs::read(&bin).unwrap(), b"build 3");
+    assert_eq!(
+        std::fs::read(prev_path(&bin)).unwrap(),
+        b"build 2",
+        "the build it replaced is kept"
+    );
+    assert_eq!(
+        std::fs::read_dir(bin.parent().unwrap()).unwrap().count(),
+        2,
+        "no temp file left beside the binary and its previous build"
+    );
+    // The next build replaces the kept one.
+    std::fs::write(&exe, "build 4").unwrap();
+    assert_eq!(copy_binary(&exe, &bin), Ok(true));
+    assert_eq!(std::fs::read(prev_path(&bin)).unwrap(), b"build 3");
+    // Running from the installed copy: nothing to do.
+    assert_eq!(copy_binary(&bin, &bin), Ok(false));
+}
+
+#[test]
+fn a_symlinked_binary_is_refused_and_its_target_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("exe");
+    std::fs::write(&exe, "build").unwrap();
+    let target = dir.path().join("target");
+    std::fs::write(&target, "other").unwrap();
+    let bin = dir.path().join("slice-merge");
+    std::os::unix::fs::symlink(&target, &bin).unwrap();
+    assert!(
+        copy_binary(&exe, &bin)
+            .unwrap_err()
+            .contains("symbolic link")
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"other");
+}
+
+#[test]
+fn own_accepts_missing_and_own_paths_and_refuses_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(own(&dir.path().join("missing")), Ok(()));
+    assert_eq!(own(dir.path()), Ok(()));
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+    assert!(own(&link).unwrap_err().contains("symbolic link"));
+    // A dangling link too.
+    let dangling = dir.path().join("dangling");
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).unwrap();
+    assert!(own(&dangling).is_err());
+}
+
+#[test]
+fn only_build_id_folders_are_cleared_from_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "ab".repeat(32);
+    let keep = [
+        "AB".repeat(32),
+        "ab".repeat(31),
+        format!("{id}0"),
+        "g".repeat(64),
+        "slice-merge".into(),
+    ];
+    std::fs::create_dir_all(dir.path().join(&id).join("x")).unwrap();
+    for name in &keep {
+        std::fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    // A file named like an id, and a link to a folder outside, are left alone.
+    let id2 = "cd".repeat(32);
+    std::fs::write(dir.path().join(&id2), "").unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("precious"), "").unwrap();
+    let id3 = "ef".repeat(32);
+    std::os::unix::fs::symlink(outside.path(), dir.path().join(&id3)).unwrap();
+
+    clear_staging(dir.path());
+    assert!(!dir.path().join(&id).exists());
+    for name in keep.iter().chain([&id2, &id3]) {
+        assert!(
+            dir.path().join(name).symlink_metadata().is_ok(),
+            "{name} kept"
+        );
+    }
+    assert!(outside.path().join("precious").exists());
+    clear_staging(&dir.path().join("missing"));
+}

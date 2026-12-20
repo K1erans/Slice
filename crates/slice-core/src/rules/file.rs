@@ -738,6 +738,15 @@ fn located(location: Option<Location>, message: String) -> ParseError {
     }
 }
 
+/// Whether `yaml` holds nothing: no lines, or only blank lines and comments (after any byte order mark). Read from
+/// the text itself, never from the library's error words, which can quote a key or value of the file.
+pub(super) fn blank(yaml: &str) -> bool {
+    yaml.trim_start_matches('\u{feff}').lines().all(|line| {
+        let line = line.trim();
+        line.is_empty() || line.starts_with('#')
+    })
+}
+
 /// The YAML library's error in plain words, with its position moved into the fields. `yaml` gives the key the
 /// error is about, which the library's words often leave out.
 pub(super) fn library(error: serde_saphyr::Error, yaml: &str) -> ParseError {
@@ -745,7 +754,7 @@ pub(super) fn library(error: serde_saphyr::Error, yaml: &str) -> ParseError {
     if let Some(cut) = message.rfind(" at line ") {
         message.truncate(cut);
     }
-    if message.contains("end of input") {
+    if blank(yaml) {
         // Empty, or only comments: there is no other place to point at.
         return ParseError {
             line: 1,

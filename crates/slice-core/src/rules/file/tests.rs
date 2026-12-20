@@ -486,6 +486,19 @@ fn empty_or_non_mapping_input_errs_on_line_one() {
     }
 }
 
+/// A key or value reading "end of input" is no empty file: the error names it where it is.
+#[test]
+fn a_key_or_value_reading_end_of_input_is_no_empty_file() {
+    for (yaml, line) in [
+        ("version: 1\nrules: []\nend of input: 1\n", 3),
+        ("version: 1\nrules: \"end of input\"\n", 2),
+    ] {
+        let e = err(yaml);
+        assert!(!e.message.contains("empty"), "{yaml:?}: {e}");
+        assert_eq!(e.line, line, "{yaml:?}: {e}");
+    }
+}
+
 #[test]
 fn errors_say_plain_english_without_the_position_or_a_snippet() {
     let e = err("version: 1\nrules: []\nrulez: []\n");

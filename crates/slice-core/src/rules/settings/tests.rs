@@ -65,6 +65,19 @@ fn an_empty_file_or_an_empty_mapping_is_the_built_in_defaults() {
     assert!(built_in.jev_skip.is_empty() && built_in.bots.is_empty());
 }
 
+/// Only a file with nothing in it is empty: a key or value that reads "end of input", the library's words for an
+/// empty file, is still an error, not the built-in defaults.
+#[test]
+fn a_key_or_value_reading_end_of_input_is_no_empty_file() {
+    for yaml in [
+        "end of input: 1\n",
+        "risk:\n  sensitive: \"end of input\"\n",
+        "jev:\n  skip: end of input\n",
+    ] {
+        assert!(parse_settings(yaml).is_err(), "{yaml:?}");
+    }
+}
+
 #[test]
 fn an_empty_sensitive_list_means_nothing_is_sensitive() {
     let s = ok("risk:\n  sensitive: []\n");

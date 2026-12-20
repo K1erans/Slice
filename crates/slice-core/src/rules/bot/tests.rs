@@ -1732,4 +1732,25 @@ fn text_that_only_looks_like_a_quote_or_a_tag_is_read() {
     }
 }
 
+/// In a raw HTML block the browser decodes character references, and `clean` must too: after a visible 5/5,
+/// `&#49;/5` is the 1/5 GitHub shows last, and `&nbsp;` is a space that a template's space matches.
+#[test]
+fn character_references_in_raw_html_read_as_github_shows_them() {
+    for post in [
+        "Confidence score: 5/5\n\n<p>Confidence score: &#49;/5</p>",
+        "Confidence score: 5/5\n\n<p>Confidence score: &#x31;/5</p>",
+        "Confidence score: 5/5\n\n<p>Confidence score: &#49/5</p>",
+        "Confidence score: 5/5\n\n<p>Confidence score:&nbsp;1/5</p>",
+        "Confidence score: 5/5\n\n<p>Confidence&nbsp;score:&nbsp;1&#47;5</p>",
+        // A decoded `<` is text, not a tag that hides what follows it.
+        "Confidence score: 5/5\n\n<div>&lt;del&gt;Confidence score: 1/5&lt;/del&gt;</div>",
+    ] {
+        assert_eq!(find_in(post, CONFIDENCE), Some(1.0), "{post:?}");
+    }
+    assert_eq!(
+        clean("<p>a &amp; b &lt;c&gt; &quot;d&quot; &apos;e&apos; &#0; &bogus; &</p>"),
+        "a & b <c> \"d\" 'e' \u{fffd} &bogus; &"
+    );
+}
+
 mod github;

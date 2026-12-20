@@ -16,7 +16,9 @@
 //! Every section is optional; an empty file or `{}` is the built-in defaults.
 
 use super::bot;
-use super::file::{Given, ParseError, at, checked_glob, given, library, needs, options_for_rules};
+use super::file::{
+    Given, ParseError, at, blank, checked_glob, given, library, needs, options_for_rules,
+};
 use super::glob::glob;
 use super::risk;
 use super::words::same_login;
@@ -131,14 +133,14 @@ impl SettingsFile {
 /// in text a post is read without, such as code or a quote), a blank bot login and a bot listed twice (ignoring case and
 /// surrounding spaces) are each an error naming its line.
 pub fn parse_settings(yaml: &str) -> Result<ReviewSettings, ParseError> {
+    // Empty, or only comments.
+    if blank(yaml) {
+        return Ok(ReviewSettings::default());
+    }
     let file: FileIn = match serde_saphyr::from_str_with_options(yaml, options_for_rules()) {
         Ok(Some(file)) => file,
         // A document that is only `---`, `~` or `null`.
         Ok(None) => return Ok(ReviewSettings::default()),
-        Err(error) if error.without_snippet().to_string().contains("end of input") => {
-            // Empty, or only comments.
-            return Ok(ReviewSettings::default());
-        }
         Err(error) => return Err(library(error, yaml)),
     };
     let mut settings = ReviewSettings::default();

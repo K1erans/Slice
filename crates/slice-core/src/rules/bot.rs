@@ -578,7 +578,7 @@ impl Html {
             }
             let next = raw[i..].find('<').map_or(raw.len(), |at| i + at);
             if shown && self.hidden.is_empty() {
-                out.push(&raw[i..next]);
+                out.push(&decode(&raw[i..next]));
             }
             i = next;
             let rest = &bytes[i..];
@@ -620,6 +620,83 @@ impl Html {
             }
         }
     }
+}
+
+/// The text between raw HTML tags as the browser shows it, with its character references decoded: numeric ones
+/// (`&#49;`, `&#x31;`) and `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;` and `&nbsp;` (a space, as everywhere else in
+/// the cleaned text). As in the browser, a numeric reference or one of the older names may go without its `;`,
+/// and one that names no character is shown as written. A decoded `<` is text: it never starts a tag.
+fn decode(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('&') {
+        return text.into();
+    }
+    let mut decoded = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        decoded.push_str(&rest[..at]);
+        rest = &rest[at..];
+        match reference(rest) {
+            Some((c, len)) => {
+                decoded.push(c);
+                rest = &rest[len..];
+            }
+            None => {
+                decoded.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    decoded.push_str(rest);
+    decoded.into()
+}
+
+/// The character the reference at the start of `text` (at its `&`) stands for, and the reference's length.
+fn reference(text: &str) -> Option<(char, usize)> {
+    let semicolon = |len: usize| len + usize::from(text[len..].starts_with(';'));
+    if let Some(number) = text.strip_prefix("&#") {
+        let (hex, from) = match number.as_bytes().first() {
+            Some(b'x' | b'X') => (true, 3),
+            _ => (false, 2),
+        };
+        let digits = text[from..]
+            .bytes()
+            .take_while(|b| {
+                if hex {
+                    b.is_ascii_hexdigit()
+                } else {
+                    b.is_ascii_digit()
+                }
+            })
+            .count();
+        if digits == 0 {
+            return None;
+        }
+        let value = u32::from_str_radix(&text[from..from + digits], if hex { 16 } else { 10 }).ok();
+        // Zero, a surrogate or a number past Unicode shows the replacement character.
+        let c = value
+            .filter(|&v| v != 0)
+            .and_then(char::from_u32)
+            .unwrap_or(char::REPLACEMENT_CHARACTER);
+        return Some((c, semicolon(from + digits)));
+    }
+    // The names, their characters and whether the browser reads them without a `;`.
+    const NAMED: [(&str, char, bool); 6] = [
+        ("amp", '&', true),
+        ("lt", '<', true),
+        ("gt", '>', true),
+        ("quot", '"', true),
+        ("apos", '\'', false),
+        ("nbsp", ' ', true),
+    ];
+    NAMED.iter().find_map(|&(name, c, bare)| {
+        let after = 1 + name.len();
+        (text.get(1..after) == Some(name)).then_some(())?;
+        if text[after..].starts_with(';') {
+            Some((c, after + 1))
+        } else {
+            bare.then_some((c, after))
+        }
+    })
 }
 
 /// Whether the tag in `rest` (starting at `<`, its name ending at `name_end`) is one GitHub shows as text: an

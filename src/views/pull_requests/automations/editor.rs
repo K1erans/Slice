@@ -1,13 +1,15 @@
 //! The rule editor: a dialog with the live preview on the left and the rule on the right (name, When, If, Then).
 //! Save checks the rule and hands the whole rule set to [`engine::save_rules`]; a rule it can't save keeps the
-//! dialog open with the reason.
+//! dialog open with the reason. A merge rule opens in the same dialog: its merge settings and the floor stand in
+//! for When and Then, and [`merge::save`] saves it.
 
 use rune::{El, TextEdit, Tx, col, row, text};
 use rune_kit::{Kit, Select, SelectAppearance, SelectOption, TextInput};
 
-use super::{actions, conditions, preview, ui, ui_mut};
+use super::{actions, conditions, merge, preview, ui, ui_mut};
 use crate::automations::{Action, Authors, Condition, Event, Rule, engine, store};
 use crate::state::State;
+use slice_core::rules::{Bound, Score};
 use crate::theme::{colors, ty};
 
 /// Height of the dialog's two columns: what the window leaves after the dialog's title and footer. The rule
@@ -20,21 +22,37 @@ pub(super) struct Editor {
     pub(super) draft: Rule,
     /// Not saved yet.
     new: bool,
-    name: TextEdit,
+    pub(super) name: TextEdit,
     /// The typed text of each condition, by index (authors, globs, label, size). Empty for the rest.
     pub(super) texts: Vec<TextEdit>,
     pub(super) error: Option<String>,
     /// Stands in for a condition's text when the index no longer exists (a stale handler).
     spare: TextEdit,
+    /// `Some` when this draft is a merge rule: When and Then give way to its merge settings, and only
+    /// `draft.name` and `draft.conditions` count.
+    pub(super) merge: Option<super::merge::Settings>,
 }
 
-/// The text a condition is edited as.
+/// The text a condition is edited as. A Jev condition's is its statements, one per line; each statement's number,
+/// and a bot score's fields, live beside the editor (`bots::Field`).
 pub(super) fn text_of(c: &Condition) -> String {
     match c {
         Condition::Author(Authors::List(who)) => who.join(", "),
-        Condition::BaseBranch(g) | Condition::BranchPattern(g) | Condition::Label(g) => g.clone(),
-        Condition::ChangedPaths(globs) => globs.join(", "),
-        Condition::SizeUnder(n) => n.to_string(),
+        Condition::BaseBranch(g)
+        | Condition::BranchPattern(g)
+        | Condition::Label(g)
+        | Condition::LabelAbsent(g) => g.clone(),
+        Condition::ChangedPaths(list)
+        | Condition::OnlyTouches(list)
+        | Condition::NeverTouches(list)
+        | Condition::ApprovedBy(list)
+        | Condition::ChecksPassed(list) => list.join(", "),
+        Condition::SizeUnder(n) | Condition::FilesAtMost(n) => n.to_string(),
+        Condition::Jev(statements) => statements
+            .iter()
+            .map(|s| s.statement.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
         _ => String::new(),
     }
 }
@@ -47,18 +65,53 @@ fn split(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Reads `text` into `c`. A size that isn't a number leaves the size as it was; Save says so.
+/// A Jev statement's starting number when it should be true (`at_least`) and when it should be false (`at_most`),
+/// from TypeSafe's guidance.
+pub(super) const WHEN_TRUE: f64 = 0.7;
+pub(super) const WHEN_FALSE: f64 = 0.3;
+
+/// How a new Jev statement starts: it should be true, scoring at least [`WHEN_TRUE`].
+const NEW_STATEMENT: Bound = Bound::AtLeast(Score(WHEN_TRUE));
+
+/// Reads `text` into `c`. A number that isn't one leaves the number as it was; Save says so. A Jev statement keeps
+/// its direction and number while its words stay, or, while the number of statements stays, while it stays on its
+/// line (an edit in place); any other starts as [`NEW_STATEMENT`].
 pub(super) fn apply_text(c: &mut Condition, text: &str) {
     match c {
-        Condition::Author(Authors::List(who)) => *who = split(text),
-        Condition::BaseBranch(g) | Condition::BranchPattern(g) | Condition::Label(g) => {
-            *g = text.trim().to_owned()
-        }
-        Condition::ChangedPaths(globs) => *globs = split(text),
-        Condition::SizeUnder(n) => {
+        Condition::Author(Authors::List(list))
+        | Condition::ChangedPaths(list)
+        | Condition::OnlyTouches(list)
+        | Condition::NeverTouches(list)
+        | Condition::ApprovedBy(list)
+        | Condition::ChecksPassed(list) => *list = split(text),
+        Condition::BaseBranch(g)
+        | Condition::BranchPattern(g)
+        | Condition::Label(g)
+        | Condition::LabelAbsent(g) => *g = text.trim().to_owned(),
+        Condition::SizeUnder(n) | Condition::FilesAtMost(n) => {
             if let Ok(v) = text.trim().parse() {
                 *n = v;
             }
+        }
+        Condition::Jev(statements) => {
+            let lines: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            let in_place = lines.len() == statements.len();
+            *statements = lines
+                .iter()
+                .enumerate()
+                .map(|(j, line)| slice_core::rules::JevStatement {
+                    statement: (*line).to_owned(),
+                    bound: statements
+                        .iter()
+                        .find(|s| s.statement == *line)
+                        .or_else(|| statements.get(j).filter(|_| in_place))
+                        .map_or(NEW_STATEMENT, |s| s.bound),
+                })
+                .collect();
         }
         _ => {}
     }
@@ -90,13 +143,15 @@ impl Editor {
             new,
             error: None,
             spare: TextEdit::default(),
+            merge: None,
         }
     }
 }
 
-fn close(s: &mut State) {
+/// Closes the editor. A merge rule editor put aside for the automation editor (AM-19) comes back.
+pub(super) fn close(s: &mut State) {
     let ui = ui_mut(s);
-    ui.editor = None;
+    ui.editor = ui.merge.parked.take();
     ui.open = None;
 }
 
@@ -130,35 +185,60 @@ pub(super) fn typed(s: &mut State, i: usize) {
     });
 }
 
-/// Why the rule can't be saved yet, if it can't.
+/// Why the rule can't be saved yet, if it can't: a missing name, a condition its kind of rule can't hold, a
+/// condition left blank or that the rules file would refuse, or (automations) a missing action.
 fn problem(ed: &Editor, s: &State) -> Option<String> {
     let rule = &ed.draft;
+    let target = super::describe::target(ed);
     if ed.name.text.trim().is_empty() {
-        return Some("Name the automation.".into());
+        return Some(if ed.merge.is_some() {
+            "Name the rule.".into()
+        } else {
+            "Name the automation.".into()
+        });
     }
-    for (c, t) in rule.conditions.iter().zip(&ed.texts) {
-        let empty = t.text.trim().is_empty();
+    for (i, (c, t)) in rule.conditions.iter().zip(&ed.texts).enumerate() {
+        if let Some(why) = super::describe::not_allowed(c, target) {
+            return Some(why);
+        }
+        let empty = t.text.split([',', '\n']).all(|w| w.trim().is_empty());
+        let name = super::describe::kind(c);
         match c {
             Condition::SizeUnder(_) if t.text.trim().parse::<usize>().is_err() => {
                 return Some("Size takes a whole number of lines.".into());
+            }
+            Condition::FilesAtMost(_) if !matches!(t.text.trim().parse::<usize>(), Ok(n) if n > 0) => {
+                return Some("File count takes a whole number of files, 1 or more.".into());
             }
             Condition::Author(Authors::List(_))
             | Condition::BaseBranch(_)
             | Condition::BranchPattern(_)
             | Condition::Label(_)
             | Condition::ChangedPaths(_)
+            | Condition::LabelAbsent(_)
+            | Condition::OnlyTouches(_)
+            | Condition::NeverTouches(_)
+            | Condition::ApprovedBy(_)
+            | Condition::ChecksPassed(_)
+            | Condition::Jev(_)
                 if empty =>
             {
-                return Some(format!(
-                    "Fill in {} or remove it.",
-                    super::describe::kind(c)
-                ));
+                return Some(format!("Fill in {name} or remove it."));
             }
             Condition::RiskTier(tiers) if tiers.is_empty() => {
                 return Some("Pick at least one risk tier or remove the condition.".into());
             }
             _ => {}
         }
+        if let Some(why) = super::conditions::field_problem(s, ed, i) {
+            return Some(why);
+        }
+        if let Some(why) = super::conditions::refused(c) {
+            return Some(format!("{name}: {why}"));
+        }
+    }
+    if ed.merge.is_some() {
+        return None;
     }
     if rule.actions.is_empty() {
         return Some("Add at least one action.".into());
@@ -173,10 +253,19 @@ fn problem(ed: &Editor, s: &State) -> Option<String> {
     None
 }
 
+/// [`problem`] for a merge draft, whose name and settings [`merge`] checks.
+pub(super) fn condition_problem(ed: &Editor, s: &State) -> Option<String> {
+    problem(ed, s)
+}
+
 fn save(s: &mut State, tx: &mut Tx) {
     let Some(ed) = ui(s).editor.as_ref() else {
         return;
     };
+    if ed.merge.is_some() {
+        merge::save(s, tx);
+        return;
+    }
     if let Some(why) = problem(ed, s) {
         if let Some(ed) = ui_mut(s).editor.as_mut() {
             ed.error = Some(why);
@@ -188,7 +277,7 @@ fn save(s: &mut State, tx: &mut Tx) {
     for (c, t) in rule.conditions.iter_mut().zip(&ed.texts) {
         apply_text(c, &t.text);
     }
-    let new = ed.new;
+    let starts_off = ed.new && !ed.draft.enabled;
     let mut rules = engine::rules(s).clone();
     match rules.rules.iter_mut().find(|r| r.id == rule.id) {
         Some(r) => *r = rule,
@@ -198,7 +287,7 @@ fn save(s: &mut State, tx: &mut Tx) {
         Ok(()) => {
             close(s);
             s.toast(
-                if new {
+                if starts_off {
                     "Automation saved · Turn it on to run it"
                 } else {
                     "Automation saved"
@@ -328,16 +417,24 @@ fn when(s: &State, ed: &Editor, k: &Kit, layer: &mut Vec<El>) -> El {
 
 pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let Some(ed) = &ui(s).editor else { return };
+    // The shared save dialog stands in for the editor until it closes; the draft waits.
+    if ui(s).merge.save.is_some() {
+        return;
+    }
     let m = colors();
     let name = TextInput::new(&ed.name)
         .label("Name")
-        .placeholder("Guide backend changes")
+        .placeholder(if ed.merge.is_some() {
+            "Small docs changes"
+        } else {
+            "Guide backend changes"
+        })
         .width(None)
         .on_edit(|s: &mut State| &mut ui_mut(s).editor.as_mut().expect("the editor is open").name)
         .on_change(|s: &mut State, _: &mut Tx| change(s, |_| {}))
         .build(k)
         .key("automations/editor/name");
-    let rule = col()
+    let mut rule = col()
         .key("automations/editor/rule")
         .grow(1.0)
         .min_w(0.0)
@@ -351,33 +448,68 @@ pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .gap(8.0)
                 .child(heading("Name", ""))
                 .child(name),
-        )
-        .child(when(s, ed, k, layer))
-        .child(conditions::view(s, ed, k, layer))
-        .child(actions::view(s, ed, k, layer));
-    let lead = match &ed.error {
-        Some(e) => text(e.clone())
+        );
+    rule = match &ed.merge {
+        Some(settings) => rule
+            .child(merge::settings(s, ed, settings, k))
+            .child(conditions::view(s, ed, k, layer))
+            .child(merge::floor()),
+        None => rule
+            .child(when(s, ed, k, layer))
+            .child(conditions::view(s, ed, k, layer))
+            .child(actions::view(s, ed, k, layer)),
+    };
+    let quiet = |words: &str| text(words.to_owned()).font(ty::META).color(m.fg_muted);
+    // A condition the merge settings don't allow blocks Save, so it shows for as long as the draft holds it.
+    let error = ed.error.clone().or_else(|| ed.merge.as_ref().and_then(|_| merge::misfit(ed)));
+    // A personal rule a pull request is sharing can't be saved until it merges or closes.
+    let locked = ed.merge.as_ref().and_then(|settings| merge::sharing_lock(s, settings));
+    let lead = match (error, &ed.merge) {
+        (Some(e), _) => text(e)
             .key("automations/editor/error")
             .font(ty::LABEL)
             .color(m.danger)
             .wrap(),
-        None if ed.new => text("New rules start off. Turn one on in the list to run it.")
-            .font(ty::META)
-            .color(m.fg_muted),
-        None => text("Changes apply from the next event.")
-            .font(ty::META)
-            .color(m.fg_muted),
+        (None, Some(_)) if locked.is_some() => quiet(locked.as_deref().unwrap_or_default())
+            .key("automations/editor/locked")
+            .wrap(),
+        (None, Some(settings)) if settings.scope == merge::Scope::Shared => {
+            quiet("You see the change to the rules file before it’s sent.")
+        }
+        (None, Some(_)) => quiet("Saved on this device. It applies to your Merge clicks only."),
+        (None, None) if ed.new && ed.draft.enabled => quiet("This automation starts on when you save it."),
+        (None, None) if ed.new => quiet("New rules start off. Turn one on in the list to run it."),
+        (None, None) => quiet("Changes apply from the next event."),
+    };
+    let (title, confirm, description) = match &ed.merge {
+        Some(settings) => (
+            if ed.new { "New merge rule" } else { "Edit merge rule" },
+            if settings.scope == merge::Scope::Shared {
+                "Review change"
+            } else {
+                "Save merge rule"
+            },
+            "A pull request is ready when it passes the floor and every condition. Then Slice shows Merge, or the \
+             merge App merges it.",
+        ),
+        None => (
+            if ed.new { "New automation" } else { "Edit automation" },
+            "Save automation",
+            "When the event happens to a pull request and every condition holds, the actions run in order, once \
+             per commit.",
+        ),
     };
     crate::ui::confirm_dialog(
         "automations/editor",
-        if ed.new { "New automation" } else { "Edit automation" },
-        "Save automation",
+        title,
+        confirm,
         crate::ui::ConfirmTone::Primary,
     )
     .width(858.0)
-    .description("When the event happens to a pull request and every condition holds, the actions run in order, once per commit.")
-    .child(row().w_full().gap(18.0).child(preview::view(s, &ed.draft, k)).child(rule))
+    .description(description)
+    .child(row().w_full().gap(18.0).child(preview::view(s, ed, k)).child(rule))
     .footer_lead(lead)
+    .enabled(locked.is_none())
     .on_confirm(save)
     .build(close, k, layer);
 }

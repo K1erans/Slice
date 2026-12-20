@@ -1,8 +1,11 @@
 //! The fixed commands Slice runs on a repository host. ssh joins its arguments into one line
 //! for the host's login shell, which may be bash, zsh or fish, so every command is
-//! `sh -c '<script>'` where the script holds no `'` or `\` and no user data. The only value
-//! put into a script is a checked [`BuildId`]; paths, file names and messages travel only
+//! `sh -c '<script>'` where the script holds no `'` or `\` and no user data. The only values
+//! put into a script are a checked [`BuildId`] and, for the merge App, checked [`AppName`],
+//! [`RepoName`] and [`Login`] words and a number; paths, file names and messages travel only
 //! inside protocol frames, and the upload's length and checksum travel on stdin ahead of it.
+
+use slice_core::merge_app::{AppName, Login, RepoName};
 
 /// Exit status of the run script when the server isn't installed yet.
 pub const MISSING: i32 = 3;
@@ -92,6 +95,34 @@ pub enum Script<'a> {
     Run(&'a BuildId),
     /// On macOS, starts the Slice app at [`APP`] as the Slice server on stdin and stdout.
     RunApp,
+    /// Writes stdin, as [`upload`] makes it, to the merge App's staging folder for the build.
+    MergeUpload(&'a BuildId),
+    /// Runs the staged build's `slice-merge install`, which reads a Bundle on stdin.
+    MergeInstall(&'a BuildId),
+    /// Runs the staged build's `slice-merge --app <name> upgrade`: installs that build in place for every App on
+    /// the host, keeping their keys, configs and state.
+    MergeUpgrade(&'a BuildId, &'a AppName),
+    /// Runs the installed `slice-merge` for one App.
+    Merge(&'a AppName, Merge<'a>),
+    /// Runs `slice-merge apps`, which lists the Apps on the host: the staged build's when it's still there (an
+    /// install deletes it), else the installed one.
+    MergeApps(&'a BuildId),
+}
+
+/// What [`Script::Merge`] asks the installed `slice-merge`. Every value is a checked name.
+#[derive(Clone, Copy, Debug)]
+pub enum Merge<'a> {
+    /// `status --json`.
+    Status,
+    /// `pause <repo> --by <login>`, or `pause --all` without a repository; `--keep-updating-branches` when the
+    /// flag is set.
+    Pause(Option<&'a RepoName>, &'a Login, bool),
+    /// `resume`, as `Pause`.
+    Resume(Option<&'a RepoName>, &'a Login),
+    /// `log <repo>`, keeping its last `limit` lines.
+    Log(&'a RepoName, usize),
+    /// `uninstall`: stops the App's service and moves its folder aside.
+    Uninstall,
 }
 
 /// The line the probe prints before `uname -sm`: a login shell may print a banner first, so
@@ -124,8 +155,10 @@ const HOME: &str = r#"case "$HOME" in /*) ;; *) exit @NO@;; esac; "#;
 /// `lrwxr-xr-x`, so the mode check alone wouldn't catch one there.
 const SAFE: &str = r#"safe() { [ -O "$1" ] && [ ! -L "$1" ] || exit 4; case "$(ls -ld "$1")" in ?????w*|????????w*) exit 4;; esac; }; "#;
 
-/// The install folder is `~/.local/share/slice/server/<build id>`. Both scripts go down from
-/// `~/.local/share` one folder at a time: each of `slice`, `server` and the build folder is
+/// The install folder is `~/.local/share/slice/@DIR@/<build id>` and the file in it `@FILE@`:
+/// `server` and `slice-server` for the Slice server, `merge` and `slice-merge` for the merge
+/// App's staged upload. The install and run scripts go down from `~/.local/share` one folder
+/// at a time: each of `slice`, `@DIR@` and the build folder is
 /// checked by name (which refuses a symlink) before anything is created in it or it is
 /// entered, then checked again once entered. Below `slice` only names relative to the
 /// folder just checked are used, so a folder above it that someone else can rename can't
@@ -135,7 +168,7 @@ const SAFE: &str = r#"safe() { [ -O "$1" ] && [ ! -L "$1" ] || exit 4; case "$(l
 /// writes the rest of stdin to a temporary file that a signal or a cut-off upload removes,
 /// and moves it into place only when `cksum` agrees. (`true`, not `:`, creates the file: a
 /// failed redirection on a special builtin like `:` ends a POSIX shell.)
-const INSTALL: &str = r#"umask 077; [ -d "$HOME/.local/share" ] || mkdir -p "$HOME/.local/share" || exit 7; cd "$HOME/.local/share" || exit 7; for p in slice server @ID@; do if [ -e "$p" ] || [ -L "$p" ]; then safe "$p"; [ -d "$p" ] || exit 8; else mkdir "$p" || exit 7; fi; cd "$p" || exit 7; safe .; done; [ ! -d slice-server ] || exit 8; t=".upload.$$"; trap "rm -f $t" EXIT; trap "exit 6" HUP INT TERM; read -r c n || exit 6; true > "$t" || exit 7; cat > "$t" || exit 5; set -- $(cksum < "$t"); [ "$1 $2" = "$c $n" ] || exit 6; chmod 700 "$t" && mv -f "$t" slice-server || exit 5"#;
+const INSTALL: &str = r#"umask 077; [ -d "$HOME/.local/share" ] || mkdir -p "$HOME/.local/share" || exit 7; cd "$HOME/.local/share" || exit 7; for p in slice @DIR@ @ID@; do if [ -e "$p" ] || [ -L "$p" ]; then safe "$p"; [ -d "$p" ] || exit 8; else mkdir "$p" || exit 7; fi; cd "$p" || exit 7; safe .; done; [ ! -d @FILE@ ] || exit 8; t=".upload.$$"; trap "rm -f $t" EXIT; trap "exit 6" HUP INT TERM; read -r c n || exit 6; true > "$t" || exit 7; cat > "$t" || exit 5; set -- $(cksum < "$t"); [ "$1 $2" = "$c $n" ] || exit 6; chmod 700 "$t" && mv -f "$t" @FILE@ || exit 5"#;
 
 /// The server runs in a subshell that `exec`s it, not in place of this shell: a server that
 /// crashes then ends this shell with the status for its signal rather than with ssh's 255,
@@ -154,15 +187,84 @@ const RUN: &str = r#"[ -e "$HOME/.local/share/slice/server/@ID@/slice-server" ] 
 /// and ends soon after it, so an app that quits is seen to quit.
 const RUN_APP: &str = r#"[ -e "@APP@" ] || exit 3; safe "$HOME/Applications"; cd "$HOME/Applications" || exit 3; safe .; for p in Slice.app Contents MacOS; do safe "$p"; cd "$p" || exit 3; safe .; done; safe ./slice; stop() { sleep 1; kill $a 2>/dev/null; }; trap stop USR1; exec 3<&0; { cat <&3 3<&-; kill -USR1 $$; } 2>/dev/null | ./slice --slice-server-stdio 3<&- & a=$!; exec 3<&-; while kill -0 $a 2>/dev/null; do sleep 1; done"#;
 
+/// Goes to the staged `slice-merge` of build `@ID@` (written by [`Script::MergeUpload`]) after
+/// the run script's checks on every folder from `~/.local/share/slice` down, for `install` or
+/// `upgrade` to run.
+const MERGE_STAGED: &str = r#"[ -e "$HOME/.local/share/slice/merge/@ID@/slice-merge" ] || exit 3; cd "$HOME/.local/share" || exit 7; for p in slice merge @ID@; do safe "$p"; cd "$p" || exit 7; safe .; done; safe ./slice-merge; "#;
+
+/// Goes to the installed `slice-merge` ([`slice_core::merge_app::BIN`]) with the same checks,
+/// for [`merge_command`] to run. Without it, exit 3.
+const MERGE: &str = r#"[ -e "$HOME/.local/share/slice/merge/slice-merge" ] || exit 3; cd "$HOME/.local/share" || exit 7; for p in slice merge; do safe "$p"; cd "$p" || exit 7; safe .; done; safe ./slice-merge; "#;
+
+/// The command after [`MERGE`]'s checks: `slice-merge` with `app`'s name and `merge`'s words,
+/// each a checked name that holds no shell syntax. A log keeps its last `limit` lines and
+/// exits with `slice-merge`'s status, not `tail`'s (`printf %s`: `echo` may read the
+/// backslashes in JSON).
+fn merge_command(app: &AppName, merge: Merge) -> String {
+    let change = |verb: &str, repo: Option<&RepoName>, by: &Login| {
+        let target = repo.map_or("--all", |r| r.as_str());
+        format!("{verb} {target} --by {}", by.as_str())
+    };
+    let app = app.as_str();
+    match merge {
+        Merge::Status => format!("./slice-merge --app {app} status --json"),
+        Merge::Uninstall => format!("./slice-merge --app {app} uninstall"),
+        Merge::Pause(repo, by, keep_updating_branches) => {
+            let keep = if keep_updating_branches {
+                " --keep-updating-branches"
+            } else {
+                ""
+            };
+            format!(
+                "./slice-merge --app {app} {}{keep}",
+                change("pause", repo, by)
+            )
+        }
+        Merge::Resume(repo, by) => {
+            format!("./slice-merge --app {app} {}", change("resume", repo, by))
+        }
+        Merge::Log(repo, limit) => format!(
+            "o=$(./slice-merge --app {app} log {}) || exit $?; printf %s \"$o\" | tail -n {limit}",
+            repo.as_str()
+        ),
+    }
+}
+
 /// The remote command for `script`, as the last ssh argument.
 pub fn command(script: Script) -> String {
     let home = |no: i32| HOME.replace("@NO@", &no.to_string());
+    let install = |id: &BuildId, dir: &str, file: &str| {
+        let text = INSTALL.replace("@ID@", id.as_str());
+        home(NO_HOME) + SAFE + &text.replace("@DIR@", dir).replace("@FILE@", file)
+    };
     let text = match script {
         Script::Probe => format!("echo; echo {PROBED}; uname -sm"),
-        Script::Install(id) => home(NO_HOME) + SAFE + &INSTALL.replace("@ID@", id.as_str()),
+        Script::Install(id) => install(id, "server", "slice-server"),
         Script::Run(id) => home(NO_HOME) + SAFE + &RUN.replace("@ID@", id.as_str()),
         // Without a home there is no app in it.
         Script::RunApp => home(MISSING) + SAFE + &RUN_APP.replace("@APP@", APP),
+        Script::MergeUpload(id) => install(id, "merge", "slice-merge"),
+        Script::MergeInstall(id) => {
+            home(NO_HOME)
+                + SAFE
+                + &MERGE_STAGED.replace("@ID@", id.as_str())
+                + "./slice-merge install"
+        }
+        Script::MergeUpgrade(id, app) => {
+            home(NO_HOME)
+                + SAFE
+                + &MERGE_STAGED.replace("@ID@", id.as_str())
+                + &format!("./slice-merge --app {} upgrade", app.as_str())
+        }
+        Script::Merge(app, merge) => home(NO_HOME) + SAFE + MERGE + &merge_command(app, merge),
+        Script::MergeApps(id) => {
+            let staged = MERGE_STAGED.replace("@ID@", id.as_str());
+            format!(
+                "{}{SAFE}if [ -e \"$HOME/.local/share/slice/merge/{}/slice-merge\" ]; then {staged}./slice-merge apps; else {MERGE}./slice-merge apps; fi",
+                home(NO_HOME),
+                id.as_str()
+            )
+        }
     };
     assert!(
         !text.contains(['\'', '\\']),

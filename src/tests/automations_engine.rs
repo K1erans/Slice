@@ -109,6 +109,8 @@ fn save(rt: &mut Runtime<State>, rules: Vec<Rule>) {
             Rules {
                 rules,
                 sensitive: Vec::new(),
+                merge: Vec::new(),
+                shares: Vec::new(),
             },
         )
         .unwrap()

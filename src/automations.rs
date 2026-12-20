@@ -11,11 +11,12 @@ pub mod risk;
 pub mod store;
 pub mod work;
 
-use crate::guide::DoorKind;
 /// One changed file with its line counts, as counted for size and risk.
 pub use crate::guide::send::Changed;
 use serde::{Deserialize, Serialize};
 use slice_core::harness::Harness;
+/// A rule's conditions: Automations' own eleven keep their saved form, so `rules.json` files still load.
+pub use slice_core::rules::{Authors, Condition};
 
 /// One automation: When `when` happens to a pull request, If every condition holds, Then run `actions` in order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,39 +44,6 @@ pub enum Event {
     ReviewRequested,
     /// A draft was marked ready for review.
     ReadyForReview,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Condition {
-    Author(Authors),
-    /// Glob over the base branch name (`main`, `release/*`).
-    BaseBranch(String),
-    /// Glob over the head branch name (`headRefName`).
-    BranchPattern(String),
-    /// `true`: only drafts. `false`: only pull requests ready for review.
-    Draft(bool),
-    /// The pull request carries this label (case-insensitive).
-    Label(String),
-    /// At least one changed file matches at least one glob.
-    ChangedPaths(Vec<String>),
-    /// Added plus removed lines, noise files left out, are fewer than this.
-    SizeUnder(usize),
-    /// The risk tier is one of these.
-    RiskTier(Vec<risk::Tier>),
-    /// The PR body declares this door. `None`: it declares none.
-    DeclaredDoor(Option<DoorKind>),
-    /// A guide for this head assessed at least one chapter one-way. Waits for that guide.
-    AnyOneWay,
-    /// The declared door and the assessed door (one-way if any chapter is) differ. Waits for a guide.
-    DoorsDisagree,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Authors {
-    Me,
-    Anyone,
-    /// GitHub logins, case-insensitive.
-    List(Vec<String>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

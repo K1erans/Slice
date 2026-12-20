@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const KEY: &str = "tsk_TestKey_5f1c9e0a7b";
+/// A key the stand-in accepts.
+pub(crate) const KEY: &str = "tsk_TestKey_5f1c9e0a7b";
 
 /// What the fake answers to the nth request (0-based).
 #[derive(Clone)]
-enum Reply {
+pub(crate) enum Reply {
     /// Probability for q0, by the request's code.
     Answer(fn(&str) -> f64),
     Status(u16, &'static str),
@@ -19,19 +20,20 @@ enum Reply {
     Hang,
 }
 
-struct Seen {
+pub(crate) struct Seen {
     path: String,
     auth: Option<String>,
     expect: Option<String>,
-    body: serde_json::Value,
+    pub(crate) body: serde_json::Value,
     /// The key showed up in some process's argv or environment while the request was open.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     key_in_proc: bool,
 }
 
-struct Fake {
-    base: String,
-    seen: Arc<Mutex<Vec<Seen>>>,
+/// A stand-in Jev server on localhost; it stops when dropped.
+pub(crate) struct Fake {
+    pub(crate) base: String,
+    pub(crate) seen: Arc<Mutex<Vec<Seen>>>,
     stop: Arc<AtomicBool>,
     addr: std::net::SocketAddr,
 }
@@ -43,7 +45,8 @@ impl Drop for Fake {
     }
 }
 
-fn fake(replies: Vec<Reply>) -> Fake {
+/// Starts a stand-in answering the nth request with `replies[n]`, the last one from then on.
+pub(crate) fn fake(replies: Vec<Reply>) -> Fake {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -219,7 +222,7 @@ fn sends_what_jrep_sends() {
     assert_eq!(
         r.body,
         serde_json::json!({
-            "model": "jev-1.13.0",
+            "model": "jev-1.16.0",
             "state": {"path": "", "code": "fn send() {}"},
             "questions": {"q0": {"type": "noul", "instructions": "The `code` behaves as this explanation says: \"It retries the send\""}},
         })

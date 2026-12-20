@@ -1,14 +1,22 @@
 //! Headless scenes (`app::SCENES`). Scenes can't connect a real inbox or run jobs, so they fake a connected inbox
-//! with the demo pull requests and show a fixed run log and preview ([`super::Sample`]).
+//! with the demo pull requests and show a fixed run log and preview ([`super::Sample`]). The merge scenes fill the
+//! merge queue with a rules file and each pull request's facts, and answer GitHub's writes with fixed replies.
 
+use super::merge::{Canned, Scope};
 use super::{Sample, show, ui_mut};
 use crate::automations::eval::{Need, Verdict};
 use crate::automations::risk::Tier;
 use crate::automations::store::{LogEntry, Outcome, Rules};
 use crate::automations::{Action, Authors, Condition, Engine, Event, Job, Rule, engine};
 use crate::connectors::Connector;
+use crate::github::{BotPost, RulesRead, Saved};
+use crate::merge_queue;
 use crate::state::State;
 use slice_core::harness::Harness;
+use slice_core::rules::{
+    self, BotTemplate, CheckKind, CheckState, CommitCheck, Mergeable, MergeRule, MergeRules, Method, Mode, PrState,
+    Review, ReviewSettings, ReviewState, RulesFile, Snapshot,
+};
 
 /// The demo pull requests as a connected inbox would list them: heads, labels and one draft.
 fn connected(s: &mut State) {
@@ -191,4 +199,358 @@ pub fn scene_empty(s: &mut State) {
     let _ = engine::save_rules(s, Rules::default());
     show(s);
     ui_mut(s).sample = Some(Sample::default());
+}
+
+// ---------------------------------------------------------------------------
+// Merge rules (AM-16, AM-18, AM-19)
+
+/// The shared rules the merge scenes read from `.github/slice-merge.yml`.
+fn shared_rules() -> MergeRules {
+    MergeRules {
+        version: rules::VERSION,
+        trusted: Vec::new(),
+        rules: vec![
+            MergeRule {
+                name: "Backend with review".into(),
+                mode: Mode::Ask,
+                merge_method: Method::Squash,
+                approvals: 1,
+                conditions: vec![
+                    Condition::BaseBranch("main".into()),
+                    Condition::Label("backend".into()),
+                ],
+            },
+            MergeRule {
+                name: "Dependency updates".into(),
+                mode: Mode::Automatic,
+                merge_method: Method::Squash,
+                approvals: 0,
+                conditions: vec![Condition::Author(Authors::List(vec!["renovate[bot]".into()]))],
+            },
+        ],
+    }
+}
+
+/// The viewer's personal merge rule.
+fn personal_rule() -> MergeRule {
+    MergeRule {
+        name: "Read it myself".into(),
+        mode: Mode::Ask,
+        merge_method: Method::Squash,
+        approvals: 0,
+        conditions: vec![Condition::AllFilesReviewed, Condition::NoUnpublishedComments],
+    }
+}
+
+/// Each demo pull request's merge facts: one ready, one short of an approval, one waiting for CI, one a draft.
+fn snapshots(s: &State) -> Vec<(u32, Snapshot)> {
+    let Some(live) = &s.github.live else { return Vec::new() };
+    live.prs
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut snap = Snapshot {
+                author: p.author.clone(),
+                base: p.base.clone(),
+                head_ref: p.head_ref.clone(),
+                head: p.head_sha.clone(),
+                labels: p.labels.clone(),
+                mergeable: Mergeable::Clean,
+                unresolved_threads: Some(0),
+                files: Some(Vec::new()),
+                ..Snapshot::default()
+            };
+            let approve = |who: &str, head: &str| Review {
+                author: who.into(),
+                state: ReviewState::Approved,
+                commit: head.into(),
+                body: String::new(),
+                can_write: true,
+                submitted_at: 0,
+            };
+            match i {
+                0 => snap.reviews = vec![approve("sam", &p.head_sha)],
+                2 => {
+                    snap.checks = vec![CommitCheck {
+                        name: "ci / test".into(),
+                        kind: CheckKind::Run,
+                        state: CheckState::Pending,
+                        required: true,
+                        commit: p.head_sha.clone(),
+                        poster: None,
+                        description: String::new(),
+                        summary: String::new(),
+                        updated_at: 0,
+                        suite: String::new(),
+                    }];
+                    snap.labels = vec!["backend".into()];
+                    snap.reviews = vec![approve("priya", &p.head_sha)];
+                }
+                3 => {
+                    snap.state = PrState::Draft;
+                    snap.mergeable = Mergeable::Draft;
+                }
+                _ => {}
+            }
+            (p.number, snap)
+        })
+        .collect()
+}
+
+/// The merge queue as read: the shared file (a comment above Slice's layout, as people write it by hand) and every
+/// pull request judged.
+fn merge_queue(s: &mut State, file: MergeRules) {
+    let yaml = format!(
+        "# Shared merge rules. Slice and the merge App both read this file.\n{}",
+        rules::to_yaml(&file).expect("the scene's rules write out")
+    );
+    let file = RulesFile::Rules(file);
+    let personal = merge_queue::personal(s);
+    // Shared rules use the repository's review settings (built in without a file, as the queue and the App do);
+    // personal rules this device's fallback.
+    let shared = merge_queue::queue(s)
+        .and_then(|q| q.settings.clone())
+        .unwrap_or(rules::SettingsFile::Missing);
+    let mine = merge_queue::review_settings(s);
+    let entries = snapshots(s)
+        .into_iter()
+        .map(|(number, snap)| merge_queue::Entry {
+            number,
+            decision: rules::decide_with_personal_settings(&file, &shared, &mine, &personal, &snap),
+            snap,
+        })
+        .collect();
+    let Some(live) = s.github.live.as_mut() else { return };
+    live.merge.file = Some(file);
+    live.merge.read = Some(RulesRead {
+        branch: "main".into(),
+        yaml: Some(yaml),
+        blob: Some("5b1f0c2e9a".into()),
+    });
+    live.merge.entries = entries;
+}
+
+/// Answers GitHub's branch protection check and the save with these instead of calling GitHub.
+pub fn scene_merge_github(s: &mut State, protected: Result<bool, String>, save: Result<Saved, String>) {
+    ui_mut(s).merge.canned = Some(Canned { protected, save });
+}
+
+/// The page with shared rules from the file, a personal rule, and the automations below.
+pub fn scene_merge_list(s: &mut State) {
+    scene_list(s);
+    let mut stored = engine::rules(s).clone();
+    stored.merge = vec![personal_rule()];
+    let _ = engine::save_rules(s, stored);
+    merge_queue(s, shared_rules());
+    scene_merge_github(
+        s,
+        Ok(false),
+        Ok(Saved::Opened {
+            number: 1490,
+            url: "https://github.com/acme/slice/pull/1490".into(),
+        }),
+    );
+}
+
+/// The editor open on a shared Ask me rule: its settings, the locked floor, its conditions and the preview.
+pub fn scene_merge_editor(s: &mut State) {
+    scene_merge_list(s);
+    super::merge::open(s, Some((Scope::Shared, 0)));
+}
+
+/// A shared rule that needs a door status while no automation here posts one: the gold callout in the editor.
+pub fn scene_merge_warning(s: &mut State) {
+    scene_merge_list(s);
+    let mut stored = engine::rules(s).clone();
+    stored.rules.retain(|r| !r.actions.contains(&Action::PublishDoor));
+    let _ = engine::save_rules(s, stored);
+    let mut file = shared_rules();
+    file.rules[0].conditions.push(Condition::TwoWayDoorsOnly);
+    merge_queue(s, file);
+    super::merge::open(s, Some((Scope::Shared, 0)));
+}
+
+/// A new merge rule named "Draft rule", saved `personal`ly or shared, holding `conditions`.
+#[cfg(test)]
+pub fn scene_merge_draft(s: &mut State, personal: bool, conditions: Vec<Condition>) {
+    scene_merge_list(s);
+    super::merge::open(s, None);
+    let ui = ui_mut(s);
+    if let Some(ed) = ui.editor.as_mut() {
+        let mut fresh = super::editor::Editor::new(
+            Rule {
+                name: "Draft rule".into(),
+                conditions,
+                ..ed.draft.clone()
+            },
+            true,
+        );
+        fresh.merge = ed.merge.clone().map(|mut m| {
+            m.scope = if personal { Scope::Personal } else { Scope::Shared };
+            m
+        });
+        *ed = fresh;
+    }
+}
+
+/// The shared save dialog: the first rule now needs two approvals, as a diff of the whole file.
+pub fn scene_merge_save(s: &mut State) {
+    scene_merge_editor(s);
+    super::merge::set(s, |m| m.approvals = 2);
+    let mut tx = rune::Tx::default();
+    super::merge::save(s, &mut tx);
+}
+
+// ---------------------------------------------------------------------------
+// Review settings (`.github/slice-review.yml`)
+
+/// The review settings the scenes read: two sensitive globs, a Jev skip and greptile's template.
+fn review_settings() -> ReviewSettings {
+    ReviewSettings {
+        sensitive: vec![
+            "**/auth/**".into(),
+            "billing/**".into(),
+            "migrations/**".into(),
+        ],
+        jev_skip: vec!["vendor/**".into()],
+        bots: vec![BotTemplate {
+            login: "greptile-apps[bot]".into(),
+            find: "Confidence score: {n}/5".into(),
+        }],
+    }
+}
+
+/// The review settings file as the queue read it: `yaml` (`None`: there is none), and the verdicts judged again.
+fn review_file(s: &mut State, yaml: Option<&str>) {
+    let file = merge_queue::parse_settings(yaml);
+    let Some(live) = s.github.live.as_mut() else {
+        return;
+    };
+    live.merge.settings = Some(file);
+    live.merge.settings_read = Some(RulesRead {
+        branch: "main".into(),
+        yaml: yaml.map(str::to_owned),
+        blob: yaml.map(|_| "7c3e91ab40".into()),
+    });
+    merge_queue::recompute(s);
+}
+
+/// Recent posts by greptile on four pull requests: three scores and one post without one.
+fn bot_posts(s: &mut State) {
+    let post = |pr: u32, text: &str, at: i64| BotPost {
+        pr,
+        author: "greptile-apps[bot]".into(),
+        text: text.into(),
+        at,
+    };
+    ui_mut(s).bots.posts = Some(vec![
+        // Re-reviewed after a push: the last score in the post is the one merge rules read (4).
+        post(
+            1482,
+            "Previous confidence score: 2/5\n\n**Confidence score: 4/5**\n\nSafe to merge after the nit.",
+            400,
+        ),
+        post(
+            1479,
+            "Confidence score: 2 / 5. The retry loop never backs off.",
+            300,
+        ),
+        // Newer than its scored post: the merge rules still read 2 there.
+        post(1479, "Reviewed 1 new commit. No new comments.", 350),
+        post(1475, "Greptile is reviewing this pull request…", 200),
+        post(1471, "### Summary\nConfidence score: **5/5**", 100),
+    ]);
+}
+
+/// The page with the repository's review settings under the merge rules.
+pub fn scene_review(s: &mut State) {
+    scene_merge_list(s);
+    let yaml = rules::settings_to_yaml(&review_settings()).expect("the scene's settings write out");
+    review_file(s, Some(&yaml));
+}
+
+/// No review settings file: Slice says it uses this device's sensitive paths and offers to create the file.
+pub fn scene_review_missing(s: &mut State) {
+    scene_merge_list(s);
+    review_file(s, None);
+}
+
+/// A review settings file Slice can't read: its line, and no editing until it is fixed on GitHub.
+pub fn scene_review_broken(s: &mut State) {
+    scene_merge_list(s);
+    review_file(
+        s,
+        Some(
+            "risk:\n  sensitive: [\"**/auth/**\"]\nbots:\n  \"greptile-apps[bot]\": { find: \"Confidence score\" }\n",
+        ),
+    );
+}
+
+/// The editor open, greptile's template tried on its recent posts and a second bot being added.
+pub fn scene_review_editor(s: &mut State) {
+    scene_review(s);
+    bot_posts(s);
+    let mut tx = rune::Tx::default();
+    super::review::edit(s, &mut tx);
+    super::review::scene_change(s, "coderabbitai[bot]", "", None);
+}
+
+/// Saving the edited settings: the diff of `.github/slice-review.yml`.
+pub fn scene_review_save(s: &mut State) {
+    scene_review(s);
+    bot_posts(s);
+    let mut tx = rune::Tx::default();
+    super::review::edit(s, &mut tx);
+    super::review::scene_change(s, "coderabbitai[bot]", "Score: {n}/10", Some("payments/**"));
+    super::review::save(s);
+}
+
+/// The file changed on GitHub after the review settings editor opened: the save dialog says so and offers Reload.
+pub fn scene_review_conflict(s: &mut State) {
+    scene_review(s);
+    bot_posts(s);
+    let mut tx = rune::Tx::default();
+    super::review::edit(s, &mut tx);
+    super::review::scene_change(s, "coderabbitai[bot]", "Score: {n}/10", Some("payments/**"));
+    // A teammate's commit, read by the queue while the editor stayed open.
+    if let Some(read) = s.github.live.as_mut().and_then(|l| l.merge.settings_read.as_mut()) {
+        read.blob = Some("d41c07be2f".into());
+    }
+    super::review::save(s);
+}
+
+/// The shared rules file changed on GitHub after the merge rule editor opened: the save dialog says so and offers
+/// Reload.
+pub fn scene_merge_conflict(s: &mut State) {
+    scene_merge_editor(s);
+    super::merge::set(s, |m| m.approvals = 2);
+    if let Some(read) = s.github.live.as_mut().and_then(|l| l.merge.read.as_mut()) {
+        read.blob = Some("e8a1f4c370".into());
+    }
+    let mut tx = rune::Tx::default();
+    super::merge::save(s, &mut tx);
+}
+
+/// A merge rule reading greptile's score while the review settings have no template for it.
+pub fn scene_merge_bot_template(s: &mut State) {
+    scene_review_missing(s);
+    let mut file = shared_rules();
+    file.rules[0]
+        .conditions
+        .push(Condition::BotScore(rules::BotScore {
+            from: "greptile-apps[bot]".into(),
+            at_least: rules::Score(4.0),
+        }));
+    merge_queue(s, file);
+    bot_posts(s);
+    super::merge::open(s, Some((Scope::Shared, 0)));
+}
+
+/// The same merge rule while the review settings file is broken: the row says Slice can't read the file.
+pub fn scene_merge_bot_template_broken(s: &mut State) {
+    scene_merge_bot_template(s);
+    review_file(
+        s,
+        Some("bots:\n  \"greptile-apps[bot]\": { find: \"Confidence score\" }\n"),
+    );
 }

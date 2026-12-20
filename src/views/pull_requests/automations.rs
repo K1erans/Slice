@@ -1,16 +1,37 @@
-//! The connected repository's automations (Route::Automations): the rule list with an on / off switch for each rule,
-//! the rule editor with its live preview ([`editor`]), the run log ([`log`]) and the sensitive paths the risk tier
-//! reads. Rules are saved through [`engine::save_rules`]; this page never runs anything itself.
+//! The connected repository's automations (Route::Automations): the merge rules, shared and personal ([`merge`]),
+//! the repository's review settings ([`review`]), the rule list with an on / off switch for each rule, the rule
+//! editor with its live preview ([`editor`]), the run log ([`log`]) and this device's sensitive paths, which the
+//! risk tier reads while the repository has no review settings file. Rules are saved through [`engine::save_rules`]; this
+//! page never runs anything itself.
 
 mod actions;
+mod bots;
+pub(crate) mod condition_scenes;
 mod conditions;
 mod describe;
 mod editor;
 mod log;
+mod merge;
 mod preview;
+mod review;
 mod scenes;
 
-pub use scenes::{scene_editor, scene_empty, scene_list};
+pub use scenes::{
+    scene_editor, scene_empty, scene_list, scene_merge_editor, scene_merge_list, scene_merge_save,
+    scene_merge_warning,
+};
+pub use scenes::{
+    scene_merge_bot_template, scene_merge_bot_template_broken, scene_review, scene_review_broken, scene_review_editor,
+    scene_review_missing, scene_review_save,
+};
+pub use scenes::{scene_merge_conflict, scene_review_conflict};
+pub use merge::share::{
+    scene_merge_share, scene_merge_share_broken, scene_merge_share_personal_only, scene_merge_share_save,
+    scene_merge_share_taken, scene_merge_sharing, scene_merge_sharing_editor,
+};
+#[cfg(test)]
+pub use scenes::{scene_merge_draft, scene_merge_github};
+pub(crate) use merge::mode_label;
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch, TextArea};
@@ -36,6 +57,12 @@ pub struct AutomationsUi {
     sample: Option<Sample>,
     /// The page's height at the last layout: the editor grows with the window.
     height: f32,
+    /// Recent bot posts for the bot score row's From picker and live test (AM-17).
+    bots: bots::Bots,
+    /// Merge rules on this page: the shared file's and the personal ones, and the save dialog (AM-16, AM-18).
+    merge: merge::MergeUi,
+    /// The repository's review settings and their editor.
+    review: review::ReviewUi,
 }
 
 #[derive(Default)]
@@ -58,7 +85,17 @@ pub fn show(s: &mut State) {
     let ui = ui_mut(s);
     ui.sensitive = TextEdit::new(&text);
     ui.open = None;
+    // A new visit reads the recent bot posts again.
+    ui.bots = Default::default();
+    merge::shown(s);
+    review::shown(s);
     s.navigate(Route::Automations);
+}
+
+/// From `state::poll`: the page's background reads and writes. True when something changed on screen.
+pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let bots = bots::poll(s, tx);
+    merge::poll(s, now, tx) | bots
 }
 
 /// The run log, newest last.
@@ -121,6 +158,8 @@ fn save_sensitive(s: &mut State, globs: Vec<String>, tx: &mut Tx) {
     rules.sensitive = globs;
     let text = rules.sensitive.join("\n");
     if save(s, rules, tx) {
+        // The queue falls back to these paths while the repository has no review settings file.
+        crate::merge_queue::recompute(s);
         ui_mut(s).sensitive = TextEdit::new(&text);
         s.toast("Sensitive paths saved", false, tx);
     }
@@ -282,7 +321,7 @@ fn rules(s: &State, repo: &str, k: &Kit) -> El {
     let new = ui::primary_when_actionable(new, list.is_empty(), k).key("automations/new");
     section(
         "automations/rules",
-        "Rules",
+        "Automations",
         &format!(
             "When something happens to a pull request in {repo} and every condition holds, Slice runs the actions. \
              Rules start off and run only while Slice is open."
@@ -346,10 +385,26 @@ fn sensitive(s: &State, k: &Kit) -> El {
                 .child(reset)
                 .child(apply),
         );
+    let path = slice_core::rules::SETTINGS_PATH;
+    let hint = match crate::merge_queue::queue(s).and_then(|q| q.settings.as_ref()) {
+        Some(slice_core::rules::SettingsFile::Settings(_)) => format!(
+            "Not in use: the repository's {path} sets the sensitive paths. Your personal rules, Automations and AI \
+             review fall back to these if the file goes."
+        ),
+        Some(slice_core::rules::SettingsFile::Broken(_)) => format!(
+            "Not in use: Slice can’t read the repository's {path}, so everything uses Slice’s built-in sensitive \
+             paths until it is fixed."
+        ),
+        _ => format!(
+            "A pull request that changes a matching file is Full risk. Your personal rules, Automations and AI \
+             review use these until the repository has {path}; shared rules use Slice’s built-in list, as the merge \
+             App does."
+        ),
+    };
     section(
         "automations/sensitive",
-        "Sensitive paths",
-        "A pull request that changes a matching file is Full risk, so risk-tier conditions and AI review passes treat it with care.",
+        "Sensitive paths on this device",
+        &hint,
         None,
         card(vec![body]),
     )
@@ -401,12 +456,15 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         return disconnected(k);
     };
     editor::dialog(s, k, layer);
+    merge::dialogs(s, k, layer);
     delete_dialog(s, k, layer);
     let m = colors();
     let content = col()
         .w_full()
         .max_w(880.0)
         .gap(32.0)
+        .child(merge::section_view(s, k))
+        .child(review::section_view(s, k))
         .child(rules(s, &live.repo.name, k))
         .child(log::view(s, k))
         .child(sensitive(s, k));

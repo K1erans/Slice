@@ -111,10 +111,15 @@ fn read_on(
 
 /// Reads a stream to its end on a thread, keeping only the last few KiB.
 pub fn tail(stream: impl Read + Send + 'static) -> Tail {
-    read_on(stream, |kept, chunk| {
+    last(stream, KEEP)
+}
+
+/// Reads a stream to its end on a thread, keeping only its last `keep` bytes.
+fn last(stream: impl Read + Send + 'static, keep: usize) -> Tail {
+    read_on(stream, move |kept, chunk| {
         kept.extend_from_slice(chunk);
-        if kept.len() > KEEP {
-            kept.drain(..kept.len() - KEEP);
+        if kept.len() > keep {
+            kept.drain(..kept.len() - keep);
         }
     })
 }
@@ -151,9 +156,18 @@ pub fn probe_tail(stream: impl Read + Send + 'static) -> Tail {
 /// How a one-shot remote command ended.
 pub struct Finished {
     pub code: Option<i32>,
-    /// The probe's last marker line and what follows it, or nothing without one.
+    /// What [`Keep`] kept of stdout.
     pub stdout: String,
     pub stderr: String,
+}
+
+/// What of a one-shot command's stdout is kept.
+#[derive(Clone, Copy)]
+pub enum Keep {
+    /// The probe's last marker line and what follows it, or nothing without one.
+    Probe,
+    /// The last this many bytes: a command that answers with many lines.
+    End(usize),
 }
 
 /// Runs one remote command with `input` on its stdin, waiting at most `timeout` for the
@@ -166,16 +180,34 @@ pub fn once(
     input: &[u8],
     timeout: Duration,
 ) -> Result<Finished> {
+    once_keeping(transport, host, command, input, timeout, Keep::Probe)
+}
+
+/// [`once`], keeping `keep` of stdout. The copy of `input` written to ssh is zeroed once
+/// written, as it may hold a credential.
+pub fn once_keeping(
+    transport: &Transport,
+    host: &Host,
+    command: &str,
+    input: &[u8],
+    timeout: Duration,
+    keep: Keep,
+) -> Result<Finished> {
     let start = Instant::now();
     let mut child = spawn(transport, host, command)?;
-    let stdout = probe_tail(child.stdout.take().expect("piped"));
+    let stream = child.stdout.take().expect("piped");
+    let stdout = match keep {
+        Keep::Probe => probe_tail(stream),
+        Keep::End(bytes) => last(stream, bytes),
+    };
     let stderr = tail(child.stderr.take().expect("piped"));
     let mut stdin = child.stdin.take().expect("piped");
-    let input = input.to_vec();
+    let mut input = input.to_vec();
     // A failed write means ssh or the command ended early; its exit status says why. The
     // writer ends once ssh is gone, so a timeout never waits for it.
     std::thread::spawn(move || {
         let _ = stdin.write_all(&input);
+        input.fill(0);
     });
     loop {
         if let Ok(Some(status)) = child.try_wait() {

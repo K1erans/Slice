@@ -44,6 +44,14 @@ pub struct Ctx {
     opener: Opener,
 }
 
+impl Ctx {
+    /// The sensitive paths the review tools' specialists read the risk tier with.
+    #[cfg(test)]
+    pub(crate) fn sensitive(&self) -> &[String] {
+        &self.sensitive
+    }
+}
+
 /// One pull request at one head commit.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Target {
@@ -68,7 +76,7 @@ pub fn context(s: &State) -> Result<Ctx, String> {
         preferred: job::runner(s),
         guide: s.settings.guide.clone(),
         rules: ai::Rules::open(&live.repo.location).list().to_vec(),
-        sensitive: super::engine::rules(s).sensitive.clone(),
+        sensitive: crate::merge_queue::review_settings(s).sensitive,
         connectors: s.connectors.list.clone(),
         connectors_dir: s.connectors.dir.clone(),
         opener: s.connectors.opener.clone().unwrap_or_else(Opener::system),

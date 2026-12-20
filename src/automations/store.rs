@@ -24,6 +24,39 @@ pub struct Rules {
     pub rules: Vec<Rule>,
     /// Sensitive-path globs for the risk tier.
     pub sensitive: Vec<String>,
+    /// The viewer's personal merge rules: always Ask me; they only add steps before the viewer's own Merge click.
+    pub merge: Vec<slice_core::rules::MergeRule>,
+    /// Personal merge rules on their way into the shared rules file through a pull request (Share this rule), by rule
+    /// name. Older files have none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<Share>,
+}
+
+/// The mark on a personal merge rule shared through a pull request: "Sharing in pull request #n". The personal rule
+/// goes once the default branch's rules file holds a rule of its name; the mark clears if the pull request closes
+/// without merging.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Share {
+    /// The personal rule's name.
+    pub rule: String,
+    pub pr: u32,
+    pub url: String,
+    /// The pull request wasn't open at the last queue read. A second read without it clears the mark, so a read that
+    /// started before the pull request opened, or a merge between reading the file and the list, can't clear it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+}
+
+impl Rules {
+    /// The mark on personal merge rule `name`, if it is being shared. Rule names compare trimmed and case-insensitive.
+    pub fn share_of(&self, name: &str) -> Option<&Share> {
+        self.shares.iter().find(|m| same_name(&m.rule, name))
+    }
+}
+
+/// Merge rule names compare trimmed and case-insensitive.
+pub fn same_name(a: &str, b: &str) -> bool {
+    a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
 impl Default for Rules {
@@ -31,6 +64,8 @@ impl Default for Rules {
         Self {
             rules: Vec::new(),
             sensitive: super::risk::defaults(),
+            merge: Vec::new(),
+            shares: Vec::new(),
         }
     }
 }

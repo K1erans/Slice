@@ -3,11 +3,8 @@
 mod feed;
 mod install;
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct Build {
-    number: u64,
-    sha: String,
-}
+// This build's and each feed build's run number and commit, as the merge App reports its own.
+use slice_core::merge_app::Build;
 
 mod lifecycle;
 #[cfg(test)]
@@ -178,26 +175,12 @@ impl Controller {
 }
 
 pub fn start() -> bool {
-    let (Some(number), Some(sha)) = (
-        option_env!("SLICE_BUILD_NUMBER"),
-        option_env!("SLICE_BUILD_SHA"),
-    ) else {
+    let Some(build) = crate::merge_app::build() else {
         return false;
     };
-    let Ok(number) = number.parse() else {
-        return false;
-    };
-    if cfg!(test)
-        || !cfg!(target_os = "macos")
-        || sha.len() != 40
-        || !sha.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+    if cfg!(test) || !cfg!(target_os = "macos") {
         return false;
     }
-    let build = Build {
-        number,
-        sha: sha.into(),
-    };
     let paths = lifecycle::paths();
     if std::env::args_os()
         .nth(1)

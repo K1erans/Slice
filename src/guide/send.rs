@@ -10,12 +10,7 @@ use super::prompt::{self, Prompt};
 use crate::state::FileDiff;
 
 /// One included file, with its line counts.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Changed {
-    pub path: String,
-    pub added: usize,
-    pub removed: usize,
-}
+pub use slice_core::rules::Changed;
 
 /// What the guide is for.
 #[derive(Clone, Copy, Debug)]

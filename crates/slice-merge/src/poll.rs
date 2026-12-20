@@ -406,8 +406,12 @@ impl Poller {
         let files = (&read.rules, &read.settings);
         for mut pr in read.prs {
             // GitHub's time can predate the head's arrival on this pull request (a fast-forward onto a commit pushed
-            // elsewhere first); the App's own first sighting can't.
-            let seen = self.heads.see(repo, pr.number, &pr.snapshot.head, now);
+            // elsewhere first); the App's own first sighting can't. That sighting is the clock now, after the read,
+            // never the pass's start: a head that arrived during the pass would otherwise count a bot comment edited
+            // before it arrived.
+            let seen = self
+                .heads
+                .see(repo, pr.number, &pr.snapshot.head, crate::now());
             pr.snapshot.head_since = pr.snapshot.head_since.max(Some(seen));
             self.judge(repo, &token, files, &pause, pr, seen, stats);
         }

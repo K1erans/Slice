@@ -170,6 +170,7 @@ fn a_child_left_holding_the_output_doesnt_outlast_the_timeout() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn linger_reads_loginctl_and_enables_it_when_asked() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().display();

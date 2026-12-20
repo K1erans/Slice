@@ -3,6 +3,8 @@
 //! (`SLICE_MERGE_API_URL`). The environment is cleared first, so no run reaches the real `~/.config`, `~/.local`,
 //! user service manager or GitHub.
 
+#![cfg(target_os = "linux")]
+
 #[path = "../src/testing/fake_github.rs"]
 mod fake_github;
 
@@ -122,6 +124,16 @@ impl Server {
 
     /// Runs `exe` (the built binary unless given) with `args` and `stdin`, in a cleared environment.
     fn run_exe(&self, exe: &Path, args: &[&str], stdin: &str) -> Output {
+        self.run_env(exe, args, stdin, &[])
+    }
+
+    /// Runs the built binary as [`Server::run`] does, with `var` set to `value` on top of the usual environment.
+    fn run_with(&self, args: &[&str], stdin: &str, (var, value): (&str, &Path)) -> Output {
+        let exe = Path::new(env!("CARGO_BIN_EXE_slice-merge"));
+        self.run_env(exe, args, stdin, &[(var, value)])
+    }
+
+    fn run_env(&self, exe: &Path, args: &[&str], stdin: &str, env: &[(&str, &Path)]) -> Output {
         let mut command = Command::new(exe);
         command
             .args(args)
@@ -140,6 +152,7 @@ impl Server {
                 .env("XDG_CONFIG_HOME", self.config_root())
                 .env("XDG_STATE_HOME", self.state_root());
         }
+        command.envs(env.iter().copied());
         // A binary a test just wrote can be "busy" for a moment while another test thread forks with its write
         // handle open (Linux ETXTBSY): try again briefly.
         let mut tries = 0;
@@ -718,6 +731,20 @@ fn a_home_systemd_cannot_hold_is_refused_and_spaces_are_quoted() {
 }
 
 #[test]
+fn xdg_folders_systemd_cannot_hold_are_refused_before_the_code_is_spent() {
+    for var in ["XDG_CONFIG_HOME", "XDG_STATE_HOME"] {
+        let s = Server::new(true);
+        let weird = s.dir.path().join("we\"ird");
+        let out = s.run_with(&["install"], &s.grant("app-a", 1), (var, &weird));
+        assert!(!out.status.success(), "{var}");
+        let e = String::from_utf8(out.stderr).unwrap();
+        assert!(e.contains("character"), "{var}: {e}");
+        assert_eq!(s.exchanges(), 0, "{var}: the code is still unused");
+        assert!(s.calls().is_empty(), "{var}: {:?}", s.calls());
+    }
+}
+
+#[test]
 fn a_refusal_that_needs_no_app_name_comes_before_the_code_is_spent() {
     let s = Server::new(true);
     let elsewhere = s.dir.path().join("elsewhere");
@@ -979,9 +1006,11 @@ fn an_install_that_fails_after_the_exchange_reports_the_app_and_an_upgrade_finis
     for call in [
         "systemctl --user enable slice-merge-app-a.service",
         "systemctl --user restart slice-merge-app-a.service",
+        "loginctl enable-linger",
     ] {
         assert!(calls.iter().any(|c| c == call), "{call} in {calls:?}");
     }
+    assert_eq!(status["linger"], true);
     assert_eq!(s.exchanges(), 1, "no code is exchanged");
 }
 

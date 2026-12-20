@@ -62,7 +62,7 @@ pub struct Webhook {
     pub secret_path: PathBuf,
 }
 
-fn default_state_dir() -> PathBuf {
+pub(crate) fn default_state_dir() -> PathBuf {
     match std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir).join("slice-merge"),
         None => home().join(".local/state/slice-merge"),

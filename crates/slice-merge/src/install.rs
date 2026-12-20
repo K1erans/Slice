@@ -167,13 +167,15 @@ pub(crate) fn read_grant(stdin: impl Read) -> Result<Grant, String> {
     grant
 }
 
-/// The checks [`install`] makes that don't need the App's name: the home, the binary's path and the config root,
-/// that the service manager answers, and that there is room for the binary. `run` and `slice-merge setup` make them
-/// before GitHub's code is spent.
+/// The checks [`install`] makes that don't need the App's name: the home, the paths of the binary, the config root
+/// and the state folder, that the service manager answers, and that there is room for the binary. `run` and
+/// `slice-merge setup` make them before GitHub's code is spent.
 pub(crate) fn preflight(tools: &Tools) -> Result<(), String> {
     let bin = service::home()?.join(BIN);
-    service::holdable(&bin)?;
     let root = crate::config::root();
+    for path in [&bin, &root, &crate::config::default_state_dir()] {
+        service::holdable(path)?;
+    }
     for path in [&root, &root.join("apps"), &bin] {
         own(path)?;
     }
@@ -315,8 +317,10 @@ pub fn upgrade(
     for app in &apps {
         let asked = this.as_ref() == Some(app);
         let restarted = if asked && config.is_ok() && !service::installed(app) {
-            // An install that stopped before its service: this finishes it.
-            service::start(app, tools)
+            // An install that stopped before its service: this finishes it, linger included.
+            service::start(app, tools).inspect(|()| {
+                service::enable_linger(tools);
+            })
         } else if asked {
             service::restart(app, tools)
         } else if changed {

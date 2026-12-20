@@ -2,6 +2,8 @@
 //! (`SLICE_MERGE_TOOLS`) and a fake GitHub (`SLICE_MERGE_API_URL`). The test plays the browser: it reads the printed
 //! URL, fetches the form page and sends GitHub's redirect.
 
+#![cfg(target_os = "linux")]
+
 #[path = "../src/testing/fake_github.rs"]
 mod fake_github;
 

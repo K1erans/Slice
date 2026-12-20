@@ -12,6 +12,9 @@
 //! slice-core ([`slice_core::rules::jev::judged_files`], [`slice_core::rules::jev::read_chunks`]), as Slice does
 //! for personal rules.
 //!
+//! A head whose statements × chunks are more scores than the cache keeps ([`cache::MAX_ENTRIES`]) is never scored:
+//! each pass would buy the scores evicted by the last. Its statements are Unreadable, saying how many of each.
+//!
 //! A chunk Jev gave no score for (any failure but a refused key) isn't asked about again for [`RETRY_AFTER`]: its
 //! statement reads as Pending meanwhile, so a lasting failure costs one Jev call per ten minutes, not one per poll.
 //!
@@ -245,6 +248,12 @@ impl JevServer {
                 every(JevState::Pending)
             }
             Some(Err(path)) => return every(JevState::Unreadable(path)),
+            Some(Ok(chunks)) if beyond_cache(distinct(job.statements), chunks.len()) => {
+                return every(JevState::Unreadable(too_much(
+                    distinct(job.statements),
+                    chunks.len(),
+                )));
+            }
             Some(Ok(chunks)) => {
                 let cache = lock(&running.shared.cache);
                 job.statements
@@ -278,6 +287,21 @@ impl JevServer {
         }
         results
     }
+}
+
+/// How many different statements `statements` holds.
+fn distinct(statements: &[String]) -> usize {
+    statements.iter().collect::<HashSet<_>>().len()
+}
+
+/// Whether one head's scores, `statements` × `chunks`, are more than the cache keeps ([`cache::MAX_ENTRIES`]).
+fn beyond_cache(statements: usize, chunks: usize) -> bool {
+    statements.saturating_mul(chunks) > cache::MAX_ENTRIES
+}
+
+/// What a head with more scores than the cache keeps reads as, so its statements block instead of being scored.
+fn too_much(statements: usize, chunks: usize) -> String {
+    format!("this much changed code at once ({chunks} chunks for {statements} statements)")
 }
 
 impl Running {
@@ -344,6 +368,10 @@ impl Worker {
                 }
             }
         };
+        // The cache can't hold every score this head needs, so scoring it would buy evicted scores again each pass.
+        if beyond_cache(work.statements.len(), chunks.len()) {
+            return news;
+        }
         let mut scored = false;
         'all: for statement in &work.statements {
             for chunk in &chunks {

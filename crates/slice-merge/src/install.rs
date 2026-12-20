@@ -168,8 +168,9 @@ pub(crate) fn read_grant(stdin: impl Read) -> Result<Grant, String> {
 }
 
 /// The checks [`install`] makes that don't need the App's name: the home, the binary's path and the config root,
-/// that the service manager answers, and that there is room for the binary.
-fn preflight(tools: &Tools) -> Result<(), String> {
+/// that the service manager answers, and that there is room for the binary. `run` and `slice-merge setup` make them
+/// before GitHub's code is spent.
+pub(crate) fn preflight(tools: &Tools) -> Result<(), String> {
     let bin = service::home()?.join(BIN);
     service::holdable(&bin)?;
     let root = crate::config::root();
@@ -333,8 +334,9 @@ pub fn upgrade(
     if changed && let Err((app, why)) = watch(&watched, tools) {
         return Err(match restore_previous(&bin) {
             Ok(()) => {
+                // Each ran before or was asked for, and the bad build may have stopped it: start it whatever its state.
                 for app in &watched {
-                    if let Err(e) = service::try_restart(app, tools) {
+                    if let Err(e) = service::restart(app, tools) {
                         eprintln!("slice-merge: {e}");
                     }
                 }

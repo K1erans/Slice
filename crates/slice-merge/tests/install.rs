@@ -1069,6 +1069,22 @@ fn an_upgrade_whose_build_stops_an_app_puts_the_previous_build_back_and_names_it
         .filter(|c| c.contains("slice-merge-app-b") && c.contains("restart"))
         .count();
     assert_eq!(restarts, 2, "{:?}", s.calls());
+    // The bad build left app-b failed, so the rollback starts it whatever state it is in: a try-restart would leave
+    // it down.
+    for app in ["app-a", "app-b"] {
+        let last = s
+            .changes()
+            .into_iter()
+            .rfind(|c| c.contains(&format!("slice-merge-{app}.service")));
+        assert_eq!(
+            last,
+            Some(format!(
+                "systemctl --user restart slice-merge-{app}.service"
+            )),
+            "{:?}",
+            s.calls()
+        );
+    }
 
     // A good build: upgrade succeeds and keeps the build it replaced.
     std::fs::remove_file(s.tools().join("show-slice-merge-app-b.service")).unwrap();

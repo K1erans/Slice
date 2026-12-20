@@ -26,6 +26,7 @@ d=$(dirname "$0")
 echo "systemctl $*" >> "$d/calls"
 case "$*" in
   *" show "*) printf 'ActiveState=active\nResult=success\n' ;;
+  *" show-environment"*) if [ -e "$d/no-bus" ]; then echo "Failed to connect to bus: No medium found" >&2; exit 1; fi ;;
 esac
 exit 0
 "#;
@@ -70,36 +71,8 @@ impl Setup {
         let home = dir.path().join("home");
         let tools = dir.path().join("tools");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::create_dir(&tools).unwrap();
-        for (name, script) in [("systemctl", SYSTEMCTL), ("loginctl", LOGINCTL)] {
-            let path = tools.join(name);
-            // Written by a child, not this process: a concurrent test's fork could hold our write handle open
-            // and make running the script fail with ETXTBSY.
-            let mut writer = Command::new("/bin/sh")
-                .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
-                .arg(&path)
-                .stdin(Stdio::piped())
-                .spawn()
-                .unwrap();
-            writer
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(script.as_bytes())
-                .unwrap();
-            assert!(writer.wait().unwrap().success());
-        }
-        let mut child = Command::new(env!("CARGO_BIN_EXE_slice-merge"))
-            .args(["setup", "--port", "0", "--owner", "o"])
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", &home)
-            .env("USER", "tester")
-            .env("XDG_CONFIG_HOME", dir.path().join("xdg-config"))
-            .env("XDG_STATE_HOME", dir.path().join("xdg-state"))
-            .env("SLICE_MERGE_TOOLS", &tools)
-            .env("SLICE_MERGE_API_URL", api_url)
-            .stdin(Stdio::null())
+        write_tools(&tools);
+        let mut child = setup_command(dir.path(), api_url)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -206,6 +179,46 @@ impl Drop for Setup {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Writes the fake `systemctl` and `loginctl` into a new `tools` folder.
+fn write_tools(tools: &Path) {
+    std::fs::create_dir(tools).unwrap();
+    for (name, script) in [("systemctl", SYSTEMCTL), ("loginctl", LOGINCTL)] {
+        let path = tools.join(name);
+        // Written by a child, not this process: a concurrent test's fork could hold our write handle open
+        // and make running the script fail with ETXTBSY.
+        let mut writer = Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
+    }
+}
+
+/// `setup --port 0 --owner o` on the temp server in `dir` (its `home`, XDG folders and `tools`) against `api_url`.
+fn setup_command(dir: &Path, api_url: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_slice-merge"));
+    command
+        .args(["setup", "--port", "0", "--owner", "o"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir.join("home"))
+        .env("USER", "tester")
+        .env("XDG_CONFIG_HOME", dir.join("xdg-config"))
+        .env("XDG_STATE_HOME", dir.join("xdg-state"))
+        .env("SLICE_MERGE_TOOLS", dir.join("tools"))
+        .env("SLICE_MERGE_API_URL", api_url)
+        .stdin(Stdio::null());
+    command
 }
 
 fn read_lines(stdout: ChildStdout) -> mpsc::Receiver<String> {
@@ -337,4 +350,35 @@ fn an_api_url_off_this_machine_must_be_https() {
     assert!(out.stdout.is_empty());
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("SLICE_MERGE_API_URL"), "{stderr}");
+}
+
+/// Setup checks the server before GitHub's page opens, as Slice's install does: a service manager that doesn't
+/// answer stops it before the callback is bound, so no code is spent on a server that can't run the App.
+#[test]
+fn a_server_without_a_service_manager_stops_setup_before_github() {
+    let gh = FakeGithub::start();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("home")).unwrap();
+    write_tools(&dir.path().join("tools"));
+    std::fs::write(dir.path().join("tools/no-bus"), "").unwrap();
+    let mut child = setup_command(dir.path(), &gh.url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A setup that went on to wait for GitHub would wait an hour.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("setup went on to wait for GitHub");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(!stdout.contains("http://127.0.0.1:"), "{stdout}");
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("Failed to connect to bus"), "{stderr}");
 }

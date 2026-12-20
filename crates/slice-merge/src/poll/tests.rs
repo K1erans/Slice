@@ -630,6 +630,59 @@ fn a_pause_after_the_verdict_cancels_the_merge_and_resume_lets_it_through() {
     assert_eq!(f.log_kind("merge")[1]["outcome"], "merged");
 }
 
+/// The verdict comes from facts read at the start of the poll; the pull request is read once more right before the
+/// merge, and a change the verdict didn't see cancels it until the next poll judges it again.
+#[test]
+fn a_pull_request_that_changed_since_the_verdict_isnt_merged() {
+    type Change = fn(Pr) -> Pr;
+    let changes: [(&str, Change); 6] = [
+        ("labelled do-not-merge", |p| p.with_label(" Do-Not-Merge")),
+        ("a draft", Pr::draft),
+        ("closed", |mut p| {
+            p.pull["state"] = json!("closed");
+            p
+        }),
+        ("merged", |mut p| {
+            p.pull["state"] = json!("closed");
+            p.pull["merged"] = json!(true);
+            p
+        }),
+        ("pushed to", |p| p.with_head("h1b")),
+        ("retargeted", |mut p| {
+            p.pull["base"]["sha"] = json!("b1");
+            p
+        }),
+    ];
+    for (what, change) in changes {
+        let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+        let (before, after) = (pr(1).pull, change(pr(1)).pull);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        // The poll's own read sees the pull request as it was; the next one, as it is now.
+        f.fake.route_with("GET", "/repos/o/r/pulls/1", move |_| {
+            match reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Response::json(200, before.clone()),
+                _ => Response::json(200, after.clone()),
+            }
+        });
+        let stats = f.poll();
+        assert_eq!(stats.merges, 0, "{what}");
+        assert!(f.merges(1).is_empty(), "{what}: the merge wasn't sent");
+        let log = f.log_kind("merge");
+        assert_eq!(log.len(), 1, "{what}");
+        assert_eq!(log[0]["outcome"], "cancelled", "{what}");
+        assert!(
+            log[0]["message"]
+                .as_str()
+                .is_some_and(|m| m.ends_with("since the verdict")),
+            "{what}: {log:?}"
+        );
+    }
+    // Unchanged, it merges after the one extra read.
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+    assert_eq!(f.poll().merges, 1);
+    assert_eq!(f.fake.requests_to("GET", "/repos/o/r/pulls/1").len(), 2);
+}
+
 #[test]
 fn the_log_holds_one_verdict_per_change() {
     let mut f = fixture(Some(AUTO_APPROVED), &[pr(1)]);
@@ -1785,6 +1838,34 @@ fn an_installation_rate_limited_while_listing_after_a_restart_keeps_when_its_hea
     let stats = f.poll();
     assert!(stats.errors.is_empty(), "{:?}", stats.errors);
     assert_eq!(f.reports().pop().and_then(|r| r.head_seen), Some(1000));
+}
+
+/// After a start no repository is known yet, so none would say the installation waits: the listing's rate limit is
+/// the poll's error, logged once, until the installation lists again.
+#[test]
+fn a_rate_limit_listing_an_installation_with_no_known_repository_is_the_polls_error() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+    f.fake.route_headers(
+        "GET",
+        "/installation/repositories",
+        429,
+        json!({"message": "slow down"}),
+        &[("retry-after", "600")],
+    );
+    for _ in 0..2 {
+        let stats = f.poll();
+        assert_eq!(stats.repos, 0);
+        assert_eq!(stats.errors.len(), 1, "{:?}", stats.errors);
+        assert!(
+            stats.errors[0].contains("GitHub's rate limit: waiting until "),
+            "{:?}",
+            stats.errors
+        );
+        let text = std::fs::read_to_string(f.state().join("status.json")).unwrap();
+        let record = serde_json::from_str::<status::PollRecord>(&text).unwrap();
+        assert_eq!(record.error.as_ref(), stats.errors.last());
+    }
+    assert_eq!(f.log_kind("error").len(), 1);
 }
 
 #[test]

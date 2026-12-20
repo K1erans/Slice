@@ -771,6 +771,25 @@ fn no_statements_no_results() {
     assert!(results(&server, &[], &[]).is_empty());
 }
 
+/// Two chunks for 10,001 statements are more scores than the cache keeps: scoring them would buy the evicted ones
+/// again every pass, so none is bought and every statement blocks, saying why.
+#[test]
+fn a_head_needing_more_scores_than_the_cache_keeps_is_unreadable_and_costs_nothing() {
+    let rig = Rig::new();
+    serve_file(&rig.gh, "src/a.rs", A_RS);
+    let (server, rx) = rig.start(Some(KEY));
+    let stmts: Vec<String> = (0..10_001).map(|i| format!("is fine {i}")).collect();
+    let patches = [patch("src/a.rs", Some(A_PATCH))];
+    let why = JevState::Unreadable(
+        "this much changed code at once (2 chunks for 10001 statements)".into(),
+    );
+    assert_eq!(
+        states(&settled(&server, &rx, &stmts, &patches)),
+        vec![why; 10_001]
+    );
+    assert_eq!(rig.jev_calls(), 0);
+}
+
 #[test]
 fn a_chunk_longer_than_jev_reads_is_unreadable_never_cut() {
     let rig = Rig::new();

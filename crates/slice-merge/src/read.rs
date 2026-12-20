@@ -15,7 +15,7 @@
 
 use crate::github::{Auth, Error, Github, Token};
 use serde_json::Value;
-use slice_core::rules::{RulesFile, SETTINGS_PATH, SettingsFile, Snapshot};
+use slice_core::rules::{PrState, RulesFile, SETTINGS_PATH, SettingsFile, Snapshot};
 use std::collections::HashMap;
 
 mod graphql;
@@ -177,6 +177,40 @@ impl Reader {
             errors,
         })
     }
+}
+
+/// Reads pull request `n` of `repo` once more, right before the App merges it, since the verdict came from facts read
+/// at the start of the poll: why it mustn't merge now, or `None` while it is still open, not a draft, not labelled
+/// do-not-merge (trimmed and in any case, as the floor reads labels) and still at `head` on `base_sha`. The pinned
+/// head makes GitHub refuse a push; what is left is a label or draft change in the moments between this read and
+/// GitHub handling the merge.
+pub fn recheck(
+    gh: &Github,
+    token: &Token,
+    repo: &str,
+    n: u64,
+    head: &str,
+    base_sha: &str,
+) -> Result<Option<String>, Error> {
+    let pull = gh
+        .get(Auth::Token(token), &format!("/repos/{repo}/pulls/{n}"))?
+        .body;
+    let why = match rest::state(&pull) {
+        PrState::Merged => "it was merged",
+        PrState::Closed => "it was closed",
+        PrState::Draft => "it became a draft",
+        PrState::Open
+            if rest::labels(&pull)
+                .iter()
+                .any(|l| l.trim().to_lowercase() == "do-not-merge") =>
+        {
+            "it was labelled do-not-merge"
+        }
+        PrState::Open if rest::text(&pull["head"]["sha"]) != head => "its head moved",
+        PrState::Open if rest::text(&pull["base"]["sha"]).trim() != base_sha => "its base moved",
+        PrState::Open => return Ok(None),
+    };
+    Ok(Some(format!("{why} since the verdict")))
 }
 
 /// One poll of one repository's pull requests.

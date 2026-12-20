@@ -6,13 +6,13 @@
 //! cost nothing but 304s.
 //!
 //! Judging a pull request: [`decide`] -> post or update the `Slice merge` check run -> log the verdict when it changed
-//! -> when an automatic rule makes it Ready, read the pause file once more and merge with the head pinned; when it's
-//! behind and an automatic zero-approval rule waits on that, update the branch once per head. Once GitHub confirms a
-//! merge, one comment on the pull request says which rule merged it and every condition it met. A refused merge is
-//! shown on the check run and sent again after 10 minutes, or sooner once the key (the base commit included) changes;
-//! the log records it once while GitHub's message stays the same. Every check run carries the App's report for Slice
-//! (Jev's results and when the App first saw the head, kept in the state folder across restarts). A pass that fails to write keeps no key, so the
-//! next pass tries again.
+//! -> when an automatic rule makes it Ready, read the pause file and the pull request ([`read::recheck`]) once more
+//! and merge with the head pinned; when it's behind and an automatic zero-approval rule waits on that, update the
+//! branch once per head. Once GitHub confirms a merge, one comment on the pull request says which rule merged it and
+//! every condition it met. A refused merge is shown on the check run and sent again after 10 minutes, or sooner once
+//! the key (the base commit included) changes; the log records it once while GitHub's message stays the same. Every
+//! check run carries the App's report for Slice (Jev's results and when the App first saw the head, kept in the
+//! state folder across restarts). A pass that fails to write keeps no key, so the next pass tries again.
 //!
 //! An installation GitHub rate-limits is left alone until the limit lifts: its repositories aren't listed or read,
 //! each pass records "GitHub's rate limit: waiting until <time> UTC", and the log gets one error per episode.
@@ -28,7 +28,7 @@ use crate::auth::{AppKey, Apps};
 use crate::config::{self, Config};
 use crate::github::{self, Auth, Github, Token};
 use crate::jev::{JevJob, JevServer};
-use crate::read::{FilePatch, OwnCheck, PrRead, Reader};
+use crate::read::{self, FilePatch, OwnCheck, PrRead, Reader};
 use crate::state::{self, EVERY_REPO, Entry, Event, HeadsSeen, Pauser};
 use crate::status::{self, PollRecord};
 use crate::webhook::{self, Listener};
@@ -322,10 +322,14 @@ impl Poller {
                 }
                 Err(e) => {
                     every_listed = false;
+                    let known = self.installations.values().any(|i| *i == installation.id);
                     if let github::Error::RateLimited { until } = e {
                         // Its repositories say so when polled; until then they keep what they had.
                         self.limited.insert(installation.id, until);
-                    } else {
+                    }
+                    // A rate limit with no repository known yet (after a start) would otherwise leave the poll
+                    // looking healthy while it reads nothing.
+                    if !matches!(e, github::Error::RateLimited { .. }) || !known {
                         trouble.push(format!(
                             "Can't list the repositories of the installation on {}: {e}",
                             installation.account
@@ -631,7 +635,13 @@ impl Judging<'_> {
             Some(rule)
                 if merging && rule.mode == Mode::Automatic && outcome.verdict == Verdict::Ready =>
             {
-                self.merge(snap, &decision, &rule.name, rule.merge_method)
+                self.merge(
+                    snap,
+                    &key.base_sha,
+                    &decision,
+                    &rule.name,
+                    rule.merge_method,
+                )
             }
             // Only when being behind is all that stands in the way: never for a pull request someone has to act on.
             _ if snap.mergeable == Mergeable::Behind
@@ -705,9 +715,17 @@ impl Judging<'_> {
         }
     }
 
-    /// Merges with the head pinned, unless the repository was paused since the verdict, and once GitHub confirms the
-    /// merge comments on the pull request why. False when cancelled or failed.
-    fn merge(&mut self, snap: &Snapshot, decision: &Decision, rule: &str, method: Method) -> bool {
+    /// Merges with the head pinned, unless the repository was paused since the verdict or the pull request changed in
+    /// a way the verdict didn't see ([`read::recheck`], one more read of it), and once GitHub confirms the merge
+    /// comments on the pull request why. False when cancelled or failed, so the next pass judges it again.
+    fn merge(
+        &mut self,
+        snap: &Snapshot,
+        base_sha: &str,
+        decision: &Decision,
+        rule: &str,
+        method: Method,
+    ) -> bool {
         let p = self.poller;
         let (repo, number, head) = (self.repo, self.number, snap.head.as_str());
         let method_name = method_name(method);
@@ -734,6 +752,21 @@ impl Judging<'_> {
             eprintln!("slice-merge: didn't merge {repo}#{number}: {why}");
             log("cancelled", why, vec![]);
             return false;
+        }
+        match read::recheck(&p.github, self.token, repo, number, head, base_sha) {
+            Ok(None) => {}
+            Ok(Some(why)) => {
+                eprintln!("slice-merge: didn't merge {repo}#{number}: {why}");
+                log("cancelled", why, vec![]);
+                return false;
+            }
+            Err(e) => {
+                let message = format!("Can't read {repo}#{number} again before merging it: {e}");
+                if self.action_failed(head, message) {
+                    log("failed", e.to_string(), vec![]);
+                }
+                return false;
+            }
         }
         self.stats.merges += 1;
         let merged = act::merge(&p.github, self.token, repo, number, head, method);

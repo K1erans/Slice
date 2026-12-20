@@ -1,6 +1,7 @@
 //! AM-36: `slice-merge setup`, the terminal version of Slice's Set up merge App, run on the server itself.
 //!
-//! It asks for the owner (a user or an organization) on the terminal, binds [`slice_core::merge_app::Callback`] on
+//! It first checks the server as `slice-merge install` does ([`crate::install::preflight`]), then asks for the owner
+//! (a user or an organization) on the terminal, binds [`slice_core::merge_app::Callback`] on
 //! 127.0.0.1:`port`, and prints the URL to open, with the `ssh -L <port>:127.0.0.1:<port> <server>` line for a
 //! browser on another machine. When GitHub redirects back, it exchanges the code over HTTPS
 //! ([`slice_core::merge_app::conversion_path`]), installs the App with [`crate::install::install`] (this binary is
@@ -28,6 +29,9 @@ const WAIT: Duration = Duration::from_secs(3600);
 /// Runs the setup on this terminal for `owner`, asking for it when `None`.
 pub fn run(port: u16, owner: Option<Owner>) -> Result<(), String> {
     let api = Github::new(&api_url(std::env::var(API_URL_VAR).ok())?);
+    // What would stop the install, checked before GitHub's page opens and its code is spent.
+    let tools = Tools::system();
+    crate::install::preflight(&tools)?;
     let owner = match owner {
         Some(owner) => owner,
         None => ask_owner(&mut std::io::stdin().lock())?,
@@ -53,7 +57,7 @@ pub fn run(port: u16, owner: Option<Owner>) -> Result<(), String> {
         "GitHub created the App {}. Installing it here.",
         created.name
     );
-    let status = crate::install::install(&created.bundle(), &code, &Tools::system())?;
+    let status = crate::install::install(&created.bundle(), &code, &tools)?;
     drop(created);
     println!("{}", status.sentence(&host));
     println!(

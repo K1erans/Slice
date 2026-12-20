@@ -623,8 +623,8 @@ impl Html {
 }
 
 /// The text between raw HTML tags as the browser shows it, with its character references decoded: numeric ones
-/// (`&#49;`, `&#x31;`) and `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;` and `&nbsp;` (a space, as everywhere else in
-/// the cleaned text). As in the browser, a numeric reference or one of the older names may go without its `;`,
+/// (`&#49;`, `&#x31;`), `&nbsp;` (a space, as everywhere else in the cleaned text) and every other name HTML5 knows.
+/// As in the browser, a numeric reference or one of the older names may go without its `;`,
 /// and one that names no character is shown as written. A decoded `<` is text: it never starts a tag.
 fn decode(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains('&') {
@@ -635,15 +635,15 @@ fn decode(text: &str) -> std::borrow::Cow<'_, str> {
     while let Some(at) = rest.find('&') {
         decoded.push_str(&rest[..at]);
         rest = &rest[at..];
-        match reference(rest) {
-            Some((c, len)) => {
-                decoded.push(c);
-                rest = &rest[len..];
-            }
-            None => {
-                decoded.push('&');
-                rest = &rest[1..];
-            }
+        if let Some((c, len)) = reference(rest) {
+            decoded.push(c);
+            rest = &rest[len..];
+        } else if let Some((text, len)) = named(rest) {
+            decoded.push_str(&text);
+            rest = &rest[len..];
+        } else {
+            decoded.push('&');
+            rest = &rest[1..];
         }
     }
     decoded.push_str(rest);
@@ -697,6 +697,26 @@ fn reference(text: &str) -> Option<(char, usize)> {
             bare.then_some((c, after))
         }
     })
+}
+
+/// Any other name HTML5 knows, written with its `;` (`&colon;`, `&hellip;`), decoded as CommonMark decodes it in
+/// Markdown text, and the reference's length.
+fn named(text: &str) -> Option<(String, usize)> {
+    let len = 1 + text[1..]
+        .bytes()
+        .take_while(u8::is_ascii_alphanumeric)
+        .count();
+    if len == 1 || !text[len..].starts_with(';') {
+        return None;
+    }
+    let reference = &text[..=len];
+    let decoded: String = Parser::new(reference)
+        .filter_map(|event| match event {
+            Event::Text(text) => Some(text.into_string()),
+            _ => None,
+        })
+        .collect();
+    (decoded != reference).then_some((decoded, len + 1))
 }
 
 /// Whether the tag in `rest` (starting at `<`, its name ending at `name_end`) is one GitHub shows as text: an

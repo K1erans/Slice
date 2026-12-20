@@ -1763,4 +1763,27 @@ fn character_references_in_raw_html_read_as_github_shows_them() {
     );
 }
 
+/// The browser decodes every name HTML5 knows, not just the common ones: a newer post whose raw HTML shows
+/// "Confidence score: 1/5" through `&colon;` is that 1/5, not a post with no score that lets an older 5/5 count.
+#[test]
+fn any_named_reference_in_raw_html_reads_as_github_shows_it() {
+    let s = with_comments(vec![
+        comment(BOT, "Confidence score: 5/5", SINCE + 1, SINCE + 1),
+        comment(
+            BOT,
+            "<div>Confidence score&colon; 1/5</div>",
+            SINCE + 2,
+            SINCE + 2,
+        ),
+    ]);
+    assert_eq!(
+        check(&score("Confidence score: {n}/5", 4.0), &s),
+        blocked("1", "4")
+    );
+    assert_eq!(
+        clean("<p>a&hellip; &NotEqualTilde; &colon &Colon; &nosuchname;</p>"),
+        "a\u{2026} \u{2242}\u{338} &colon \u{2237} &nosuchname;"
+    );
+}
+
 mod github;

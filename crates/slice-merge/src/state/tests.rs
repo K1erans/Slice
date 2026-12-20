@@ -471,3 +471,72 @@ fn a_pause_that_keeps_updating_branches_says_so_in_the_file() {
             .keep_updating_branches
     );
 }
+
+// ---- heads seen ----
+
+#[test]
+fn a_head_keeps_the_time_it_was_first_seen_until_it_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let mut heads = HeadsSeen::load(&state);
+    assert_eq!(heads.see("o/r", 1, "h1", 100), 100);
+    assert_eq!(heads.see("o/r", 1, "h1", 200), 100);
+    assert_eq!(heads.see("o/r", 2, "h1", 150), 150, "per pull request");
+    assert_eq!(heads.see("o/s", 1, "h1", 160), 160, "per repository");
+    heads.save(&state).unwrap();
+    assert_eq!(mode(&state.join("heads.json")), 0o600);
+    let mut again = HeadsSeen::load(&state);
+    assert_eq!(again.see("o/r", 1, "h1", 300), 100);
+    assert_eq!(
+        again.see("o/r", 1, "h2", 300),
+        300,
+        "a new head starts again"
+    );
+    assert_eq!(
+        again.see("o/r", 1, "h1", 400),
+        400,
+        "an old head that comes back too"
+    );
+}
+
+#[test]
+fn closed_pull_requests_are_forgotten_and_the_file_written_only_on_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let mut heads = HeadsSeen::load(&state);
+    heads.see("o/r", 1, "h1", 100);
+    heads.see("o/r", 2, "h2", 100);
+    heads.save(&state).unwrap();
+    fs::remove_file(state.join("heads.json")).unwrap();
+    heads.save(&state).unwrap();
+    assert!(!state.join("heads.json").exists(), "nothing changed");
+    heads.retain(|repo, pr| repo != "o/r" || pr != 2);
+    heads.save(&state).unwrap();
+    let mut again = HeadsSeen::load(&state);
+    assert_eq!(again.see("o/r", 1, "h1", 500), 100);
+    assert_eq!(again.see("o/r", 2, "h2", 500), 500);
+}
+
+#[test]
+fn past_the_cap_the_longest_seen_head_is_forgotten() {
+    let mut heads = HeadsSeen::default();
+    for n in 0..MAX_HEADS as u64 + 1 {
+        heads.see("o/r", n, "h", 1_000 + n as i64);
+    }
+    assert_eq!(heads.see("o/r", 0, "h", 9_999_999), 9_999_999);
+    assert_eq!(heads.see("o/r", 5, "h", 9_999_999), 1_005);
+}
+
+#[test]
+fn an_unreadable_heads_file_counts_every_head_from_now() {
+    let dir = tempfile::tempdir().unwrap();
+    for bad in [&b"{not json"[..], b"", b"[{\"repo\": 1}]", b"\xff\xfe"] {
+        fs::write(dir.path().join("heads.json"), bad).unwrap();
+        let mut heads = HeadsSeen::load(dir.path());
+        assert_eq!(heads.see("o/r", 1, "h1", 700), 700);
+    }
+    fs::remove_file(dir.path().join("heads.json")).unwrap();
+    fs::create_dir(dir.path().join("heads.json")).unwrap();
+    let mut heads = HeadsSeen::load(dir.path());
+    assert_eq!(heads.see("o/r", 1, "h1", 700), 700);
+}

@@ -184,6 +184,7 @@ fn linger_reads_loginctl_and_enables_it_when_asked() {
         systemctl: dir.path().join("none"),
         loginctl,
         launchctl: dir.path().join("none"),
+        watch: std::time::Duration::ZERO,
     };
     assert_eq!(lingers(&tools), Some(false));
     assert_eq!(enable_linger(&tools), Some(true));
@@ -200,4 +201,39 @@ fn linger_reads_loginctl_and_enables_it_when_asked() {
         ..tools
     };
     assert_eq!(enable_linger(&broken), None);
+}
+
+fn ran(success: bool, stderr: &str) -> Result<Ran, String> {
+    Ok(Ran {
+        what: "launchctl x".into(),
+        success,
+        stdout: String::new(),
+        stderr: stderr.into(),
+    })
+}
+
+#[test]
+fn a_bootout_that_fails_counts_only_when_launchctl_print_finds_the_agent_not_loaded() {
+    // Booted out: done, without asking again.
+    assert_eq!(booted_out(ran(true, ""), || panic!("not asked")), Ok(()));
+    // Failed, but the agent isn't loaded: nothing runs.
+    assert_eq!(
+        booted_out(ran(false, "Boot-out failed: 3: No such process"), || ran(
+            false,
+            "Could not find service"
+        )),
+        Ok(())
+    );
+    // Failed and still loaded: the error.
+    let e = booted_out(ran(false, "Boot-out failed: 5: Input/output error"), || {
+        ran(true, "")
+    })
+    .unwrap_err();
+    assert!(e.contains("Input/output error"), "{e}");
+    // Failed, and print can't say: the error too.
+    let e = booted_out(Err("launchctl can't run".into()), || {
+        Err("launchctl didn't answer in time".into())
+    })
+    .unwrap_err();
+    assert!(e.contains("launchctl can't run"), "{e}");
 }

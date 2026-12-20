@@ -6,32 +6,47 @@
 //! 0. deletes temp files a killed install left in the App's folder (one could hold the key);
 //! 1. writes `<app_dir>/app.pem` (and `webhook-secret` when given) 0600, in a folder created 0700
 //!    ([`crate::config::app_dir`]), replacing them whole;
-//! 2. writes `<app_dir>/config.json` with `app_id`, `key_path` and an absolute `state_dir`
-//!    (`$XDG_STATE_HOME/slice-merge/apps/<app>`, else `~/.local/state/slice-merge/apps/<app>`), keeping any other
-//!    field a person added by hand (`interval_secs`, `jev_key_path`, `webhook`);
+//! 2. writes `<app_dir>/installed` with the fingerprint of the code it exchanged
+//!    ([`slice_core::fingerprint::code_fingerprint`]; [`listed`] shows it to Slice), then `<app_dir>/config.json`
+//!    with `app_id`, `key_path` and an absolute `state_dir` (`$XDG_STATE_HOME/slice-merge/apps/<app>`, else
+//!    `~/.local/state/slice-merge/apps/<app>`), keeping any other field a person added by hand (`interval_secs`,
+//!    `jev_key_path`, `webhook`);
 //! 3. copies this executable to `$HOME/` + [`slice_core::merge_app::BIN`] (temp file + rename, 0700) when its bytes
 //!    differ, then deletes the staging folders under [`slice_core::merge_app::STAGING`];
 //! 4. writes and (re)starts the App's service ([`crate::service`]), restarting every other App's service on this
 //!    server too when the binary changed, and asks for linger on Linux;
 //! 5. returns [`crate::status::read`] for the App.
 //!
-//! Running it again for the same App upgrades in place. Nothing it prints or returns holds the code or the key. When
-//! `run` fails it still deletes the staging folders.
+//! Before the code is spent, `run` checks what doesn't need the App's name: the paths, that the service manager
+//! answers ([`service::answers`]) and that there is room for the binary. Running it again for the same App upgrades
+//! in place. Nothing it prints or returns holds the code or the key. When `run` fails it still deletes the staging
+//! folders, and its [`Failure`] says whether the code is spent and which App GitHub made, so Slice can remember an
+//! App whose install failed after the exchange and finish it with an upgrade.
+//!
+//! Step 4 restarts another App only while it runs ([`service::try_restart`]): a stopped App stays stopped.
 //!
 //! `slice-merge --app <name> upgrade` ([`upgrade`]) is the in-place upgrade without a code: Slice uploads a build to
-//! staging and runs it, and it does only step 3, restarts every App's service when the binary changed (else the App's
-//! own), and returns step 5. It never touches an App's key, config or state, and runs even when the App's config is
-//! broken, reporting that last.
+//! staging and runs it, and it does only step 3 (keeping the build it replaces as `slice-merge.prev`), restarts the
+//! running Apps' services when the binary changed and the App's own in any case (writing its service first when an
+//! install stopped before that), and returns step 5. When the binary changed it watches the services that ran
+//! before for [`service::WATCH`]; one that stops or keeps restarting puts the previous build back and is the error.
+//! It never touches an App's key, config or state, and runs even when the App's config is broken, reporting that
+//! last.
+//!
+//! `slice-merge --app <name> uninstall` ([`uninstall`]) stops and disables the App's service, deletes its service
+//! file, and moves its folder (key included) aside to `<config root>/removed/<app>-<time>`; nothing is deleted.
 
 use crate::config::Config;
 use crate::service::{self, Tools};
 use crate::state::{create_dir, replace};
 use serde_json::{Map, Value, json};
-use slice_core::merge_app::{AppName, BIN, Bundle, Grant, STAGING, Status};
+use slice_core::fingerprint::code_fingerprint;
+use slice_core::merge_app::{AppName, BIN, Bundle, Grant, STAGING, Service, Status};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
@@ -42,21 +57,89 @@ const MAX_GRANT: usize = 1 << 20;
 /// What a refused setup code tells Slice's user to do.
 const AGAIN: &str = "Start Set up merge App again.";
 
-/// Reads a [`Grant`] from `stdin`, exchanges its code for the App and installs it. The error is one sentence for
-/// Slice to show. Whatever happens, the staging folders are gone afterwards.
-pub fn run(stdin: impl Read) -> Result<Status, String> {
-    let result = read_grant(stdin).and_then(|grant| {
-        // A refusal that doesn't depend on the App's name comes first, while the code is still unused.
-        preflight()?;
-        let created = crate::setup::exchange(grant.code.expose(), AGAIN)?;
-        install(&created.bundle(), &Tools::system())
-    });
+/// Why [`run`] failed: one sentence for Slice to show, and what became of the code.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Failure {
+    /// The sentence Slice shows under Setup stopped.
+    pub error: String,
+    /// GitHub took the code, so Slice can't try it again.
+    pub code_spent: bool,
+    /// The App GitHub made (name and ID), when the install failed after the exchange: it exists on GitHub and its
+    /// folder may be here, so Slice remembers it.
+    pub app: Option<(AppName, u64)>,
+    /// The App's key and config are on this server ([`key_saved`]), so an upgrade can finish the install. False
+    /// when the install stopped before them: the key is lost and the App must be deleted on GitHub.
+    pub key_saved: bool,
+}
+
+impl Failure {
+    fn before_the_exchange(error: String) -> Failure {
+        Failure {
+            error,
+            code_spent: false,
+            app: None,
+            key_saved: false,
+        }
+    }
+
+    /// The JSON line `install` prints on stdout when it fails with the code spent: `{"code_spent":true}`, with
+    /// `"app"`, `"app_id"` and `"key_saved"` when GitHub made the App. `None` when the code is still usable (nothing
+    /// printed).
+    pub fn report(&self) -> Option<String> {
+        if !self.code_spent {
+            return None;
+        }
+        let mut report = json!({ "code_spent": true });
+        if let Some((app, id)) = &self.app {
+            report["app"] = json!(app.as_str());
+            report["app_id"] = json!(id);
+            report["key_saved"] = json!(self.key_saved);
+        }
+        Some(report.to_string())
+    }
+}
+
+/// Reads a [`Grant`] from `stdin`, exchanges its code for the App and installs it. Whatever happens, the staging
+/// folders are gone afterwards.
+pub fn run(stdin: impl Read) -> Result<Status, Failure> {
+    let tools = Tools::system();
+    let result = read_grant(stdin)
+        .and_then(|grant| {
+            // Refusals that don't depend on the App's name come first, while the code is still unused.
+            preflight(&tools)?;
+            Ok(grant)
+        })
+        .map_err(Failure::before_the_exchange)
+        .and_then(|grant| {
+            let created =
+                crate::setup::exchange(grant.code.expose(), AGAIN).map_err(|e| Failure {
+                    error: e.error,
+                    code_spent: e.spent,
+                    app: None,
+                    key_saved: false,
+                })?;
+            let bundle = created.bundle();
+            install(&bundle, grant.code.expose(), &tools).map_err(|error| Failure {
+                error,
+                code_spent: true,
+                key_saved: key_saved(&bundle.app),
+                app: Some((bundle.app.clone(), bundle.app_id)),
+            })
+        });
     if result.is_err()
         && let Ok(home) = service::home()
     {
         clear_staging(&home.join(STAGING));
     }
     result
+}
+
+/// Whether `app`'s key and config are in its folder, so `upgrade` can finish its install.
+fn key_saved(app: &AppName) -> bool {
+    let dir = crate::config::app_dir(app);
+    ["app.pem", "config.json"]
+        .iter()
+        .all(|file| dir.join(file).is_file())
 }
 
 /// Reads and parses the grant on `stdin`, then zeroes what it read. The error says where it's wrong but never quotes
@@ -84,19 +167,48 @@ pub(crate) fn read_grant(stdin: impl Read) -> Result<Grant, String> {
     grant
 }
 
-/// The checks [`install`] makes that don't need the App's name: the home, the binary's path and the config root.
-fn preflight() -> Result<(), String> {
+/// The checks [`install`] makes that don't need the App's name: the home, the binary's path and the config root,
+/// that the service manager answers, and that there is room for the binary.
+fn preflight(tools: &Tools) -> Result<(), String> {
     let bin = service::home()?.join(BIN);
     service::holdable(&bin)?;
     let root = crate::config::root();
     for path in [&root, &root.join("apps"), &bin] {
         own(path)?;
     }
-    Ok(())
+    service::answers(tools)?;
+    room_for(&current_exe()?, &bin)
 }
 
-/// Installs `bundle`, using `tools` for the service manager (tests pass fakes).
-pub fn install(bundle: &Bundle, tools: &Tools) -> Result<Status, String> {
+/// Ok when `bin` already holds `exe`'s bytes, or a file of their size can be written beside it (then deleted).
+fn room_for(exe: &Path, bin: &Path) -> Result<(), String> {
+    let new = fs::read(exe)
+        .map_err(|e| format!("Can't read this program's file {}: {e}", exe.display()))?;
+    if fs::read(bin).is_ok_and(|old| old == new) {
+        return Ok(());
+    }
+    let dir = bin.parent().expect("BIN has a folder");
+    let tmp = temp_path(bin);
+    let result = create_dir(dir).and_then(|()| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&tmp)?;
+        file.write_all(&new)?;
+        file.sync_all()
+    });
+    let _ = fs::remove_file(&tmp);
+    result.map_err(|e| {
+        format!(
+            "There's no room for the merge App in {} ({e}). Free some space there, then try again.",
+            dir.display()
+        )
+    })
+}
+
+/// Installs `bundle`, which GitHub gave for `code`, using `tools` for the service manager (tests pass fakes).
+pub fn install(bundle: &Bundle, code: &str, tools: &Tools) -> Result<Status, String> {
     let app = &bundle.app;
     if !bundle.key.expose().trim_start().starts_with("-----BEGIN ") {
         return Err("The App's key isn't a PEM private key.".into());
@@ -111,8 +223,16 @@ pub fn install(bundle: &Bundle, tools: &Tools) -> Result<Status, String> {
     let key_path = dir.join("app.pem");
     let config_path = dir.join("config.json");
     let secret_path = dir.join("webhook-secret");
+    let installed_path = dir.join(INSTALLED);
     // Every check before the first write, so a refusal leaves the server as it was.
-    for path in [&dir, &key_path, &config_path, &secret_path, &bin] {
+    for path in [
+        &dir,
+        &key_path,
+        &config_path,
+        &secret_path,
+        &installed_path,
+        &bin,
+    ] {
         own(path)?;
     }
     let config = merge_config(
@@ -135,6 +255,8 @@ pub fn install(bundle: &Bundle, tools: &Tools) -> Result<Status, String> {
     {
         write(&secret_path, secret.expose())?;
     }
+    // Before the config: an App `listed` shows (it has a config) that this build installed has its fingerprint.
+    write(&installed_path, &code_fingerprint(code))?;
     write(&config_path, &text)?;
     create_dir(&state_dir)
         .map_err(|e| format!("Can't create the state folder {}: {e}", state_dir.display()))?;
@@ -146,7 +268,7 @@ pub fn install(bundle: &Bundle, tools: &Tools) -> Result<Status, String> {
     if changed {
         for other in crate::config::apps().iter().filter(|other| *other != app) {
             // This App is installed; another App that won't restart keeps its old build until it does.
-            if let Err(e) = service::restart(other, tools) {
+            if let Err(e) = service::try_restart(other, tools) {
                 eprintln!("slice-merge: {e}");
             }
         }
@@ -155,12 +277,17 @@ pub fn install(bundle: &Bundle, tools: &Tools) -> Result<Status, String> {
     Ok(crate::status::read_with(&parsed, crate::now(), tools))
 }
 
-/// Installs this program as the server's `slice-merge` when its bytes differ, deletes the staging folders, and then
-/// restarts services: every App's when the binary changed, as one binary serves them all, else only `app`'s, so a
-/// second upgrade fixes a service that didn't restart. `app` is the App asked for, or `None` to name it from `config`
-/// (`--config`). `config` is that App's config, or why it can't be read: that error comes after everything else has
-/// been done. Returns the App's status. A service of the App's that won't restart is the error too (after the
-/// config's, when both fail); another App's is only printed on stderr. Whatever happens, the staging folders are gone afterwards.
+/// Installs this program as the server's `slice-merge` when its bytes differ (keeping the one it replaces as
+/// `slice-merge.prev`), deletes the staging folders, and then restarts services: the App's own in any case (writing
+/// its service first when an install stopped before that), and every other running App's when the binary changed,
+/// as one binary serves them all. `app` is the App asked for, or `None` to name it from `config` (`--config`).
+/// `config` is that App's config, or why it can't be read: that error comes after everything else has been done.
+/// Returns the App's status.
+///
+/// When the binary changed, the services that ran before are watched for `tools.watch`: one that stops or keeps
+/// restarting puts the previous build back (restarting them again) and is the error, naming that App. A service of
+/// the App's that won't restart is the error too (after the config's, when both fail); another App's is only
+/// printed on stderr. Whatever happens, the staging folders are gone afterwards.
 pub fn upgrade(
     app: Option<&AppName>,
     config: Result<Config, String>,
@@ -168,6 +295,13 @@ pub fn upgrade(
 ) -> Result<Status, String> {
     let home = service::home()?;
     let bin = home.join(BIN);
+    let apps = crate::config::apps();
+    // What ran on the old build, read before anything changes: only those can show the new build is bad.
+    let running: Vec<AppName> = apps
+        .iter()
+        .filter(|a| service::state(a, tools) == Service::Running)
+        .cloned()
+        .collect();
     let changed = service::holdable(&bin).and_then(|_| copy_binary(&current_exe()?, &bin));
     clear_staging(&home.join(STAGING));
     let changed = changed?;
@@ -175,16 +309,43 @@ pub fn upgrade(
         .cloned()
         .or_else(|| config.as_ref().ok().map(crate::status::app_of));
     let mut failed = None;
-    for app in crate::config::apps() {
-        let asked = this.as_ref() == Some(&app);
-        if !changed && !asked {
+    // The App asked for is started even when it was stopped, so the new build must keep it running too.
+    let mut watched = running.clone();
+    for app in &apps {
+        let asked = this.as_ref() == Some(app);
+        let restarted = if asked && config.is_ok() && !service::installed(app) {
+            // An install that stopped before its service: this finishes it.
+            service::start(app, tools)
+        } else if asked {
+            service::restart(app, tools)
+        } else if changed {
+            service::try_restart(app, tools)
+        } else {
             continue;
-        }
-        match service::restart(&app, tools) {
+        };
+        match restarted {
             Err(e) if asked => failed = Some(e),
             Err(e) => eprintln!("slice-merge: {e}"),
+            Ok(()) if asked && !watched.contains(app) => watched.push(app.clone()),
             Ok(()) => {}
         }
+    }
+    if changed && let Err((app, why)) = watch(&watched, tools) {
+        return Err(match restore_previous(&bin) {
+            Ok(()) => {
+                for app in &watched {
+                    if let Err(e) = service::try_restart(app, tools) {
+                        eprintln!("slice-merge: {e}");
+                    }
+                }
+                format!(
+                    "The new build didn't keep {app} running ({why}), so the previous build is back."
+                )
+            }
+            Err(e) => format!(
+                "The new build didn't keep {app} running ({why}), and the previous build couldn't be put back: {e}"
+            ),
+        });
     }
     let installed = if changed {
         "The new build is installed. "
@@ -203,6 +364,109 @@ pub fn upgrade(
         (Ok(_), Some(restart)) => Err(format!("{installed}{restart}")),
         (Ok(config), None) => Ok(crate::status::read_with(&config, crate::now(), tools)),
     }
+}
+
+/// Watches `apps`' services for `tools.watch`, looking about every second: the first that stopped or keeps
+/// restarting, and why. A state the service manager can't tell isn't held against the build.
+fn watch(apps: &[AppName], tools: &Tools) -> Result<(), (AppName, String)> {
+    let deadline = Instant::now() + tools.watch;
+    loop {
+        for app in apps {
+            match service::state(app, tools) {
+                Service::Failed { detail } => return Err((app.clone(), detail)),
+                Service::Stopped => return Err((app.clone(), "it stopped".into())),
+                Service::NotInstalled => {
+                    return Err((app.clone(), "its service is gone".into()));
+                }
+                Service::Running | Service::Unknown { .. } => {}
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(Duration::from_secs(1)));
+    }
+}
+
+/// Stops `app` and takes it off this server: [`service::remove`], then moves its folder (key, config and webhook
+/// secret) aside to `<config root>/removed/<app>-<unix time>`. Nothing is deleted; its state folder stays. Returns
+/// where the folder went, `None` when it was gone already (only the service was left). A service that won't stop
+/// leaves the folder in place.
+pub fn uninstall(app: &AppName, tools: &Tools) -> Result<Option<PathBuf>, String> {
+    let dir = crate::config::app_dir(app);
+    own(&dir)?;
+    service::remove(app, tools)?;
+    if fs::symlink_metadata(&dir).is_err() {
+        return Ok(None);
+    }
+    let removed = crate::config::root().join("removed");
+    private_dir(&removed)?;
+    let now = crate::now();
+    let mut aside = removed.join(format!("{app}-{now}"));
+    for n in 2.. {
+        if fs::symlink_metadata(&aside).is_err() {
+            break;
+        }
+        aside = removed.join(format!("{app}-{now}-{n}"));
+    }
+    fs::rename(&dir, &aside).map_err(|e| {
+        format!(
+            "{app}'s service is stopped, but its folder {} couldn't be moved aside: {e}",
+            dir.display()
+        )
+    })?;
+    Ok(Some(aside))
+}
+
+/// The file in an App's folder that holds the fingerprint of the code `install` exchanged for it. Builds before it
+/// neither write nor read it.
+const INSTALLED: &str = "installed";
+
+/// An App installed here, as `slice-merge apps` lists it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub app: AppName,
+    /// Its GitHub App ID.
+    pub app_id: u64,
+    /// The fingerprint of the code `install` exchanged for it, in lowercase hex. `None` when its folder doesn't hold
+    /// one (an older build or `slice-merge setup` before this build installed it) or holds something else.
+    pub code_fingerprint: Option<String>,
+}
+
+/// The Apps installed here, as `slice-merge apps` prints them: every App folder whose config holds an `app_id`,
+/// sorted by name. Slice reads it to find the App its own install made when that install's answer didn't reach it:
+/// the one whose fingerprint is its code's.
+pub fn listed() -> Vec<Listed> {
+    crate::config::apps()
+        .into_iter()
+        .filter_map(|app| {
+            let dir = crate::config::app_dir(&app);
+            let app_id = read_config(&dir.join("config.json"))
+                .ok()?
+                .get("app_id")?
+                .as_u64()?;
+            Some(Listed {
+                code_fingerprint: read_fingerprint(&dir.join(INSTALLED)),
+                app,
+                app_id,
+            })
+        })
+        .collect()
+}
+
+/// The fingerprint in the file at `path`: 64 hex digits, spaces and newlines around them allowed. `None` when the
+/// file is missing, unreadable or holds anything else.
+fn read_fingerprint(path: &Path) -> Option<String> {
+    let mut text = String::new();
+    fs::File::open(path)
+        .ok()?
+        .take(256)
+        .read_to_string(&mut text)
+        .ok()?;
+    let text = text.trim();
+    (text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| text.to_ascii_lowercase())
 }
 
 /// This program's file.
@@ -299,20 +563,49 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
     replace(path, text.as_bytes()).map_err(|e| format!("Can't write {}: {e}", path.display()))
 }
 
-/// Copies `exe` to `bin` (temp file + rename, 0700) unless its bytes are already there. Returns whether it copied.
+/// Copies `exe` to `bin` (temp file + rename, 0700) unless its bytes are already there, keeping the file it replaces
+/// as `slice-merge.prev` ([`prev_path`]). Returns whether it copied.
 pub(crate) fn copy_binary(exe: &Path, bin: &Path) -> Result<bool, String> {
-    let fail = |e: io::Error| format!("Can't install the program at {}: {e}", bin.display());
     let new = fs::read(exe)
         .map_err(|e| format!("Can't read this program's file {}: {e}", exe.display()))?;
+    replace_binary(&new, bin, true)
+}
+
+/// Puts `slice-merge.prev` back as `bin` (temp file + rename), keeping it.
+fn restore_previous(bin: &Path) -> Result<(), String> {
+    let prev = prev_path(bin);
+    own(&prev)?;
+    let old = fs::read(&prev).map_err(|e| format!("Can't read {}: {e}", prev.display()))?;
+    replace_binary(&old, bin, false).map(drop)
+}
+
+/// The previous build beside `bin`.
+pub(crate) fn prev_path(bin: &Path) -> PathBuf {
+    bin.with_file_name("slice-merge.prev")
+}
+
+/// Writes `new` to `bin` (temp file + rename, 0700) unless it already holds it; with `keep`, the file it replaces
+/// is kept as [`prev_path`] first. Returns whether it wrote.
+fn replace_binary(new: &[u8], bin: &Path, keep: bool) -> Result<bool, String> {
+    let fail = |e: io::Error| format!("Can't install the program at {}: {e}", bin.display());
     own(bin)?;
-    match fs::read(bin) {
+    let existed = match fs::read(bin) {
         Ok(old) if old == new => return Ok(false),
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
         Err(e) => return Err(fail(e)),
-    }
+    };
     let dir = bin.parent().expect("BIN has a folder");
     create_dir(dir).map_err(fail)?;
+    if keep && existed {
+        let prev = prev_path(bin);
+        own(&prev)?;
+        // A hard link keeps the old file as it is when the rename below replaces `bin`.
+        let _ = fs::remove_file(&prev);
+        fs::hard_link(bin, &prev)
+            .or_else(|_| fs::copy(bin, &prev).map(drop))
+            .map_err(|e| format!("Can't keep the previous build as {}: {e}", prev.display()))?;
+    }
     let tmp = temp_path(bin);
     let result = fs::OpenOptions::new()
         .write(true)
@@ -320,7 +613,7 @@ pub(crate) fn copy_binary(exe: &Path, bin: &Path) -> Result<bool, String> {
         .mode(0o700)
         .open(&tmp)
         .and_then(|mut file| {
-            file.write_all(&new)?;
+            file.write_all(new)?;
             file.sync_all()?;
             fs::rename(&tmp, bin)
         });

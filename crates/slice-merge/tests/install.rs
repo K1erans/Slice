@@ -8,6 +8,7 @@ mod fake_github;
 
 use fake_github::FakeGithub;
 use serde_json::{Value, json};
+use slice_core::fingerprint::code_fingerprint;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -23,8 +24,11 @@ const SYSTEMCTL: &str = r#"#!/bin/sh
 d=$(dirname "$0")
 echo "systemctl $*" >> "$d/calls"
 case "$*" in
-  *" show "*) if [ -e "$d/show" ]; then cat "$d/show"; else printf 'ActiveState=active\nResult=success\n'; fi ;;
-  *" restart "*) if [ -e "$d/restart-fails" ]; then echo "Job failed." >&2; exit 1; fi ;;
+  *" show "*) if [ -e "$d/show-$3" ]; then cat "$d/show-$3"; elif [ -e "$d/show" ]; then cat "$d/show"; else printf 'ActiveState=active\nResult=success\n'; fi ;;
+  *" restart "*) [ ! -e "$d/after-restart-$3" ] || mv "$d/after-restart-$3" "$d/show-$3"; if [ -e "$d/restart-fails" ]; then echo "Job failed." >&2; exit 1; fi ;;
+  *" try-restart "*) [ ! -e "$d/after-restart-$3" ] || mv "$d/after-restart-$3" "$d/show-$3" ;;
+  *" show-environment"*) if [ -e "$d/no-bus" ]; then echo "Failed to connect to bus: No medium found" >&2; exit 1; fi ;;
+  *" disable "*) if [ -e "$d/disable-fails" ]; then echo "Failed to disable unit: Access denied" >&2; exit 1; fi ;;
 esac
 exit 0
 "#;
@@ -127,6 +131,7 @@ impl Server {
             .env("USER", "tester")
             .env("SLICE_MERGE_TOOLS", self.tools())
             .env("SLICE_MERGE_API_URL", &self.github.url)
+            .env("SLICE_MERGE_WATCH_SECS", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -135,7 +140,18 @@ impl Server {
                 .env("XDG_CONFIG_HOME", self.config_root())
                 .env("XDG_STATE_HOME", self.state_root());
         }
-        let mut child = command.spawn().unwrap();
+        // A binary a test just wrote can be "busy" for a moment while another test thread forks with its write
+        // handle open (Linux ETXTBSY): try again briefly.
+        let mut tries = 0;
+        let mut child = loop {
+            match command.spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                spawned => break spawned.unwrap(),
+            }
+        };
         let mut input = child.stdin.take().unwrap();
         // The binary may refuse before reading all of it.
         let _ = input.write_all(stdin.as_bytes());
@@ -170,16 +186,41 @@ impl Server {
         serde_json::from_str(stdout.trim()).unwrap()
     }
 
-    /// The error sentence of a failed run.
+    /// The error sentence of a failed run that printed nothing on stdout.
     fn err(&self, args: &[&str], stdin: &str) -> String {
+        let (e, stdout) = self.failed(args, stdin);
+        assert!(stdout.is_empty(), "{stdout}");
+        e
+    }
+
+    /// The error sentence and stdout of a failed run.
+    fn failed(&self, args: &[&str], stdin: &str) -> (String, String) {
         let out = self.run(args, stdin);
         assert!(!out.status.success(), "{args:?} should fail");
-        assert!(
-            out.stdout.is_empty(),
-            "{}",
-            String::from_utf8_lossy(&out.stdout)
-        );
-        String::from_utf8(out.stderr).unwrap()
+        (
+            String::from_utf8(out.stderr).unwrap(),
+            String::from_utf8(out.stdout).unwrap(),
+        )
+    }
+
+    /// The calls that change something: every call but the reads (`show`, `show-environment`).
+    fn changes(&self) -> Vec<String> {
+        self.calls()
+            .into_iter()
+            .filter(|c| !c.contains(" show"))
+            .collect()
+    }
+
+    /// Stages this build as Slice's upload with build id `id` and returns its path.
+    fn stage(&self, id: &str) -> PathBuf {
+        let upload = self
+            .home
+            .join(".local/share/slice/merge")
+            .join(id)
+            .join("slice-merge");
+        std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), &upload).unwrap();
+        upload
     }
 
     fn install(&self, app: &str, id: u64) -> Value {
@@ -270,6 +311,11 @@ fn install_writes_the_app_starts_its_service_and_status_reports_it() {
         let config: Value =
             serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
                 .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("installed")).unwrap(),
+            code_fingerprint(&code("slice-merge-octo", 42))
+        );
+        assert_eq!(mode(&dir.join("installed")), 0o600);
         let state_dir = s.state_root().join("slice-merge/apps/slice-merge-octo");
         assert_eq!(
             config,
@@ -362,7 +408,7 @@ fn a_reinstall_upgrades_in_place_and_keeps_the_fields_a_person_added() {
 }
 
 #[test]
-fn a_new_binary_restarts_every_other_app_and_install_clears_the_staging_folders() {
+fn a_new_binary_restarts_every_other_running_app_and_install_clears_the_staging_folders() {
     let s = Server::new(false);
     s.install("app-a", 1);
     s.install("app-b", 2);
@@ -402,6 +448,12 @@ fn a_new_binary_restarts_every_other_app_and_install_clears_the_staging_folders(
     let calls = s.calls();
     assert!(
         calls
+            .iter()
+            .any(|c| c == "systemctl --user try-restart slice-merge-app-a.service"),
+        "only while it runs: {calls:?}"
+    );
+    assert!(
+        !calls
             .iter()
             .any(|c| c == "systemctl --user restart slice-merge-app-a.service"),
         "{calls:?}"
@@ -536,7 +588,7 @@ fn bad_grants_are_refused_without_showing_the_code_and_write_nothing() {
     assert_eq!(s.exchanges(), 0);
     assert!(!s.config_root().exists(), "nothing written");
     assert!(!s.home.join(BIN).exists());
-    assert!(s.calls().is_empty(), "{:?}", s.calls());
+    assert!(s.changes().is_empty(), "{:?}", s.calls());
     // Whitespace around a good grant is fine.
     s.ok(&["install"], &format!("\n  {}  \n", s.grant("a", 1)));
 }
@@ -552,7 +604,7 @@ fn a_code_github_refuses_says_to_start_again_and_installs_nothing() {
             status,
             json!({"message": format!("Not Found {code}")}),
         );
-        let e = s.err(
+        let (e, stdout) = s.failed(
             &["install"],
             &json!({"code": code, "owner": "o"}).to_string(),
         );
@@ -560,6 +612,10 @@ fn a_code_github_refuses_says_to_start_again_and_installs_nothing() {
             e,
             "slice-merge: GitHub didn't accept the setup code: it was already used or is more than an hour old. \
              Start Set up merge App again.\n"
+        );
+        assert_eq!(
+            stdout, "{\"code_spent\":true}\n",
+            "Slice drops a code GitHub refused"
         );
     }
     let code = code("broken", 1);
@@ -569,6 +625,7 @@ fn a_code_github_refuses_says_to_start_again_and_installs_nothing() {
         500,
         json!({"message": format!("oops {code}")}),
     );
+    // GitHub failing on its side leaves the code usable: nothing on stdout, so Slice keeps it for Try again.
     let e = s.err(
         &["install"],
         &json!({"code": code, "owner": "o"}).to_string(),
@@ -615,14 +672,19 @@ fn install_refuses_symlinked_app_folders_keys_and_binaries() {
     let dir = s.app_dir("app-a");
     std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
-    let e = s.err(&["install"], &s.grant("app-a", 1));
+    let (e, stdout) = s.failed(&["install"], &s.grant("app-a", 1));
     assert!(e.contains("symbolic link") && e.contains("app-a"), "{e}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap(),
+        json!({"code_spent": true, "app": "app-a", "app_id": 1, "key_saved": false}),
+        "after the exchange the App is reported"
+    );
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     std::fs::remove_file(&dir).unwrap();
 
     std::fs::create_dir(&dir).unwrap();
     std::os::unix::fs::symlink(elsewhere.join("key"), dir.join("app.pem")).unwrap();
-    let e = s.err(&["install"], &s.grant("app-a", 1));
+    let (e, _) = s.failed(&["install"], &s.grant("app-a", 1));
     assert!(e.contains("symbolic link") && e.contains("app.pem"), "{e}");
     assert!(!elsewhere.join("key").exists());
     std::fs::remove_file(dir.join("app.pem")).unwrap();
@@ -734,9 +796,11 @@ fn upgrade_installs_the_staged_build_restarts_every_app_and_keeps_their_key_conf
     assert_eq!(mode(&s.home.join(BIN)), 0o700);
     assert!(!staging.join(&id).exists(), "the staging folder is gone");
     let calls = s.calls();
-    for app in ["app-a", "app-b"] {
-        let restart = format!("systemctl --user restart slice-merge-{app}.service");
-        assert!(calls.contains(&restart), "{restart} in {calls:?}");
+    for restart in [
+        "systemctl --user restart slice-merge-app-a.service",
+        "systemctl --user try-restart slice-merge-app-b.service",
+    ] {
+        assert!(calls.iter().any(|c| c == restart), "{restart} in {calls:?}");
     }
     assert!(
         !calls.iter().any(|c| c.contains("enable")),
@@ -796,9 +860,11 @@ fn upgrade_with_the_apps_config_broken_still_installs_restarts_and_clears_stagin
     );
     assert!(!staging.join(&id).exists(), "the staging folder is gone");
     let calls = s.calls();
-    for app in ["app-a", "app-b"] {
-        let restart = format!("systemctl --user restart slice-merge-{app}.service");
-        assert!(calls.contains(&restart), "{restart} in {calls:?}");
+    for restart in [
+        "systemctl --user restart slice-merge-app-a.service",
+        "systemctl --user try-restart slice-merge-app-b.service",
+    ] {
+        assert!(calls.iter().any(|c| c == restart), "{restart} in {calls:?}");
     }
 }
 
@@ -829,11 +895,519 @@ fn upgrade_of_an_app_this_server_doesnt_have_changes_nothing() {
     let out = s.run(&["--app", "app-c", "upgrade"], "");
     assert_eq!(out.status.code(), Some(3));
     assert_eq!(std::fs::read(s.home.join(BIN)).unwrap(), b"the old build");
-    assert!(s.calls().is_empty(), "{:?}", s.calls());
+    assert!(s.changes().is_empty(), "{:?}", s.calls());
     for args in [
         &["upgrade", "now"][..],
         &["--config", "/x", "upgrade", "--all"],
     ] {
         assert!(s.err(args, "").contains("usage"), "{args:?}");
     }
+}
+
+#[test]
+fn a_service_manager_that_doesnt_answer_is_refused_before_the_code_is_spent() {
+    let s = Server::new(true);
+    std::fs::write(s.tools().join("no-bus"), "").unwrap();
+    let e = s.err(&["install"], &s.grant("app-a", 1));
+    assert!(
+        e.contains("service manager doesn't answer") && e.contains("Failed to connect to bus"),
+        "{e}"
+    );
+    assert_eq!(s.exchanges(), 0, "the code is still unused");
+    assert!(!s.config_root().exists(), "nothing written");
+    assert!(!s.home.join(BIN).exists());
+
+    // No systemctl at all.
+    std::fs::remove_file(s.tools().join("systemctl")).unwrap();
+    let e = s.err(&["install"], &s.grant("app-a", 1));
+    assert!(e.contains("Can't run systemctl"), "{e}");
+    assert_eq!(s.exchanges(), 0);
+    assert!(!s.config_root().exists());
+}
+
+#[test]
+fn no_room_for_the_binary_is_refused_before_the_code_is_spent() {
+    let s = Server::new(true);
+    let dir = s.home.join(BIN);
+    let dir = dir.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let e = s.err(&["install"], &s.grant("app-a", 1));
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(e.contains("There's no room for the merge App"), "{e}");
+    assert_eq!(s.exchanges(), 0, "the code is still unused");
+    assert!(!s.config_root().exists());
+    assert_eq!(
+        std::fs::read_dir(dir).unwrap().count(),
+        0,
+        "no temp file left"
+    );
+    // The same bytes already there need no room.
+    std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), s.home.join(BIN)).unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let out = s.run(&["install"], &s.grant("app-a", 1));
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn an_install_that_fails_after_the_exchange_reports_the_app_and_an_upgrade_finishes_it() {
+    let s = Server::new(false);
+    std::fs::write(s.tools().join("restart-fails"), "").unwrap();
+    let (e, stdout) = s.failed(&["install"], &s.grant("app-a", 7));
+    assert!(e.contains("Job failed"), "{e}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap(),
+        json!({"code_spent": true, "app": "app-a", "app_id": 7, "key_saved": true})
+    );
+    assert_eq!(s.exchanges(), 1);
+
+    // The service file never got written (a full disk before it): upgrade writes and starts it.
+    std::fs::remove_file(s.unit("app-a")).unwrap();
+    std::fs::remove_file(s.tools().join("restart-fails")).unwrap();
+    s.clear_calls();
+    let status = s.ok(&["--app", "app-a", "upgrade"], "");
+    assert_eq!(status["app"], "app-a");
+    assert_eq!(status["service"], json!({"state": "running"}));
+    assert!(s.unit("app-a").exists());
+    let calls = s.calls();
+    for call in [
+        "systemctl --user enable slice-merge-app-a.service",
+        "systemctl --user restart slice-merge-app-a.service",
+    ] {
+        assert!(calls.iter().any(|c| c == call), "{call} in {calls:?}");
+    }
+    assert_eq!(s.exchanges(), 1, "no code is exchanged");
+}
+
+#[test]
+fn installs_and_upgrades_leave_a_stopped_app_stopped() {
+    let s = Server::new(false);
+    s.install("app-a", 1);
+    s.install("app-b", 2);
+    s.run(&["--app", "app-a", "status"], "");
+    std::fs::write(
+        s.tools().join("show-slice-merge-app-a.service"),
+        "ActiveState=inactive\nResult=success\n",
+    )
+    .unwrap();
+    for args in [&["install"][..], &["--app", "app-b", "upgrade"]] {
+        std::fs::write(s.home.join(BIN), "the old build").unwrap();
+        let upload = s.stage(&"0123456789abcdef".repeat(4));
+        s.clear_calls();
+        let stdin = if args[0] == "install" {
+            s.grant("app-b", 2)
+        } else {
+            String::new()
+        };
+        let out = s.run_exe(&upload, args, &stdin);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let changes = s.changes();
+        assert!(
+            changes.contains(&"systemctl --user try-restart slice-merge-app-a.service".into()),
+            "{args:?}: {changes:?}"
+        );
+        assert!(
+            !changes
+                .iter()
+                .any(|c| c.ends_with(" restart slice-merge-app-a.service")
+                    || c.contains("start slice-merge-app-a") && !c.contains("try-restart")),
+            "{args:?}: {changes:?}"
+        );
+        assert!(
+            changes.contains(&"systemctl --user restart slice-merge-app-b.service".into()),
+            "the App asked for is started: {changes:?}"
+        );
+    }
+}
+
+#[test]
+fn an_upgrade_whose_build_stops_an_app_puts_the_previous_build_back_and_names_it() {
+    let s = Server::new(false);
+    s.install("app-a", 1);
+    s.install("app-b", 2);
+    let old = b"the old build".to_vec();
+    std::fs::write(s.home.join(BIN), &old).unwrap();
+    let prev = s.home.join(".local/share/slice/merge/slice-merge.prev");
+    // app-b keeps exiting once it runs the new build.
+    std::fs::write(
+        s.tools().join("after-restart-slice-merge-app-b.service"),
+        "ActiveState=activating\nResult=exit-code\n",
+    )
+    .unwrap();
+    let upload = s.stage(&"fedcba9876543210".repeat(4));
+    s.clear_calls();
+    let out = s.run_exe(&upload, &["--app", "app-a", "upgrade"], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr,
+        "slice-merge: The new build didn't keep app-b running (it keeps exiting and systemd is restarting it \
+         (exit-code)), so the previous build is back.\n"
+    );
+    assert_eq!(std::fs::read(s.home.join(BIN)).unwrap(), old, "rolled back");
+    assert_eq!(mode(&s.home.join(BIN)), 0o700);
+    assert_eq!(
+        std::fs::read(&prev).unwrap(),
+        old,
+        "the previous build is kept"
+    );
+    // The Apps that ran are restarted again on the previous build.
+    let restarts = s
+        .changes()
+        .into_iter()
+        .filter(|c| c.contains("slice-merge-app-b") && c.contains("restart"))
+        .count();
+    assert_eq!(restarts, 2, "{:?}", s.calls());
+
+    // A good build: upgrade succeeds and keeps the build it replaced.
+    std::fs::remove_file(s.tools().join("show-slice-merge-app-b.service")).unwrap();
+    let upload = s.stage(&"fedcba9876543210".repeat(4));
+    let out = s.run_exe(&upload, &["--app", "app-a", "upgrade"], "");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read(&prev).unwrap(), old);
+    assert_eq!(
+        std::fs::read(s.home.join(BIN)).unwrap(),
+        std::fs::read(env!("CARGO_BIN_EXE_slice-merge")).unwrap()
+    );
+}
+
+#[test]
+fn uninstall_stops_the_service_and_moves_the_folder_aside_with_its_key() {
+    let s = Server::new(true);
+    s.install("app-a", 1);
+    s.install("app-b", 2);
+    let state = s.state_root().join("slice-merge/apps/app-a");
+    s.clear_calls();
+    let out = s.run(&["--app", "app-a", "uninstall"], "");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.starts_with("Stopped app-a and moved its folder to ")
+            && stdout.trim_end().ends_with("Delete the App on GitHub too."),
+        "{stdout}"
+    );
+    assert_eq!(
+        s.changes()[..1],
+        ["systemctl --user disable --now slice-merge-app-a.service".to_string()]
+    );
+    assert!(!s.unit("app-a").exists());
+    assert!(!s.app_dir("app-a").exists());
+    let removed: Vec<PathBuf> = std::fs::read_dir(s.config_root().join("slice-merge/removed"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(removed.len(), 1);
+    assert!(
+        removed[0]
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("app-a-")
+    );
+    assert_eq!(
+        std::fs::read_to_string(removed[0].join("app.pem")).unwrap(),
+        KEY,
+        "the key is kept"
+    );
+    assert!(state.exists(), "the state folder stays");
+    // The other App is untouched and is now the only one.
+    assert!(s.unit("app-b").exists());
+    assert_eq!(s.ok(&["status", "--json"], "")["app"], "app-b");
+    // Gone already: exit 3, as for any App this server doesn't have.
+    assert_eq!(
+        s.run(&["--app", "app-a", "uninstall"], "").status.code(),
+        Some(3)
+    );
+}
+
+#[test]
+fn uninstall_needs_app_and_a_service_that_wont_stop_keeps_the_folder() {
+    let s = Server::new(true);
+    s.install("app-a", 1);
+    for args in [
+        &["uninstall"][..],
+        &["--config", "/x", "uninstall"],
+        &["--app", "app-a", "uninstall", "now"],
+    ] {
+        assert!(s.err(args, "").contains("usage"), "{args:?}");
+    }
+    std::fs::write(s.tools().join("disable-fails"), "").unwrap();
+    let e = s.err(&["--app", "app-a", "uninstall"], "");
+    assert!(e.contains("Access denied"), "{e}");
+    assert!(s.app_dir("app-a").join("app.pem").exists());
+    assert!(s.unit("app-a").exists());
+    // A broken config is no reason to keep it running.
+    std::fs::remove_file(s.tools().join("disable-fails")).unwrap();
+    std::fs::write(s.app_dir("app-a").join("config.json"), "garbage").unwrap();
+    assert!(s.run(&["--app", "app-a", "uninstall"], "").status.success());
+    assert!(!s.app_dir("app-a").exists());
+}
+
+/// Marks `app`'s service as stopped for the fake `systemctl show`.
+fn stopped(s: &Server, app: &str) {
+    std::fs::write(
+        s.tools().join(format!("show-slice-merge-{app}.service")),
+        "ActiveState=inactive\nResult=success\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn apps_lists_every_app_with_a_config_and_its_id() {
+    let s = Server::new(true);
+    assert_eq!(s.ok(&["apps"], ""), json!([]), "none yet");
+    s.install("app-b", 2);
+    s.install("app-a", 1);
+    // A folder without a config (an install that stopped before it) and one with a broken config.
+    std::fs::create_dir_all(s.app_dir("app-c")).unwrap();
+    std::fs::create_dir_all(s.app_dir("app-d")).unwrap();
+    std::fs::write(s.app_dir("app-d").join("config.json"), "garbage").unwrap();
+    assert_eq!(
+        s.ok(&["apps"], ""),
+        json!([
+            {"app": "app-a", "app_id": 1, "code_fingerprint": code_fingerprint(&code("app-a", 1))},
+            {"app": "app-b", "app_id": 2, "code_fingerprint": code_fingerprint(&code("app-b", 2))},
+        ])
+    );
+    for args in [
+        &["apps", "--json"][..],
+        &["--app", "app-a", "apps"],
+        &["--config", "/x", "apps"],
+    ] {
+        assert!(s.err(args, "").contains("usage"), "{args:?}");
+    }
+}
+
+#[test]
+fn an_install_whose_answer_never_arrives_is_still_listed_by_apps() {
+    let s = Server::new(false);
+    let grant = s.grant("app-a", 9);
+    // stdout on a full disk: what a dropped ssh does to the last line.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "exec \"$0\" install > /dev/full"])
+        .arg(env!("CARGO_BIN_EXE_slice-merge"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &s.home)
+        .env("SLICE_MERGE_TOOLS", s.tools())
+        .env("SLICE_MERGE_API_URL", &s.github.url)
+        .env("SLICE_MERGE_WATCH_SECS", "0")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(grant.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(s.unit("app-a").exists(), "the App was installed");
+    let listed = s.ok(&["apps"], "");
+    assert_eq!(listed[0]["app"], "app-a");
+    assert_eq!(listed[0]["app_id"], 9);
+    assert_eq!(
+        listed[0]["code_fingerprint"],
+        code_fingerprint(&code("app-a", 9)),
+        "{listed}"
+    );
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn an_install_that_fails_before_the_key_is_saved_says_so() {
+    let s = Server::new(false);
+    // A file where the App's folder must go: the folder can't be made, as on a full disk.
+    std::fs::create_dir_all(s.config_root().join("slice-merge/apps")).unwrap();
+    std::fs::write(s.app_dir("app-a"), "x").unwrap();
+    let (e, stdout) = s.failed(&["install"], &s.grant("app-a", 7));
+    assert!(e.contains("app-a"), "{e}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap(),
+        json!({"code_spent": true, "app": "app-a", "app_id": 7, "key_saved": false})
+    );
+    assert_eq!(s.ok(&["apps"], ""), json!([]));
+}
+
+#[test]
+fn an_upgrade_that_starts_a_stopped_app_on_a_bad_build_puts_the_previous_build_back() {
+    let s = Server::new(false);
+    s.install("app-a", 1);
+    s.install("app-b", 2);
+    let old = b"the old build".to_vec();
+    std::fs::write(s.home.join(BIN), &old).unwrap();
+    stopped(&s, "app-a");
+    std::fs::write(
+        s.tools().join("after-restart-slice-merge-app-a.service"),
+        "ActiveState=activating\nResult=exit-code\n",
+    )
+    .unwrap();
+    let upload = s.stage(&"fedcba9876543210".repeat(4));
+    let out = s.run_exe(&upload, &["--app", "app-a", "upgrade"], "");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("The new build didn't keep app-a running")
+            && stderr.contains("previous build is back"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(s.home.join(BIN)).unwrap(), old, "rolled back");
+}
+
+#[test]
+fn uninstall_of_an_app_whose_folder_is_gone_still_removes_its_service() {
+    let s = Server::new(false);
+    s.install("app-a", 1);
+    std::fs::remove_dir_all(s.app_dir("app-a")).unwrap();
+    s.clear_calls();
+    let out = s.run(&["--app", "app-a", "uninstall"], "");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!s.unit("app-a").exists());
+    assert!(
+        s.changes()
+            .contains(&"systemctl --user disable --now slice-merge-app-a.service".to_string())
+    );
+    // A folder with the key but no config (an install that stopped there) is moved aside too.
+    std::fs::create_dir_all(s.app_dir("app-b")).unwrap();
+    std::fs::write(s.app_dir("app-b").join("app.pem"), KEY).unwrap();
+    assert!(s.run(&["--app", "app-b", "uninstall"], "").status.success());
+    assert!(!s.app_dir("app-b").exists());
+    // Nothing of it here: exit 3.
+    assert_eq!(
+        s.run(&["--app", "app-a", "uninstall"], "").status.code(),
+        Some(3)
+    );
+}
+
+#[test]
+fn apps_lists_the_fingerprint_of_the_code_each_app_was_installed_with() {
+    let s = Server::new(false);
+    s.install("app-new", 2);
+    let fingerprint = code_fingerprint(&code("app-new", 2));
+    // Apps an older build installed (no fingerprint file) and fingerprint files a person or a crash left behind.
+    let mut cases = vec![
+        ("app-old", None, None),
+        ("app-empty", Some(String::new()), None),
+        (
+            "app-padded",
+            Some(format!("  {fingerprint}\n")),
+            Some(fingerprint.clone()),
+        ),
+        (
+            "app-upper",
+            Some(fingerprint.to_uppercase()),
+            Some(fingerprint.clone()),
+        ),
+        ("app-short", Some(fingerprint[1..].to_string()), None),
+        ("app-long", Some(format!("{fingerprint}0")), None),
+        ("app-not-hex", Some(format!("{}g", &fingerprint[1..])), None),
+        (
+            "app-two",
+            Some(format!("{fingerprint}\n{fingerprint}")),
+            None,
+        ),
+        ("app-huge", Some("a".repeat(1 << 20)), None),
+        ("app-code", Some(code("app-code", 9)), None),
+    ];
+    for (id, (app, file, _)) in cases.iter().enumerate() {
+        let dir = s.app_dir(app);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = json!({"app_id": id + 10, "key_path": dir.join("app.pem")});
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        if let Some(file) = file {
+            std::fs::write(dir.join("installed"), file).unwrap();
+        }
+    }
+    // A folder where the file goes.
+    std::fs::create_dir_all(s.app_dir("app-folder").join("installed")).unwrap();
+    std::fs::write(
+        s.app_dir("app-folder").join("config.json"),
+        json!({"app_id": 99, "key_path": "/k.pem"}).to_string(),
+    )
+    .unwrap();
+    cases.push(("app-folder", None, None));
+    cases.push(("app-new", None, Some(fingerprint)));
+    let listed = s.ok(&["apps"], "");
+    assert_eq!(listed.as_array().unwrap().len(), cases.len(), "{listed}");
+    for (app, _, expected) in cases {
+        let entry = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["app"] == app)
+            .unwrap_or_else(|| panic!("{app} in {listed}"));
+        assert_eq!(entry["code_fingerprint"], json!(expected), "{app}");
+    }
+    assert!(!listed.to_string().contains(CODE_MARK), "{listed}");
+}
+
+#[test]
+fn a_config_install_writes_holds_only_fields_older_builds_accept() {
+    // Every field `Config` accepts in the builds before this one (6dfb7f8, `deny_unknown_fields`): a teammate's older
+    // slice-merge on the same server must still read this App's config.
+    const OLDER: [&str; 8] = [
+        "app_id",
+        "key_path",
+        "state_dir",
+        "interval_secs",
+        "api_url",
+        "jev_key_path",
+        "jev_url",
+        "webhook",
+    ];
+    let s = Server::new(false);
+    s.install("app-a", 1);
+    let config: Value = serde_json::from_str(
+        &std::fs::read_to_string(s.app_dir("app-a").join("config.json")).unwrap(),
+    )
+    .unwrap();
+    let keys: Vec<&str> = config
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(keys, ["app_id", "key_path", "state_dir"]);
+    assert!(keys.iter().all(|k| OLDER.contains(k)));
+    // Installing again over a config a person extended keeps their fields and adds none.
+    let path = s.app_dir("app-a").join("config.json");
+    let mut extended = config.clone();
+    extended["interval_secs"] = json!(5);
+    std::fs::write(&path, extended.to_string()).unwrap();
+    s.install("app-a", 1);
+    let again: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let keys: Vec<&str> = again
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert!(keys.iter().all(|k| OLDER.contains(k)), "{again}");
+    assert_eq!(again["interval_secs"], 5);
 }

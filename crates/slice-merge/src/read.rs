@@ -5,7 +5,8 @@
 //! head), once per pull request whose REST reads changed, or 10 minutes after its last GraphQL read.
 //!
 //! Every fact about the code is read for the head sha `/pulls/{n}` gave, so a push mid-read can't mix two heads:
-//! changed files and diffs come from `compare/{base sha}...{head}`, check runs, statuses and suites from
+//! changed files and diffs come from `compare/{base sha}...{head}` (or, when it lists 300 and may be cut short,
+//! from `/pulls/{n}/files`, read whole up to GitHub's 3,000 and trusted only if the head hasn't moved), check runs, statuses and suites from
 //! `commits/{head}`, and required checks from GraphQL's object for that head. A base sha older than the base branch
 //! can only add files to the diff (the head's merges of newer base commits), the safe side. The rest is per pull
 //! request, not per commit: labels, body and mergeable state (the same `/pulls/{n}` reply as the head), comments
@@ -28,7 +29,7 @@ const GRAPHQL_EVERY: i64 = 600;
 /// The shared rules file, read only from the default branch.
 pub const RULES_PATH: &str = ".github/slice-merge.yml";
 /// The App's check run.
-pub const CHECK_NAME: &str = "Slice merge";
+pub use slice_core::rules::app_report::CHECK_NAME;
 
 /// One repository as GitHub shows it now.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +57,10 @@ pub struct PrRead {
     pub patches: Vec<FilePatch>,
     /// The App's own `Slice merge` check run on the head, left out of `snapshot.checks`.
     pub own_check: Option<OwnCheck>,
+    /// The base commit `/pulls/{n}` gave: a new one (the base branch moved on) is worth another merge attempt.
+    pub base_sha: String,
+    /// The commit the diff starts from (`compare`'s merge base, else the base commit): removed lines are read there.
+    pub merge_base: String,
 }
 
 /// One changed file's diff as GitHub sent it.
@@ -63,6 +68,8 @@ pub struct PrRead {
 pub struct FilePatch {
     /// The path in the head commit.
     pub path: String,
+    /// The path before a rename or copy; `None` when the file kept its path.
+    pub previous: Option<String>,
     /// The unified diff hunks (REST `patch`). `None` when GitHub sent none (binary, or too large).
     pub patch: Option<String>,
 }
@@ -80,6 +87,8 @@ pub struct OwnCheck {
     pub title: String,
     /// Its output summary.
     pub summary: String,
+    /// Its output text: the App's report for Slice ([`slice_core::rules::app_report`]).
+    pub text: String,
 }
 
 /// Reads repositories, remembering each pull request's GraphQL facts between polls.
@@ -150,7 +159,7 @@ impl Reader {
             repo,
             bot_login,
             now,
-            maintainers: HashMap::new(),
+            access: HashMap::new(),
         };
         let mut prs = Vec::new();
         let mut errors = Vec::new();
@@ -177,8 +186,17 @@ struct PrReader<'a> {
     repo: &'a str,
     bot_login: &'a str,
     now: i64,
-    /// Login -> has the maintain or admin role, looked up once per poll.
-    maintainers: HashMap<String, bool>,
+    /// Login -> their role in the repository, looked up once per poll.
+    access: HashMap<String, Access>,
+}
+
+/// One login's role in a repository.
+#[derive(Clone, Copy, Debug, Default)]
+struct Access {
+    /// The maintain or admin role.
+    maintainer: bool,
+    /// Can push: the write, maintain or admin role.
+    write: bool,
 }
 
 impl PrReader<'_> {
@@ -210,6 +228,17 @@ impl PrReader<'_> {
             &format!("{base}/compare/{}...{}", encode(base_sha), encode(&head)),
         )?;
         let mut fresh = pull.fresh || compare.fresh;
+        let merge_base = match rest::text(&compare.body["merge_base_commit"]["sha"]).trim() {
+            "" => base_sha.to_string(),
+            sha => sha.to_string(),
+        };
+        let base_sha = base_sha.to_string();
+        let files = match compare.body["files"].as_array() {
+            None => Files::Unknown,
+            Some(list) if list.len() < rest::MAX_COMPARE_FILES => Files::Listed(rest::listed(list)),
+            // `compare` cut the list short: the pull request's own list goes further.
+            Some(_) => self.pull_files(n, &head, &mut fresh)?,
+        };
         let mut all = |path: String| -> Result<Vec<Value>, Error> {
             let (items, page_fresh) = self.gh.get_all(self.auth, &path)?;
             fresh |= page_fresh;
@@ -232,13 +261,23 @@ impl PrReader<'_> {
         let (_, extras) = &cache[&key];
 
         let statuses = rest::newest_statuses(&statuses);
+        let mut maintainers = HashMap::new();
         for login in rest::slice_status_posters(&statuses) {
-            self.maintainer(login)?;
+            maintainers.insert(login.to_string(), self.access(login)?.maintainer);
+        }
+        // GraphQL knows the write access of the first 100 reviews only: ask about every other approver.
+        let mut writers = HashMap::new();
+        for login in rest::approvers_unknown(&reviews, extras) {
+            writers.insert(login.to_string(), self.access(login)?.write);
         }
         let (mut checks, own_check) = rest::check_runs(&runs, self.bot_login, extras);
-        checks.extend(rest::statuses(&statuses, &head, extras, &self.maintainers));
+        checks.extend(rest::statuses(&statuses, &head, extras, &maintainers));
         checks.sort_by_key(|c| c.updated_at);
-        let (files, moved_from, patches) = rest::files(&compare.body);
+        let (files, too_many_files, moved_from, patches) = match files {
+            Files::Listed(l) => (Some(l.changed), false, l.moved_from, l.patches),
+            Files::Unknown => (None, false, vec![], vec![]),
+            Files::TooMany => (None, true, vec![], vec![]),
+        };
         let p = &pull.body;
         let head_since = rest::earliest_suite(&suites).max(extras.pushed_onto(&head));
         let snapshot = Snapshot {
@@ -251,10 +290,11 @@ impl PrReader<'_> {
             body: rest::text(&p["body"]).to_string(),
             labels: rest::labels(p),
             files,
+            too_many_files,
             moved_from,
             mergeable: rest::mergeable(p),
             review_decision: extras.review_decision,
-            reviews: rest::reviews(&reviews, extras),
+            reviews: rest::reviews(&reviews, extras, &writers),
             unresolved_threads: extras.unresolved_threads,
             checks,
             comments: rest::comments(&comments),
@@ -268,12 +308,33 @@ impl PrReader<'_> {
             snapshot,
             patches,
             own_check,
+            base_sha,
+            merge_base,
         })
     }
 
-    /// Whether `login` has the maintain or admin role. Not a collaborator (404): no.
-    fn maintainer(&mut self, login: &str) -> Result<bool, Error> {
-        if let Some(&known) = self.maintainers.get(login) {
+    /// The changed files from `/pulls/{n}/files`, read when `compare` listed too many to be whole. That list is the
+    /// diff when it's read, so `/pulls/{n}` is read again after it: a head other than `head` means the list may be of
+    /// another head, and the files count as not read this pass.
+    fn pull_files(&self, n: u64, head: &str, fresh: &mut bool) -> Result<Files, Error> {
+        let base = format!("/repos/{}/pulls/{n}", self.repo);
+        let (list, page_fresh) = self
+            .gh
+            .get_all(self.auth, &format!("{base}/files?per_page=100"))?;
+        *fresh |= page_fresh;
+        if list.len() >= rest::MAX_PULL_FILES {
+            return Ok(Files::TooMany);
+        }
+        let now = self.gh.get(self.auth, &base)?;
+        if rest::text(&now.body["head"]["sha"]) != head {
+            return Ok(Files::Unknown);
+        }
+        Ok(Files::Listed(rest::listed(&list)))
+    }
+
+    /// `login`'s role in the repository. Not a collaborator (404): none.
+    fn access(&mut self, login: &str) -> Result<Access, Error> {
+        if let Some(&known) = self.access.get(login) {
             return Ok(known);
         }
         let path = format!(
@@ -281,14 +342,32 @@ impl PrReader<'_> {
             self.repo,
             encode(login)
         );
-        let maintainer = match self.gh.get(self.auth, &path) {
-            Ok(reply) => matches!(reply.body["role_name"].as_str(), Some("admin" | "maintain")),
-            Err(Error::Status { status: 404, .. }) => false,
+        let access = match self.gh.get(self.auth, &path) {
+            Ok(reply) => {
+                let role = reply.body["role_name"].as_str();
+                let permission = reply.body["permission"].as_str();
+                Access {
+                    maintainer: matches!(role, Some("admin" | "maintain")),
+                    write: matches!(role, Some("admin" | "maintain" | "write"))
+                        || matches!(permission, Some("admin" | "maintain" | "write")),
+                }
+            }
+            Err(Error::Status { status: 404, .. }) => Access::default(),
             Err(e) => return Err(e),
         };
-        self.maintainers.insert(login.to_string(), maintainer);
-        Ok(maintainer)
+        self.access.insert(login.to_string(), access);
+        Ok(access)
     }
+}
+
+/// What was learnt of a pull request's changed files.
+enum Files {
+    /// The whole list.
+    Listed(rest::Listed),
+    /// Not known this pass: GitHub sent no list, or the head moved while it was read.
+    Unknown,
+    /// More than GitHub lists ([`rest::MAX_PULL_FILES`]).
+    TooMany,
 }
 
 /// `text` percent-encoded for a URL path segment or query value: everything but RFC 3986's unreserved characters.

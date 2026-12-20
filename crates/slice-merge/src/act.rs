@@ -8,7 +8,10 @@ use crate::github::{Auth, Error, Github, Reply, Token, status_error};
 use crate::read::{CHECK_NAME, OwnCheck, RULES_PATH};
 use crate::state::Pauser;
 use serde_json::json;
-use slice_core::rules::{Decision, Id, Method, Mode, Outcome, SETTINGS_PATH, Verdict};
+use slice_core::rules::app_report::{self, AppReport};
+use slice_core::rules::{
+    Decision, Id, JevResult, JevState, Method, Mode, Outcome, SETTINGS_PATH, Verdict,
+};
 
 /// A check run's state on GitHub.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +42,8 @@ pub struct CheckOutput {
     pub title: String,
     /// Markdown: the verdict, the rule, every reason.
     pub summary: String,
+    /// The App's report for Slice ([`app_report::write`]): GitHub shows nothing of it.
+    pub text: String,
 }
 
 /// Everything the check run reports for one pull request at its head.
@@ -52,12 +57,19 @@ pub struct Situation<'a> {
     pub paused: Option<&'a Pauser>,
     /// GitHub's message when it refused to merge this head.
     pub refused: Option<&'a str>,
+    /// What the App tells Slice about this head, written into the check run's text. `None`: no text.
+    pub report: Option<&'a AppReport>,
 }
 
 /// The check run for `s`. The headline, most pressing first: no rules file, paused, refused, then the verdict. A pause
 /// or a refusal keeps the verdict below it.
 pub fn output(s: &Situation) -> CheckOutput {
     let headline = headline(s);
+    // A pause or refusal comes before the verdict, inside the same limit.
+    let below = |preamble: String| {
+        let room = MAX_SUMMARY.saturating_sub(preamble.len());
+        format!("{preamble}{}", verdict_text(s.decision, room))
+    };
     let (title, summary) = match headline {
         Headline::NoRulesFile => (
             "No rules file".to_string(),
@@ -72,9 +84,9 @@ pub fn output(s: &Situation) -> CheckOutput {
             } else {
                 format!("Paused by {}", p.by)
             },
-            format!(
+            below(format!(
                 "**Paused** by {} since {}. The App merges nothing here until it's resumed; the verdict below \
-                 applies once it is.{}\n\n{}",
+                 applies once it is.{}\n\n",
                 clip(&p.by, LONGEST_FIELD),
                 utc(p.at),
                 if p.keep_updating_branches {
@@ -82,27 +94,74 @@ pub fn output(s: &Situation) -> CheckOutput {
                 } else {
                     ""
                 },
-                verdict_text(s.decision)
-            ),
+            )),
         ),
         Headline::Refused(message) => (
             "GitHub refused the merge".to_string(),
-            format!(
-                "**GitHub refused the merge**: {}\n\nThe App tries again when the pull request changes.\n\n{}",
+            below(format!(
+                "**GitHub refused the merge**: {}\n\nThe App tries again in 10 minutes, or as soon as the pull \
+                 request or its base branch changes.\n\n",
                 clip(message, LONGEST_FIELD),
-                verdict_text(s.decision)
-            ),
+            )),
         ),
         Headline::NoRule => (
             "No merge rule applies".to_string(),
-            verdict_text(s.decision),
+            verdict_text(s.decision, MAX_SUMMARY),
         ),
-        Headline::Verdict(outcome) => (verdict_title(outcome), verdict_text(s.decision)),
+        Headline::Verdict(outcome) => (
+            verdict_title(outcome),
+            verdict_text(s.decision, MAX_SUMMARY),
+        ),
     };
     CheckOutput {
         status: conclusion(&headline),
         title: clip(&one_line(&title), MAX_TITLE),
         summary,
+        text: s.report.map(report_text).unwrap_or_default(),
+    }
+}
+
+/// `report` as the check run's text: each Scored list cut to its lowest and its highest chunk (all a verdict ever
+/// uses: `at_least` judges the lowest, `at_most` the highest; a score that isn't a number counts as both), and as many
+/// statements as fit GitHub's limit on the text. A statement left out reads in Slice as not checked yet, the safe
+/// side.
+fn report_text(report: &AppReport) -> String {
+    let jev: Vec<JevResult> = report.jev.iter().map(lowest_and_highest).collect();
+    let mut kept = AppReport {
+        head: report.head.clone(),
+        head_seen: report.head_seen,
+        jev,
+    };
+    loop {
+        let text = app_report::write(&kept);
+        if text.chars().count() <= MAX_TEXT || kept.jev.pop().is_none() {
+            return text;
+        }
+    }
+}
+
+/// `result` with a Scored list cut to its lowest and its highest chunk, in list order, once when they are the same.
+/// Of equal scores, the first, as `jev::check` reports; a score that isn't a number is both the lowest and the
+/// highest, so the first one is all that's kept.
+fn lowest_and_highest(result: &JevResult) -> JevResult {
+    let state = match &result.state {
+        JevState::Scored(scores) => {
+            let first_by = |key: fn(f64) -> f64| {
+                (0..scores.len())
+                    .min_by(|&a, &b| key(scores[a].score).total_cmp(&key(scores[b].score)))
+            };
+            let lowest = first_by(|s| if s.is_nan() { f64::NEG_INFINITY } else { s });
+            let highest = first_by(|s| if s.is_nan() { f64::NEG_INFINITY } else { -s });
+            let mut kept: Vec<usize> = lowest.into_iter().chain(highest).collect();
+            kept.sort_unstable();
+            kept.dedup();
+            JevState::Scored(kept.into_iter().map(|i| scores[i].clone()).collect())
+        }
+        other => other.clone(),
+    };
+    JevResult {
+        statement: result.statement.clone(),
+        state,
     }
 }
 
@@ -150,6 +209,8 @@ fn conclusion(h: &Headline) -> Status {
 /// GitHub's limits: a title we keep to one short line, and a summary of at most 65,535 characters.
 const MAX_TITLE: usize = 100;
 const MAX_SUMMARY: usize = 65_535;
+/// GitHub's limit on a check run's text, in characters.
+const MAX_TEXT: usize = 65_535;
 /// GitHub's limit on a comment's body, in characters; counted here in bytes, which is never fewer.
 const MAX_COMMENT: usize = 65_536;
 /// Room kept for the "left out" line.
@@ -171,8 +232,8 @@ fn verdict_title(o: &Outcome) -> String {
 }
 
 /// The verdict and its rule, then every reason as Slice's queue shows it; or, with no verdict, each rule and why it
-/// doesn't apply.
-fn verdict_text(d: &Decision) -> String {
+/// doesn't apply. At most `room` bytes.
+fn verdict_text(d: &Decision, room: usize) -> String {
     let Some(o) = &d.shared else {
         if d.skipped.is_empty() {
             return "No merge rule applies: the rules file has no rules.".to_string();
@@ -186,6 +247,7 @@ fn verdict_text(d: &Decision) -> String {
             "No merge rule applies to this pull request, so the App leaves it alone:".to_string(),
             &lines,
             "rules",
+            room,
         );
     };
     let word = match o.verdict {
@@ -216,7 +278,7 @@ fn verdict_text(d: &Decision) -> String {
             lines.push(reason.text.clone());
         }
     }
-    with_lines(head, &lines, "reasons")
+    with_lines(head, &lines, "reasons", room)
 }
 
 /// Which files a verdict without a rule blames, by path: the rules file, the review settings file, or both.
@@ -231,10 +293,10 @@ fn broken_files(o: &Outcome) -> String {
     }
 }
 
-/// `head`, then one `- ` line per item, cut to fit [`MAX_SUMMARY`] with a last line counting the `noun` left out.
+/// `head`, then one `- ` line per item, cut to fit `room` bytes with a last line counting the `noun` left out.
 /// Items hold pull request content (paths, logins, labels), so each control character or line break in one becomes a
 /// space: an item can't start a line of its own.
-fn with_lines(head: String, items: &[String], noun: &str) -> String {
+fn with_lines(head: String, items: &[String], noun: &str, room: usize) -> String {
     let mut out = head;
     if items.is_empty() {
         return out;
@@ -253,10 +315,10 @@ fn with_lines(head: String, items: &[String], noun: &str) -> String {
         .collect();
     out.push('\n');
     let total: usize = out.len() + items.iter().map(|i| i.len() + 3).sum::<usize>();
-    let budget = if total <= MAX_SUMMARY {
-        MAX_SUMMARY
+    let budget = if total <= room {
+        room
     } else {
-        MAX_SUMMARY - FOOTER_ROOM
+        room.saturating_sub(FOOTER_ROOM)
     };
     for (shown, item) in items.iter().enumerate() {
         if out.len() + item.len() + 3 > budget {
@@ -347,7 +409,7 @@ pub fn post_check(
     let mut body = json!({
         "name": CHECK_NAME,
         "status": status,
-        "output": { "title": out.title, "summary": out.summary },
+        "output": { "title": out.title, "summary": out.summary, "text": out.text },
     });
     if let Some(c) = conclusion {
         body["conclusion"] = json!(c);
@@ -357,7 +419,8 @@ pub fn post_check(
             if e.status == status
                 && e.conclusion.as_deref() == conclusion
                 && e.title == out.title
-                && e.summary == out.summary =>
+                && e.summary == out.summary
+                && e.text == out.text =>
         {
             return Ok(e.clone());
         }
@@ -391,6 +454,7 @@ pub fn post_check(
         conclusion: conclusion.map(str::to_string),
         title: out.title.clone(),
         summary: out.summary.clone(),
+        text: out.text.clone(),
     })
 }
 

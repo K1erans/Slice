@@ -64,6 +64,7 @@ fn check_runs_map_their_state_poster_and_whether_they_are_required() {
             description: "ok title".into(),
             summary: "ok summary".into(),
             updated_at: time("2026-12-19T01:05:00Z"),
+            suite: String::new(),
         }
     );
     assert!(!by_name["failed"].required);
@@ -121,6 +122,7 @@ fn a_status_keeps_only_its_newest_report_and_its_own_requirement() {
             description: "Built".into(),
             summary: String::new(),
             updated_at: time("2026-12-19T02:00:00Z"),
+            suite: String::new(),
         }
     );
     let run = named("ci", CheckKind::Run);
@@ -239,6 +241,7 @@ fn the_apps_own_check_run_is_kept_apart() {
             conclusion: Some("neutral".into()),
             title: "No rules file".into(),
             summary: "Add one".into(),
+            text: String::new(),
         })
     );
     let checks = &read.snapshot.checks;
@@ -274,4 +277,55 @@ fn an_own_check_run_without_an_id_is_skipped() {
     let read = read_one(p);
     assert_eq!(read.own_check, None);
     assert!(read.snapshot.checks.is_empty());
+}
+
+#[test]
+fn a_check_run_names_its_app_and_check_suite_and_runs_sort_oldest_first() {
+    let run = |id: u64, conclusion: &str, at: &str, app: Value, suite: Value| {
+        json!({
+            "id": id, "name": "test", "head_sha": "h1", "status": "completed", "conclusion": conclusion,
+            "started_at": at, "completed_at": at, "output": {"title": "", "summary": ""},
+            "app": app, "check_suite": suite,
+        })
+    };
+    let mut p = pr(1);
+    // GitHub lists newest first: frontend's passing run, then backend's failing one.
+    p.runs = json!({"total_count": 4, "check_runs": [
+        run(2, "success", "2026-12-19T02:00:00Z", json!({"id": 15368, "slug": "github-actions"}), json!({"id": 222})),
+        run(1, "failure", "2026-12-19T01:00:00Z", json!({"id": 15368, "slug": "github-actions"}), json!({"id": 111})),
+        run(3, "success", "2026-12-19T00:30:00Z", json!({"slug": "ci"}), json!({"id": 333})),
+        run(4, "success", "2026-12-19T00:10:00Z", json!({"id": "7", "slug": "odd"}), Value::Null),
+    ]});
+    let checks = read_one(p).snapshot.checks;
+    let got: Vec<(&str, CheckState)> = checks.iter().map(|c| (c.suite.as_str(), c.state)).collect();
+    assert_eq!(
+        got,
+        vec![
+            // Without both ids as numbers, no suite.
+            ("", CheckState::Passed),
+            ("", CheckState::Passed),
+            ("15368/111", CheckState::Failed),
+            ("15368/222", CheckState::Passed),
+        ]
+    );
+}
+
+#[test]
+fn runs_with_the_same_time_keep_githubs_order() {
+    let run = |id: u64, suite: u64| {
+        json!({
+            "id": id, "name": "test", "head_sha": "h1", "status": "completed", "conclusion": "success",
+            "started_at": "2026-12-19T01:00:00Z", "completed_at": "2026-12-19T01:00:00Z",
+            "output": {"title": "", "summary": ""}, "app": {"id": 1, "slug": "ci"}, "check_suite": {"id": suite},
+        })
+    };
+    let mut p = pr(1);
+    p.runs = json!({"total_count": 3, "check_runs": [run(1, 30), run(2, 10), run(3, 20)]});
+    let suites: Vec<String> = read_one(p)
+        .snapshot
+        .checks
+        .into_iter()
+        .map(|c| c.suite)
+        .collect();
+    assert_eq!(suites, vec!["1/30", "1/10", "1/20"]);
 }

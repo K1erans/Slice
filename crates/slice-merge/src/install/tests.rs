@@ -83,10 +83,19 @@ fn the_binary_is_copied_0700_only_when_its_bytes_differ() {
     assert_eq!(copy_binary(&exe, &bin), Ok(true));
     assert_eq!(std::fs::read(&bin).unwrap(), b"build 3");
     assert_eq!(
-        std::fs::read_dir(bin.parent().unwrap()).unwrap().count(),
-        1,
-        "no temp file left"
+        std::fs::read(prev_path(&bin)).unwrap(),
+        b"build 2",
+        "the build it replaced is kept"
     );
+    assert_eq!(
+        std::fs::read_dir(bin.parent().unwrap()).unwrap().count(),
+        2,
+        "no temp file left beside the binary and its previous build"
+    );
+    // The next build replaces the kept one.
+    std::fs::write(&exe, "build 4").unwrap();
+    assert_eq!(copy_binary(&exe, &bin), Ok(true));
+    assert_eq!(std::fs::read(prev_path(&bin)).unwrap(), b"build 3");
     // Running from the installed copy: nothing to do.
     assert_eq!(copy_binary(&bin, &bin), Ok(false));
 }

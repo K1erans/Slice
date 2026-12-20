@@ -50,6 +50,7 @@ fn ci(state: CheckState) -> CommitCheck {
         description: String::new(),
         summary: String::new(),
         updated_at: 0,
+        suite: String::new(),
     }
 }
 
@@ -94,6 +95,7 @@ fn judged(decision: &Decision) -> CheckOutput {
         missing_rules: false,
         paused: None,
         refused: None,
+        report: None,
     })
 }
 
@@ -333,6 +335,7 @@ fn a_missing_rules_file_is_neutral_and_names_the_file() {
         missing_rules: true,
         paused: None,
         refused: None,
+        report: None,
     });
     assert_eq!(out.status, Status::Completed(Conclusion::Neutral));
     assert_eq!(out.title, "No rules file");
@@ -359,6 +362,7 @@ fn a_paused_repository_is_neutral_says_who_and_when_and_keeps_the_verdict_below(
         missing_rules: false,
         paused: Some(&by),
         refused: None,
+        report: None,
     });
     assert_eq!(out.status, Status::Completed(Conclusion::Neutral));
     assert_eq!(out.title, "Paused by kk");
@@ -385,6 +389,7 @@ fn a_pause_that_keeps_updating_branches_says_branches_are_still_brought_up_to_da
             missing_rules: false,
             paused: Some(&by),
             refused: None,
+            report: None,
         })
     };
     let on = out(true);
@@ -421,6 +426,7 @@ fn pause_times_format_across_the_calendar() {
             missing_rules: false,
             paused: Some(&by),
             refused: None,
+            report: None,
         });
         assert!(out.summary.contains(text), "{at}: {}", out.summary);
     }
@@ -434,6 +440,7 @@ fn a_refused_merge_is_neutral_with_githubs_message_and_when_it_retries() {
         missing_rules: false,
         paused: None,
         refused: Some("Merge commits are not allowed on this repository."),
+        report: None,
     });
     assert_eq!(out.status, Status::Completed(Conclusion::Neutral));
     assert_eq!(out.title, "GitHub refused the merge");
@@ -444,6 +451,7 @@ fn a_refused_merge_is_neutral_with_githubs_message_and_when_it_retries() {
         out.summary
     );
     assert!(out.summary.contains("changes"), "{}", out.summary);
+    assert!(out.summary.contains("10 minutes"), "{}", out.summary);
 }
 
 #[test]
@@ -459,6 +467,7 @@ fn a_pause_outranks_a_refusal() {
         missing_rules: false,
         paused: Some(&by),
         refused: Some("nope"),
+        report: None,
     });
     assert_eq!(out.title, "Paused by kk");
 }
@@ -530,6 +539,7 @@ fn a_huge_refusal_message_and_pauser_still_fit() {
         missing_rules: false,
         paused: Some(&by),
         refused: Some(&message),
+        report: None,
     });
     assert!(out.summary.chars().count() <= 65_535);
     assert!(out.title.chars().count() <= 100);
@@ -550,6 +560,7 @@ fn own(id: u64, out: &CheckOutput) -> OwnCheck {
         conclusion: conclusion.map(str::to_string),
         title: out.title.clone(),
         summary: out.summary.clone(),
+        text: out.text.clone(),
     }
 }
 
@@ -899,4 +910,243 @@ fn a_merge_comment_fits_githubs_limit() {
         got.contains(&format!("…and {} more", met.len() - shown)),
         "{shown}"
     );
+}
+
+// ---- the summary limit with a pause or refusal on top ----
+
+/// docs_pr's decision with 5,000 long Blocked reasons: a verdict that alone fills the summary.
+fn huge_verdict() -> Decision {
+    let mut d = decide(&docs_pr());
+    let reasons: Vec<rules::Reason> = (0..5_000)
+        .map(|i| {
+            rules::Reason::blocked(
+                rules::Id::Draft,
+                "",
+                format!("reason {i:05} {}", "x".repeat(40)),
+            )
+        })
+        .collect();
+    d.shared.as_mut().expect("Docs applies").verdict = Verdict::Blocked(reasons);
+    d
+}
+
+#[test]
+fn a_pause_or_refusal_above_a_huge_verdict_stays_within_githubs_limit() {
+    let d = huge_verdict();
+    let by = Pauser {
+        by: "k".repeat(5_000),
+        at: 0,
+        keep_updating_branches: true,
+    };
+    let long = "m".repeat(5_000);
+    let multibyte = "é".repeat(5_000);
+    for (paused, refused) in [
+        (Some(&by), None),
+        (None, Some(long.as_str())),
+        (None, Some(multibyte.as_str())),
+        (None, None),
+    ] {
+        let out = output(&Situation {
+            decision: &d,
+            missing_rules: false,
+            paused,
+            refused,
+            report: None,
+        });
+        assert!(
+            out.summary.chars().count() <= 65_535,
+            "{}",
+            out.summary.len()
+        );
+        assert!(out.summary.len() <= 65_535, "{}", out.summary.len());
+        assert!(
+            out.summary
+                .ends_with("left out: GitHub limits a check run's summary"),
+            "{}",
+            &out.summary[out.summary.len() - 200..]
+        );
+    }
+}
+
+// ---- the report for Slice ----
+
+fn jev(statement: &str, state: JevState) -> JevResult {
+    JevResult {
+        statement: statement.into(),
+        state,
+    }
+}
+
+fn scores(list: &[(&str, f64)]) -> JevState {
+    JevState::Scored(
+        list.iter()
+            .map(|(chunk, score)| rules::ChunkScore {
+                chunk: chunk.to_string(),
+                score: *score,
+            })
+            .collect(),
+    )
+}
+
+fn with_report(report: &AppReport) -> CheckOutput {
+    let d = decide(&docs_pr());
+    output(&Situation {
+        decision: &d,
+        missing_rules: false,
+        paused: None,
+        refused: None,
+        report: Some(report),
+    })
+}
+
+#[test]
+fn the_report_keeps_each_statements_lowest_and_highest_chunk_only() {
+    let report = AppReport {
+        head: HEAD.into(),
+        head_seen: Some(1_000),
+        jev: vec![
+            jev(
+                "a",
+                scores(&[("x:1-2", 0.9), ("x:5-9", 0.3), ("y:1-1", 0.5)]),
+            ),
+            jev(
+                "b",
+                scores(&[("x:1-2", 0.9), ("y:1-1", 0.1), ("z:1-1", 0.1)]),
+            ),
+            jev("c", scores(&[])),
+            jev("d", JevState::Pending),
+            jev("e", JevState::Unreadable("img.png".into())),
+            jev(
+                "f",
+                JevState::Unavailable("Jev isn't set up on the server".into()),
+            ),
+        ],
+    };
+    let out = with_report(&report);
+    let read = app_report::read(&out.text).expect("the report reads back");
+    assert_eq!(read.head, HEAD);
+    assert_eq!(read.head_seen, Some(1_000));
+    assert_eq!(
+        read.jev[0],
+        jev("a", scores(&[("x:1-2", 0.9), ("x:5-9", 0.3)]))
+    );
+    // Of two lowest, the first.
+    assert_eq!(
+        read.jev[1],
+        jev("b", scores(&[("x:1-2", 0.9), ("y:1-1", 0.1)]))
+    );
+    assert_eq!(read.jev[2..], report.jev[2..]);
+    // People never see it.
+    assert!(!out.summary.contains("slice-merge-report"));
+    // Without a report, no text.
+    assert_eq!(judged(&decide(&docs_pr())).text, "");
+}
+
+#[test]
+fn a_report_too_long_for_github_leaves_out_its_last_statements() {
+    let long = "s".repeat(20_000);
+    let report = AppReport {
+        head: HEAD.into(),
+        head_seen: None,
+        jev: (0..5)
+            .map(|i| jev(&format!("{i}{long}"), scores(&[("x:1-1", 0.5)])))
+            .collect(),
+    };
+    let out = with_report(&report);
+    assert!(out.text.chars().count() <= 65_535);
+    let read = app_report::read(&out.text).expect("the report reads back");
+    assert_eq!(read.jev.len(), 3);
+    assert_eq!(read.jev[..], report.jev[..3]);
+}
+
+#[test]
+fn a_score_that_isnt_a_number_counts_lowest_and_highest() {
+    let got = lowest_and_highest(&jev(
+        "a",
+        scores(&[
+            ("x:1-1", 0.1),
+            ("y:1-1", f64::NAN),
+            ("z:1-1", 0.9),
+            ("w:1-1", f64::NAN),
+        ]),
+    ));
+    match got.state {
+        JevState::Scored(s) => {
+            assert_eq!(s.len(), 1);
+            assert_eq!(s[0].chunk, "y:1-1");
+            assert!(s[0].score.is_nan());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn compaction_keeps_one_chunk_when_lowest_and_highest_are_the_same() {
+    for list in [vec![("x:1-1", 0.4)], vec![("x:1-1", 0.4), ("y:1-1", 0.4)]] {
+        assert_eq!(
+            lowest_and_highest(&jev("a", scores(&list))),
+            jev("a", scores(&[("x:1-1", 0.4)])),
+            "{list:?}"
+        );
+    }
+    assert_eq!(
+        lowest_and_highest(&jev("a", scores(&[]))),
+        jev("a", scores(&[]))
+    );
+    // Of two highest, the first.
+    assert_eq!(
+        lowest_and_highest(&jev(
+            "a",
+            scores(&[
+                ("x:1-1", 0.2),
+                ("y:1-1", 0.9),
+                ("z:1-1", 0.1),
+                ("w:1-1", 0.9)
+            ])
+        )),
+        jev("a", scores(&[("y:1-1", 0.9), ("z:1-1", 0.1)]))
+    );
+}
+
+/// Both bounds judge the compacted report as they judge the full list, so Slice and the App agree.
+#[test]
+fn at_least_and_at_most_judge_the_compacted_report_as_the_full_list() {
+    use slice_core::rules::{Bound, Condition, JevStatement, Score};
+    let full = [
+        vec![
+            ("a.rs:1-2", 0.5),
+            ("b.rs:3-9", 0.92),
+            ("c.rs:1-1", 0.1),
+            ("d.rs:1-1", 0.92),
+        ],
+        vec![("a.rs:1-2", 0.2), ("b.rs:3-9", f64::NAN), ("c.rs:1-1", 0.9)],
+        vec![("a.rs:1-2", 0.3)],
+        vec![("a.rs:1-2", 0.31), ("b.rs:3-9", 0.69)],
+    ];
+    for list in full {
+        let result = jev("s", scores(&list));
+        let compacted = lowest_and_highest(&result);
+        for bound in [
+            Bound::AtLeast(Score(0.7)),
+            Bound::AtLeast(Score(0.0)),
+            Bound::AtMost(Score(0.3)),
+            Bound::AtMost(Score(1.0)),
+        ] {
+            let judge = |r: &JevResult| {
+                let snap = rules::Snapshot {
+                    jev: vec![r.clone()],
+                    ..rules::Snapshot::default()
+                };
+                rules::check(
+                    &Condition::Jev(vec![JevStatement {
+                        statement: "s".into(),
+                        bound,
+                    }]),
+                    &snap,
+                    &rules::Ctx::default(),
+                )
+            };
+            assert_eq!(judge(&compacted), judge(&result), "{list:?} {bound:?}");
+        }
+    }
 }

@@ -9,7 +9,9 @@
 //! -> when an automatic rule makes it Ready, read the pause file once more and merge with the head pinned; when it's
 //! behind and an automatic zero-approval rule waits on that, update the branch once per head. Once GitHub confirms a
 //! merge, one comment on the pull request says which rule merged it and every condition it met. A refused merge is
-//! shown on the check run and not sent again until the key changes. A pass that fails to write keeps no key, so the
+//! shown on the check run and sent again after 10 minutes, or sooner once the key (the base commit included) changes;
+//! the log records it once while GitHub's message stays the same. Every check run carries the App's report for Slice
+//! (Jev's results and when the App first saw the head, kept in the state folder across restarts). A pass that fails to write keeps no key, so the
 //! next pass tries again.
 //!
 //! An installation GitHub rate-limits is left alone until the limit lifts: its repositories aren't listed or read,
@@ -27,12 +29,13 @@ use crate::config::{self, Config};
 use crate::github::{self, Auth, Github, Token};
 use crate::jev::{JevJob, JevServer};
 use crate::read::{FilePatch, OwnCheck, PrRead, Reader};
-use crate::state::{self, EVERY_REPO, Entry, Event, Pauser};
+use crate::state::{self, EVERY_REPO, Entry, Event, HeadsSeen, Pauser};
 use crate::status::{self, PollRecord};
 use crate::webhook::{self, Listener};
+use slice_core::rules::app_report::AppReport;
 use slice_core::rules::{
-    Applies, Condition, Decision, Id, JevResult, Mergeable, Method, Mode, RulesFile, SettingsFile,
-    Severity, Snapshot, Verdict, decide, evaluate,
+    Applies, Condition, Decision, Id, JevResult, JevState, Mergeable, Method, Mode, RulesFile,
+    SettingsFile, Snapshot, Verdict, decide, evaluate,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -60,6 +63,10 @@ pub struct PollStats {
 const UNREADABLE_PAUSE: &str = "an unreadable pause file";
 /// The least time between two wake-driven polls of one repository (or two wake-driven full passes).
 const WAKE_GAP: Duration = Duration::from_secs(2);
+/// How long a merge GitHub refused waits before it is sent again with nothing changed.
+const RETRY_REFUSED: Duration = Duration::from_secs(10 * 60);
+/// What Jev's results say when the pull request changes more files than GitHub lists.
+const TOO_MANY_FILES: &str = "more changed files than GitHub lists";
 
 /// The App's running state.
 pub struct Poller {
@@ -89,6 +96,8 @@ pub struct Poller {
     errors: HashMap<String, String>,
     /// Installations GitHub rate-limited -> when the limit lifts, Unix seconds.
     limited: HashMap<u64, i64>,
+    /// When the App first saw each open pull request's head.
+    heads: HeadsSeen,
 }
 
 /// What the poller remembers about one open pull request.
@@ -104,12 +113,18 @@ struct Seen {
     error: Option<String>,
     /// The head and text of the last merge or branch update failure logged; `None` once one gets through.
     failed: Option<(String, String)>,
+    /// The head and GitHub's message of the last refused merge logged; `None` once a merge gets through.
+    refused: Option<(String, String)>,
+    /// When a refused merge may be sent again though nothing changed.
+    retry: Option<Instant>,
 }
 
 /// Everything a verdict and its actions depend on: equal keys, nothing to do.
 #[derive(Clone, Debug, PartialEq)]
 struct Key {
     snapshot: Snapshot,
+    /// The base commit: once the base branch moves on, a refused merge may go through.
+    base_sha: String,
     rules: RulesFile,
     settings: SettingsFile,
     /// Who paused the repository; `Err` when the pause file can't be read.
@@ -156,7 +171,6 @@ impl Poller {
             next_full: Instant::now(),
             woken: BTreeSet::new(),
             polled: HashMap::new(),
-            config,
             github,
             apps,
             bot_login: info.bot_login,
@@ -169,6 +183,8 @@ impl Poller {
             prs: HashMap::new(),
             errors: HashMap::new(),
             limited: HashMap::new(),
+            heads: HeadsSeen::load(&config.state_dir),
+            config,
         })
     }
 
@@ -278,7 +294,8 @@ impl Poller {
     }
 
     /// Lists every installation's repositories into `self.installations`, forgetting repositories no longer installed.
-    /// An installation that can't be listed keeps the repositories it had.
+    /// An installation that can't be listed keeps the repositories it had, and when the App first saw heads is
+    /// forgotten only after a pass that listed every installation.
     fn list_repos(&mut self, now: i64, stats: &mut PollStats) {
         let installations = match self.apps.installations(now) {
             Ok(i) => i,
@@ -293,6 +310,7 @@ impl Poller {
         };
         let mut listed = HashMap::new();
         let mut trouble = vec![];
+        let mut every_listed = true;
         for installation in &installations {
             let repos = match self.waiting(installation.id, now) {
                 Some(until) => Err(github::Error::RateLimited { until }),
@@ -303,6 +321,7 @@ impl Poller {
                     listed.extend(repos.into_iter().map(|r| (r, installation.id)));
                 }
                 Err(e) => {
+                    every_listed = false;
                     if let github::Error::RateLimited { until } = e {
                         // Its repositories say so when polled; until then they keep what they had.
                         self.limited.insert(installation.id, until);
@@ -326,8 +345,13 @@ impl Poller {
             false => self.failed(EVERY_REPO, trouble.join("; "), stats),
         }
         self.prs.retain(|(r, _), _| listed.contains_key(r));
+        // The heads file outlives a restart, `self.installations` doesn't: an installation that can't be listed
+        // just after one would take its repositories' records with it.
+        if every_listed {
+            self.heads.retain(|r, _| listed.contains_key(r));
+        }
         self.errors
-            .retain(|r, _| r == EVERY_REPO || listed.contains_key(r));
+            .retain(|r, _| r == EVERY_REPO || r == HEADS_PLACE || listed.contains_key(r));
         self.installations = listed;
     }
 
@@ -370,13 +394,30 @@ impl Poller {
                 || read.prs.iter().any(|p| p.number == *n)
                 || read.errors.iter().any(|(e, _)| e == n)
         });
+        self.heads.retain(|r, n| {
+            r != repo
+                || read.prs.iter().any(|p| p.number == n)
+                || read.errors.iter().any(|(e, _)| *e == n)
+        });
         let files = (&read.rules, &read.settings);
-        for pr in read.prs {
-            self.judge(repo, &token, files, &pause, pr, stats);
+        for mut pr in read.prs {
+            // GitHub's time can predate the head's arrival on this pull request (a fast-forward onto a commit pushed
+            // elsewhere first); the App's own first sighting can't.
+            let seen = self.heads.see(repo, pr.number, &pr.snapshot.head, now);
+            pr.snapshot.head_since = pr.snapshot.head_since.max(Some(seen));
+            self.judge(repo, &token, files, &pause, pr, seen, stats);
+        }
+        if let Err(e) = self.heads.save(&self.config.state_dir) {
+            let mut last = self.errors.remove(HEADS_PLACE);
+            record(self, &mut last, (EVERY_REPO, None, None), e, stats);
+            self.errors
+                .extend(last.map(|m| (HEADS_PLACE.to_string(), m)));
         }
     }
 
-    /// Judges one pull request again if its key changed, and acts on the verdict.
+    /// Judges one pull request again if its key changed or a refused merge is due again, and acts on the verdict.
+    /// `seen` is when the App first saw its head.
+    #[allow(clippy::too_many_arguments)]
     fn judge(
         &mut self,
         repo: &str,
@@ -384,6 +425,7 @@ impl Poller {
         (rules, settings): (&RulesFile, &SettingsFile),
         pause: &Result<Option<Pauser>, String>,
         pr: PrRead,
+        seen_at: i64,
         stats: &mut PollStats,
     ) {
         let PrRead {
@@ -391,24 +433,36 @@ impl Poller {
             mut snapshot,
             patches,
             own_check,
+            base_sha,
+            merge_base,
         } = pr;
-        snapshot.jev = self.jev_results(repo, token, rules, settings, &snapshot, &patches);
+        let job = (patches.as_slice(), merge_base.as_str());
+        snapshot.jev = self.jev_results(repo, token, rules, settings, &snapshot, job);
+        let report = AppReport {
+            head: snapshot.head.clone(),
+            head_seen: Some(seen_at),
+            jev: snapshot.jev.clone(),
+        };
         let key = Key {
             snapshot,
+            base_sha,
             rules: rules.clone(),
             settings: settings.clone(),
             pause: pause.clone(),
         };
         let id = (repo.to_string(), number);
         let mut seen = self.prs.remove(&id).unwrap_or_default();
-        if seen.key.as_ref() != Some(&key) {
+        let retry_due = seen.retry.is_some_and(|at| Instant::now() >= at);
+        if seen.key.as_ref() != Some(&key) || retry_due {
             stats.evaluations += 1;
+            seen.retry = None;
             let mut pr = Judging {
                 poller: self,
                 repo,
                 token,
                 number,
                 own_check,
+                report: &report,
                 seen: &mut seen,
                 stats,
             };
@@ -422,7 +476,9 @@ impl Poller {
     }
 
     /// Jev's results for the statements of every shared rule that applies and asks Jev; none when no rule asks.
-    /// Files the review settings skip are left out.
+    /// Files the review settings skip are left out. `patches` are the head's changed files and `base` the commit
+    /// their diff starts from. Jev isn't asked while the changed files aren't all known: each statement is Pending,
+    /// or Unreadable when there are more than GitHub lists.
     fn jev_results(
         &self,
         repo: &str,
@@ -430,7 +486,7 @@ impl Poller {
         rules: &RulesFile,
         settings: &SettingsFile,
         snap: &Snapshot,
-        patches: &[FilePatch],
+        (patches, base): (&[FilePatch], &str),
     ) -> Vec<JevResult> {
         let RulesFile::Rules(rules) = rules else {
             return vec![];
@@ -457,9 +513,23 @@ impl Poller {
         if statements.is_empty() {
             return vec![];
         }
+        if snap.files.is_none() {
+            let state = match snap.too_many_files {
+                true => JevState::Unreadable(TOO_MANY_FILES.into()),
+                false => JevState::Pending,
+            };
+            return statements
+                .into_iter()
+                .map(|statement| JevResult {
+                    statement,
+                    state: state.clone(),
+                })
+                .collect();
+        }
         self.jev.results(&JevJob {
             repo,
             head: &snap.head,
+            base,
             token,
             statements: &statements,
             patches,
@@ -513,6 +583,8 @@ struct Judging<'a> {
     number: u64,
     /// The App's run on the head as it stands, updated by each post in this pass.
     own_check: Option<OwnCheck>,
+    /// What every check run posted for this head tells Slice.
+    report: &'a AppReport,
     seen: &'a mut Seen,
     stats: &'a mut PollStats,
 }
@@ -537,6 +609,7 @@ impl Judging<'_> {
             missing_rules: missing,
             paused: pauser.as_ref(),
             refused: None,
+            report: Some(self.report),
         };
         if !self.post(&snap.head, &situation) {
             return false;
@@ -560,12 +633,10 @@ impl Judging<'_> {
             {
                 self.merge(snap, &decision, &rule.name, rule.merge_method)
             }
+            // Only when being behind is all that stands in the way: never for a pull request someone has to act on.
             _ if snap.mergeable == Mergeable::Behind
-                && outcome
-                    .verdict
-                    .reasons()
-                    .iter()
-                    .any(|r| r.id == Id::Mergeable && r.severity == Severity::Waiting)
+                && matches!(&outcome.verdict, Verdict::Waiting(reasons)
+                    if !reasons.is_empty() && reasons.iter().all(|r| r.id == Id::Mergeable))
                 && self.seen.updated.as_deref() != Some(snap.head.as_str()) =>
             {
                 self.update_branch(&snap.head)
@@ -669,6 +740,9 @@ impl Judging<'_> {
         if merged.is_ok() {
             self.seen.failed = None;
         }
+        if !matches!(merged, Ok(Merge::Refused(_))) {
+            self.seen.refused = None;
+        }
         match merged {
             Ok(Merge::Merged) => {
                 eprintln!("slice-merge: merged {repo}#{number} at {head} ({method_name})");
@@ -689,17 +763,24 @@ impl Judging<'_> {
                 true
             }
             Ok(Merge::Refused(message)) => {
-                eprintln!("slice-merge: GitHub refused to merge {repo}#{number}: {message}");
-                log("refused", message.clone(), vec![]);
+                // Logged once while GitHub keeps refusing this head for the same reason.
+                let refused = (head.to_string(), message.clone());
+                if self.seen.refused.as_ref() != Some(&refused) {
+                    eprintln!("slice-merge: GitHub refused to merge {repo}#{number}: {message}");
+                    log("refused", message.clone(), vec![]);
+                    self.seen.refused = Some(refused);
+                }
                 let situation = Situation {
                     decision,
                     missing_rules: false,
                     paused: None,
                     refused: Some(&message),
+                    report: Some(self.report),
                 };
-                // Remembered as judged even when the check run can't be updated: a refusal is never sent again
-                // until the pull request changes.
+                // Remembered as judged even when the check run can't be updated: a refusal is sent again only after
+                // [`RETRY_REFUSED`], or once the pull request or its base commit changes.
                 self.post(head, &situation);
+                self.seen.retry = Some(Instant::now() + RETRY_REFUSED);
                 true
             }
             Err(e) => {
@@ -804,6 +885,9 @@ fn record(
         *last = Some(message);
     }
 }
+
+/// Where a failure to write the heads file is remembered, so it's logged once per change.
+const HEADS_PLACE: &str = "heads file";
 
 /// The error a poll records in `status.json`: its last.
 fn last_error(stats: &PollStats) -> Option<String> {

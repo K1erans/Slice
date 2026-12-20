@@ -72,6 +72,7 @@ fn status_never_fails_and_reports_what_it_could_not_read() {
         systemctl: missing.clone(),
         loginctl: missing.clone(),
         launchctl: missing,
+        watch: std::time::Duration::ZERO,
     };
     let status = read_with(&config, 99, &tools);
     assert_eq!(status.interval_secs, 7);
@@ -104,6 +105,7 @@ fn a_broken_pause_file_shows_as_paused_and_leaves_the_polls_error_alone() {
         systemctl: missing.clone(),
         loginctl: missing.clone(),
         launchctl: missing,
+        watch: std::time::Duration::ZERO,
     };
     std::fs::create_dir_all(&config.state_dir).unwrap();
     std::fs::write(config.state_dir.join("pause.json"), "{").unwrap();

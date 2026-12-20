@@ -7,8 +7,10 @@
 //! slice-merge [--config <path> | --app <name>] pause  [<owner/name> | --all] [--by <name>] [--keep-updating-branches]
 //! slice-merge [--config <path> | --app <name>] resume [<owner/name> | --all] [--by <name>]
 //! slice-merge [--config <path> | --app <name>] log    [<owner/name>]    print the decision log as JSON lines
-//! slice-merge [--config <path> | --app <name>] upgrade   install this build in place and restart every App (Slice runs this)
+//! slice-merge [--config <path> | --app <name>] upgrade   install this build in place and restart the running Apps (Slice runs this)
+//! slice-merge --app <name> uninstall                     stop the App's service and move its folder aside (Slice runs this)
 //! slice-merge install                                    install or upgrade an App from a Grant on stdin (Slice runs this)
+//! slice-merge apps                                       print the Apps installed here, their IDs and codes' fingerprints, as JSON (Slice runs this)
 //! slice-merge setup [--port <n>] [--owner <login> [--org]]   create an App on GitHub and install it here (AM-36)
 //! ```
 //!
@@ -16,13 +18,15 @@
 //! ([`config::path`]).
 //!
 //! Exit status: 0 on success, 1 for any error (one sentence on stderr), 3 when `--app <name>` names no App installed
-//! on this server ("The merge App <name> isn't installed on this server.").
+//! on this server ("The merge App <name> isn't installed on this server."; for `uninstall`, when neither its folder nor
+//! its service is here). A failed `install` that spent GitHub's code also prints [`install::Failure::report`] on
+//! stdout.
 
 use slice_merge::{auth, config, install, now, poll, service, setup, state, status};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: slice-merge [--config <path> | --app <name>] <run | check | status [--json] | pause [<owner/name> | --all] [--by <name>] [--keep-updating-branches] | resume [<owner/name> | --all] [--by <name>] | log [<owner/name>] | upgrade> | slice-merge install | slice-merge setup [--port <n>] [--owner <login> [--org]]";
+const USAGE: &str = "usage: slice-merge [--config <path> | --app <name>] <run | check | status [--json] | pause [<owner/name> | --all] [--by <name>] [--keep-updating-branches] | resume [<owner/name> | --all] [--by <name>] | log [<owner/name>] | upgrade> | slice-merge --app <name> uninstall | slice-merge install | slice-merge apps | slice-merge setup [--port <n>] [--owner <login> [--org]]";
 
 /// The exit status for `--app <name>` when no such App is installed here.
 const NO_SUCH_APP: u8 = 3;
@@ -79,6 +83,10 @@ enum Command {
     Log(Option<String>),
     /// Installs this build in place for every App here and prints the App's status.
     Upgrade,
+    /// Stops `--app`'s service and moves its folder aside.
+    Uninstall,
+    /// Prints the Apps installed here.
+    Apps,
 }
 
 fn run(mut args: Vec<String>) -> Result<(), Failed> {
@@ -99,7 +107,12 @@ fn run(mut args: Vec<String>) -> Result<(), Failed> {
     let command = parse(&args)?;
     match command {
         Command::Install if explicit.is_none() && app.is_none() => {
-            let status = install::run(std::io::stdin().lock())?;
+            let status = install::run(std::io::stdin().lock()).map_err(|failure| {
+                if let Some(report) = failure.report() {
+                    println!("{report}");
+                }
+                Failed::Error(failure.error)
+            })?;
             println!(
                 "{}",
                 serde_json::to_string(&status).map_err(|e| e.to_string())?
@@ -109,8 +122,42 @@ fn run(mut args: Vec<String>) -> Result<(), Failed> {
         Command::Setup { port, owner } if explicit.is_none() && app.is_none() => {
             return Ok(setup::run(port, owner)?);
         }
-        Command::Install | Command::Setup { .. } => return Err(Failed::Error(USAGE.into())),
+        Command::Apps if explicit.is_none() && app.is_none() => {
+            let apps: Vec<_> = install::listed()
+                .into_iter()
+                .map(|l| {
+                    serde_json::json!({
+                        "app": l.app.as_str(),
+                        "app_id": l.app_id,
+                        "code_fingerprint": l.code_fingerprint,
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::Value::Array(apps));
+            return Ok(());
+        }
+        Command::Install | Command::Setup { .. } | Command::Apps => {
+            return Err(Failed::Error(USAGE.into()));
+        }
+        Command::Uninstall if app.is_none() => return Err(Failed::Error(USAGE.into())),
         _ => {}
+    }
+    if let (Command::Uninstall, Some(app)) = (&command, &app) {
+        // No config needed: a broken or missing one is no reason to keep the App's service or key here.
+        let dir = config::app_dir(app);
+        if std::fs::symlink_metadata(&dir).is_err() && !service::installed(app) {
+            return Err(Failed::NoSuchApp(app.clone()));
+        }
+        match install::uninstall(app, &service::Tools::system())? {
+            Some(aside) => println!(
+                "Stopped {app} and moved its folder to {}. Delete the App on GitHub too.",
+                aside.display()
+            ),
+            None => println!(
+                "Stopped {app}; its folder was gone already. Delete the App on GitHub too."
+            ),
+        }
+        return Ok(());
     }
     if let Some(app) = app
         .as_ref()
@@ -134,7 +181,11 @@ fn run(mut args: Vec<String>) -> Result<(), Failed> {
 /// Runs a command that needs the App's config.
 fn run_command(command: Command, config: config::Config) -> Result<(), String> {
     match command {
-        Command::Install | Command::Setup { .. } | Command::Upgrade => {
+        Command::Install
+        | Command::Setup { .. }
+        | Command::Upgrade
+        | Command::Uninstall
+        | Command::Apps => {
             unreachable!("handled above")
         }
         Command::Run => poll::Poller::new(config)?.run(),
@@ -198,6 +249,8 @@ fn parse(args: &[String]) -> Result<Command, String> {
         ("status", [flag]) if flag == "--json" => Ok(Command::Status { json: true }),
         ("install", []) => Ok(Command::Install),
         ("upgrade", []) => Ok(Command::Upgrade),
+        ("uninstall", []) => Ok(Command::Uninstall),
+        ("apps", []) => Ok(Command::Apps),
         ("setup", rest) => setup_args(rest),
         ("pause", rest) => {
             let keep = |a: &&String| *a == "--keep-updating-branches";

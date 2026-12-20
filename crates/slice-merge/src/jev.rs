@@ -1,12 +1,16 @@
 //! AM-29: Jev on the server. Scores each Jev statement a rule asks about against every function-sized chunk of the
-//! head's changed code ([`slice_core::rules::jev::chunks`]), with the App's own Typesafe key.
+//! head's changed code ([`slice_core::rules::jev::chunks`]), with the App's own Typesafe key. A file whose change
+//! only removes lines is judged by what it removed, read where the diff starts
+//! ([`slice_core::rules::jev::removed_chunks`]). Lock files are the only files left out by name.
 //!
 //! [`JevServer::results`] never waits on Jev: scores already in the cache come back at once, the rest go to a worker
 //! thread and read as Pending until it finishes and wakes the poller. Scores are cached by
 //! [`slice_core::rules::jev::cache_key`] in `jev-cache.json`, so a restart doesn't pay for them again. Without a
 //! usable key file every statement is Unavailable with [`NOT_SET_UP`]. A changed file Jev can't read (no diff, a diff
 //! that doesn't parse, no text from GitHub) that `jev.skip` doesn't leave out makes every statement Unreadable, with
-//! its path.
+//! its path; so does a chunk longer than Jev reads ([`MAX_CODE`]), with its label. Files are picked and cut in
+//! slice-core ([`slice_core::rules::jev::judged_files`], [`slice_core::rules::jev::read_chunks`]), as Slice does
+//! for personal rules.
 //!
 //! A chunk Jev gave no score for (any failure but a refused key) isn't asked about again for [`RETRY_AFTER`]: its
 //! statement reads as Pending meanwhile, so a lasting failure costs one Jev call per ten minutes, not one per poll.
@@ -19,9 +23,10 @@ use crate::config::Config;
 use crate::github::{self, Auth, Github, Token};
 use crate::read::FilePatch;
 use base64::Engine;
-use serde_json::{Value, json};
-use slice_core::rules::jev::{Chunk, cache_key, chunks};
-use slice_core::rules::noise::noise;
+use serde_json::Value;
+use slice_core::rules::jev::{
+    Chunk, FileDiff, Judged, cache_key, judged_files, read_chunks, request,
+};
 use slice_core::rules::{ChunkScore, JevResult, JevState, ReviewSettings};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -37,15 +42,15 @@ mod tests;
 use cache::Cache;
 
 /// The Jev model scores are asked of, and part of each cache key.
-pub const MODEL: &str = "jev-1.13.0";
+pub use slice_core::rules::jev::MODEL;
 /// What a Jev condition says when the server has no usable key.
 pub const NOT_SET_UP: &str = "Jev isn't set up on the server";
 /// What every Jev condition says once Typesafe has turned the key down, until the server restarts.
 const REFUSED: &str = "Jev refused the server's key";
 /// One Jev request's whole time limit.
 const TIMEOUT: Duration = Duration::from_secs(20);
-/// The most code sent for one chunk, in characters.
-const MAX_CODE: usize = 24_000;
+/// The most code Jev is sent for one chunk, in characters.
+pub use slice_core::rules::jev::MAX_CODE;
 /// Jev's reply is a few hundred bytes; past this it isn't Jev.
 const MAX_REPLY: u64 = 1 << 20;
 /// Heads whose chunks stay in memory; the oldest are read again if they come back.
@@ -60,6 +65,8 @@ pub struct JevJob<'a> {
     pub repo: &'a str,
     /// The head commit; new file text is read at it.
     pub head: &'a str,
+    /// The commit the diff starts from; the text of removed lines is read at it.
+    pub base: &'a str,
     /// The installation's token, for reading file contents.
     pub token: &'a Token,
     /// The statements the applying rules ask about, as the rules spell them.
@@ -110,8 +117,9 @@ impl Shared {
     }
 }
 
-/// What was read for a head: the repository, the head and the judged paths joined with `\0`. The paths are part of
-/// it because the review settings' `jev.skip` decides them: when it changes, the head is read again.
+/// What was read for a head: the repository, the head, and the base followed by the judged paths, joined with `\0`.
+/// The paths are part of it because the review settings' `jev.skip` decides them: when it changes, the head is read
+/// again.
 type HeadId = (String, String, String);
 
 /// Each head's chunks once the worker has read its files, or the path of a file Jev can't read. Oldest dropped past
@@ -122,12 +130,14 @@ struct Heads {
     order: VecDeque<HeadId>,
 }
 
-/// Each judged file and the new-file line ranges (1-based, inclusive) its patch adds.
-type Files = Vec<(String, Vec<(usize, usize)>)>;
+/// The judged files.
+type Files = Vec<Judged>;
 
 /// One queued job: what [`JevJob`] asked, owned.
 struct Work {
     id: HeadId,
+    /// Where the diff starts.
+    base: String,
     token: Token,
     /// Without duplicates.
     statements: Vec<String>,
@@ -207,15 +217,25 @@ impl JevServer {
         if running.shared.refused.load(Ordering::SeqCst) {
             return every(JevState::Unavailable(REFUSED.into()));
         }
-        let files = match judged_files(job.patches, job.settings) {
+        let diffs = job.patches.iter().map(|p| FileDiff {
+            path: &p.path,
+            previous: p.previous.as_deref(),
+            patch: p.patch.as_deref(),
+        });
+        let files = match judged_files(diffs, job.settings) {
             Ok(files) => files,
             Err(path) => return every(JevState::Unreadable(path)),
         };
         if files.is_empty() || job.statements.is_empty() {
             return every(JevState::Scored(vec![]));
         }
-        let paths: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
-        let id = (job.repo.to_string(), job.head.to_string(), paths.join("\0"));
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        // The base too: removed lines are read there, and a retarget changes it under the same head.
+        let id = (
+            job.repo.to_string(),
+            job.head.to_string(),
+            format!("{}\0{}", job.base, paths.join("\0")),
+        );
         let known = lock(&running.shared.heads).chunks.get(&id).cloned();
         // Whether a missing score is worth asking Jev for now.
         let mut ask = false;
@@ -274,6 +294,7 @@ impl Running {
         }
         let work = Work {
             id: id.clone(),
+            base: job.base.to_string(),
             token: job.token.clone(),
             statements,
             files,
@@ -361,32 +382,31 @@ impl Worker {
         news
     }
 
-    /// The chunks of every judged file at the head.
+    /// The chunks of every judged file ([`slice_core::rules::jev::read_chunks`]): a file GitHub has no text for, or a
+    /// chunk too long for Jev, is lasting.
     fn read_chunks(&self, work: &Work) -> Read {
-        let (repo, head, _) = &work.id;
-        let mut found = Vec::new();
-        for (path, ranges) in &work.files {
-            let at = format!("/repos/{repo}/contents/{}?ref={head}", encode(path));
-            let reply = match self.github.get(Auth::Token(&work.token), &at) {
-                Ok(reply) => reply,
-                Err(e) => return Read::Again(e.to_string()),
-            };
-            let Some(text) = file_text(&reply.body) else {
-                return Read::Lasting(Err(path.clone()));
-            };
-            found.extend(chunks(path, &text, ranges));
+        match read_chunks(&work.files, &work.id.1, &work.base, |path, at| {
+            self.text(work, path, at)
+        }) {
+            Ok(chunks) => Read::Lasting(chunks),
+            Err(why) => Read::Again(why),
         }
-        Read::Lasting(Ok(found))
+    }
+
+    /// The text of `path` at commit `at`; `None` when GitHub has no text for it there.
+    fn text(&self, work: &Work, path: &str, at: &str) -> Result<Option<String>, String> {
+        let repo = &work.id.0;
+        let url = format!("/repos/{repo}/contents/{}?ref={}", encode(path), encode(at));
+        match self.github.get(Auth::Token(&work.token), &url) {
+            Ok(reply) => Ok(file_text(&reply.body)),
+            Err(github::Error::Status { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     /// Jev's score for `statement` about `code`, with one more try after a timeout, a broken connection or a 5xx.
     fn score(&self, statement: &str, code: &str) -> Result<f64, Failure> {
-        let code: String = code.chars().take(MAX_CODE).collect();
-        let body = json!({
-            "model": MODEL,
-            "state": {"path": "", "code": code},
-            "questions": {"q0": {"type": "noul", "instructions": format!("The `code` {statement}")}},
-        });
+        let body = request(statement, code);
         match self.post(&body) {
             Err(Failure::Again(_)) => self.post(&body),
             first => first,
@@ -474,62 +494,6 @@ fn read_key(path: &Path) -> Result<String, String> {
         ));
     }
     Ok(key.to_string())
-}
-
-/// The files Jev judges and the lines each adds: not noise, not skipped by the review `settings`, with added lines.
-/// Err with the path of the first one that would be judged but came without a patch (a binary) or with one that
-/// can't be read.
-fn judged_files(patches: &[FilePatch], settings: &ReviewSettings) -> Result<Files, String> {
-    let mut files = Vec::new();
-    for p in patches
-        .iter()
-        .filter(|p| !noise(&p.path) && !settings.jev_skips(&p.path))
-    {
-        let Some(ranges) = p.patch.as_deref().and_then(added_ranges) else {
-            return Err(p.path.clone());
-        };
-        if !ranges.is_empty() {
-            files.push((p.path.clone(), ranges));
-        }
-    }
-    Ok(files)
-}
-
-/// The new-file line ranges (1-based, inclusive) of a unified diff's `+` lines; text before the first hunk is
-/// skipped. `None` when a hunk header doesn't parse, since its added lines can't be placed.
-fn added_ranges(patch: &str) -> Option<Vec<(usize, usize)>> {
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut next: Option<usize> = None; // The new-file line the next line of the hunk is.
-    for line in patch.lines() {
-        if line.starts_with("@@") {
-            next = Some(hunk_start(line)?);
-            continue;
-        }
-        let Some(n) = next.as_mut() else { continue };
-        match line.as_bytes().first() {
-            Some(b'+') => {
-                match ranges.last_mut() {
-                    Some(last) if last.1 + 1 == *n => last.1 = *n,
-                    _ => ranges.push((*n, *n)),
-                }
-                *n += 1;
-            }
-            Some(b'-' | b'\\') => {}
-            // Context, including an empty line that lost its leading space.
-            _ => *n += 1,
-        }
-    }
-    Some(ranges)
-}
-
-/// `c` from `@@ -a,b +c,d @@ ...`.
-fn hunk_start(header: &str) -> Option<usize> {
-    let new = header
-        .strip_prefix("@@ ")?
-        .split(' ')
-        .nth(1)?
-        .strip_prefix('+')?;
-    new.split(',').next()?.parse().ok()
 }
 
 /// A contents API reply's file text: base64 `content`. `None` for anything else (a directory, a file too large for

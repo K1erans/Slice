@@ -262,6 +262,17 @@ impl Fixture {
             .map(|r| r.json()["body"].as_str().unwrap_or_default().to_string())
             .collect()
     }
+    /// The App's report in each check-run write that carries one, oldest first.
+    fn reports(&self) -> Vec<AppReport> {
+        self.fake
+            .requests()
+            .into_iter()
+            .filter(|r| r.path_only().starts_with("/repos/o/r/check-runs"))
+            .filter_map(|r| {
+                slice_core::rules::app_report::read(r.json()["output"]["text"].as_str()?)
+            })
+            .collect()
+    }
     fn merges(&self, n: u64) -> Vec<Request> {
         self.fake
             .requests_to("PUT", &format!("/repos/o/r/pulls/{n}/merge"))
@@ -1339,8 +1350,9 @@ fn a_comment_github_refuses_is_logged_as_an_error_and_not_sent_again() {
 
 // ---- parity with slice-core and Slice's queue ----
 
-#[test]
-fn the_parity_fixture_gives_the_expected_verdict_through_the_app() {
+/// The parity fixture's pull request (bot comment at 1100, check suite at 1000) through the App, which first saw its
+/// head at `seen` (None: on its first poll).
+fn parity_fixture(seen: Option<i64>) -> Fixture {
     let mut p = pr(1);
     p.pull = json!({
         "number": 1, "state": "open", "draft": false,
@@ -1360,11 +1372,18 @@ fn the_parity_fixture_gives_the_expected_verdict_through_the_app() {
         "user": {"login": "greptile-apps[bot]"}, "body": "**Confidence score: 3/5**",
         "created_at": "1970-01-01T00:18:20Z", "updated_at": "1970-01-01T00:18:20Z",
     }]); // 1100
-    let mut f = fixture(
+    let f = fixture_with(
         Some(include_str!(
             "../../../slice-core/tests/parity/slice-merge.yml"
         )),
         &[p],
+        |c| {
+            if let Some(at) = seen {
+                let mut heads = HeadsSeen::load(&c.state_dir);
+                heads.see(REPO, 1, "p4r1ty0", at);
+                heads.save(&c.state_dir).expect("the heads file is written");
+            }
+        },
     );
     serve_settings(
         &f.fake,
@@ -1372,8 +1391,11 @@ fn the_parity_fixture_gives_the_expected_verdict_through_the_app() {
             "../../../slice-core/tests/parity/slice-review.yml"
         )),
     );
-    let stats = f.poll();
-    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    f
+}
+
+/// The first verdict logged: the word, the rule and each reason, a line each.
+fn first_verdict(f: &Fixture) -> String {
     let verdict = &f.log_kind("verdict")[0];
     let mut got = format!(
         "{}\n{}\n",
@@ -1389,9 +1411,713 @@ fn the_parity_fixture_gives_the_expected_verdict_through_the_app() {
         got.push_str(reason.as_str().unwrap_or_default());
         got.push('\n');
     }
+    got
+}
+
+#[test]
+fn the_parity_fixture_gives_the_expected_verdict_through_the_app() {
+    // The App saw the head arrive with its check suite.
+    let mut f = parity_fixture(Some(1000));
+    let stats = f.poll();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
     assert_eq!(
-        got,
+        first_verdict(&f),
         include_str!("../../../slice-core/tests/parity/expected.txt")
     );
     assert!(f.merges(1).is_empty());
+}
+
+// The shapes Slice's queue reads differently (slice-core/tests/parity/<shape>/), through the App's own reads.
+
+/// The latest verdict logged, as [`first_verdict`] spells it.
+fn last_verdict(f: &Fixture) -> String {
+    let all = f.log_kind("verdict");
+    let mut got = String::new();
+    let verdict = all.last().expect("a verdict");
+    got.push_str(match verdict["verdict"].as_str() {
+        Some("ready") => "Ready",
+        Some("waiting") => "Waiting",
+        Some("blocked") => "Blocked",
+        other => panic!("not a rule's verdict: {other:?}"),
+    });
+    got.push('\n');
+    got.push_str(verdict["rule"].as_str().unwrap_or_default());
+    got.push('\n');
+    for reason in verdict["reasons"].as_array().expect("reasons") {
+        got.push_str(reason.as_str().unwrap_or_default());
+        got.push('\n');
+    }
+    got
+}
+
+/// The pull request every shape starts from: `sam/x` into `main` at head `abc1234`, clean, its check suite created
+/// at 1000, changing `src/a.rs` (+1).
+fn plain() -> Pr {
+    let mut p = pr(1).with_head("abc1234");
+    p.pull["user"]["login"] = json!("sam");
+    p.pull["head"]["ref"] = json!("sam/x");
+    p.files = json!([{"filename": "src/a.rs", "status": "modified", "additions": 1, "deletions": 0,
+        "patch": "@@ -1 +1,2 @@\n a\n+b"}]);
+    p.suite_at = "1970-01-01T00:16:40Z".into();
+    p
+}
+
+/// The App on `p` under `rules` with no review settings file, having first seen the head at 1000.
+fn shape(rules: &str, p: Pr) -> Fixture {
+    fixture_with(Some(rules), &[p], |c| {
+        let mut heads = HeadsSeen::load(&c.state_dir);
+        heads.see(REPO, 1, "abc1234", 1_000);
+        heads.save(&c.state_dir).expect("the heads file is written");
+    })
+}
+
+/// Polls once and returns the verdict, which must come without errors.
+fn judged(f: &mut Fixture) -> String {
+    let stats = f.poll();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    last_verdict(f)
+}
+
+#[test]
+fn a_failing_check_hidden_behind_a_newer_same_named_one_blocks_in_the_app_too() {
+    let mut p = plain();
+    // Newest first, as GitHub lists them.
+    p.runs = json!({"total_count": 2, "check_runs": [
+        {"id": 6, "name": "test", "head_sha": "abc1234", "status": "completed", "conclusion": "success",
+         "completed_at": "1970-01-01T00:35:00Z", "app": {"id": 2, "slug": "ci-2"}, "check_suite": {"id": 22},
+         "output": {"title": "", "summary": ""}},
+        {"id": 5, "name": "test", "head_sha": "abc1234", "status": "completed", "conclusion": "failure",
+         "completed_at": "1970-01-01T00:33:20Z", "app": {"id": 1, "slug": "ci-1"}, "check_suite": {"id": 11},
+         "output": {"title": "", "summary": ""}},
+    ]});
+    let mut f = shape(
+        include_str!("../../../slice-core/tests/parity/two-suites/slice-merge.yml"),
+        p,
+    );
+    assert_eq!(
+        judged(&mut f),
+        include_str!("../../../slice-core/tests/parity/two-suites/expected.txt")
+    );
+}
+
+/// A REST review of the head by `login` (a bot when it ends in `[bot]`).
+fn rest_review(id: u64, login: &str, state: &str, at: i64) -> Value {
+    json!({"id": id, "user": {"login": login}, "state": state, "body": "", "commit_id": "abc1234",
+        "submitted_at": iso(at)})
+}
+
+/// `at` (Unix seconds, under a day) as GitHub writes a time.
+fn iso(at: i64) -> String {
+    format!(
+        "1970-01-01T{:02}:{:02}:{:02}Z",
+        at / 3600,
+        at / 60 % 60,
+        at % 60
+    )
+}
+
+/// The App reading `reviews` over REST, GraphQL answering write access for the first 100 of them: `writers` can push.
+fn with_reviews(f: &Fixture, reviews: Vec<Value>, writers: &[&str]) {
+    f.fake.route(
+        "GET",
+        "/repos/o/r/pulls/1/reviews",
+        200,
+        Value::Array(reviews.clone()),
+    );
+    let first: Vec<Value> = reviews
+        .iter()
+        .take(100)
+        .map(|r| json!({"databaseId": r["id"], "authorCanPushToRepository": writers.contains(&r["user"]["login"].as_str().unwrap_or_default())}))
+        .collect();
+    f.fake.route_with("POST", "/graphql", move |_| {
+        Response::json(
+            200,
+            json!({"data": {"repository": {
+                "pullRequest": {
+                    "reviewDecision": null,
+                    "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": false}},
+                    "reviews": {"nodes": first},
+                    "timelineItems": {"nodes": []},
+                },
+                "object": {"statusCheckRollup": null},
+            }}}),
+        )
+    });
+    for login in writers {
+        f.fake.route(
+            "GET",
+            &format!("/repos/o/r/collaborators/{login}/permission"),
+            200,
+            json!({"permission": "write", "role_name": "write"}),
+        );
+    }
+}
+
+/// 100 comment-only reviews by a bot, at 2000 to 2099, IDs from 10.
+fn bot_chatter() -> Vec<Value> {
+    (0..100)
+        .map(|i| rest_review(10 + i, "coderabbitai[bot]", "COMMENTED", 2_000 + i as i64))
+        .collect()
+}
+
+#[test]
+fn a_change_request_before_a_hundred_newer_reviews_still_blocks_in_the_app_too() {
+    let rules = include_str!("../../../slice-core/tests/parity/old-change-request/slice-merge.yml");
+    let mut f = shape(rules, plain());
+    let reviews = std::iter::once(rest_review(1, "bob", "CHANGES_REQUESTED", 1_500))
+        .chain(bot_chatter())
+        .chain([rest_review(500, "carl", "APPROVED", 3_000)])
+        .collect();
+    with_reviews(&f, reviews, &["bob", "carl"]);
+    assert_eq!(
+        judged(&mut f),
+        include_str!("../../../slice-core/tests/parity/old-change-request/expected.txt")
+    );
+}
+
+#[test]
+fn an_approval_after_a_hundred_reviews_counts_in_the_app_too() {
+    let rules = include_str!("../../../slice-core/tests/parity/late-approval/slice-merge.yml");
+    let mut f = shape(rules, plain());
+    let reviews = bot_chatter()
+        .into_iter()
+        .chain([rest_review(500, "carl", "APPROVED", 3_000)])
+        .collect();
+    with_reviews(&f, reviews, &["carl"]);
+    assert_eq!(
+        judged(&mut f),
+        include_str!("../../../slice-core/tests/parity/late-approval/expected.txt")
+    );
+}
+
+/// `plain()` changing `count` docs files, which compare cuts at 300; the pull request's own list holds them all.
+fn docs_files(count: usize) -> Pr {
+    let mut p = plain();
+    p.files = Value::Array(
+        (0..count.min(300))
+            .map(|i| {
+                json!({"filename": format!("docs/f{i}.md"), "status": "added", "additions": 1,
+                    "deletions": 0, "patch": "@@ -0,0 +1 @@\n+ok"})
+            })
+            .collect(),
+    );
+    p
+}
+
+#[test]
+fn four_hundred_changed_files_are_all_read_by_the_app_too() {
+    let rules = include_str!("../../../slice-core/tests/parity/many-files/slice-merge.yml");
+    let mut f = shape(rules, docs_files(400));
+    serve_pull_files(&f.fake, 400);
+    assert_eq!(
+        judged(&mut f),
+        include_str!("../../../slice-core/tests/parity/many-files/expected.txt")
+    );
+}
+
+#[test]
+fn more_files_than_github_lists_block_in_the_app_too() {
+    let rules = include_str!("../../../slice-core/tests/parity/too-many-files/slice-merge.yml");
+    let mut f = shape(rules, docs_files(3_000));
+    serve_pull_files(&f.fake, 3_000);
+    assert_eq!(
+        judged(&mut f),
+        include_str!("../../../slice-core/tests/parity/too-many-files/expected.txt")
+    );
+}
+
+#[test]
+fn without_a_review_settings_file_the_app_uses_the_built_in_sensitive_paths() {
+    let mut p = plain();
+    p.files = json!([{"filename": "billing/invoice.rs", "status": "modified", "additions": 3,
+        "deletions": 1, "patch": "@@ -1 +1,3 @@\n-a\n+b\n+c\n+d"}]);
+    let rules = include_str!("../../../slice-core/tests/parity/no-review-settings/slice-merge.yml");
+    let mut f = shape(rules, p);
+    assert_eq!(
+        judged(&mut f),
+        include_str!("../../../slice-core/tests/parity/no-review-settings/expected.txt")
+    );
+}
+
+#[test]
+fn the_apps_report_on_the_head_is_the_one_slice_reads() {
+    let mut p = plain();
+    p.files = json!([{"filename": "src/net.rs", "status": "added", "additions": 1, "deletions": 0,
+        "patch": "@@ -0,0 +1 @@\n+fetch()"}]);
+    let rules = include_str!("../../../slice-core/tests/parity/app-report/slice-merge.yml");
+    let mut f = fixture_with(Some(rules), &[p], |c| {
+        let mut heads = HeadsSeen::load(&c.state_dir);
+        heads.see(REPO, 1, "abc1234", 1_000);
+        heads.save(&c.state_dir).expect("the heads file is written");
+        let dir = c.key_path.parent().expect("a folder").to_path_buf();
+        c.jev_key_path = Some(private_file(&dir, "jev-key", "ts_test-key"));
+        c.jev_url = c.api_url.clone();
+    });
+    f.fake.route(
+        "GET",
+        "/repos/o/r/contents/src/net.rs",
+        200,
+        file_body("fetch()\n"),
+    );
+    f.fake.route(
+        "POST",
+        "/v1/systemone",
+        200,
+        json!({"answers": {"q0": {"noul": 0.2}}}),
+    );
+    let report = poll_until_scored(&mut f);
+    assert_eq!(
+        Some(report),
+        slice_core::rules::app_report::read(include_str!(
+            "../../../slice-core/tests/parity/app-report/report.txt"
+        ))
+    );
+    f.poll();
+    assert_eq!(
+        last_verdict(&f),
+        include_str!("../../../slice-core/tests/parity/app-report/expected.txt")
+    );
+}
+
+// ---- when the head arrived ----
+
+#[test]
+fn a_bot_post_from_before_the_app_saw_the_head_doesnt_count_for_it() {
+    // GitHub's suite time (1000) predates the bot's post (1100), as when a commit pushed elsewhere first is
+    // fast-forwarded onto the pull request: only the App's own first sighting (now) is safe.
+    let mut f = parity_fixture(None);
+    let stats = f.poll();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    let got = first_verdict(&f);
+    assert!(
+        got.contains("greptile-apps[bot] hasn't scored the latest push yet"),
+        "{got}"
+    );
+    let report = f.reports().pop().expect("a report");
+    let seen = report.head_seen.expect("when the App saw the head");
+    assert!((crate::now() - seen).abs() < 60, "{seen}");
+}
+
+#[test]
+fn when_the_app_first_saw_a_head_survives_a_restart_and_resets_with_a_new_head() {
+    let mut f = fixture(Some(AUTO_APPROVED), &[pr(1), pr(2)]);
+    f.poll();
+    let seen = |f: &Fixture, n: u64| {
+        let mut heads = HeadsSeen::load(&f.state());
+        let head = format!("h{n}");
+        // Far in the future: a head the file doesn't hold would answer it.
+        heads.see(REPO, n, &head, i64::MAX)
+    };
+    let first = seen(&f, 1);
+    assert!(first < i64::MAX, "the head was recorded");
+    assert_eq!(
+        f.reports().last().map(|r| r.head_seen),
+        Some(Some(seen(&f, 2)))
+    );
+
+    // A second poller on the same state reads the same time.
+    let mut again = Poller::new(config_like(&f)).expect("the poller starts");
+    f.fake.clear_requests();
+    again.poll_once(None);
+    let reports = f.reports();
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.head_seen == Some(first) || r.head != "h1"),
+        "{reports:?}"
+    );
+
+    // A new head starts again; a closed pull request is forgotten.
+    serve(&f.fake, Some(AUTO_APPROVED), &[pr(1).with_head("h1b")]);
+    f.poll();
+    let mut heads = HeadsSeen::load(&f.state());
+    assert!(heads.see(REPO, 1, "h1b", i64::MAX) < i64::MAX);
+    assert_eq!(heads.see(REPO, 2, "h2", i64::MAX), i64::MAX);
+}
+
+/// Whether the heads file in `f`'s state folder still holds `head` on pull request `n` of `o/r`.
+fn head_recorded(f: &Fixture, n: u64, head: &str) -> bool {
+    // Far in the future: a head the file doesn't hold would answer it.
+    HeadsSeen::load(&f.state()).see(REPO, n, head, i64::MAX) < i64::MAX
+}
+
+/// The parity pull request after a restart whose first pass couldn't list the installation's repositories (`status`
+/// and `headers` make the listing fail), then a pass that lists them again.
+fn listed_late(status: u16, headers: &[(&str, &str)]) -> Fixture {
+    let mut f = parity_fixture(Some(1000));
+    f.fake.route_headers(
+        "GET",
+        "/installation/repositories",
+        status,
+        json!({"message": "listing failed"}),
+        headers,
+    );
+    let stats = f.poll();
+    assert_eq!(stats.repos, 0);
+    assert!(head_recorded(&f, 1, "p4r1ty0"));
+    f.fake.route(
+        "GET",
+        "/installation/repositories",
+        200,
+        json!({"total_count": 1, "repositories": [{"full_name": REPO}]}),
+    );
+    f
+}
+
+#[test]
+fn an_installation_that_fails_to_list_after_a_restart_keeps_when_its_heads_were_first_seen() {
+    let mut f = listed_late(500, &[]);
+    let stats = f.poll();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    // The bot's post (1100) still counts: the head was first seen at 1000, not now.
+    assert_eq!(
+        last_verdict(&f),
+        include_str!("../../../slice-core/tests/parity/expected.txt")
+    );
+    assert_eq!(f.reports().pop().and_then(|r| r.head_seen), Some(1000));
+}
+
+#[test]
+fn an_installation_rate_limited_while_listing_after_a_restart_keeps_when_its_heads_were_first_seen()
+{
+    let mut f = listed_late(429, &[("retry-after", "1")]);
+    std::thread::sleep(Duration::from_millis(2100));
+    let stats = f.poll();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    assert_eq!(f.reports().pop().and_then(|r| r.head_seen), Some(1000));
+}
+
+#[test]
+fn a_ready_pull_request_merges_once_its_installation_lists_again_after_a_restart() {
+    let mut f = fixture_with(Some(AUTO_DOCS), &[pr(1)], |c| {
+        let mut heads = HeadsSeen::load(&c.state_dir);
+        heads.see(REPO, 1, "h1", 1_000);
+        heads.save(&c.state_dir).expect("the heads file is written");
+    });
+    f.fake.route(
+        "GET",
+        "/installation/repositories",
+        502,
+        json!({"message": "bad gateway"}),
+    );
+    assert_eq!(f.poll().merges, 0);
+    f.fake.route(
+        "GET",
+        "/installation/repositories",
+        200,
+        json!({"total_count": 1, "repositories": [{"full_name": REPO}]}),
+    );
+    assert_eq!(f.poll().merges, 1);
+    assert_eq!(f.reports().pop().and_then(|r| r.head_seen), Some(1000));
+}
+
+#[test]
+fn a_repository_no_longer_installed_forgets_its_heads_once_the_listing_works() {
+    let mut f = fixture(Some(AUTO_APPROVED), &[pr(1)]);
+    f.poll();
+    assert!(head_recorded(&f, 1, "h1"));
+    f.fake.route(
+        "GET",
+        "/installation/repositories",
+        200,
+        json!({"total_count": 0, "repositories": []}),
+    );
+    f.poll();
+    // Nothing else is polled, so the file is written on the repository's next pass: look at the poller's own record.
+    assert_eq!(f.poller.heads.see(REPO, 1, "h1", i64::MAX), i64::MAX);
+}
+
+// ---- the report for Slice ----
+
+const JEV_RS: &str = "fn one() {}\n\nfn low() {}\n";
+
+/// pr(1) changing two functions of docs/a.md, Jev scoring the one that says `low` 0.2 and the other 0.95.
+fn scored_fixture(rules: &str) -> Fixture {
+    let mut p = pr(1);
+    p.files = json!([{
+        "filename": "docs/a.md", "status": "modified", "additions": 2, "deletions": 2,
+        "patch": "@@ -1,3 +1,3 @@\n-x\n+fn one() {}\n \n-y\n+fn low() {}",
+    }]);
+    let f = fixture_with(Some(rules), &[p], |c| {
+        let dir = c.key_path.parent().expect("a folder").to_path_buf();
+        c.jev_key_path = Some(private_file(&dir, "jev-key", "ts_test-key"));
+        c.jev_url = c.api_url.clone();
+    });
+    f.fake.route(
+        "GET",
+        "/repos/o/r/contents/docs/a.md",
+        200,
+        file_body(JEV_RS),
+    );
+    f.fake.route_with("POST", "/v1/systemone", |req| {
+        let code = req.json()["state"]["code"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let score = if code.contains("low") { 0.2 } else { 0.95 };
+        Response::json(200, json!({"answers": {"q0": {"noul": score}}}))
+    });
+    f
+}
+
+/// Polls until a report holds a score, or 20 seconds pass.
+fn poll_until_scored(f: &mut Fixture) -> AppReport {
+    let start = Instant::now();
+    loop {
+        f.poll();
+        let scored = f
+            .reports()
+            .into_iter()
+            .rev()
+            .find(|r| r.jev.iter().any(|j| matches!(j.state, JevState::Scored(_))));
+        if let Some(report) = scored {
+            return report;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "Jev never scored"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn every_check_run_carries_the_report_with_each_statements_lowest_and_highest_chunk() {
+    let mut f = scored_fixture(ASK_JEV);
+    let report = poll_until_scored(&mut f);
+    assert_eq!(report.head, "h1");
+    assert!(report.head_seen.is_some());
+    let score = |chunk: &str, score| slice_core::rules::ChunkScore {
+        chunk: chunk.into(),
+        score,
+    };
+    assert_eq!(
+        report.jev,
+        vec![JevResult {
+            statement: "makes no network calls".into(),
+            state: JevState::Scored(vec![
+                score("docs/a.md:1-1", 0.95),
+                score("docs/a.md:3-3", 0.2)
+            ]),
+        }]
+    );
+    // Every write carried one, the first (Jev pending) too.
+    let writes = f
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|r| r.path_only().starts_with("/repos/o/r/check-runs"))
+        .count();
+    assert_eq!(f.reports().len(), writes);
+    assert_eq!(
+        f.reports()[0].jev[0].state,
+        JevState::Pending,
+        "{:?}",
+        f.reports()
+    );
+}
+
+#[test]
+fn a_paused_or_refused_check_run_carries_the_report_too() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+    state::pause(&f.state(), Some(REPO), "kk", false, 0).expect("paused");
+    f.poll();
+    assert!(f.checks().last().unwrap().0.starts_with("Paused"));
+    assert_eq!(f.reports().len(), f.checks().len());
+
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+    f.fake.route_with("PUT", "/repos/o/r/pulls/1/merge", |_| {
+        Response::json(405, json!({"message": "Repository rule violations found"}))
+    });
+    f.poll();
+    assert_eq!(f.checks().last().unwrap().0, "GitHub refused the merge");
+    assert_eq!(f.reports().len(), f.checks().len());
+    assert_eq!(f.reports().last().unwrap().head, "h1");
+}
+
+// ---- refused merges ----
+
+const BASE_MOVED: &str = "Base branch was modified. Review and try the merge again.";
+
+/// pr(1) under AUTO_DOCS with every merge refused with `message`.
+fn refusing(message: &'static str) -> Fixture {
+    let f = fixture(Some(AUTO_DOCS), &[pr(1)]);
+    f.fake
+        .route_with("PUT", "/repos/o/r/pulls/1/merge", move |_| {
+            Response::json(405, json!({ "message": message }))
+        });
+    f
+}
+
+#[test]
+fn a_refused_merge_is_sent_again_once_the_base_branch_moves_on() {
+    let mut f = refusing(BASE_MOVED);
+    f.poll();
+    assert_eq!(f.merges(1).len(), 1);
+    f.poll();
+    assert_eq!(f.merges(1).len(), 1, "nothing changed yet");
+    // Another pull request merged: a new base commit, the same head.
+    f.fake.route_with("PUT", "/repos/o/r/pulls/1/merge", |_| {
+        Response::json(200, json!({"merged": true}))
+    });
+    let mut moved = pr(1);
+    moved.pull["base"]["sha"] = json!("b1");
+    serve(&f.fake, Some(AUTO_DOCS), &[moved.clone()]);
+    f.fake.route(
+        "GET",
+        "/repos/o/r/compare/b1...h1",
+        200,
+        json!({"files": moved.files}),
+    );
+    f.poll();
+    assert_eq!(f.merges(1).len(), 2);
+    assert_eq!(f.log_kind("merge").last().unwrap()["outcome"], "merged");
+}
+
+#[test]
+fn a_refused_merge_is_sent_again_after_ten_minutes_and_logged_once() {
+    let mut f = refusing(BASE_MOVED);
+    f.poll();
+    f.poll();
+    assert_eq!(f.merges(1).len(), 1);
+    // Ten minutes pass.
+    let due = |f: &mut Fixture| {
+        for seen in f.poller.prs.values_mut() {
+            let retry = seen.retry.expect("a retry is set");
+            assert!(retry > Instant::now() + Duration::from_secs(9 * 60));
+            seen.retry = Some(Instant::now());
+        }
+    };
+    due(&mut f);
+    f.poll();
+    assert_eq!(f.merges(1).len(), 2);
+    due(&mut f);
+    f.poll();
+    assert_eq!(f.merges(1).len(), 3);
+    // GitHub said the same each time: one log line.
+    let refused: Vec<Value> = f
+        .log_kind("merge")
+        .into_iter()
+        .filter(|e| e["outcome"] == "refused")
+        .collect();
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    // A different message is news.
+    f.fake.route_with("PUT", "/repos/o/r/pulls/1/merge", |_| {
+        Response::json(422, json!({"message": "Required status check is expected"}))
+    });
+    due(&mut f);
+    f.poll();
+    assert_eq!(
+        f.log_kind("merge")
+            .iter()
+            .filter(|e| e["outcome"] == "refused")
+            .count(),
+        2
+    );
+}
+
+// ---- branch updates ----
+
+#[test]
+fn a_behind_pull_request_someone_has_to_act_on_gets_no_branch_update() {
+    let mut f = fixture(
+        Some(AUTO_DOCS),
+        &[pr(1).with_state("behind").with_label("do-not-merge")],
+    );
+    f.fake
+        .route("PUT", "/repos/o/r/pulls/1/update-branch", 202, json!({}));
+    f.poll();
+    assert!(f.checks()[0].0.starts_with("Blocked"), "{:?}", f.checks());
+    assert!(f.updates(1).is_empty());
+}
+
+#[test]
+fn a_behind_pull_request_waiting_on_more_than_being_behind_gets_no_branch_update() {
+    let mut f = fixture(
+        Some(AUTO_DOCS),
+        &[pr(1).with_state("behind").with_check("ci / test")],
+    );
+    f.fake
+        .route("PUT", "/repos/o/r/pulls/1/update-branch", 202, json!({}));
+    let rules = AUTO_DOCS.replace(
+        "only_touches: [\"docs/**\"]",
+        "only_touches: [\"docs/**\"]\n      checks_passed: [\"ci / test\"]",
+    );
+    serve(
+        &f.fake,
+        Some(&rules),
+        &[pr(1).with_state("behind").with_check("ci / test")],
+    );
+    f.poll();
+    assert!(f.checks()[0].0.starts_with("Waiting"), "{:?}", f.checks());
+    assert!(f.updates(1).is_empty());
+}
+
+// ---- too many files ----
+
+/// Routes `/pulls/1/files` with `count` docs files, 100 a page.
+fn serve_pull_files(fake: &FakeGithub, count: usize) {
+    let file = |i: usize| {
+        json!({"filename": format!("docs/f{i}.md"), "status": "added", "additions": 1, "deletions": 0,
+            "patch": "@@ -0,0 +1 @@\n+ok"})
+    };
+    let pages = count.div_ceil(100);
+    for page in 0..pages {
+        let items: Vec<Value> = (page * 100..((page + 1) * 100).min(count))
+            .map(file)
+            .collect();
+        let path = match page {
+            0 => "/repos/o/r/pulls/1/files?per_page=100".to_string(),
+            _ => format!("/repos/o/r/pulls/1/files?per_page=100&page={}", page + 1),
+        };
+        let next = format!(
+            "<{}/repos/o/r/pulls/1/files?per_page=100&page={}>; rel=\"next\"",
+            fake.url,
+            page + 2
+        );
+        let headers: Vec<(&str, &str)> = match page + 1 < pages {
+            true => vec![("Link", next.as_str())],
+            false => vec![],
+        };
+        fake.route_headers("GET", &path, 200, Value::Array(items), &headers);
+    }
+}
+
+#[test]
+fn a_pull_request_with_more_files_than_github_lists_never_passes_on_jev() {
+    let mut p = pr(1);
+    p.files = Value::Array(
+        (0..300)
+            .map(|i| {
+                json!({"filename": format!("docs/f{i}.md"), "status": "added", "additions": 1,
+                    "deletions": 0, "patch": "@@ -0,0 +1 @@\n+ok"})
+            })
+            .collect(),
+    );
+    let mut f = fixture_with(Some(ASK_JEV), &[p], |c| {
+        let dir = c.key_path.parent().expect("a folder").to_path_buf();
+        c.jev_key_path = Some(private_file(&dir, "jev-key", "ts_test-key"));
+        c.jev_url = c.api_url.clone();
+    });
+    serve_pull_files(&f.fake, 3_000);
+    f.fake.route(
+        "POST",
+        "/v1/systemone",
+        200,
+        json!({"answers": {"q0": {"noul": 0.99}}}),
+    );
+    for _ in 0..3 {
+        let stats = f.poll();
+        assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let checks = f.checks();
+    let (title, state, _) = checks.last().expect("a check run");
+    assert_ne!(state, "success", "{title}");
+    assert!(title.starts_with("Blocked"), "{title}");
+    assert!(f.fake.requests_to("POST", "/v1/systemone").is_empty());
+    assert_eq!(
+        f.reports().last().unwrap().jev[0].state,
+        JevState::Unreadable(TOO_MANY_FILES.into())
+    );
 }

@@ -36,6 +36,7 @@ fn a_docs_only_pull_request_fills_every_field() {
         read.patches,
         vec![FilePatch {
             path: "docs/a.md".into(),
+            previous: None,
             patch: Some("@@ -1 +1 @@\n-a\n+b".into())
         }]
     );
@@ -185,18 +186,149 @@ fn comments_keep_their_times() {
     );
 }
 
+fn changed_file(i: usize) -> Value {
+    json!({"filename": format!("f{i}"), "status": "added", "additions": 1, "deletions": 0,
+        "patch": "@@ -0,0 +1 @@\n+x"})
+}
+
+/// Routes `/pulls/{n}/files` as GitHub pages it: 100 a page, each but the last linking to the next.
+fn serve_pull_files(fake: &FakeGithub, n: u64, files: &[Value]) {
+    let pages: Vec<&[Value]> = files.chunks(100).collect();
+    for (i, page) in pages.iter().enumerate() {
+        let path = match i {
+            0 => format!("/repos/o/r/pulls/{n}/files?per_page=100"),
+            _ => format!("/repos/o/r/pulls/{n}/files?per_page=100&page={}", i + 1),
+        };
+        let next = format!(
+            "<{}/repos/o/r/pulls/{n}/files?per_page=100&page={}>; rel=\"next\"",
+            fake.url,
+            i + 2
+        );
+        let headers: Vec<(&str, &str)> = match i + 1 < pages.len() {
+            true => vec![("Link", next.as_str())],
+            false => vec![],
+        };
+        fake.route_headers("GET", &path, 200, Value::Array(page.to_vec()), &headers);
+    }
+}
+
 #[test]
-fn three_hundred_files_are_an_incomplete_list() {
-    let file = |i: usize| json!({"filename": format!("f{i}"), "status": "added", "additions": 1, "deletions": 0});
+fn under_three_hundred_files_compare_is_the_whole_list() {
     let mut p = pr(1);
-    p.files = Value::Array((0..299).map(file).collect());
-    let read = read_one(p);
+    p.files = Value::Array((0..299).map(changed_file).collect());
+    let fake = FakeGithub::start();
+    serve(&fake, Some(VALID_RULES), &[p]);
+    let read = read_all(&fake).prs.remove(0);
     assert_eq!(read.snapshot.files.map(|f| f.len()), Some(299));
+    assert!(!read.snapshot.too_many_files);
+    assert!(
+        fake.requests_to("GET", "/repos/o/r/pulls/1/files")
+            .is_empty()
+    );
+}
+
+#[test]
+fn three_hundred_files_in_compare_are_read_whole_from_the_pull_request() {
     let mut p = pr(1);
-    p.files = Value::Array((0..300).map(file).collect());
-    let read = read_one(p);
+    // compare stops at 300; the pull request's own list holds all 450, one of them renamed.
+    p.files = Value::Array((0..300).map(changed_file).collect());
+    let mut all: Vec<Value> = (0..450).map(changed_file).collect();
+    all[420] = json!({"filename": "f420", "previous_filename": "old/f420", "status": "renamed",
+        "additions": 1, "deletions": 0, "patch": "@@ -1 +1 @@\n-y\n+x"});
+    let fake = FakeGithub::start();
+    serve(&fake, Some(VALID_RULES), &[p]);
+    serve_pull_files(&fake, 1, &all);
+    let read = read_all(&fake);
+    assert!(read.errors.is_empty(), "{:?}", read.errors);
+    let read = &read.prs[0];
+    let files = read.snapshot.files.as_ref().expect("the whole list");
+    assert_eq!(files.len(), 450);
+    assert_eq!(files[449].path, "f449");
+    assert!(!read.snapshot.too_many_files);
+    assert_eq!(read.snapshot.moved_from, vec!["old/f420".to_string()]);
+    assert_eq!(read.patches.len(), 450);
+    assert_eq!(read.patches[420].previous.as_deref(), Some("old/f420"));
+    // The head was checked again once the list was read.
+    assert_eq!(fake.requests_to("GET", "/repos/o/r/pulls/1").len(), 2);
+}
+
+#[test]
+fn three_thousand_files_are_too_many_to_read() {
+    let mut p = pr(1);
+    p.files = Value::Array((0..300).map(changed_file).collect());
+    let fake = FakeGithub::start();
+    serve(&fake, Some(VALID_RULES), &[p]);
+    serve_pull_files(&fake, 1, &(0..3_000).map(changed_file).collect::<Vec<_>>());
+    let read = read_all(&fake).prs.remove(0);
     assert_eq!(read.snapshot.files, None);
-    assert_eq!(read.patches.len(), 300);
+    assert!(read.snapshot.too_many_files);
+    assert!(read.snapshot.moved_from.is_empty());
+    assert!(read.patches.is_empty(), "no partial list for Jev");
+}
+
+#[test]
+fn a_head_that_moves_while_the_files_are_read_leaves_them_unread_this_pass() {
+    let mut p = pr(1);
+    p.files = Value::Array((0..300).map(changed_file).collect());
+    let first = p.pull.clone();
+    let mut moved = p.pull.clone();
+    moved["head"]["sha"] = json!("h1b");
+    let fake = FakeGithub::start();
+    serve(&fake, Some(VALID_RULES), &[p]);
+    serve_pull_files(&fake, 1, &(0..400).map(changed_file).collect::<Vec<_>>());
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    fake.route_with("GET", "/repos/o/r/pulls/1", move |_| {
+        match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => Response::json(200, first.clone()),
+            _ => Response::json(200, moved.clone()),
+        }
+    });
+    let read = read_all(&fake);
+    assert!(read.errors.is_empty(), "{:?}", read.errors);
+    let read = &read.prs[0];
+    assert_eq!(read.snapshot.head, "h1");
+    assert_eq!(read.snapshot.files, None);
+    assert!(!read.snapshot.too_many_files);
+    assert!(read.patches.is_empty());
+}
+
+#[test]
+fn a_pull_request_file_list_that_cant_be_read_leaves_the_pull_request_out() {
+    let mut p = pr(1);
+    p.files = Value::Array((0..300).map(changed_file).collect());
+    let fake = FakeGithub::start();
+    serve(&fake, Some(VALID_RULES), &[p]);
+    fake.route(
+        "GET",
+        "/repos/o/r/pulls/1/files",
+        500,
+        json!({"message": "boom"}),
+    );
+    let read = read_all(&fake);
+    assert!(read.prs.is_empty());
+    assert_eq!(read.errors.len(), 1);
+}
+
+#[test]
+fn the_base_and_merge_base_commits_are_kept() {
+    let read = read_one(pr(1));
+    assert_eq!(
+        (read.base_sha.as_str(), read.merge_base.as_str()),
+        ("b0", "b0")
+    );
+    let fake = FakeGithub::start();
+    serve(&fake, Some(VALID_RULES), &[pr(1)]);
+    fake.route(
+        "GET",
+        "/repos/o/r/compare/b0...h1",
+        200,
+        json!({"merge_base_commit": {"sha": "m0"}, "files": pr(1).files}),
+    );
+    let read = read_all(&fake).prs.remove(0);
+    assert_eq!(
+        (read.base_sha.as_str(), read.merge_base.as_str()),
+        ("b0", "m0")
+    );
 }
 
 #[test]

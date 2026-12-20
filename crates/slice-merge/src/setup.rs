@@ -48,12 +48,12 @@ pub fn run(port: u16, owner: Option<Owner>) -> Result<(), String> {
     );
     println!("Waiting up to an hour for GitHub (Ctrl+C stops).");
     let code = callback.wait(&page, Instant::now() + WAIT, &AtomicBool::new(false))?;
-    let created = convert(&api, &code, "Run slice-merge setup again.")?;
+    let created = convert(&api, &code, "Run slice-merge setup again.").map_err(|e| e.error)?;
     println!(
         "GitHub created the App {}. Installing it here.",
         created.name
     );
-    let status = crate::install::install(&created.bundle(), &Tools::system())?;
+    let status = crate::install::install(&created.bundle(), &code, &Tools::system())?;
     drop(created);
     println!("{}", status.sentence(&host));
     println!(
@@ -103,27 +103,48 @@ fn prompt(input: &mut impl BufRead, question: &str) -> Result<String, String> {
 /// Exchanges GitHub's one-time manifest `code` for the new App, key included, at GitHub's API (or
 /// [`API_URL_VAR`]'s). `slice-merge install` uses this for the code Slice sends; `again` ends the sentence for a code
 /// GitHub refuses, saying how to start over.
-pub(crate) fn exchange(code: &str, again: &str) -> Result<Created, String> {
-    let api = Github::new(&api_url(std::env::var(API_URL_VAR).ok())?);
+pub(crate) fn exchange(code: &str, again: &str) -> Result<Created, Unexchanged> {
+    let unspent = |error| Unexchanged {
+        error,
+        spent: false,
+    };
+    let api = Github::new(&api_url(std::env::var(API_URL_VAR).ok()).map_err(unspent)?);
     convert(&api, code, again)
 }
 
+/// Why [`exchange`] got no App.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unexchanged {
+    /// One sentence; never the code or the key.
+    pub error: String,
+    /// GitHub took the code (refused it as used or expired, or converted it and its answer was unreadable), so
+    /// trying it again can't work. A network error or GitHub's own failure leaves it usable.
+    pub spent: bool,
+}
+
 /// [`exchange`] at `api`. The error never holds the code or the key.
-fn convert(api: &Github, code: &str, again: &str) -> Result<Created, String> {
-    let path = format!("/{}", conversion_path(code)?);
+fn convert(api: &Github, code: &str, again: &str) -> Result<Created, Unexchanged> {
+    let fail = |error: String, spent: bool| Unexchanged { error, spent };
+    let path = format!("/{}", conversion_path(code).map_err(|e| fail(e, false))?);
     // GitHub's words or a network error may quote the URL, and the code is in it.
     let scrub = |text: String| text.replace(code, "<code>");
     let reply = api
         .send(Auth::None, "POST", &path, &serde_json::json!({}))
-        .map_err(|e| scrub(format!("GitHub didn't create the App: {e}.")))?;
+        .map_err(|e| fail(scrub(format!("GitHub didn't create the App: {e}.")), false))?;
     match reply.status {
-        201 => Created::parse(&reply.body.to_string()),
-        404 | 422 => Err(format!(
-            "GitHub didn't accept the setup code: it was already used or is more than an hour old. {again}"
+        201 => Created::parse(&reply.body.to_string()).map_err(|e| fail(e, true)),
+        404 | 422 => Err(fail(
+            format!(
+                "GitHub didn't accept the setup code: it was already used or is more than an hour old. {again}"
+            ),
+            true,
         )),
         status => {
             let error = crate::github::status_error(status, &reply.body);
-            Err(scrub(format!("GitHub didn't create the App: {error}.")))
+            Err(fail(
+                scrub(format!("GitHub didn't create the App: {error}.")),
+                false,
+            ))
         }
     }
 }

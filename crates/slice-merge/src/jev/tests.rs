@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 const REPO: &str = "o/r";
 const HEAD: &str = "abc123";
+const BASE: &str = "base99";
 const KEY: &str = "ts_test-key.1";
 
 /// A fake GitHub that is also the stand-in Jev: every chunk scores 0.9 unless its code holds `low`, then 0.2.
@@ -79,6 +80,7 @@ fn token() -> Token {
 fn patch(path: &str, diff: Option<&str>) -> FilePatch {
     FilePatch {
         path: path.to_string(),
+        previous: None,
         patch: diff.map(str::to_string),
     }
 }
@@ -101,6 +103,7 @@ fn results_with(
     server.results(&JevJob {
         repo: REPO,
         head: HEAD,
+        base: BASE,
         token: &token,
         statements,
         patches,
@@ -468,15 +471,15 @@ fn a_hunk_header_that_doesnt_parse_makes_its_file_unreadable() {
 }
 
 #[test]
-fn a_noise_only_change_has_nothing_to_score() {
+fn a_lock_file_only_change_has_nothing_to_score() {
     let rig = Rig::new();
     let (server, rx) = rig.start(Some(KEY));
     let stmts = statements(&["is correct"]);
     let patches = [
         patch("Cargo.lock", Some("@@ -1,1 +1,1 @@\n-a\n+b")),
-        patch("web/app.min.js", None),
-        // Deletions only: no added lines.
-        patch("src/gone.rs", Some("@@ -1,2 +0,0 @@\n-fn gone() {}\n-")),
+        patch("web/package-lock.json", None),
+        // A rename with no line changed.
+        patch("src/moved.rs", Some("")),
     ];
     assert_eq!(
         states(&results(&server, &stmts, &patches)),
@@ -485,6 +488,156 @@ fn a_noise_only_change_has_nothing_to_score() {
     std::thread::sleep(Duration::from_millis(100));
     assert!(rig.gh.requests().is_empty());
     assert!(rx.try_recv().is_err());
+}
+
+/// Waits for the worker, then the results once they aren't Pending.
+fn settled(
+    server: &JevServer,
+    rx: &Receiver<Wake>,
+    stmts: &[String],
+    patches: &[FilePatch],
+) -> Vec<JevResult> {
+    let first = results(server, stmts, patches);
+    if first.iter().all(|r| r.state != JevState::Pending) {
+        return first;
+    }
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = rx.recv_timeout(Duration::from_millis(50));
+        let now = results(server, stmts, patches);
+        if now.iter().all(|r| r.state != JevState::Pending) || Instant::now() > until {
+            return now;
+        }
+    }
+}
+
+#[test]
+fn noise_named_code_is_read_like_any_other_file() {
+    let rig = Rig::new();
+    serve_file(&rig.gh, "web/app.min.js", "function low(){}\n");
+    let (server, rx) = rig.start(Some(KEY));
+    let stmts = statements(&["is correct"]);
+    let patches = [patch(
+        "web/app.min.js",
+        Some("@@ -0,0 +1 @@\n+function low(){}"),
+    )];
+    assert_eq!(
+        states(&settled(&server, &rx, &stmts, &patches)),
+        vec![scored(&[("web/app.min.js:1-1", 0.2)])]
+    );
+    // One GitHub sends no diff for is unreadable, not skipped.
+    let patches = [patch("web/app.js.map", None)];
+    assert_eq!(
+        states(&results(&server, &stmts, &patches)),
+        vec![JevState::Unreadable("web/app.js.map".into())]
+    );
+}
+
+/// Serves `path` at commit `at`.
+fn serve_at(gh: &FakeGithub, path: &str, at: &str, text: &str) {
+    let content = base64::engine::general_purpose::STANDARD.encode(text);
+    gh.route(
+        "GET",
+        &format!("/repos/{REPO}/contents/{}?ref={at}", encode(path)),
+        200,
+        json!({"type": "file", "encoding": "base64", "content": content}),
+    );
+}
+
+const GUARD_RS: &str =
+    "fn serve(req: Req) {\n    check_auth(&req)?;\n    low(req)\n}\n\nfn other() {}\n";
+
+#[test]
+fn a_change_that_only_removes_lines_is_judged_by_what_it_removed() {
+    let rig = Rig::new();
+    serve_at(&rig.gh, "src/guard.rs", BASE, GUARD_RS);
+    let (server, rx) = rig.start(Some(KEY));
+    let stmts = statements(&["keeps every auth check"]);
+    let patches = [patch(
+        "src/guard.rs",
+        Some("@@ -1,4 +1,3 @@\n fn serve(req: Req) {\n-    check_auth(&req)?;\n     low(req)\n }"),
+    )];
+    assert_eq!(
+        states(&settled(&server, &rx, &stmts, &patches)),
+        vec![scored(&[("src/guard.rs:1-4 (removed)", 0.2)])]
+    );
+    let sent = &rig.gh.requests_to("POST", "/v1/systemone")[0];
+    assert!(
+        sent.json()["state"]["code"]
+            .as_str()
+            .is_some_and(|c| c.contains("check_auth")),
+        "Jev reads the removed line"
+    );
+    // The head's text isn't read: the file only lost lines.
+    assert!(
+        rig.gh
+            .requests()
+            .iter()
+            .all(|r| !r.path.contains(&format!("ref={HEAD}")))
+    );
+}
+
+#[test]
+fn a_deleted_or_renamed_file_is_read_at_its_old_path() {
+    let rig = Rig::new();
+    serve_at(&rig.gh, "src/old_guard.rs", BASE, GUARD_RS);
+    let (server, rx) = rig.start(Some(KEY));
+    let stmts = statements(&["keeps every auth check"]);
+    let renamed = FilePatch {
+        path: "src/guard.rs".into(),
+        previous: Some("src/old_guard.rs".into()),
+        patch: Some("@@ -5,2 +5,0 @@\n-\n-fn other() {}".into()),
+    };
+    assert_eq!(
+        states(&settled(&server, &rx, &stmts, &[renamed])),
+        vec![scored(&[("src/old_guard.rs:6-6 (removed)", 0.9)])]
+    );
+}
+
+#[test]
+fn a_file_that_adds_lines_is_judged_by_them_alone() {
+    let rig = Rig::new();
+    serve_file(&rig.gh, "src/a.rs", A_RS);
+    let (server, rx) = rig.start(Some(KEY));
+    let stmts = statements(&["is correct"]);
+    let patches = [patch("src/a.rs", Some(A_PATCH))];
+    let got = settled(&server, &rx, &stmts, &patches);
+    assert_eq!(
+        states(&got),
+        vec![scored(&[("src/a.rs:1-3", 0.9), ("src/a.rs:5-7", 0.2)])]
+    );
+    assert!(rig.gh.requests().iter().all(|r| !r.path.contains(BASE)));
+}
+
+#[test]
+fn removed_lines_whose_old_text_is_gone_make_the_file_unreadable() {
+    let rig = Rig::new();
+    let (server, rx) = rig.start(Some(KEY));
+    let stmts = statements(&["keeps every auth check"]);
+    // No route: GitHub answers 404 for the old text.
+    let patches = [patch(
+        "src/gone.rs",
+        Some("@@ -1,2 +0,0 @@\n-fn gone() {}\n-"),
+    )];
+    assert_eq!(
+        states(&settled(&server, &rx, &stmts, &patches)),
+        vec![JevState::Unreadable("src/gone.rs".into())]
+    );
+    assert_eq!(rig.jev_calls(), 0);
+}
+
+#[test]
+fn removed_lines_that_are_all_blank_leave_nothing_to_read() {
+    let rig = Rig::new();
+    serve_at(&rig.gh, "src/a.rs", BASE, "fn a() {}\n\n\nfn b() {}\n");
+    let (server, rx) = rig.start(Some(KEY));
+    let stmts = statements(&["is correct"]);
+    let patches = [patch("src/a.rs", Some("@@ -2,2 +2,1 @@\n \n-\n fn b() {}"))];
+    assert_eq!(
+        states(&settled(&server, &rx, &stmts, &patches)),
+        vec![JevState::Scored(vec![])]
+    );
+    assert_eq!(rig.jev_calls(), 0);
 }
 
 #[test]
@@ -619,7 +772,7 @@ fn no_statements_no_results() {
 }
 
 #[test]
-fn long_code_is_cut_to_24000_characters() {
+fn a_chunk_longer_than_jev_reads_is_unreadable_never_cut() {
     let rig = Rig::new();
     let line = format!("    let x = \"{}\";", "é".repeat(400));
     let mut text = String::from("fn big() {\n");
@@ -629,17 +782,38 @@ fn long_code_is_cut_to_24000_characters() {
     }
     text.push_str("}\n");
     serve_file(&rig.gh, "src/big.rs", &text);
+    serve_file(&rig.gh, "src/a.rs", A_RS);
+    let (server, rx) = rig.start(Some(KEY));
+    let stmts = statements(&["is correct", "is fast"]);
+    let patches = [
+        patch("src/a.rs", Some(A_PATCH)),
+        patch(
+            "src/big.rs",
+            Some("@@ -1,1 +1,1 @@\n-fn big() {\n+fn big() {"),
+        ),
+    ];
+    assert_eq!(
+        states(&settled(&server, &rx, &stmts, &patches)),
+        vec![JevState::Unreadable("src/big.rs:1-102".into()); 2]
+    );
+    assert_eq!(rig.jev_calls(), 0, "nothing is sent cut short");
+}
+
+#[test]
+fn a_chunk_exactly_as_long_as_jev_reads_is_sent_whole() {
+    let rig = Rig::new();
+    let text = format!("{}\n", "x".repeat(MAX_CODE));
+    serve_file(&rig.gh, "src/edge.rs", &text);
     let (server, rx) = rig.start(Some(KEY));
     let stmts = statements(&["is correct"]);
-    let patches = [patch(
-        "src/big.rs",
-        Some("@@ -1,1 +1,1 @@\n-fn big() {\n+fn big() {"),
-    )];
-    results(&server, &stmts, &patches);
-    wait_wake(&rx);
+    let patches = [patch("src/edge.rs", Some("@@ -0,0 +1 @@\n+x"))];
+    assert_eq!(
+        states(&settled(&server, &rx, &stmts, &patches)),
+        vec![scored(&[("src/edge.rs:1-1", 0.9)])]
+    );
     let call = &rig.gh.requests_to("POST", "/v1/systemone")[0];
     let code = call.json()["state"]["code"].as_str().unwrap().to_string();
-    assert_eq!(code.chars().count(), 24_000);
+    assert_eq!(code.chars().count(), MAX_CODE);
 }
 
 #[test]
@@ -661,29 +835,6 @@ fn a_file_github_sends_no_text_for_is_unreadable() {
         vec![JevState::Unreadable("src/huge.rs".into())]
     );
     assert_eq!(rig.jev_calls(), 0);
-}
-
-#[test]
-fn added_ranges_follow_the_hunks() {
-    assert_eq!(added_ranges(A_PATCH), Some(vec![(2, 2), (6, 6)]));
-    assert_eq!(
-        added_ranges(
-            "@@ -10,2 +20,5 @@ fn x\n ctx\n+a\n+b\n-c\n+d\n\n+e\n\\ No newline at end of file"
-        ),
-        Some(vec![(21, 23), (25, 25)])
-    );
-    // A hunk with no count; CRLF lines; text before the first hunk is ignored.
-    assert_eq!(
-        added_ranges("+++ b/x\n@@ -1 +1 @@\r\n-a\r\n+b\r\n"),
-        Some(vec![(1, 1)])
-    );
-    // A malformed header: the patch can't be read.
-    assert_eq!(
-        added_ranges("@@ nonsense @@\n+a\n@@ -1,1 +7,1 @@\n+b"),
-        None
-    );
-    assert_eq!(added_ranges(""), Some(vec![]));
-    assert_eq!(added_ranges("@@ -1,2 +0,0 @@\n-a\n-b"), Some(vec![]));
 }
 
 #[test]

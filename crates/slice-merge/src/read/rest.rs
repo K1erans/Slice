@@ -12,7 +12,9 @@ use slice_core::rules::{
 use std::collections::{HashMap, HashSet};
 
 /// `compare` lists at most this many changed files; a list that long may be cut short.
-const MAX_FILES: usize = 300;
+pub(super) const MAX_COMPARE_FILES: usize = 300;
+/// `pulls/{n}/files` lists at most this many changed files; a list that long may be cut short.
+pub(super) const MAX_PULL_FILES: usize = 3_000;
 /// The largest rules or review settings file read.
 const MAX_RULES_BYTES: usize = 1 << 20;
 
@@ -134,37 +136,69 @@ fn patch(f: &Value) -> Option<String> {
     }
 }
 
-/// From a `compare` body: changed files (`None` once GitHub's limit is reached, or with no list at all), old paths of
-/// renamed files, and each file's diff.
-pub(super) fn files(compare: &Value) -> (Option<Vec<Changed>>, Vec<String>, Vec<FilePatch>) {
-    let files: Vec<&Value> = list(&compare["files"]).collect();
-    let listed = compare["files"].is_array() && files.len() < MAX_FILES;
-    let changed = listed.then(|| {
-        files
+/// A list of changed files as `compare` or `pulls/{n}/files` gives it.
+#[derive(Debug, Default)]
+pub(super) struct Listed {
+    /// Each file's path and line counts.
+    pub changed: Vec<Changed>,
+    /// Old paths of renamed files.
+    pub moved_from: Vec<String>,
+    /// Each file's diff.
+    pub patches: Vec<FilePatch>,
+}
+
+/// The changed files in `files`, a list GitHub sent whole.
+pub(super) fn listed(files: &[Value]) -> Listed {
+    Listed {
+        changed: files
             .iter()
             .map(|f| Changed {
                 path: text(&f["filename"]).to_string(),
                 added: count(&f["additions"]),
                 removed: count(&f["deletions"]),
             })
-            .collect()
-    });
-    let moved_from = files
-        .iter()
-        .filter_map(|f| f["previous_filename"].as_str().map(str::to_string))
-        .collect();
-    let patches = files
-        .iter()
-        .map(|f| FilePatch {
-            path: text(&f["filename"]).to_string(),
-            patch: patch(f),
-        })
-        .collect();
-    (changed, moved_from, patches)
+            .collect(),
+        moved_from: files
+            .iter()
+            .filter_map(|f| f["previous_filename"].as_str().map(str::to_string))
+            .collect(),
+        patches: files
+            .iter()
+            .map(|f| FilePatch {
+                path: text(&f["filename"]).to_string(),
+                previous: f["previous_filename"].as_str().map(str::to_string),
+                patch: patch(f),
+            })
+            .collect(),
+    }
 }
 
-/// Submitted reviews, oldest first as GitHub lists them; pending ones left out.
-pub(super) fn reviews(reviews: &[Value], extras: &Extras) -> Vec<Review> {
+/// The authors of approving reviews GraphQL said nothing about (it lists the first 100 reviews only), each once.
+pub(super) fn approvers_unknown<'a>(reviews: &'a [Value], extras: &Extras) -> Vec<&'a str> {
+    let mut logins: Vec<&str> = Vec::new();
+    for r in reviews {
+        let known = r["id"]
+            .as_u64()
+            .is_some_and(|id| extras.can_write.contains_key(&id));
+        let login = login(&r["user"]);
+        if text(&r["state"]) == "APPROVED"
+            && !known
+            && !login.is_empty()
+            && !logins.contains(&login)
+        {
+            logins.push(login);
+        }
+    }
+    logins
+}
+
+/// Submitted reviews, oldest first as GitHub lists them; pending ones left out. Write access comes from GraphQL's
+/// answer for the review, else from `writers` (login -> can push), else none.
+pub(super) fn reviews(
+    reviews: &[Value],
+    extras: &Extras,
+    writers: &HashMap<String, bool>,
+) -> Vec<Review> {
     reviews
         .iter()
         .filter_map(|r| {
@@ -178,6 +212,7 @@ pub(super) fn reviews(reviews: &[Value], extras: &Extras) -> Vec<Review> {
             let can_write = r["id"]
                 .as_u64()
                 .and_then(|id| extras.can_write.get(&id).copied())
+                .or_else(|| writers.get(login(&r["user"])).copied())
                 .unwrap_or(false);
             Some(Review {
                 author: login(&r["user"]).to_string(),
@@ -218,6 +253,7 @@ pub(super) fn check_runs(
                     conclusion: run["conclusion"].as_str().map(str::to_string),
                     title: text(&output["title"]).to_string(),
                     summary: text(&output["summary"]).to_string(),
+                    text: text(&output["text"]).to_string(),
                 });
             }
             continue;
@@ -242,9 +278,19 @@ pub(super) fn check_runs(
             description: text(&output["title"]).to_string(),
             summary: text(&output["summary"]).to_string(),
             updated_at,
+            suite: suite(run),
         });
     }
     (checks, own)
+}
+
+/// A check run's `<app id>/<check suite id>`, the same string Slice builds from GraphQL; empty when GitHub sent
+/// either id without a number.
+fn suite(run: &Value) -> String {
+    match (run["app"]["id"].as_u64(), run["check_suite"]["id"].as_u64()) {
+        (Some(app), Some(suite)) => format!("{app}/{suite}"),
+        _ => String::new(),
+    }
 }
 
 /// Each context's newest status. `statuses` is GitHub's list, newest first.
@@ -296,6 +342,7 @@ pub(super) fn statuses(
                 description: text(&s["description"]).to_string(),
                 summary: String::new(),
                 updated_at: time(&s["updated_at"]),
+                suite: String::new(),
             }
         })
         .collect()
@@ -321,8 +368,9 @@ pub(super) fn comments(comments: &[Value]) -> Vec<Comment> {
 }
 
 /// The earliest `created_at` among the head's check suites. GitHub creates a suite per app when a commit is first
-/// pushed, unless the repository turned that app's `auto_trigger_checks` off. Known gap: a sha first pushed on another
-/// branch, then fast-forwarded onto this one, keeps that older suite's time (no force push marks the move).
+/// pushed, unless the repository turned that app's `auto_trigger_checks` off. A sha first pushed on another branch,
+/// then fast-forwarded onto this one, keeps that older suite's time (no force push marks the move): the poller closes
+/// that gap with when it first saw the head.
 pub(super) fn earliest_suite(suites: &[Value]) -> Option<i64> {
     suites
         .iter()

@@ -19,17 +19,23 @@ mod tests;
 /// How long a service-manager command may take.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long an upgrade watches the services it restarted before it trusts the new build.
+pub const WATCH: Duration = Duration::from_secs(15);
+
 /// The service-manager programs to run.
 #[derive(Clone, Debug)]
 pub struct Tools {
     pub systemctl: PathBuf,
     pub loginctl: PathBuf,
     pub launchctl: PathBuf,
+    /// How long an upgrade watches restarted services ([`WATCH`]; tests use less).
+    pub watch: Duration,
 }
 
 impl Tools {
     /// `systemctl`, `loginctl` and `launchctl` from `PATH`, or from `$SLICE_MERGE_TOOLS` (a folder) when it is set,
-    /// which is how Slice's tests reach a fake service manager over SSH.
+    /// which is how Slice's tests reach a fake service manager over SSH. `$SLICE_MERGE_WATCH_SECS` shortens
+    /// [`WATCH`] for tests.
     pub fn system() -> Tools {
         // Set but not a folder still wins over PATH: a test with a wrong path must fail, not reach the real manager.
         let dir = std::env::var_os("SLICE_MERGE_TOOLS")
@@ -43,6 +49,10 @@ impl Tools {
             systemctl: tool("systemctl"),
             loginctl: tool("loginctl"),
             launchctl: tool("launchctl"),
+            watch: std::env::var("SLICE_MERGE_WATCH_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .map_or(WATCH, Duration::from_secs),
         }
     }
 }
@@ -219,7 +229,8 @@ pub fn start(app: &AppName, tools: &Tools) -> Result<(), String> {
     Ok(())
 }
 
-/// Restarts `app`'s service if it is installed (after the binary changed).
+/// Restarts `app`'s service if it is installed, starting it when it was stopped: the App an install or upgrade was
+/// asked for.
 pub fn restart(app: &AppName, tools: &Tools) -> Result<(), String> {
     let path = service_file(app)?;
     if !path.exists() {
@@ -234,6 +245,100 @@ pub fn restart(app: &AppName, tools: &Tools) -> Result<(), String> {
         TIMEOUT,
     )?
     .ok()
+}
+
+/// Restarts `app`'s service only if it is running, so a new binary reaches it and a stopped App stays stopped:
+/// `systemctl --user try-restart`, or on macOS a reload only when `launchctl print` shows the agent running.
+pub fn try_restart(app: &AppName, tools: &Tools) -> Result<(), String> {
+    let path = service_file(app)?;
+    if !path.exists() {
+        return Ok(());
+    }
+    if cfg!(target_os = "macos") {
+        let target = format!("gui/{}/{}", uid(), label(app));
+        let ran = call(&tools.launchctl, &["print", &target], TIMEOUT)?;
+        if ran.success && from_launchctl(&ran.stdout) == Service::Running {
+            return load(app, &path, tools);
+        }
+        return Ok(());
+    }
+    call(
+        &tools.systemctl,
+        &["--user", "try-restart", &unit_name(app)],
+        TIMEOUT,
+    )?
+    .ok()
+}
+
+/// Whether the service manager answers this user (`systemctl --user show-environment`, which needs the user's
+/// manager and bus; `launchctl print gui/<uid>` on macOS). Install asks before GitHub's code is spent.
+pub fn answers(tools: &Tools) -> Result<(), String> {
+    let ran = if cfg!(target_os = "macos") {
+        call(
+            &tools.launchctl,
+            &["print", &format!("gui/{}", uid())],
+            TIMEOUT,
+        )
+    } else {
+        call(&tools.systemctl, &["--user", "show-environment"], TIMEOUT)
+    };
+    ran.and_then(Ran::ok).map_err(|e| {
+        format!(
+            "This server's service manager doesn't answer, so the merge App couldn't run as a service: {}",
+            e.trim_end_matches('.')
+        ) + "."
+    })
+}
+
+/// Stops and disables `app`'s service and deletes its unit or agent file. Not installed: nothing to do. When the
+/// service won't stop, the file stays and that is the error.
+pub fn remove(app: &AppName, tools: &Tools) -> Result<(), String> {
+    let path = service_file(app)?;
+    if !path.exists() {
+        return Ok(());
+    }
+    if cfg!(target_os = "macos") {
+        let target = format!("gui/{}/{}", uid(), label(app));
+        booted_out(
+            call(&tools.launchctl, &["bootout", &target], TIMEOUT),
+            || call(&tools.launchctl, &["print", &target], TIMEOUT),
+        )?;
+    } else {
+        call(
+            &tools.systemctl,
+            &["--user", "disable", "--now", &unit_name(app)],
+            TIMEOUT,
+        )?
+        .ok()?;
+    }
+    std::fs::remove_file(&path)
+        .map_err(|e| format!("Can't delete the service file {}: {e}", path.display()))?;
+    if !cfg!(target_os = "macos") {
+        let _ = call(&tools.systemctl, &["--user", "daemon-reload"], TIMEOUT);
+    }
+    Ok(())
+}
+
+/// Whether a `launchctl bootout` that ended as `bootout` left the agent unloaded: it succeeded, or it failed and
+/// `print` (`launchctl print gui/<uid>/<label>`, which fails for an agent that isn't loaded) finds nothing loaded.
+/// Otherwise the bootout's error: the agent may still run.
+pub(crate) fn booted_out(
+    bootout: Result<Ran, String>,
+    print: impl FnOnce() -> Result<Ran, String>,
+) -> Result<(), String> {
+    let error = match bootout.and_then(Ran::ok) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    match print() {
+        Ok(ran) if !ran.success => Ok(()),
+        _ => Err(error),
+    }
+}
+
+/// Whether `app` has a unit or agent file on this server.
+pub fn installed(app: &AppName) -> bool {
+    service_file(app).is_ok_and(|path| path.exists())
 }
 
 /// Unloads `app`'s agent if loaded, then loads the plist at `path`: `bootout`/`bootstrap`, else the older

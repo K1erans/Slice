@@ -18,6 +18,7 @@ use crate::local::Result as LocalResult;
 use crate::merge_app::calls::{self, Calls, Change};
 use crate::merge_app::{Reading, SetUp, Setup, Step};
 use crate::remote::Host;
+use crate::remote::merge_app::{BuildId, InstallFailed, OnServer};
 use crate::state::{SettingsTab, State};
 
 fn app() -> Runtime<State> {
@@ -38,6 +39,7 @@ fn set_up(owner: &str, name: &str, host: &str) -> SetUp {
         app: AppName::parse(name).unwrap(),
         app_id: 7,
         host: Host::parse(host).unwrap(),
+        replaced_by: None,
     }
 }
 
@@ -273,7 +275,8 @@ fn padded_fields_are_accepted() {
 }
 
 #[test]
-fn an_owner_that_already_has_an_app_says_setup_replaces_it() {
+fn an_owner_that_already_has_an_app_says_setup_again_makes_a_new_app_and_keeps_the_old_one_listed()
+{
     let mut rt = app();
     rt.update(|s, _| {
         let a = set_up("Acme", "slice-merge-acme", "devbox");
@@ -284,7 +287,7 @@ fn an_owner_that_already_has_an_app_says_setup_replaces_it() {
     open(&mut rt);
     assert!(shows(
         &rt,
-        "Acme already has slice-merge-acme on devbox. Setting up again replaces it here."
+        "Acme already has slice-merge-acme on devbox. Setting up again creates a new App; the old one stays listed until you stop and remove it."
     ));
 }
 
@@ -586,6 +589,164 @@ fn set_up_again_is_off_while_a_setup_runs() {
     ));
 }
 
+#[test]
+fn preparing_names_the_server_and_offers_cancel() {
+    let mut rt = app();
+    with_setup(&mut rt, Step::Preparing);
+    assert!(shows(&rt, "Getting devbox ready"));
+    assert!(rt.find("settings/merge-app/cancel").is_some());
+    assert!(rt.find("settings/merge-app/create").is_none());
+}
+
+#[test]
+fn a_failed_setup_whose_code_is_kept_says_try_again_installs_that_app() {
+    let mut rt = app();
+    rt.update(|s, _| crate::views::settings::merge_app::scene_failed_kept(s));
+    run(&mut rt, 0.2);
+    assert!(rt.find("settings/merge-app/failed/kept").is_some());
+    assert!(rt.find("settings/merge-app/retry").is_some());
+    // Without a kept code, no such line.
+    with_setup(&mut rt, Step::Failed("Slice couldn't reach devbox.".into()));
+    rt.update(|s, _| s.merge_apps = Default::default());
+    with_setup(&mut rt, Step::Failed("Slice couldn't reach devbox.".into()));
+    assert!(rt.find("settings/merge-app/failed/kept").is_none());
+}
+
+#[test]
+fn an_unfinished_install_shows_its_error_and_finish_install_upgrades_the_app() {
+    let fake = Upgrades::install();
+    let mut rt = app();
+    rt.update(|s, _| crate::views::settings::merge_app::scene_unfinished(s));
+    run(&mut rt, 0.2);
+    assert!(shows(&rt, "slice-merge-acme isn't running yet"));
+    assert!(
+        text_at(&rt, "settings/merge-app/unfinished/error")
+            .is_some_and(|t| t.contains("Failed to connect to bus"))
+    );
+    rt.click("settings/merge-app/finish");
+    run(&mut rt, 0.1);
+    assert_eq!(
+        rt.state.merge_apps.upgrading,
+        Some(AppName::parse("slice-merge-acme").unwrap())
+    );
+    assert!(shows(&rt, "Finishing…"));
+    finish(&mut rt, &fake);
+    run(&mut rt, 0.1);
+    assert!(
+        rt.state.merge_apps.setup.is_none(),
+        "finished: the form is back"
+    );
+    assert!(
+        fake.calls()
+            .contains(&"upgrade devbox slice-merge-acme".to_string())
+    );
+}
+
+#[test]
+fn an_install_that_lost_the_key_offers_forget_not_finish_and_forget_takes_it_off_the_list() {
+    let fake = Upgrades::install();
+    // Status reads answer at once (and fail, as the lost App's does).
+    fake.go.store(true, Ordering::SeqCst);
+    let mut rt = app();
+    rt.update(|s, _| crate::views::settings::merge_app::scene_unfinished_lost(s));
+    run(&mut rt, 0.2);
+    assert!(shows(&rt, "slice-merge-acme-2 can't run"));
+    assert!(
+        rt.find("settings/merge-app/finish").is_none(),
+        "no Finish install"
+    );
+    assert!(
+        text_at(&rt, "settings/merge-app/unfinished/lost")
+            .is_some_and(|t| t.contains("its key never reached devbox")
+                && t.contains("Developer settings → GitHub Apps → slice-merge-acme-2 → Advanced"))
+    );
+    // Its row, whose status read failed, has a way out too.
+    let lost = "settings/merge-app/app/slice-merge-acme-2";
+    assert!(rt.find(&format!("{lost}/remove")).is_some());
+
+    rt.click("settings/merge-app/forget");
+    for _ in 0..200 {
+        if rt.state.merge_apps.removing.is_none() {
+            break;
+        }
+        run(&mut rt, 0.02);
+    }
+    run(&mut rt, 0.1);
+    assert!(
+        fake.calls()
+            .contains(&"uninstall devbox slice-merge-acme-2".to_string())
+    );
+    assert!(rt.find(lost).is_none(), "forgotten");
+    assert!(rt.state.merge_apps.setup.is_none(), "the setup is over");
+    assert!(rt.find("settings/merge-app/removed").is_some());
+    assert!(rt.find("settings/merge-app/app/slice-merge-acme").is_some());
+}
+
+#[test]
+fn a_replaced_app_says_it_still_runs_and_stop_and_remove_asks_then_forgets_it() {
+    let fake = Upgrades::install();
+    let mut rt = app();
+    rt.update(|s, _| crate::views::settings::merge_app::scene_replaced(s));
+    run(&mut rt, 0.2);
+    let row = "settings/merge-app/app/slice-merge-kk";
+    assert!(
+        rt.find(&format!("{row}/replaced")).is_some(),
+        "the Replaced badge"
+    );
+    assert!(shows(
+        &rt,
+        "Replaced by slice-merge-kk-2, but it still runs on devbox and can merge. Stop it there, then delete it on GitHub."
+    ));
+    // The new App has its usual controls, the old one only Stop and remove.
+    assert!(rt.find(&format!("{row}/pause")).is_none());
+    assert!(
+        rt.find("settings/merge-app/app/slice-merge-kk-2/pause")
+            .is_some()
+    );
+    assert_eq!(
+        rt.state
+            .merge_apps
+            .for_owner("kk")
+            .map(|a| a.app.to_string()),
+        Some("slice-merge-kk-2".into())
+    );
+
+    rt.click(&format!("{row}/remove"));
+    run(&mut rt, 0.1);
+    assert!(
+        rt.find("settings/merge-app/confirm-remove/confirm")
+            .is_some()
+    );
+    assert!(fake.calls().is_empty(), "nothing before the confirmation");
+    rt.click("settings/merge-app/confirm-remove/cancel");
+    run(&mut rt, 0.1);
+    assert!(
+        rt.find("settings/merge-app/confirm-remove/confirm")
+            .is_none()
+    );
+
+    rt.click(&format!("{row}/remove"));
+    run(&mut rt, 0.1);
+    rt.click("settings/merge-app/confirm-remove/confirm");
+    for _ in 0..200 {
+        if rt.state.merge_apps.removing.is_none() {
+            break;
+        }
+        run(&mut rt, 0.02);
+    }
+    run(&mut rt, 0.1);
+    assert_eq!(fake.calls(), ["uninstall devbox slice-merge-kk"]);
+    assert!(rt.find(row).is_none(), "forgotten");
+    assert!(rt.find("settings/merge-app/removed").is_some());
+    assert!(shows(
+        &rt,
+        "slice-merge-kk is stopped on devbox and its folder there is kept aside. Delete it on GitHub too: Developer settings → GitHub Apps → slice-merge-kk → Advanced."
+    ));
+    rt.click("settings/merge-app/removed/dismiss");
+    run(&mut rt, 0.1);
+    assert!(rt.find("settings/merge-app/removed").is_none());
+}
+
 /// Fake merge App calls for pressing Upgrade: an upgrade (and a status read) waits until `go` is set, then succeeds
 /// (the read fails); setups fail. Each call is recorded.
 #[derive(Default)]
@@ -622,8 +783,27 @@ impl Calls for Upgrades {
     fn create(&self, _: &Owner, _: &dyn Fn(String), _: &AtomicBool) -> LocalResult<String> {
         Err("no".into())
     }
-    fn deploy(&self, _: &Host, _: &Grant) -> LocalResult<Status> {
-        Err("no".into())
+    fn stage(&self, _: &Host) -> LocalResult<BuildId> {
+        Ok(BuildId::of(b"staged"))
+    }
+    fn install(&self, _: &Host, _: &BuildId, _: &Grant) -> Result<Status, InstallFailed> {
+        Err(InstallFailed {
+            error: "no".into(),
+            code_spent: true,
+            app: None,
+            key_saved: false,
+            unsure: false,
+        })
+    }
+    fn apps(&self, _: &Host, _: &BuildId) -> LocalResult<Vec<OnServer>> {
+        Ok(Vec::new())
+    }
+    fn uninstall(&self, host: &Host, app: &AppName) -> LocalResult<()> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("uninstall {} {app}", host.as_str()));
+        Ok(())
     }
     fn upgrade(&self, host: &Host, app: &AppName) -> LocalResult<()> {
         self.wait(format!("upgrade {} {app}", host.as_str()));

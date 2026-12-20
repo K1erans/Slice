@@ -3,11 +3,15 @@
 //! pull request (the default) or a commit to the default branch. The write and the
 //! branch protection check run on their own threads, polled from the frame. A failed save keeps the dialog and the
 //! editor's changes, with GitHub's reason.
+//!
+//! A save replaces the version of the file its editing started from (its blob, or no file for a new one). When the
+//! file has changed since, by the merge queue's newer read or by GitHub refusing the write, the dialog says so and
+//! offers to reload ([`reload`]) instead of writing over the newer file.
 
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, row, text};
-use rune_kit::{Kit, SegmentedControl, Spinner, TextInput};
+use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, SegmentedControl, Spinner, TextInput};
 use slice_core::rules::{
     self, Condition, MergeRule, MergeRules, RulesFile, SETTINGS_PATH, VERSION,
 };
@@ -29,10 +33,12 @@ pub(in crate::views::pull_requests::automations) struct Canned {
 
 /// What a save changes in the shared file.
 pub(super) enum Change {
-    /// `rule` in place of the rule named `was`, or added.
+    /// `rule` in place of the rule named `was`, or added. `base`: the file's blob when the editor opened
+    /// (`Some(None)`: there was no file); `None` when it wasn't read then, and the file as last read counts.
     Put {
         rule: MergeRule,
         was: Option<String>,
+        base: Option<Option<String>>,
     },
     /// Removes the rule with this name.
     Remove(String),
@@ -73,6 +79,8 @@ pub(in crate::views::pull_requests::automations) struct Save {
     checking: Option<Receiver<Result<bool, String>>>,
     sending: Option<Receiver<Result<Saved, String>>>,
     error: Option<String>,
+    /// The file changed since editing started: saving is off until it is reloaded.
+    conflict: bool,
 }
 
 /// The order of the file's `when` keys, which `to_yaml` needs conditions in.
@@ -126,7 +134,7 @@ fn changed(s: &State, change: &Change) -> Result<(MergeRules, String, Option<Str
         Some(RulesFile::Rules(r)) => r.clone(),
     };
     match change {
-        Change::Put { rule, was } => {
+        Change::Put { rule, was, .. } => {
             let mut rule = rule.clone();
             rule.conditions.sort_by_key(rank);
             match was
@@ -152,7 +160,13 @@ fn changed(s: &State, change: &Change) -> Result<(MergeRules, String, Option<Str
 
 /// Opens the save dialog for `change`, or says why it can't. `warning`: a gold note shown above the diff.
 pub(super) fn start(s: &mut State, change: Change, warning: Option<String>) -> Result<(), String> {
-    let (file, old, blob) = changed(s, &change)?;
+    let (file, old, latest) = changed(s, &change)?;
+    let blob = match &change {
+        Change::Put {
+            base: Some(base), ..
+        } => base.clone(),
+        _ => latest,
+    };
     let yaml = rules::to_yaml(&file)
         .map_err(|e| format!("Slice can’t write this to the rules file: {e}."))?;
     if yaml == old {
@@ -218,6 +232,7 @@ pub(in crate::views::pull_requests::automations) fn open(
         blob,
     } = file;
     let diff = FileDiff::new(path, &crate::views::autowiki::history::unified(&old, &yaml));
+    let conflict = current_blob(s, path).is_some_and(|now| now != blob);
     let checking = s.github.live.as_ref().map(|live| {
         let repo = live.repo.clone();
         let canned = ui(s).merge.canned.as_ref().map(|c| c.protected.clone());
@@ -252,8 +267,63 @@ pub(in crate::views::pull_requests::automations) fn open(
         checking,
         sending: None,
         error: None,
+        conflict,
     };
     ui_mut(s).merge.save = Some(save);
+}
+
+/// The blob of `path` as the merge queue last read it (`Some(None)`: no file); `None` before any read.
+fn current_blob(s: &State, path: &str) -> Option<Option<String>> {
+    let q = crate::merge_queue::queue(s)?;
+    let read = if path == SETTINGS_PATH {
+        q.settings_read.as_ref()
+    } else {
+        q.read.as_ref()
+    };
+    read.map(|r| r.blob.clone())
+}
+
+/// GitHub refused a write because the file isn't the version it replaces: a stale blob (409), or a file created
+/// meanwhile where the save meant to create it (422, "sha" wasn't supplied).
+fn changed_meanwhile(error: &str, creating: bool) -> bool {
+    error.contains("(HTTP 409)") || (creating && error.contains("\"sha\" wasn't supplied"))
+}
+
+/// Reload in the conflict callout: closes the dialog and reads the file again. The review settings editor reopens
+/// on the newest file, its edits dropped; the merge rule editor keeps its rule and saves against the newest file,
+/// whose diff the next save shows.
+fn reload(s: &mut State) {
+    let Some(save) = ui_mut(s).merge.save.take() else {
+        return;
+    };
+    if save.path == SETTINGS_PATH {
+        super::super::review::cancel(s);
+    }
+    ui_mut(s).merge.reload = Some(save.path);
+    crate::merge_queue::refreshed(s);
+}
+
+/// Once the read [`reload`] asked for has landed: the editor follows the newest file. True when it did.
+fn reloaded(s: &mut State, tx: &mut Tx) -> bool {
+    let Some(path) = ui(s).merge.reload else {
+        return false;
+    };
+    if crate::merge_queue::queue(s).is_some_and(crate::merge_queue::MergeQueue::reading) {
+        return false;
+    }
+    ui_mut(s).merge.reload = None;
+    if path == SETTINGS_PATH {
+        super::super::review::edit(s, tx);
+        return true;
+    }
+    let now = current_blob(s, path);
+    if let Some(ed) = ui_mut(s).editor.as_mut()
+        && let Some(m) = ed.merge.as_mut()
+    {
+        m.base = now;
+        ed.error = None;
+    }
+    true
 }
 
 fn send(s: &mut State) {
@@ -264,7 +334,7 @@ fn send(s: &mut State) {
         return;
     };
     let message = save.message.text.trim().to_owned();
-    if message.is_empty() || save.sending.is_some() {
+    if message.is_empty() || save.sending.is_some() || save.conflict {
         return;
     }
     let how = if save.commit && save.protection != Protection::Protected {
@@ -301,10 +371,11 @@ pub(in crate::views::pull_requests::automations) fn poll(
     now: f64,
     tx: &mut Tx,
 ) -> bool {
+    let reloaded = reloaded(s, tx);
     let Some(save) = ui_mut(s).merge.save.as_mut() else {
-        return false;
+        return reloaded;
     };
-    let mut changed = false;
+    let mut changed = reloaded;
     if let Some(rx) = &save.checking {
         match rx.try_recv() {
             Ok(answer) => {
@@ -342,6 +413,10 @@ pub(in crate::views::pull_requests::automations) fn poll(
     let (branch, path) = (save.branch.clone(), save.path);
     let shared = save.sharing.clone();
     let saved = match answer {
+        Err(e) if changed_meanwhile(&e, save.blob.is_none()) => {
+            save.conflict = true;
+            return true;
+        }
         Err(e) => {
             save.error = Some(e);
             return true;
@@ -433,6 +508,33 @@ fn how_line(save: &Save, k: &Kit) -> El {
         )
 }
 
+/// The file changed since editing started: what that means here, and Reload.
+fn conflict_callout(save: &Save, k: &Kit) -> El {
+    let reload = Button::new("Reload")
+        .icon(&crate::icons::REFRESH_CW)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .on_press(reload)
+        .build(k)
+        .key("automations/merge/save/conflict/reload");
+    let after = if save.path == SETTINGS_PATH {
+        "Reload to edit the newest version. Your edits here are dropped."
+    } else {
+        "Reload to read the newest version, then review your change again. Your rule keeps its edits."
+    };
+    let what = if save.blob.is_none() {
+        format!("{} now exists on {}, so Slice won’t create it over the top.", save.path, save.branch)
+    } else {
+        format!("{} on {} isn’t the version you started from, so Slice won’t write over it.", save.path, save.branch)
+    };
+    Callout::warning()
+        .title("The file changed since you started editing")
+        .description(format!("{what} {after}"))
+        .action(reload)
+        .build(k)
+        .key("automations/merge/save/conflict")
+}
+
 pub(in crate::views::pull_requests::automations) fn dialog(
     s: &State,
     k: &Kit,
@@ -517,6 +619,9 @@ pub(in crate::views::pull_requests::automations) fn dialog(
     if let Some(warning) = warning {
         dialog = dialog.child(warning);
     }
+    if save.conflict {
+        dialog = dialog.child(conflict_callout(save, k));
+    }
     dialog
         .child(diff)
         .child(how_line(save, k))
@@ -536,7 +641,7 @@ pub(in crate::views::pull_requests::automations) fn dialog(
                 .child(message),
         )
         .footer_lead(lead)
-        .enabled(!sending && !save.message.text.trim().is_empty())
+        .enabled(!sending && !save.conflict && !save.message.text.trim().is_empty())
         .on_confirm(send)
         .build(
             |s| {

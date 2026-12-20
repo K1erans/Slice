@@ -3,11 +3,35 @@
 use super::calls::{self, Calls, Change};
 use super::*;
 use crate::local::Result;
+use crate::remote::merge_app::{BuildId, InstallFailed, OnServer};
+use slice_core::fingerprint::code_fingerprint;
 use slice_core::merge_app::{Event, Grant, Login, Owner, Pause, Pauser, RepoName, Service};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// What `apps` answers: the Apps on the server, their IDs and code fingerprints.
+type Listed = Vec<OnServer>;
+
+/// An App `apps` lists, with the fingerprint of the code it was installed with (`None`: the server has none).
+fn on(app: &str, app_id: u64, code_fingerprint: Option<String>) -> OnServer {
+    OnServer {
+        app: AppName::parse(app).unwrap(),
+        app_id,
+        code_fingerprint,
+    }
+}
+
+/// An App the setup's code ([`CODE`]) made.
+fn made_by_the_code(app: &str, app_id: u64) -> OnServer {
+    on(app, app_id, Some(code_fingerprint(CODE)))
+}
+
+/// An App another code made: a teammate's, or one an earlier setup made.
+fn made_by_another_code(app: &str, app_id: u64) -> OnServer {
+    on(app, app_id, Some(code_fingerprint("a-teammates-code")))
+}
 
 /// GitHub's one-time code, as the fake browser step hands it back.
 const CODE: &str = "c0de-one-time";
@@ -22,7 +46,13 @@ struct Fake {
     hold_deploy: AtomicBool,
     wait_for_cancel: bool,
     org: bool,
-    deploy_error: Option<String>,
+    stage_error: Option<String>,
+    deploy_error: Option<InstallFailed>,
+    /// The Apps installs name, in order; the last one repeats. Empty: `slice-merge-acme`.
+    installs: Mutex<Vec<&'static str>>,
+    /// Answers to `apps`, in order; the last one repeats. Empty: no Apps.
+    apps: Mutex<Vec<Result<Listed>>>,
+    uninstall_error: Option<String>,
     upgrade_error: Option<String>,
     /// Answers to `status`, in order; the last one repeats.
     statuses: Mutex<Vec<Result<Status>>>,
@@ -70,10 +100,24 @@ impl Calls for Fake {
         Ok(CODE.into())
     }
 
-    fn deploy(&self, host: &Host, grant: &Grant) -> Result<Status> {
+    fn stage(&self, host: &Host) -> Result<BuildId> {
+        self.record(format!("stage {}", host.as_str()));
+        match &self.stage_error {
+            Some(e) => Err(e.clone()),
+            None => Ok(BuildId::of(b"staged")),
+        }
+    }
+
+    fn install(
+        &self,
+        host: &Host,
+        id: &BuildId,
+        grant: &Grant,
+    ) -> std::result::Result<Status, InstallFailed> {
         while self.hold_deploy.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(2));
         }
+        assert_eq!(id, &BuildId::of(b"staged"), "installs the staged build");
         self.record(format!(
             "deploy {} {} {}",
             host.as_str(),
@@ -83,8 +127,32 @@ impl Calls for Fake {
         match &self.deploy_error {
             Some(e) => Err(e.clone()),
             // The server names the App GitHub made.
-            None => Ok(status("slice-merge-acme")),
+            None => {
+                let mut apps = self.installs.lock().unwrap();
+                let app = match apps.len() {
+                    0 => "slice-merge-acme",
+                    1 => apps[0],
+                    _ => apps.remove(0),
+                };
+                Ok(status(app))
+            }
         }
+    }
+
+    fn apps(&self, host: &Host, id: &BuildId) -> Result<Listed> {
+        assert_eq!(id, &BuildId::of(b"staged"), "lists with the staged build");
+        self.record(format!("apps {}", host.as_str()));
+        let mut answers = self.apps.lock().unwrap();
+        match answers.len() {
+            0 => Ok(Vec::new()),
+            1 => answers[0].clone(),
+            _ => answers.remove(0),
+        }
+    }
+
+    fn uninstall(&self, host: &Host, app: &AppName) -> Result<()> {
+        self.record(format!("uninstall {} {app}", host.as_str()));
+        self.uninstall_error.clone().map_or(Ok(()), Err)
     }
 
     fn upgrade(&self, host: &Host, app: &AppName) -> Result<()> {
@@ -172,6 +240,7 @@ fn set_up(owner: &str, app: &str, host_name: &str) -> SetUp {
         app: AppName::parse(app).unwrap(),
         app_id: 1,
         host: host(host_name),
+        replaced_by: None,
     }
 }
 
@@ -224,6 +293,7 @@ fn setup_creates_deploys_and_remembers_the_app() {
         app: app(),
         app_id: 77,
         host: host("devbox"),
+        replaced_by: None,
     };
     assert_eq!(set_up, &expected);
     assert_eq!(**st, status("slice-merge-acme"));
@@ -235,6 +305,7 @@ fn setup_creates_deploys_and_remembers_the_app() {
     assert_eq!(
         fake.calls(),
         [
+            "stage devbox",
             "org acme",
             "create acme org=true",
             "deploy devbox acme c0de-one-time"
@@ -254,8 +325,9 @@ fn setup_shows_the_create_page_then_deploying() {
     fake.hold.store(true, Ordering::SeqCst);
     let mut apps = MergeApps::default();
     apps.start_setup("acme".into(), host("devbox"));
-    // The fake holds `org`, so the page address isn't known yet.
-    assert_eq!(step(&apps), Some(&Step::Creating { url: String::new() }));
+    // The fake holds the upload, so GitHub's page isn't open yet.
+    assert_eq!(step(&apps), Some(&Step::Preparing));
+    assert!(apps.busy());
     fake.hold.store(false, Ordering::SeqCst);
     settle(&mut apps, finished);
     assert!(matches!(step(&apps), Some(Step::Done { .. })));
@@ -265,10 +337,15 @@ fn setup_shows_the_create_page_then_deploying() {
 fn deploy_failure_fails_and_remembers_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let fake = install(Fake {
-        deploy_error: Some(
-            "No slice-merge for Linux arm64: put one in ~/.config/slice/merge-app/linux-arm64."
-                .into(),
-        ),
+        deploy_error: Some(InstallFailed {
+            error:
+                "No slice-merge for Linux arm64: put one in ~/.config/slice/merge-app/linux-arm64."
+                    .into(),
+            code_spent: true,
+            app: None,
+            key_saved: false,
+            unsure: false,
+        }),
         ..Fake::new(&dir)
     });
     let mut apps = MergeApps {
@@ -321,7 +398,10 @@ fn cancel_while_creating_stops_before_github_makes_anything() {
     std::thread::sleep(Duration::from_millis(20));
     apps.land();
     assert!(apps.setup.is_none());
-    assert_eq!(fake.calls(), ["org acme", "create acme org=false"]);
+    assert_eq!(
+        fake.calls(),
+        ["stage devbox", "org acme", "create acme org=false"]
+    );
     assert!(apps.list.is_empty());
     // A new setup starts after a cancel.
     apps.start_setup("acme".into(), host("devbox"));
@@ -363,16 +443,20 @@ fn a_second_setup_while_one_runs_is_ignored() {
         ("acme", "devbox")
     );
     apps.cancel_setup();
-    let until = Instant::now() + Duration::from_secs(5);
-    while fake.calls().len() < 2 {
-        assert!(Instant::now() < until);
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert_eq!(fake.calls(), ["org acme", "create acme org=false"]);
+    settle(&mut apps, |a| a.work.setup.is_none());
+    let calls = fake.calls();
+    assert!(calls.starts_with(&["stage devbox".into()]), "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|c| c.ends_with("acme") || c.ends_with("devbox") || c.contains("acme org")),
+        "only the first setup ran: {calls:?}"
+    );
+    assert!(!calls.iter().any(|c| c.starts_with("deploy")));
 }
 
 #[test]
-fn setup_again_for_the_same_owner_replaces_its_entry() {
+fn setup_again_for_the_same_owner_keeps_the_old_app_listed_as_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let fake = install(Fake::new(&dir));
     let mut apps = MergeApps {
@@ -389,14 +473,26 @@ fn setup_again_for_the_same_owner_replaces_its_entry() {
         app: app(),
         app_id: 77,
         host: host("newbox"),
+        replaced_by: None,
     };
-    let expected = vec![set_up("sam", "slice-merge-sam", "devbox"), new];
+    let old = SetUp {
+        replaced_by: Some(app()),
+        ..set_up("ACME", "slice-merge-old", "oldbox")
+    };
+    let expected = vec![old, set_up("sam", "slice-merge-sam", "devbox"), new];
     assert_eq!(apps.list, expected);
-    assert_eq!(stored(&dir), expected);
+    assert_eq!(stored(&dir), expected, "the old App is remembered too");
     assert_eq!(apps.for_owner("Acme").unwrap().host, host("newbox"));
+    // Nothing was stopped or forgotten: the old App runs until Stop and remove.
+    assert!(
+        !fake
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("uninstall") || c.starts_with("pause"))
+    );
     // A finished setup is replaced by the next one.
     apps.start_setup("sam".into(), host("devbox"));
-    assert!(matches!(step(&apps), Some(Step::Creating { .. })));
+    assert!(matches!(step(&apps), Some(Step::Preparing)));
     settle(&mut apps, finished);
     assert_eq!(
         fake.calls()
@@ -405,6 +501,278 @@ fn setup_again_for_the_same_owner_replaces_its_entry() {
             .count(),
         2
     );
+}
+
+#[test]
+fn setting_up_the_same_app_again_replaces_its_entry_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    install(Fake::new(&dir));
+    let mut apps = MergeApps {
+        list: vec![set_up("acme", "slice-merge-acme", "oldbox")],
+        ..MergeApps::default()
+    };
+    apps.start_setup("acme".into(), host("newbox"));
+    settle(&mut apps, finished);
+    assert_eq!(apps.list.len(), 1);
+    assert_eq!(apps.list[0].host, host("newbox"));
+    assert_eq!(apps.list[0].replaced_by, None);
+}
+
+#[test]
+fn a_list_from_before_replaced_apps_reads_and_unreplaced_entries_stay_as_they_were() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join(FILE),
+        r#"[{"owner":"acme","app":"slice-merge-acme","app_id":1,"host":"devbox"}]"#,
+    )
+    .unwrap();
+    let apps = MergeApps::load_from(dir.path());
+    assert_eq!(
+        apps.list,
+        vec![set_up("acme", "slice-merge-acme", "devbox")]
+    );
+    let json = serde_json::to_string(&apps.list).unwrap();
+    assert!(!json.contains("replaced_by"), "{json}");
+}
+
+#[test]
+fn stop_and_remove_pauses_then_uninstalls_then_forgets_the_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = install(Fake::new(&dir));
+    let old = SetUp {
+        replaced_by: Some(app()),
+        ..set_up("acme", "slice-merge-old", "oldbox")
+    };
+    let new = set_up("acme", "slice-merge-acme", "newbox");
+    let mut apps = MergeApps {
+        list: vec![old.clone(), new.clone()],
+        ..MergeApps::default()
+    };
+    let gone = AppName::parse("slice-merge-old").unwrap();
+    apps.status.insert(gone.clone(), Reading::Loading);
+    apps.remove(&gone, &Login::parse("kk").unwrap());
+    assert_eq!(apps.removing, Some(gone.clone()));
+    assert!(apps.busy(), "no setup or upgrade while it runs");
+    settle(&mut apps, |a| a.removing.is_none());
+    assert_eq!(
+        fake.calls(),
+        [
+            "pause oldbox slice-merge-old --all kk",
+            "uninstall oldbox slice-merge-old"
+        ]
+    );
+    assert_eq!(apps.list, vec![new.clone()]);
+    assert_eq!(stored(&dir), vec![new]);
+    assert!(!apps.status.contains_key(&gone));
+    assert_eq!(apps.removed, Some(old));
+    assert_eq!(apps.remove_error, None);
+    apps.dismiss_removed();
+    assert_eq!(apps.removed, None);
+}
+
+#[test]
+fn a_removal_the_server_refuses_keeps_the_app_and_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = install(Fake {
+        pause_error: Some("The merge App isn't installed on oldbox.".into()),
+        uninstall_error: Some("ssh: connect to host oldbox port 22: Connection refused".into()),
+        ..Fake::new(&dir)
+    });
+    let old = set_up("acme", "slice-merge-old", "oldbox");
+    let mut apps = MergeApps {
+        list: vec![old.clone()],
+        ..MergeApps::default()
+    };
+    apps.remove(&old.app, &Login::parse("kk").unwrap());
+    settle(&mut apps, |a| a.removing.is_none());
+    // A pause that fails doesn't stop the removal from being tried.
+    assert_eq!(fake.calls().len(), 2);
+    assert_eq!(apps.list, vec![old.clone()]);
+    assert_eq!(
+        apps.remove_error,
+        Some((
+            old.app.clone(),
+            "ssh: connect to host oldbox port 22: Connection refused".into()
+        ))
+    );
+    assert_eq!(apps.removed, None);
+    assert!(!dir.path().join(FILE).exists(), "nothing saved");
+}
+
+#[test]
+fn a_server_that_cant_take_the_app_stops_setup_before_github() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = install(Fake {
+        stage_error: Some("This build of Slice has no merge App for Linux on riscv64.".into()),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert_eq!(
+        step(&apps),
+        Some(&Step::Failed(
+            "This build of Slice has no merge App for Linux on riscv64.".into()
+        ))
+    );
+    assert_eq!(fake.calls(), ["stage devbox"], "GitHub's page never opened");
+    assert!(!apps.keeps_code("acme"));
+}
+
+#[test]
+fn an_unspent_code_is_kept_so_try_again_installs_the_same_app() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut fake = Fake::new(&dir);
+    fake.deploy_error = Some(InstallFailed {
+        error: "This server's service manager doesn't answer.".into(),
+        code_spent: false,
+        app: None,
+        key_saved: false,
+        unsure: false,
+    });
+    let fake = install(fake);
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(matches!(step(&apps), Some(Step::Failed(_))));
+    assert!(apps.keeps_code("ACME"), "owners ignore case");
+    assert!(!apps.keeps_code("other"));
+    assert!(apps.list.is_empty());
+    assert!(!format!("{:?}", apps.setup).contains(CODE));
+
+    // Try again: staged again, no second App on GitHub, the same code.
+    let again = install(Fake::new(&dir));
+    apps.start_setup("acme".into(), host("devbox2"));
+    settle(&mut apps, finished);
+    assert!(matches!(step(&apps), Some(Step::Done { .. })));
+    assert_eq!(
+        again.calls(),
+        ["stage devbox2", &format!("deploy devbox2 acme {CODE}")],
+        "no browser step, and no check: the server said the code is unspent"
+    );
+    assert!(!apps.keeps_code("acme"), "used up");
+    assert_eq!(fake.calls().len(), 4);
+}
+
+#[test]
+fn a_spent_code_is_dropped_and_a_failed_upload_keeps_an_unspent_one() {
+    let dir = tempfile::tempdir().unwrap();
+    install(unspent_again(&dir));
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    // The upload fails on Try again: the code is still kept.
+    let staging_fails = install(Fake {
+        stage_error: Some("Slice couldn't reach devbox.".into()),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert_eq!(staging_fails.calls(), ["stage devbox"]);
+    assert!(apps.keeps_code("acme"));
+    // GitHub refuses it: gone, and the next Try again creates an App.
+    let refused = install(Fake {
+        deploy_error: Some(InstallFailed {
+            error: "GitHub didn't accept the setup code.".into(),
+            code_spent: true,
+            app: None,
+            key_saved: false,
+            unsure: false,
+        }),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert_eq!(
+        refused.calls(),
+        ["stage devbox", &format!("deploy devbox acme {CODE}")]
+    );
+    assert!(!apps.keeps_code("acme"));
+    let fresh = install(Fake::new(&dir));
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(fresh.calls().contains(&"create acme org=false".to_string()));
+    // A code kept for one owner isn't used for another.
+    install(unspent_again(&dir));
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    let other = install(Fake::new(&dir));
+    apps.start_setup("other".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(
+        other
+            .calls()
+            .contains(&"create other org=false".to_string())
+    );
+    assert!(
+        !apps.keeps_code("acme"),
+        "dropped when another setup starts"
+    );
+}
+
+fn unspent_again(dir: &tempfile::TempDir) -> Fake {
+    Fake {
+        deploy_error: Some(InstallFailed {
+            error: "Slice couldn't reach devbox.".into(),
+            code_spent: false,
+            app: None,
+            key_saved: false,
+            unsure: false,
+        }),
+        ..Fake::new(dir)
+    }
+}
+
+#[test]
+fn an_install_that_fails_after_the_exchange_is_remembered_and_finish_install_upgrades_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let error =
+        "The merge App on devbox said: systemctl --user restart failed: Failed to connect to bus";
+    let fake = install(Fake {
+        deploy_error: Some(InstallFailed {
+            error: error.into(),
+            code_spent: true,
+            app: Some((app(), 77)),
+            key_saved: true,
+            unsure: false,
+        }),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished_or_unfinished);
+    let expected = SetUp {
+        owner: "acme".into(),
+        app: app(),
+        app_id: 77,
+        host: host("devbox"),
+        replaced_by: None,
+    };
+    assert_eq!(
+        step(&apps),
+        Some(&Step::Unfinished {
+            set_up: expected.clone(),
+            error: error.into(),
+            key_saved: true,
+        })
+    );
+    assert_eq!(apps.list, vec![expected.clone()]);
+    assert_eq!(stored(&dir), vec![expected]);
+    assert!(!apps.keeps_code("acme"));
+    assert!(!apps.busy());
+
+    apps.finish_install(&app());
+    assert_eq!(apps.upgrading, Some(app()));
+    settle(&mut apps, |a| a.upgrading.is_none());
+    assert!(
+        fake.calls()
+            .contains(&"upgrade devbox slice-merge-acme".to_string())
+    );
+    assert!(apps.setup.is_none(), "finished: the setup is over");
+}
+
+fn finished_or_unfinished(apps: &MergeApps) -> bool {
+    finished(apps) || matches!(step(apps), Some(Step::Unfinished { .. }))
 }
 
 #[test]
@@ -660,7 +1028,8 @@ fn a_cancel_before_deploying_shows_still_remembers_a_deploy_that_started() {
         std::thread::sleep(Duration::from_millis(2));
     }
     std::thread::sleep(Duration::from_millis(50));
-    assert!(matches!(step(&apps), Some(Step::Creating { .. })));
+    // No frame has landed GitHub's page either.
+    assert!(matches!(step(&apps), Some(Step::Preparing)));
     apps.cancel_setup();
     assert!(apps.setup.is_none());
     // A new setup can't start while the old one's deploy still runs: it would lose track of that App.
@@ -690,7 +1059,27 @@ impl Calls for Server {
     fn create(&self, _: &Owner, _: &dyn Fn(String), _: &AtomicBool) -> Result<String> {
         Err("no".into())
     }
-    fn deploy(&self, _: &Host, _: &Grant) -> Result<Status> {
+    fn stage(&self, _: &Host) -> Result<BuildId> {
+        Err("no".into())
+    }
+    fn install(
+        &self,
+        _: &Host,
+        _: &BuildId,
+        _: &Grant,
+    ) -> std::result::Result<Status, InstallFailed> {
+        Err(InstallFailed {
+            error: "no".into(),
+            code_spent: true,
+            app: None,
+            key_saved: false,
+            unsure: false,
+        })
+    }
+    fn apps(&self, _: &Host, _: &BuildId) -> Result<Listed> {
+        Ok(vec![])
+    }
+    fn uninstall(&self, _: &Host, _: &AppName) -> Result<()> {
         Err("no".into())
     }
     fn upgrade(&self, _: &Host, _: &AppName) -> Result<()> {
@@ -1042,4 +1431,535 @@ fn a_short_or_multi_byte_sha_from_the_server_never_panics() {
             format!("App build 413 ({sha}) · Slice build 413 (bbbbbbb)")
         );
     }
+}
+
+/// An install whose outcome Slice can't tell: ssh dropped after it started.
+fn lost() -> InstallFailed {
+    InstallFailed {
+        error: "Slice lost the connection to devbox.".into(),
+        code_spent: false,
+        app: None,
+        key_saved: false,
+        unsure: true,
+    }
+}
+
+#[test]
+fn an_install_whose_answer_is_lost_remembers_the_app_the_server_has() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = install(Fake {
+        deploy_error: Some(lost()),
+        // An App Slice lists already, the setup's, and one another code made that Slice doesn't know.
+        apps: Mutex::new(vec![Ok(vec![
+            made_by_another_code("slice-merge-old", 5),
+            made_by_the_code("slice-merge-acme", 77),
+            made_by_another_code("slice-merge-acme-0", 3),
+        ])]),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps {
+        list: vec![set_up("other", "slice-merge-old", "devbox")],
+        ..MergeApps::default()
+    };
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    let Some(Step::Done { set_up: done, .. }) = step(&apps) else {
+        panic!("{:?}", apps.setup);
+    };
+    assert_eq!((done.app.clone(), done.app_id), (app(), 77));
+    assert!(fake.calls().contains(&"apps devbox".to_string()));
+    assert!(
+        fake.calls()
+            .contains(&"status devbox slice-merge-acme".to_string())
+    );
+    assert!(!apps.keeps_code("acme"), "the code is spent");
+    let names: Vec<(&str, Option<&AppName>)> = apps
+        .list
+        .iter()
+        .map(|a| (a.app.as_str(), a.replaced_by.as_ref()))
+        .collect();
+    assert_eq!(
+        names,
+        [("slice-merge-old", None), ("slice-merge-acme", None)],
+        "an App another code made isn't this setup's, and stays unknown to it"
+    );
+    assert_eq!(stored(&dir), apps.list);
+}
+
+#[test]
+fn a_lost_answer_with_no_new_app_on_the_server_keeps_the_code_and_try_again_checks_first() {
+    let dir = tempfile::tempdir().unwrap();
+    install(Fake {
+        deploy_error: Some(lost()),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert_eq!(
+        step(&apps),
+        Some(&Step::Failed("Slice lost the connection to devbox.".into()))
+    );
+    assert!(apps.keeps_code("acme"));
+    assert!(apps.list.is_empty());
+
+    // Meanwhile the server finished that install: Try again finds it and spends nothing.
+    let again = install(Fake {
+        apps: Mutex::new(vec![Ok(vec![made_by_the_code("slice-merge-acme", 77)])]),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(
+        matches!(step(&apps), Some(Step::Done { .. })),
+        "{:?}",
+        apps.setup
+    );
+    assert_eq!(
+        again.calls(),
+        [
+            "stage devbox",
+            "apps devbox",
+            "status devbox slice-merge-acme"
+        ],
+        "no install with the kept code"
+    );
+    assert!(!apps.keeps_code("acme"));
+    assert_eq!(apps.list.len(), 1);
+}
+
+#[test]
+fn a_lost_answer_the_server_cant_be_asked_about_keeps_the_code_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    install(Fake {
+        deploy_error: Some(lost()),
+        apps: Mutex::new(vec![Err("Slice couldn't reach devbox.".into())]),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    let Some(Step::Failed(e)) = step(&apps) else {
+        panic!("{:?}", apps.setup);
+    };
+    assert!(
+        e.starts_with("Slice lost the connection to devbox. Slice couldn't check which merge Apps devbox has: Slice couldn't reach devbox."),
+        "{e}"
+    );
+    assert!(apps.keeps_code("acme"));
+    // Try again can't ask either: it keeps the code and installs nothing.
+    let again = install(Fake {
+        apps: Mutex::new(vec![Err("Slice couldn't reach devbox.".into())]),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert_eq!(again.calls(), ["stage devbox", "apps devbox"]);
+    assert!(apps.keeps_code("acme"));
+}
+
+#[test]
+fn try_again_on_another_server_checks_the_lost_answers_server_with_a_build_staged_there() {
+    let dir = tempfile::tempdir().unwrap();
+    install(Fake {
+        deploy_error: Some(lost()),
+        apps: Mutex::new(vec![Err("Slice couldn't reach devbox.".into())]),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    let again = install(Fake {
+        apps: Mutex::new(vec![Err("Slice couldn't reach devbox.".into())]),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("otherbox"));
+    settle(&mut apps, finished);
+    assert_eq!(
+        again.calls(),
+        ["stage otherbox", "stage devbox", "apps devbox"]
+    );
+    let Some(Step::Failed(e)) = step(&apps) else {
+        panic!("{:?}", apps.setup);
+    };
+    assert_eq!(
+        e,
+        "Slice has to check devbox first, where the last install's answer was lost: Slice couldn't reach devbox."
+    );
+    assert!(apps.keeps_code("acme"));
+    // Once devbox answers with no App this code made, otherbox gets the install.
+    let found = install(Fake::new(&dir));
+    apps.start_setup("acme".into(), host("otherbox"));
+    settle(&mut apps, finished);
+    assert_eq!(
+        found.calls()[..3],
+        ["stage otherbox", "stage devbox", "apps devbox"]
+    );
+    assert!(
+        found
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("deploy otherbox")),
+        "{:?}",
+        found.calls()
+    );
+}
+
+#[test]
+fn an_install_that_lost_the_key_offers_forget_and_leaves_the_live_app_serving() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = install(Fake {
+        deploy_error: Some(InstallFailed {
+            error: "The merge App on devbox said: Can't create the App folder.".into(),
+            code_spent: true,
+            app: Some((app(), 77)),
+            key_saved: false,
+            unsure: false,
+        }),
+        ..Fake::new(&dir)
+    });
+    let live = set_up("acme", "slice-merge-acme-live", "devbox");
+    let mut apps = MergeApps {
+        list: vec![live.clone()],
+        ..MergeApps::default()
+    };
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished_or_unfinished);
+    let Some(Step::Unfinished {
+        set_up: unfinished,
+        key_saved: false,
+        ..
+    }) = step(&apps)
+    else {
+        panic!("{:?}", apps.setup);
+    };
+    assert_eq!(unfinished.app, app());
+    assert_eq!(apps.list.len(), 2);
+    assert_eq!(
+        apps.for_owner("acme"),
+        Some(&live),
+        "an App without its key doesn't replace the one that runs"
+    );
+
+    // Forget it: paused and taken off the server (nothing there), then off the list, with the GitHub hint.
+    apps.remove(&app(), &Login::parse("kk").unwrap());
+    settle(&mut apps, |a| a.removing.is_none());
+    let calls = fake.calls();
+    assert!(
+        calls.contains(&"pause devbox slice-merge-acme --all kk".to_string()),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&"uninstall devbox slice-merge-acme".to_string()),
+        "{calls:?}"
+    );
+    assert_eq!(apps.list, vec![live]);
+    assert_eq!(apps.removed.as_ref().map(|r| &r.app), Some(&app()));
+    assert!(apps.setup.is_none(), "the setup is over");
+}
+
+fn names(apps: &MergeApps) -> Vec<(&str, &str, Option<&str>)> {
+    (apps.list.iter())
+        .map(|a| {
+            (
+                a.owner.as_str(),
+                a.app.as_str(),
+                a.replaced_by.as_ref().map(AppName::as_str),
+            )
+        })
+        .collect()
+}
+
+/// A host that also runs a teammate's App, made by another code and never listed by this Slice, and one an older
+/// build installed.
+fn teammates_host() -> Mutex<Vec<Result<Listed>>> {
+    Mutex::new(vec![Ok(vec![
+        made_by_another_code("slice-merge-acme-live", 50),
+        made_by_another_code("slice-merge-teammate", 60),
+        on("slice-merge-older-build", 70, None),
+    ])])
+}
+
+#[test]
+fn a_lost_answer_leaves_another_owners_app_on_the_host_alone_and_keeps_the_code() {
+    let dir = tempfile::tempdir().unwrap();
+    // The new App died before its config was written, so only the live App and the teammate's are there.
+    let fake = install(Fake {
+        deploy_error: Some(lost()),
+        apps: teammates_host(),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps {
+        list: vec![set_up("acme", "slice-merge-acme-live", "devbox")],
+        ..MergeApps::default()
+    };
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert_eq!(
+        step(&apps),
+        Some(&Step::Failed("Slice lost the connection to devbox.".into()))
+    );
+    assert!(apps.keeps_code("acme"), "nothing used the code");
+    assert_eq!(
+        names(&apps),
+        [("acme", "slice-merge-acme-live", None)],
+        "the live App isn't replaced"
+    );
+    assert!(
+        !fake.calls().iter().any(|c| c.starts_with("status")),
+        "{:?}",
+        fake.calls()
+    );
+}
+
+#[test]
+fn try_again_with_a_kept_code_installs_its_own_app_beside_another_owners() {
+    let dir = tempfile::tempdir().unwrap();
+    install(Fake {
+        deploy_error: Some(InstallFailed {
+            error: "GitHub answered HTTP 502.".into(),
+            code_spent: false,
+            app: None,
+            key_saved: false,
+            unsure: false,
+        }),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps {
+        list: vec![set_up("acme", "slice-merge-acme-live", "devbox")],
+        ..MergeApps::default()
+    };
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(apps.keeps_code("acme"));
+
+    let again = install(Fake {
+        apps: teammates_host(),
+        installs: Mutex::new(vec!["slice-merge-acme-2"]),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    let Some(Step::Done { set_up: done, .. }) = step(&apps) else {
+        panic!("{:?}", apps.setup);
+    };
+    assert_eq!(done.app.as_str(), "slice-merge-acme-2");
+    assert_eq!(
+        again.calls(),
+        ["stage devbox", &format!("deploy devbox acme {CODE}")],
+        "the server said the code is unspent: no check, the kept code is installed"
+    );
+    assert!(!apps.keeps_code("acme"));
+    assert_eq!(
+        names(&apps),
+        [
+            ("acme", "slice-merge-acme-live", Some("slice-merge-acme-2")),
+            ("acme", "slice-merge-acme-2", None)
+        ]
+    );
+}
+
+#[test]
+fn only_the_app_whose_fingerprint_is_the_kept_code_s_is_taken_as_the_setups() {
+    let dir = tempfile::tempdir().unwrap();
+    install(Fake {
+        deploy_error: Some(lost()),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(apps.keeps_code("acme"));
+
+    // Another code's, none, empty, the code itself, a near miss in case or padding: none is this code's but one.
+    let fingerprint = code_fingerprint(CODE);
+    let again = install(Fake {
+        apps: Mutex::new(vec![Ok(vec![
+            made_by_another_code("slice-merge-teammate", 90),
+            on("slice-merge-no-fingerprint", 91, None),
+            on("slice-merge-empty", 92, Some(String::new())),
+            on("slice-merge-raw-code", 93, Some(CODE.into())),
+            on("slice-merge-upper", 94, Some(fingerprint.to_uppercase())),
+            on("slice-merge-padded", 95, Some(format!(" {fingerprint}"))),
+            on(
+                "slice-merge-padded-code",
+                96,
+                Some(code_fingerprint(&format!("{CODE} "))),
+            ),
+            made_by_the_code("slice-merge-acme", 40),
+        ])]),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    let Some(Step::Done { set_up: done, .. }) = step(&apps) else {
+        panic!("{:?}", apps.setup);
+    };
+    assert_eq!((done.app.as_str(), done.app_id), ("slice-merge-acme", 40));
+    assert_eq!(names(&apps), [("acme", "slice-merge-acme", None)]);
+    assert!(!again.calls().iter().any(|c| c.starts_with("deploy")));
+}
+
+#[test]
+fn a_sleep_between_the_lost_answer_and_try_again_still_finds_the_app_the_code_made() {
+    let dir = tempfile::tempdir().unwrap();
+    // The install's answer is lost and the check fails too: the network is gone.
+    install(Fake {
+        deploy_error: Some(lost()),
+        apps: Mutex::new(vec![Err(
+            "ssh: connect to host devbox: Network is unreachable".into(),
+        )]),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(apps.keeps_code("acme"));
+    // The laptop slept (its clock didn't move), then Try again. The server installed this code's App long ago by
+    // its own clock, and the code is spent.
+    let again = install(Fake {
+        apps: Mutex::new(vec![Ok(vec![made_by_the_code("slice-merge-acme", 40)])]),
+        deploy_error: Some(InstallFailed {
+            error: "GitHub says the code was already used.".into(),
+            code_spent: true,
+            app: None,
+            key_saved: false,
+            unsure: false,
+        }),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    let Some(Step::Done { set_up: done, .. }) = step(&apps) else {
+        panic!("{:?}", apps.setup);
+    };
+    assert_eq!((done.app.as_str(), done.app_id), ("slice-merge-acme", 40));
+    assert_eq!(names(&apps), [("acme", "slice-merge-acme", None)]);
+    assert_eq!(
+        again.calls(),
+        [
+            "stage devbox",
+            "apps devbox",
+            "status devbox slice-merge-acme"
+        ],
+        "the spent code isn't installed again"
+    );
+    assert!(!apps.keeps_code("acme"));
+}
+
+#[test]
+fn a_teammates_app_installed_after_a_clean_failure_is_left_alone_on_try_again() {
+    let dir = tempfile::tempdir().unwrap();
+    // The server said the code wasn't spent.
+    install(Fake {
+        deploy_error: Some(InstallFailed {
+            error: "GitHub answered HTTP 502.".into(),
+            code_spent: false,
+            app: None,
+            key_saved: false,
+            unsure: false,
+        }),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps {
+        list: vec![set_up("acme", "slice-merge-acme-live", "devbox")],
+        ..MergeApps::default()
+    };
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(apps.keeps_code("acme"));
+    // A teammate installs their own App on devbox, then Try again.
+    let again = install(Fake {
+        apps: Mutex::new(vec![Ok(vec![
+            made_by_another_code("slice-merge-acme-live", 50),
+            on("slice-merge-teammate", 99, None),
+            made_by_another_code("slice-merge-teammate-2", 100),
+        ])]),
+        installs: Mutex::new(vec!["slice-merge-acme-2"]),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    let Some(Step::Done { set_up: done, .. }) = step(&apps) else {
+        panic!("{:?}", apps.setup);
+    };
+    assert_eq!(done.app.as_str(), "slice-merge-acme-2");
+    assert_eq!(
+        again.calls(),
+        ["stage devbox", &format!("deploy devbox acme {CODE}")],
+        "no check: the kept code is installed"
+    );
+    assert_eq!(
+        names(&apps),
+        [
+            ("acme", "slice-merge-acme-live", Some("slice-merge-acme-2")),
+            ("acme", "slice-merge-acme-2", None)
+        ]
+    );
+    assert!(!apps.keeps_code("acme"));
+}
+
+#[test]
+fn try_again_after_a_lost_answer_checks_the_server_that_install_ran_on() {
+    let dir = tempfile::tempdir().unwrap();
+    install(Fake {
+        deploy_error: Some(lost()),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(apps.keeps_code("acme"));
+    // Try again names another server: devbox, where the code may have been spent, is asked.
+    let again = install(Fake {
+        apps: Mutex::new(vec![Ok(vec![made_by_the_code("slice-merge-acme", 40)])]),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("buildbox"));
+    settle(&mut apps, finished);
+    let Some(Step::Done { set_up: done, .. }) = step(&apps) else {
+        panic!("{:?}", apps.setup);
+    };
+    assert_eq!(done.host, host("devbox"));
+    assert_eq!(
+        again.calls(),
+        [
+            "stage buildbox",
+            "stage devbox",
+            "apps devbox",
+            "status devbox slice-merge-acme"
+        ]
+    );
+}
+
+#[test]
+fn a_check_that_finds_no_apps_lets_try_again_install_with_the_kept_code() {
+    let dir = tempfile::tempdir().unwrap();
+    install(Fake {
+        deploy_error: Some(lost()),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    // The server has slice-merge but no App, or no slice-merge at all: both list nothing.
+    let again = install(Fake {
+        apps: Mutex::new(vec![Ok(Vec::new())]),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(
+        matches!(step(&apps), Some(Step::Done { .. })),
+        "{:?}",
+        apps.setup
+    );
+    assert_eq!(
+        again.calls(),
+        [
+            "stage devbox",
+            "apps devbox",
+            &format!("deploy devbox acme {CODE}")
+        ]
+    );
 }

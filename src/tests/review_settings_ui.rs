@@ -64,10 +64,14 @@ fn the_settings_as_read_show_under_the_merge_rules() {
 }
 
 #[test]
-fn a_missing_file_says_the_device_list_is_used_and_offers_to_create_it() {
+fn a_missing_file_says_which_list_each_part_uses_and_offers_to_create_it() {
     let mut rt = open(page::scene_review_missing);
     assert!(rt.find("automations/review/missing").is_some());
-    assert!(shows(&rt, "Slice uses this device's sensitive paths"));
+    assert!(shows(
+        &rt,
+        "shared rules and the merge App use Slice’s built-in sensitive paths, and your personal rules, Automations \
+         and AI review use this device’s"
+    ));
     assert!(
         rt.find("automations/sensitive/input").is_some(),
         "the device editor stays"
@@ -135,7 +139,7 @@ fn each_template_is_tried_on_its_bots_recent_posts() {
     assert!(shows(&rt, "coderabbitai[bot] hasn't posted"));
     // A second {n} and the template isn't tried.
     type_into(&mut rt, "automations/review/edit/bot/0/find", " {n}");
-    assert!(shows(&rt, "Put {n} once, where the score goes."));
+    assert!(shows(&rt, "The template won't work: "));
     assert!(rt.find(&format!("{test}/1482")).is_none());
 }
 

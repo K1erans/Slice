@@ -3,6 +3,7 @@
 
 use crate::local::Result;
 use crate::remote::Host;
+use crate::remote::merge_app::{BuildId, InstallFailed, OnServer};
 use slice_core::merge_app::{
     AppName, Callback, Entry, Grant, Login, Owner, RepoName, Status, form_page,
 };
@@ -31,8 +32,21 @@ pub(crate) trait Calls: Send + Sync {
     /// Shows GitHub's Create page for `owner` in the browser (telling `url` its address first) and returns the code
     /// GitHub comes back with. Gives up when `cancel` is set.
     fn create(&self, owner: &Owner, url: &dyn Fn(String), cancel: &AtomicBool) -> Result<String>;
-    /// Installs or upgrades the App on `host`: the server exchanges the grant's code for the App's key itself.
-    fn deploy(&self, host: &Host, grant: &Grant) -> Result<Status>;
+    /// Checks `host` and uploads the `slice-merge` for it, before GitHub's page opens: the upload's build id.
+    fn stage(&self, host: &Host) -> Result<BuildId>;
+    /// Installs or upgrades the App on `host` from the build `stage` uploaded: the server exchanges the grant's code
+    /// for the App's key itself.
+    fn install(
+        &self,
+        host: &Host,
+        id: &BuildId,
+        grant: &Grant,
+    ) -> std::result::Result<Status, InstallFailed>;
+    /// The Apps installed on `host`, with their GitHub App IDs and code fingerprints, listed by the build `stage`
+    /// uploaded as `id` while it's there.
+    fn apps(&self, host: &Host, id: &BuildId) -> Result<Vec<OnServer>>;
+    /// Stops `app`'s service on `host` and moves its folder aside.
+    fn uninstall(&self, host: &Host, app: &AppName) -> Result<()>;
     /// Upgrades `app` on `host` in place to the `slice-merge` this Slice carries, keeping its key and settings.
     fn upgrade(&self, host: &Host, app: &AppName) -> Result<()>;
     fn status(&self, host: &Host, app: &AppName) -> Result<Status>;
@@ -87,8 +101,25 @@ impl Calls for Real {
         callback.wait(&page, Instant::now() + CREATE_WAIT, cancel)
     }
 
-    fn deploy(&self, host: &Host, grant: &Grant) -> Result<Status> {
-        crate::remote::merge_app::deploy(host, grant, &crate::remote::merge_app::candidates())
+    fn stage(&self, host: &Host) -> Result<BuildId> {
+        crate::remote::merge_app::stage(host, &crate::remote::merge_app::candidates())
+    }
+
+    fn install(
+        &self,
+        host: &Host,
+        id: &BuildId,
+        grant: &Grant,
+    ) -> std::result::Result<Status, InstallFailed> {
+        crate::remote::merge_app::install(host, id, grant)
+    }
+
+    fn apps(&self, host: &Host, id: &BuildId) -> Result<Vec<OnServer>> {
+        crate::remote::merge_app::apps(host, id)
+    }
+
+    fn uninstall(&self, host: &Host, app: &AppName) -> Result<()> {
+        crate::remote::merge_app::uninstall(host, app)
     }
 
     fn upgrade(&self, host: &Host, app: &AppName) -> Result<()> {

@@ -4,14 +4,15 @@
 //! Every field is checked here. An unknown enum value maps to the safe side: a check to Pending, mergeability to
 //! Unknown, a review decision to none.
 
-use super::super::{Result, unix};
-use super::{HeadFiles, RulesRead};
+use super::super::{Repo, Result, encode, get, unix};
+use super::{AppRun, Fetched, FilePatch, HeadFiles, RulesRead};
 use crate::state::FileDiff;
 use serde_json::Value;
 use slice_core::rules::{
     self, CheckKind, CheckState, Comment, CommitCheck, Mergeable, Poster, PrState, Review,
     ReviewDecision, ReviewState, Snapshot,
 };
+use std::collections::HashSet;
 
 /// Open pull request numbers, newest first, a page of 100.
 pub(super) const NUMBERS: &str = "
@@ -51,18 +52,19 @@ pub(super) fn query(numbers: &[u32]) -> String {
     )
 }
 
-/// What a snapshot needs of pull request `n`.
+/// What a snapshot needs of pull request `n`. Each list says whether GitHub has more than it sent (`pageInfo`), so
+/// the rest is read over REST ([`Extras::more`]); checks are the head commit's only when `commits(last: 1)` is the head.
 fn fields(n: u32) -> String {
     format!(
-        "number state isDraft isCrossRepository body headRefName headRefOid baseRefName
+        "number state isDraft isCrossRepository body headRefName headRefOid baseRefName baseRefOid
   mergeable mergeStateStatus reviewDecision author {{ __typename login }}
-  labels(first: 100) {{ nodes {{ name }} }}
-  reviews(last: 100) {{ nodes {{ author {{ __typename login }} state body submittedAt authorCanPushToRepository commit {{ oid }} }} }}
+  labels(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ name }} }}
+  reviews(last: 100) {{ pageInfo {{ hasPreviousPage }} nodes {{ author {{ __typename login }} state body submittedAt authorCanPushToRepository commit {{ oid }} }} }}
   reviewThreads(first: 100) {{ totalCount nodes {{ isResolved }} }}
-  comments(last: 100) {{ nodes {{ author {{ __typename login }} body createdAt lastEditedAt }} }}
-  commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ nodes {{
+  comments(last: 100) {{ pageInfo {{ hasPreviousPage }} nodes {{ author {{ __typename login }} body createdAt lastEditedAt }} }}
+  commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{
     __typename
-    ... on CheckRun {{ name status conclusion title summary startedAt completedAt isRequired(pullRequestNumber: {n}) checkSuite {{ app {{ slug }} }} }}
+    ... on CheckRun {{ databaseId name status conclusion title summary startedAt completedAt isRequired(pullRequestNumber: {n}) checkSuite {{ databaseId app {{ databaseId slug }} }} }}
     ... on StatusContext {{ context state description createdAt isRequired(pullRequestNumber: {n}) creator {{ __typename login }} }}
   }} }} }} }} }} }}"
     )
@@ -121,6 +123,88 @@ pub(super) fn snapshot(data: &Value, n: u32) -> Result<Option<Snapshot>> {
     }))
 }
 
+/// What the queue needs of pull request `n` of a [`query`] reply beside its [`Snapshot`].
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Extras {
+    /// `baseRefOid`.
+    pub base_sha: String,
+    /// The lists GitHub holds more of than the reply has, each read again over REST.
+    pub more: More,
+    /// The checks branch protection requires, by kind and trimmed name, as GraphQL marks them on the head.
+    pub required: HashSet<(CheckKind, String)>,
+    /// The `Slice merge` check runs on the head, without their text.
+    pub app_runs: Vec<AppRun>,
+}
+
+/// Which lists of one pull request GitHub cut short.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct More {
+    pub reviews: bool,
+    pub comments: bool,
+    pub labels: bool,
+    /// More check contexts than the reply has, or the reply's commit isn't the head.
+    pub checks: bool,
+}
+
+/// [`Extras`] of pull request `n` (present: [`snapshot`] read it).
+pub(super) fn extras(data: &Value, n: u32) -> Extras {
+    let pr = &data["repository"][format!("pr{n}")];
+    let head = text(pr, "headRefOid");
+    let commit = &pr["commits"]["nodes"][0]["commit"];
+    let on_head = !head.is_empty() && commit["oid"] == head.as_str();
+    let contexts = &commit["statusCheckRollup"]["contexts"];
+    let mut required = HashSet::new();
+    let mut app_runs = Vec::new();
+    for c in nodes(contexts).iter().filter(|_| on_head) {
+        let (kind, name) = match c["__typename"].as_str() {
+            Some("CheckRun") => (CheckKind::Run, text(c, "name")),
+            Some("StatusContext") => (CheckKind::Status, text(c, "context")),
+            _ => continue,
+        };
+        if c["isRequired"] == true {
+            required.insert((kind, name.trim().to_owned()));
+        }
+        if kind == CheckKind::Run
+            && name.trim() == rules::app_report::CHECK_NAME
+            && let (Some(slug), Some(id)) = (
+                c["checkSuite"]["app"]["slug"]
+                    .as_str()
+                    .filter(|s| !s.is_empty()),
+                c["databaseId"].as_u64(),
+            )
+        {
+            let seen: Vec<&str> = [
+                "status",
+                "conclusion",
+                "startedAt",
+                "completedAt",
+                "title",
+                "summary",
+            ]
+            .iter()
+            .map(|k| c[*k].as_str().unwrap_or_default())
+            .collect();
+            app_runs.push(AppRun {
+                slug: slug.to_owned(),
+                id,
+                text: None,
+                version: blake3::hash(seen.join("\0").as_bytes()).to_hex().to_string(),
+            });
+        }
+    }
+    Extras {
+        base_sha: text(pr, "baseRefOid"),
+        more: More {
+            reviews: pr["reviews"]["pageInfo"]["hasPreviousPage"] == true,
+            comments: pr["comments"]["pageInfo"]["hasPreviousPage"] == true,
+            labels: pr["labels"]["pageInfo"]["hasNextPage"] == true,
+            checks: !head.is_empty() && (!on_head || contexts["pageInfo"]["hasNextPage"] == true),
+        },
+        required,
+        app_runs,
+    }
+}
+
 /// GitHub's `mergeStateStatus`, with `HAS_HOOKS` as Clean and a `CONFLICTING` pull request as Dirty.
 fn mergeable(pr: &Value) -> Mergeable {
     if pr["mergeable"] == "CONFLICTING" {
@@ -163,11 +247,12 @@ fn unresolved(threads: &Value) -> Option<usize> {
     (read.len() >= total).then(|| read.iter().filter(|t| t["isResolved"] != true).count())
 }
 
-/// The head commit's check runs and statuses, as GitHub lists them.
+/// The last commit's check runs and statuses, oldest first by `updated_at` (GitHub's order among equals), as the
+/// merge App sorts them.
 fn checks(pr: &Value) -> Vec<CommitCheck> {
     let commit = &pr["commits"]["nodes"][0]["commit"];
     let oid = text(commit, "oid");
-    nodes(&commit["statusCheckRollup"]["contexts"])
+    let mut checks: Vec<CommitCheck> = nodes(&commit["statusCheckRollup"]["contexts"])
         .iter()
         .filter_map(|c| match c["__typename"].as_str()? {
             "CheckRun" => Some(CommitCheck {
@@ -188,6 +273,7 @@ fn checks(pr: &Value) -> Vec<CommitCheck> {
                 updated_at: time(&c["completedAt"])
                     .or_else(|| time(&c["startedAt"]))
                     .unwrap_or(0),
+                suite: suite(c),
             }),
             "StatusContext" => Some(CommitCheck {
                 name: text(c, "context"),
@@ -206,10 +292,25 @@ fn checks(pr: &Value) -> Vec<CommitCheck> {
                 description: text(c, "description"),
                 summary: String::new(),
                 updated_at: time(&c["createdAt"]).unwrap_or(0),
+                suite: String::new(),
             }),
             _ => None,
         })
-        .collect()
+        .collect();
+    checks.sort_by_key(|c| c.updated_at);
+    checks
+}
+
+/// A check run's `<app id>/<check suite id>` ([`CommitCheck::suite`]); empty when GitHub doesn't give both.
+fn suite(c: &Value) -> String {
+    let suite = &c["checkSuite"];
+    match (
+        suite["app"]["databaseId"].as_u64(),
+        suite["databaseId"].as_u64(),
+    ) {
+        (Some(app), Some(id)) => format!("{app}/{id}"),
+        _ => String::new(),
+    }
 }
 
 /// A check run's result: neutral and skipped pass; queued, running and anything unknown are pending.
@@ -262,26 +363,101 @@ pub(super) fn maintains(reply: &Value) -> bool {
         || reply["permission"] == "admin"
 }
 
-/// A `GET contents/{path}?ref=` reply as the rules file on `branch`.
-pub(super) fn rules_read(reply: &Value, branch: &str) -> Result<RulesRead> {
-    if reply["type"] != "file" {
-        return Err(format!("{} on {branch} isn't a file.", super::RULES_PATH));
-    }
-    let blob = reply["sha"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .ok_or("GitHub did not return the rules file's sha.")?;
-    if reply["encoding"] != "base64" {
-        return Err("The rules file is too large to read.".into());
-    }
-    let bytes = base64(reply["content"].as_str().unwrap_or_default())
-        .ok_or("GitHub returned the rules file garbled.")?;
-    let yaml = String::from_utf8(bytes).map_err(|_| "The rules file isn't UTF-8 text.")?;
-    Ok(RulesRead {
+/// A `GET contents/{path}?ref=` reply as the file at `path` on `branch`: its text, or why it can't be read, in the
+/// merge App's words, so both name the same problem the same way.
+pub(super) fn file_read(reply: &Value, branch: &str, path: &str) -> Fetched {
+    let read = RulesRead {
         branch: branch.to_owned(),
-        yaml: Some(yaml),
-        blob: Some(blob.to_owned()),
-    })
+        yaml: None,
+        blob: reply["sha"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    };
+    match file_text(reply, path) {
+        Ok(text) if read.blob.is_some() => Fetched::Read(RulesRead {
+            yaml: Some(text),
+            ..read
+        }),
+        Ok(_) => Fetched::Unreadable {
+            read,
+            why: format!(
+                "GitHub didn't send {}'s version",
+                file_name(path).to_lowercase()
+            ),
+        },
+        Err(why) => Fetched::Unreadable { read, why },
+    }
+}
+
+impl Repo {
+    /// The commit pull request diffs from `base_sha` (the base branch's commit) to `head` start from: their merge
+    /// base, where the merge App's Jev reads removed lines.
+    pub fn merge_base(&self, base_sha: &str, head: &str) -> Result<String> {
+        let reply = get(&format!(
+            "repos/{}/compare/{}...{}?per_page=1",
+            self.name,
+            encode(base_sha),
+            encode(head)
+        ))?;
+        Ok(merge_base(&reply, base_sha))
+    }
+}
+
+/// A `compare` reply's merge base; `base_sha` when it names none, as the merge App takes it.
+pub(super) fn merge_base(reply: &Value, base_sha: &str) -> String {
+    match reply["merge_base_commit"]["sha"].as_str().map(str::trim) {
+        Some(sha) if !sha.is_empty() => sha.to_owned(),
+        _ => base_sha.to_owned(),
+    }
+}
+
+/// A contents reply's text as the merge App's Jev reads it: base64 `content`, invalid UTF-8 replaced. `None` for
+/// anything else (a folder, a symlink, a file too large for the contents API).
+pub(super) fn lossy_text(reply: &Value) -> Option<String> {
+    if reply["type"] != "file" || reply["encoding"] != "base64" {
+        return None;
+    }
+    let bytes = base64(reply["content"].as_str()?)?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The largest rules or review settings file either side reads, as the merge App limits it.
+const MOST_FILE_BYTES: usize = 1024 * 1024;
+
+/// How messages name the file at `path`.
+pub(super) fn file_name(path: &str) -> String {
+    match path {
+        super::RULES_PATH => "The rules file".into(),
+        rules::SETTINGS_PATH => "The review settings file".into(),
+        other => format!("The file {other}"),
+    }
+}
+
+fn file_text(reply: &Value, path: &str) -> std::result::Result<String, String> {
+    let name = file_name(path);
+    if reply.is_array() {
+        return Err(format!("{name} is a folder, not a file"));
+    }
+    if reply["type"] != "file" {
+        return Err(format!("{name} isn't a plain file"));
+    }
+    if reply["encoding"] != "base64" {
+        return Err(format!(
+            "GitHub didn't send the text of {}; keep it under 1 MiB",
+            name.to_lowercase()
+        ));
+    }
+    let bytes = base64(reply["content"].as_str().unwrap_or_default()).ok_or_else(|| {
+        format!(
+            "GitHub sent {} in a form that couldn't be decoded",
+            name.to_lowercase()
+        )
+    })?;
+    if bytes.len() > MOST_FILE_BYTES {
+        return Err(format!("{name} is over 1 MiB"));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{name} isn't UTF-8 text"))
 }
 
 /// GitHub lists at most this many files of a pull request.
@@ -293,6 +469,7 @@ pub(super) fn head_files(entries: &[Value], head: &str) -> Result<HeadFiles> {
     let mut changed = Vec::new();
     let mut moved_from = Vec::new();
     let mut fingerprints = Vec::new();
+    let mut patches = Vec::new();
     for f in entries {
         let path = text(f, "filename");
         if path.is_empty() {
@@ -307,6 +484,19 @@ pub(super) fn head_files(entries: &[Value], head: &str) -> Result<HeadFiles> {
         if let Some(old) = f["previous_filename"].as_str().filter(|p| !p.is_empty()) {
             moved_from.push(old.to_owned());
         }
+        patches.push(FilePatch {
+            path: path.clone(),
+            previous: f["previous_filename"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .map(str::to_owned),
+            patch: rules::jev::listed_patch(
+                f["patch"].as_str(),
+                f["status"].as_str().unwrap_or_default(),
+                f["additions"].as_u64().unwrap_or(0),
+                f["deletions"].as_u64().unwrap_or(0),
+            ),
+        });
         let mut diff = FileDiff::new(&path, f["patch"].as_str().unwrap_or(""));
         diff.blob = f["sha"].as_str().map(str::to_owned);
         fingerprints.push((path, crate::guide::memory::fingerprint(&diff)));
@@ -316,6 +506,7 @@ pub(super) fn head_files(entries: &[Value], head: &str) -> Result<HeadFiles> {
         changed: (changed.len() < MOST_FILES).then_some(changed),
         moved_from,
         fingerprints,
+        patches,
     })
 }
 
@@ -335,8 +526,13 @@ fn login(author: &Value) -> String {
 /// An `Actor { __typename login }`'s login as rules spell it: GitHub gives a bot's login without `[bot]`
 /// (`greptile-apps`), rules and the From picker write `greptile-apps[bot]`. `None`: no actor or no login.
 pub(super) fn actor(v: &Value) -> Option<String> {
+    actor_login(v, &v["__typename"])
+}
+
+/// [`actor`] for any reply: `kind` is GraphQL's `__typename` or REST's `type`, `Bot` for a bot.
+pub(super) fn actor_login(v: &Value, kind: &Value) -> Option<String> {
     let login = v["login"].as_str().filter(|l| !l.is_empty())?;
-    if v["__typename"] == "Bot" && !login.ends_with("[bot]") {
+    if kind == "Bot" && !login.ends_with("[bot]") {
         Some(format!("{login}[bot]"))
     } else {
         Some(login.to_owned())

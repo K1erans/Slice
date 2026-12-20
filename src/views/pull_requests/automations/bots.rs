@@ -3,11 +3,12 @@
 //! posts (AM-17).
 //!
 //! The read runs on its own thread ([`want`]); [`poll`] takes its answer on a later frame. The page also keeps the
-//! bot score and Jev rows' second fields here (`fields`), since a condition has only one text in the editor.
+//! bot score row's second fields and the Jev statements' numbers here (`fields`), since a condition has only one text in the editor.
 
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use rune::{TextEdit, Tx};
+use slice_core::rules;
 
 use crate::github::BotPost;
 use crate::state::State;
@@ -24,7 +25,7 @@ pub(super) struct Bots {
     pub(super) error: Option<String>,
     /// The read in flight.
     reading: Option<Receiver<Result<Vec<BotPost>, String>>>,
-    /// The second and third fields of bot score and Jev rows (from, minimum), by condition.
+    /// The bot score row's second and third fields (from, minimum) and each Jev statement's number, by condition.
     pub(super) fields: Vec<Field>,
     /// Stands in for an extra field when its condition no longer exists (a stale handler).
     pub(super) spare: TextEdit,
@@ -46,8 +47,10 @@ pub(super) struct Field {
 pub(super) enum Slot {
     /// A bot score's bot login.
     From,
-    /// A bot score's or Jev's minimum.
+    /// A bot score's minimum.
     Minimum,
+    /// The number of a Jev condition's statement at this index: its minimum or maximum.
+    Statement(usize),
 }
 
 impl Bots {
@@ -75,16 +78,28 @@ impl Bots {
         out.into_iter().map(|(l, prs)| (l, prs.len())).collect()
     }
 
-    /// `bot`'s newest post on each pull request, newest first. Logins compare trimmed and ignoring case.
-    pub(super) fn newest_by(&self, bot: &str) -> Vec<&BotPost> {
+    /// What the merge rules read from `bot`'s posts with `template`, per pull request `bot` posted on: the score in
+    /// its newest post the template matches, as `bot::check` takes the newest post with a score; `None` when no post
+    /// there matches. Newest pull request first, by `bot`'s newest post there. Logins compare trimmed and ignoring
+    /// case.
+    pub(super) fn scores(&self, bot: &str, template: &str) -> Vec<(u32, Option<f64>)> {
         let bot = bot.trim();
-        let mut out: Vec<&BotPost> = Vec::new();
-        for post in self.posts.iter().flatten() {
-            if post.author.eq_ignore_ascii_case(bot) && !out.iter().any(|p| p.pr == post.pr) {
-                out.push(post);
+        let mut by: Vec<&BotPost> = self
+            .posts
+            .iter()
+            .flatten()
+            .filter(|p| p.author.eq_ignore_ascii_case(bot))
+            .collect();
+        by.sort_by_key(|p| std::cmp::Reverse(p.at));
+        let mut out: Vec<(u32, Option<f64>)> = Vec::new();
+        for post in by {
+            let found = || rules::bot::find(&rules::bot::clean(&post.text), template);
+            match out.iter_mut().find(|(pr, _)| *pr == post.pr) {
+                Some((_, score @ None)) => *score = found(),
+                Some(_) => {}
+                None => out.push((post.pr, found())),
             }
         }
-        out.sort_by_key(|p| std::cmp::Reverse(p.at));
         out
     }
 }

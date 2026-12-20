@@ -211,6 +211,89 @@ fn check_runs_and_statuses_map_to_the_models_states_and_posters() {
     );
 }
 
+/// Both sides take "the newest run" from the same order: oldest first by time, GitHub's order among equals. A run's
+/// suite is `<app id>/<check suite id>`, as the merge App builds it from REST.
+#[test]
+fn checks_come_oldest_first_with_each_runs_app_and_suite() {
+    let mut pr = node();
+    pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"] = json!([
+        {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS",
+         "completedAt": "2026-12-01T10:09:00Z", "checkSuite": {"databaseId": 222, "app": {"databaseId": 15368, "slug": "github-actions"}}},
+        {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "FAILURE",
+         "completedAt": "2026-12-01T10:01:00Z", "checkSuite": {"databaseId": 111, "app": {"databaseId": 99, "slug": "other-ci"}}},
+        {"__typename": "CheckRun", "name": "same-time-a", "status": "COMPLETED", "conclusion": "SUCCESS",
+         "completedAt": "2026-12-01T10:05:00Z", "checkSuite": {"databaseId": 7, "app": null}},
+        {"__typename": "CheckRun", "name": "same-time-b", "status": "COMPLETED", "conclusion": "SUCCESS",
+         "completedAt": "2026-12-01T10:05:00Z", "checkSuite": null},
+        {"__typename": "StatusContext", "context": "deploy", "state": "SUCCESS", "createdAt": "2026-12-01T10:03:00Z"},
+    ]);
+    let snap = snapshot(&reply(&[(7, pr)]), 7).unwrap().unwrap();
+    let order: Vec<(&str, &str)> = snap
+        .checks
+        .iter()
+        .map(|c| (c.name.as_str(), c.suite.as_str()))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("test", "99/111"),
+            ("deploy", ""),
+            ("same-time-a", ""),
+            ("same-time-b", ""),
+            ("test", "15368/222"),
+        ]
+    );
+}
+
+/// Each list GitHub cut short is named for reading again; checks also when the last commit isn't the head. Required
+/// checks and `Slice merge` runs come only from the head.
+#[test]
+fn extras_name_the_lists_to_read_again_and_the_apps_runs() {
+    let quiet = extras(&reply(&[(7, node())]), 7);
+    assert_eq!(quiet.more, More::default());
+    assert!(
+        quiet
+            .required
+            .contains(&(CheckKind::Run, "ci / test".into()))
+    );
+    assert!(quiet.app_runs.is_empty());
+    let mut pr = node();
+    pr["baseRefOid"] = json!("bbb222");
+    pr["reviews"]["pageInfo"] = json!({"hasPreviousPage": true});
+    pr["comments"]["pageInfo"] = json!({"hasPreviousPage": true});
+    pr["labels"]["pageInfo"] = json!({"hasNextPage": true});
+    let contexts = &mut pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"];
+    contexts["pageInfo"] = json!({"hasNextPage": true});
+    contexts["nodes"].as_array_mut().unwrap().push(
+        json!({"__typename": "CheckRun", "databaseId": 777,
+        "name": " Slice merge ", "status": "COMPLETED", "conclusion": "NEUTRAL",
+        "checkSuite": {"databaseId": 9, "app": {"databaseId": 15368, "slug": "slice-merge-kk"}}}),
+    );
+    let busy = extras(&reply(&[(7, pr.clone())]), 7);
+    assert_eq!(busy.base_sha, "bbb222");
+    assert_eq!(
+        busy.more,
+        More {
+            reviews: true,
+            comments: true,
+            labels: true,
+            checks: true
+        }
+    );
+    let runs: Vec<(&str, u64, Option<&String>, bool)> = busy
+        .app_runs
+        .iter()
+        .map(|r| (r.slug.as_str(), r.id, r.text.as_ref(), r.version.is_empty()))
+        .collect();
+    assert_eq!(runs, [("slice-merge-kk", 777, None, false)]);
+    // The last commit isn't the head: none of its checks count as the head's.
+    pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["pageInfo"] = json!({});
+    pr["commits"]["nodes"][0]["commit"]["oid"] = json!("ccc333");
+    let behind = extras(&reply(&[(7, pr)]), 7);
+    assert!(behind.more.checks);
+    assert!(behind.required.is_empty() && behind.app_runs.is_empty());
+}
+
 #[test]
 fn mergeability_states_and_drafts_map_as_the_model_documents() {
     for (mergeable, status, want) in [
@@ -341,7 +424,9 @@ fn the_rules_file_decodes_from_githubs_base64() {
     let yaml = "version: 1\nrules: []\n# é\n";
     let reply = json!({"type": "file", "encoding": "base64", "sha": "b10b",
         "content": "dmVyc2lvbjogMQpydWxlczog\nW10KIyDDqQo=\n"});
-    let read = rules_read(&reply, "main").unwrap();
+    let Fetched::Read(read) = file_read(&reply, "main", super::super::RULES_PATH) else {
+        panic!("not read")
+    };
     assert_eq!(
         read,
         RulesRead {
@@ -355,15 +440,66 @@ fn the_rules_file_decodes_from_githubs_base64() {
     assert_eq!(base64("YWI="), Some(b"ab".to_vec()));
     assert_eq!(base64("YW*="), None);
     assert_eq!(base64("YQ==YQ"), None, "nothing after the padding");
+}
+
+/// Each way a file can't be read, named for the file it is: the merge App's words, so both say the same.
+#[test]
+fn an_unreadable_file_says_why_and_names_the_file() {
+    let reply = json!({"type": "file", "encoding": "base64", "sha": "5e77", "content": "YQ=="});
+    let why = |reply: &Value, path: &str| match file_read(reply, "main", path) {
+        Fetched::Unreadable { read, why } => {
+            assert_eq!((read.branch.as_str(), read.yaml), ("main", None));
+            why
+        }
+        Fetched::Read(read) => panic!("read {read:?}"),
+    };
+    let settings = rules::SETTINGS_PATH;
     let mut bad = reply.clone();
     bad["content"] = json!("//79");
-    assert!(rules_read(&bad, "main").is_err(), "not UTF-8");
-    let mut dir = reply.clone();
-    dir["type"] = json!("dir");
-    assert!(rules_read(&dir, "main").is_err());
-    let mut large = reply;
+    assert_eq!(
+        why(&bad, settings),
+        "The review settings file isn't UTF-8 text"
+    );
+    assert_eq!(
+        why(&bad, super::super::RULES_PATH),
+        "The rules file isn't UTF-8 text"
+    );
+    let mut link = reply.clone();
+    link["type"] = json!("symlink");
+    assert_eq!(
+        why(&link, settings),
+        "The review settings file isn't a plain file"
+    );
+    assert_eq!(
+        why(&json!([{"name": "a"}]), settings),
+        "The review settings file is a folder, not a file"
+    );
+    let mut large = reply.clone();
     large["encoding"] = json!("none");
-    assert!(rules_read(&large, "main").is_err());
+    large["content"] = json!("");
+    assert_eq!(
+        why(&large, settings),
+        "GitHub didn't send the text of the review settings file; keep it under 1 MiB"
+    );
+    let mut garbled = reply.clone();
+    garbled["content"] = json!("Y*==");
+    assert_eq!(
+        why(&garbled, settings),
+        "GitHub sent the review settings file in a form that couldn't be decoded"
+    );
+    // Over 1 MiB once decoded: "aaa" is "YWFh".
+    let mut huge = reply.clone();
+    huge["content"] = json!("YWFh".repeat(1024 * 1024 / 3 + 1));
+    assert_eq!(
+        why(&huge, settings),
+        "The review settings file is over 1 MiB"
+    );
+    let mut no_sha = reply;
+    no_sha["sha"] = Value::Null;
+    assert_eq!(
+        why(&no_sha, settings),
+        "GitHub didn't send the review settings file's version"
+    );
 }
 
 #[test]
@@ -409,4 +545,29 @@ fn head_files_keep_githubs_counts_renames_and_review_fingerprints() {
         None,
         "GitHub's list stops at 3,000"
     );
+}
+
+#[test]
+fn a_rename_without_a_patch_has_an_empty_one_and_a_binary_none() {
+    let entries = [
+        json!({"filename": "src/new.rs", "previous_filename": "src/old.rs", "status": "renamed", "additions": 0,
+            "deletions": 0}),
+        json!({"filename": "logo.png", "status": "modified", "additions": 0, "deletions": 0}),
+    ];
+    let files = head_files(&entries, "aaa111").unwrap();
+    assert_eq!(files.patches[0].patch.as_deref(), Some(""));
+    assert_eq!(files.patches[1].patch, None);
+}
+
+#[test]
+fn the_merge_base_is_compares_else_the_base_commit() {
+    let reply = json!({"merge_base_commit": {"sha": "f0rk000"}});
+    assert_eq!(merge_base(&reply, "babe000"), "f0rk000");
+    for none in [
+        json!({}),
+        json!({"merge_base_commit": {"sha": "  "}}),
+        json!({"merge_base_commit": null}),
+    ] {
+        assert_eq!(merge_base(&none, "babe000"), "babe000");
+    }
 }

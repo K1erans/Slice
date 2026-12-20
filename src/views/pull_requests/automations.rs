@@ -24,6 +24,7 @@ pub use scenes::{
     scene_merge_bot_template, scene_merge_bot_template_broken, scene_review, scene_review_broken, scene_review_editor,
     scene_review_missing, scene_review_save,
 };
+pub use scenes::{scene_merge_conflict, scene_review_conflict};
 pub use merge::share::{
     scene_merge_share, scene_merge_share_broken, scene_merge_share_personal_only, scene_merge_share_save,
     scene_merge_share_taken, scene_merge_sharing, scene_merge_sharing_editor,
@@ -384,21 +385,21 @@ fn sensitive(s: &State, k: &Kit) -> El {
                 .child(reset)
                 .child(apply),
         );
-    let file = matches!(
-        crate::merge_queue::queue(s).and_then(|q| q.settings.as_ref()),
-        Some(slice_core::rules::SettingsFile::Settings(_))
-    );
-    let hint = if file {
-        format!(
-            "Not in use: the repository's {} sets the sensitive paths. Slice falls back to these if the file goes.",
-            slice_core::rules::SETTINGS_PATH
-        )
-    } else {
-        format!(
-            "A pull request that changes a matching file is Full risk, so risk-tier conditions and AI review passes \
-             treat it with care. Used until the repository has {}.",
-            slice_core::rules::SETTINGS_PATH
-        )
+    let path = slice_core::rules::SETTINGS_PATH;
+    let hint = match crate::merge_queue::queue(s).and_then(|q| q.settings.as_ref()) {
+        Some(slice_core::rules::SettingsFile::Settings(_)) => format!(
+            "Not in use: the repository's {path} sets the sensitive paths. Your personal rules, Automations and AI \
+             review fall back to these if the file goes."
+        ),
+        Some(slice_core::rules::SettingsFile::Broken(_)) => format!(
+            "Not in use: Slice can’t read the repository's {path}, so everything uses Slice’s built-in sensitive \
+             paths until it is fixed."
+        ),
+        _ => format!(
+            "A pull request that changes a matching file is Full risk. Your personal rules, Automations and AI \
+             review use these until the repository has {path}; shared rules use Slice’s built-in list, as the merge \
+             App does."
+        ),
     };
     section(
         "automations/sensitive",

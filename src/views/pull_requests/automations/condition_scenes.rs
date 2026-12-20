@@ -1,7 +1,7 @@
 //! Headless scenes and test hooks for the rule editor's conditions (AM-17): every merge condition's row, and the bot
 //! score row with its live test against recent bot posts. Scenes can't read GitHub, so the bot posts are injected.
 
-use slice_core::rules::{BotScore, JevStatement, Mode, Score};
+use slice_core::rules::{BotScore, Bound, JevStatement, Mode, Score};
 
 use super::editor::Editor;
 use super::merge::{Scope, Settings};
@@ -34,6 +34,7 @@ pub fn open(s: &mut State, draft: Draft, conditions: Vec<Condition>) {
         method: slice_core::rules::Method::Squash,
         approvals: 1,
         was: None,
+        base: None,
     };
     ed.merge = match draft {
         #[cfg(test)]
@@ -145,7 +146,7 @@ pub fn every_condition() -> Vec<Condition> {
         Condition::BotScore(bot()),
         Condition::Jev(vec![JevStatement {
             statement: "Makes no network calls".into(),
-            at_least: Score(0.8),
+            bound: Bound::AtLeast(Score(0.8)),
         }]),
         Condition::AllFilesReviewed,
         Condition::NoUnpublishedComments,
@@ -168,19 +169,34 @@ pub fn scene_conditions_review(s: &mut State) {
             Condition::ChecksPassed(vec!["test".into(), "lint".into()]),
             Condition::TwoWayDoorsOnly,
             Condition::DeclaredDoorMatches,
-            Condition::Jev(vec![
-                JevStatement {
-                    statement: "Makes no network calls".into(),
-                    at_least: Score(0.8),
-                },
-                JevStatement {
-                    statement: "Keeps the public API unchanged".into(),
-                    at_least: Score(0.8),
-                },
-            ]),
+            jev_true_and_false(),
             Condition::AllFilesReviewed,
             Condition::NoUnpublishedComments,
         ],
+    );
+    fixed_preview(s);
+}
+
+/// Two Jev statements: one that should be false (at most 0.3), one that should be true (at least 0.7).
+fn jev_true_and_false() -> Condition {
+    Condition::Jev(vec![
+        JevStatement {
+            statement: "Makes network calls".into(),
+            bound: Bound::AtMost(Score(0.3)),
+        },
+        JevStatement {
+            statement: "Keeps the public API unchanged".into(),
+            bound: Bound::AtLeast(Score(0.7)),
+        },
+    ])
+}
+
+/// The Jev row in a shared Ask me rule: each statement should be true or false, with its number beside it.
+pub fn scene_conditions_jev(s: &mut State) {
+    open(
+        s,
+        Draft::Shared(Mode::Ask),
+        vec![jev_true_and_false()],
     );
     fixed_preview(s);
 }

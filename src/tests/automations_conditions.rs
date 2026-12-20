@@ -6,7 +6,7 @@ use crate::automations::{Authors, Condition};
 use crate::views::pull_requests::automations::condition_scenes::{
     self as scenes, Draft, bot_error, bot_posts, conditions, sample_posts,
 };
-use slice_core::rules::{BotScore, JevStatement, Mode, Score};
+use slice_core::rules::{BotScore, Bound, JevStatement, Mode, Score};
 
 /// A kind's menu key part, what is typed into which field, the condition it makes, and its summary.
 type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, Condition, &'a str);
@@ -190,12 +190,15 @@ fn each_text_condition_is_added_edited_and_removed() {
         ),
         (
             "jev",
-            vec![("at-least", "0.6"), ("input", "Makes no network calls")],
+            vec![
+                ("input", "Makes no network calls"),
+                ("statement/0/score", "0.6"),
+            ],
             Condition::Jev(vec![JevStatement {
                 statement: "Makes no network calls".into(),
-                at_least: Score(0.6),
+                bound: Bound::AtLeast(Score(0.6)),
             }]),
-            "Jev: Makes no network calls at least 0.6",
+            "Jev: “Makes no network calls” at least 0.6",
         ),
     ];
     let mut rt = editor(Draft::Personal, Vec::new());
@@ -342,7 +345,7 @@ fn a_draft_holding_a_condition_its_rule_cant_hold_is_not_saved() {
             Draft::Shared(Mode::Automatic),
             Condition::Jev(vec![JevStatement {
                 statement: "Makes no network calls".into(),
-                at_least: Score(0.8),
+                bound: Bound::AtLeast(Score(0.8)),
             }]),
             "Jev only works in an Ask me rule.",
         ),
@@ -443,13 +446,22 @@ fn save_refuses_a_bot_score_without_a_bot_or_a_minimum() {
 
     let jev = Condition::Jev(vec![JevStatement {
         statement: "Makes no network calls".into(),
-        at_least: Score(0.8),
+        bound: Bound::AtLeast(Score(0.8)),
     }]);
     let mut rt = editor(Draft::Shared(Mode::Ask), vec![jev]);
-    retype(&mut rt, &format!("{ROW}/at-least"), "1.5");
-    assert_eq!(
+    for typed in ["1.5", "-0.1", "high", "NaN", " "] {
+        retype(&mut rt, &format!("{ROW}/statement/0/score"), typed);
+        assert_eq!(
+            save_error(&mut rt),
+            "Jev: “Makes no network calls” takes a number from 0 to 1.",
+            "{typed:?}"
+        );
+    }
+    retype(&mut rt, &format!("{ROW}/statement/0/score"), " 1 ");
+    assert_ne!(
         save_error(&mut rt),
-        "Jev's minimum takes a number from 0 to 1."
+        "Jev: “Makes no network calls” takes a number from 0 to 1.",
+        "1 is in range, spaces aside"
     );
 }
 
@@ -514,65 +526,138 @@ fn a_bare_folder_name_in_a_glob_list_gets_a_hint_and_a_fix() {
     }
 }
 
-#[test]
-fn each_jev_statement_keeps_its_own_minimum() {
-    let st = |words: &str, v| JevStatement {
+/// A Jev statement that should be true (`at_least`) or false (`at_most`), with its number.
+fn st(words: &str, bound: Bound) -> JevStatement {
+    JevStatement {
         statement: words.into(),
-        at_least: Score(v),
-    };
-    let (a, b) = ("Makes no network calls", "Keeps the public API unchanged");
-    let mut rt = editor(
-        Draft::Personal,
-        vec![Condition::Jev(vec![st(a, 0.9), st(b, 0.6)])],
+        bound,
+    }
+}
+
+fn at_least(v: f64) -> Bound {
+    Bound::AtLeast(Score(v))
+}
+
+fn at_most(v: f64) -> Bound {
+    Bound::AtMost(Score(v))
+}
+
+/// Picks "Should be true" (`true`) or "Should be false" for statement `j` of row 0.
+fn should_be(rt: &mut Runtime<State>, j: usize, truth: bool) {
+    click(
+        rt,
+        &format!("{ROW}/statement/{j}/direction/segment{}", usize::from(!truth)),
     );
-    let minimum = |rt: &Runtime<State>, j| text_of(rt, &format!("{ROW}/minimum/{j}"));
-    assert_eq!(minimum(&rt, 0), format!("At least 0.9: {a}"));
-    assert_eq!(minimum(&rt, 1), format!("At least 0.6: {b}"));
+}
+
+#[test]
+fn a_jev_statement_should_be_true_or_false_with_its_number_beside_it() {
+    let words = "Makes network calls";
+    for kind in [Draft::Personal, Draft::Shared(Mode::Ask)] {
+        let mut rt = editor(kind, Vec::new());
+        add(&mut rt, "jev");
+        assert!(
+            rt.find(&format!("{ROW}/statement/0")).is_none(),
+            "{kind:?}: no statement, no row for one"
+        );
+        retype(&mut rt, &format!("{ROW}/input"), &format!("  {words}  \n\n"));
+        assert_eq!(
+            draft(&rt),
+            vec![Condition::Jev(vec![st(words, at_least(0.7))])],
+            "{kind:?}: a new statement should be true, at least 0.7"
+        );
+        let score = format!("{ROW}/statement/0/score");
+        let shown = |rt: &Runtime<State>| texts_in(rt, &format!("{ROW}/statement/0"));
+        assert!(shown(&rt).iter().any(|t| t == words), "{kind:?}: {:?}", shown(&rt));
+        assert!(shown(&rt).iter().any(|t| t == "Should be true"));
+        assert!(shown(&rt).iter().any(|t| t == "Should be false"));
+        assert!(texts_in(&rt, &score).iter().any(|t| t == "0.7"));
+        assert!(texts_in(&rt, &score).iter().any(|t| t == "At least"));
+
+        should_be(&mut rt, 0, false);
+        assert_eq!(
+            draft(&rt),
+            vec![Condition::Jev(vec![st(words, at_most(0.3))])],
+            "{kind:?}: the untouched default swaps to 0.3"
+        );
+        assert_eq!(scenes::summary(&rt.state), format!("Jev: “{words}” at most 0.3"));
+        assert!(texts_in(&rt, &score).iter().any(|t| t == "0.3"));
+        assert!(texts_in(&rt, &score).iter().any(|t| t == "At most"));
+        should_be(&mut rt, 0, false);
+        assert_eq!(
+            draft(&rt),
+            vec![Condition::Jev(vec![st(words, at_most(0.3))])],
+            "{kind:?}: picking the same again changes nothing"
+        );
+        should_be(&mut rt, 0, true);
+        assert_eq!(draft(&rt), vec![Condition::Jev(vec![st(words, at_least(0.7))])]);
+        assert_eq!(scenes::summary(&rt.state), format!("Jev: “{words}” at least 0.7"));
+
+        // A number the user typed stays when the direction changes.
+        should_be(&mut rt, 0, false);
+        retype(&mut rt, &score, "0.15");
+        assert_eq!(draft(&rt), vec![Condition::Jev(vec![st(words, at_most(0.15))])]);
+        should_be(&mut rt, 0, true);
+        assert_eq!(
+            draft(&rt),
+            vec![Condition::Jev(vec![st(words, at_least(0.15))])],
+            "{kind:?}: a typed number is kept"
+        );
+        assert!(texts_in(&rt, &score).iter().any(|t| t == "0.15"));
+        should_be(&mut rt, 0, false);
+        assert_eq!(draft(&rt), vec![Condition::Jev(vec![st(words, at_most(0.15))])]);
+    }
+}
+
+#[test]
+fn each_jev_statement_keeps_its_own_direction_and_number() {
+    let (a, b) = ("Makes network calls", "Keeps the public API unchanged");
+    let mut rt = editor(
+        Draft::Shared(Mode::Ask),
+        vec![Condition::Jev(vec![st(a, at_most(0.2)), st(b, at_least(0.9))])],
+    );
+    let score = |rt: &Runtime<State>, j: usize| texts_in(rt, &format!("{ROW}/statement/{j}/score"));
+    assert!(score(&rt, 0).iter().any(|t| t == "0.2"), "{:?}", score(&rt, 0));
+    assert!(score(&rt, 0).iter().any(|t| t == "At most"));
+    assert!(score(&rt, 1).iter().any(|t| t == "0.9"));
+    assert!(score(&rt, 1).iter().any(|t| t == "At least"));
+    assert_eq!(scenes::summary(&rt.state), "Jev on 2 statements");
 
     let input = format!("{ROW}/input");
-    retype(
-        &mut rt,
-        &input,
-        &format!("Makes no network calls at all\n{b}"),
-    );
+    retype(&mut rt, &input, &format!("Makes network calls at all\n{b}"));
     assert_eq!(
         draft(&rt),
         vec![Condition::Jev(vec![
-            st("Makes no network calls at all", 0.9),
-            st(b, 0.6)
+            st("Makes network calls at all", at_most(0.2)),
+            st(b, at_least(0.9))
         ])],
-        "editing one statement leaves the other's minimum"
+        "a statement edited in place keeps its direction and number"
     );
-    retype(&mut rt, &input, &format!("{a}\nKeeps the API unchanged"));
+    retype(&mut rt, &input, &format!("{b}\n{a}\n  Has tests  \n{b}"));
     assert_eq!(
         draft(&rt),
         vec![Condition::Jev(vec![
-            st(a, 0.9),
-            st("Keeps the API unchanged", 0.6)
+            st(b, at_least(0.9)),
+            st(a, at_least(0.7)),
+            st("Has tests", at_least(0.7)),
+            st(b, at_least(0.9)),
         ])],
-        "an edited statement keeps its own minimum"
-    );
-    retype(&mut rt, &input, &format!("{b}\n{a}\n  Has tests  "));
-    assert_eq!(
-        draft(&rt),
-        vec![Condition::Jev(vec![
-            st(b, 0.9),
-            st(a, 0.9),
-            st("Has tests", 0.9)
-        ])],
-        "lines that moved or are new take the first statement's minimum"
-    );
-    assert!(
-        rt.find(&format!("{ROW}/minimum/0")).is_none(),
-        "one minimum, no list"
+        "a moved line keeps its own; new lines should be true, at least 0.7"
     );
 
     retype(&mut rt, &input, &format!("{a}\n{b}"));
-    retype(&mut rt, &format!("{ROW}/at-least"), "0.7");
+    should_be(&mut rt, 0, false);
+    retype(&mut rt, &format!("{ROW}/statement/1/score"), "0.85");
     assert_eq!(
         draft(&rt),
-        vec![Condition::Jev(vec![st(a, 0.7), st(b, 0.7)])],
-        "the minimum field sets every statement's"
+        vec![Condition::Jev(vec![st(a, at_most(0.3)), st(b, at_least(0.85))])],
+        "each row sets only its own statement"
+    );
+    retype(&mut rt, &format!("{ROW}/statement/0/score"), "0.4");
+    should_be(&mut rt, 1, false);
+    assert_eq!(
+        draft(&rt),
+        vec![Condition::Jev(vec![st(a, at_most(0.4)), st(b, at_most(0.85))])]
     );
 }
 

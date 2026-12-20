@@ -104,6 +104,9 @@ pub enum Script<'a> {
     MergeUpgrade(&'a BuildId, &'a AppName),
     /// Runs the installed `slice-merge` for one App.
     Merge(&'a AppName, Merge<'a>),
+    /// Runs `slice-merge apps`, which lists the Apps on the host: the staged build's when it's still there (an
+    /// install deletes it), else the installed one.
+    MergeApps(&'a BuildId),
 }
 
 /// What [`Script::Merge`] asks the installed `slice-merge`. Every value is a checked name.
@@ -118,6 +121,8 @@ pub enum Merge<'a> {
     Resume(Option<&'a RepoName>, &'a Login),
     /// `log <repo>`, keeping its last `limit` lines.
     Log(&'a RepoName, usize),
+    /// `uninstall`: stops the App's service and moves its folder aside.
+    Uninstall,
 }
 
 /// The line the probe prints before `uname -sm`: a login shell may print a banner first, so
@@ -203,6 +208,7 @@ fn merge_command(app: &AppName, merge: Merge) -> String {
     let app = app.as_str();
     match merge {
         Merge::Status => format!("./slice-merge --app {app} status --json"),
+        Merge::Uninstall => format!("./slice-merge --app {app} uninstall"),
         Merge::Pause(repo, by, keep_updating_branches) => {
             let keep = if keep_updating_branches {
                 " --keep-updating-branches"
@@ -251,6 +257,14 @@ pub fn command(script: Script) -> String {
                 + &format!("./slice-merge --app {} upgrade", app.as_str())
         }
         Script::Merge(app, merge) => home(NO_HOME) + SAFE + MERGE + &merge_command(app, merge),
+        Script::MergeApps(id) => {
+            let staged = MERGE_STAGED.replace("@ID@", id.as_str());
+            format!(
+                "{}{SAFE}if [ -e \"$HOME/.local/share/slice/merge/{}/slice-merge\" ]; then {staged}./slice-merge apps; else {MERGE}./slice-merge apps; fi",
+                home(NO_HOME),
+                id.as_str()
+            )
+        }
     };
     assert!(
         !text.contains(['\'', '\\']),

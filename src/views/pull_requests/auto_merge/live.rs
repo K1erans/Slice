@@ -11,10 +11,12 @@ use crate::views::pull_requests::automations::mode_label;
 use crate::{icons, ui};
 use rune::{El, Tx, col, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, IconButton, IconButtonVariant, Kit,
-    Spinner,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, IconButton,
+    IconButtonVariant, Kit, Link, LinkUnderline, Spinner,
 };
-use slice_core::rules::{Mode, PrState, RulesFile, Severity};
+use slice_core::rules::{
+    Bound, ChunkScore, Id, JevState, JevStatement, Mode, PrState, Reason, RulesFile, Severity, Step,
+};
 
 /// The merge App's status line, pause buttons, banner and History panel (AM-33 to AM-35).
 #[path = "app.rs"]
@@ -260,7 +262,7 @@ fn section(title: &str) -> El {
     ui::eyebrow(title).mt(6.0)
 }
 
-fn details(e: &Entry) -> El {
+fn details(q: &MergeQueue, e: &Entry, k: &Kit) -> El {
     let m = colors();
     let n = e.number;
     let mut panel = col()
@@ -328,8 +330,14 @@ fn details(e: &Entry) -> El {
     if !e.decision.steps.is_empty() {
         panel = panel.child(section("Your steps"));
         for step in &e.decision.steps {
-            let mine = step.verdict.reasons();
-            if mine.is_empty() {
+            let jev = q.jev_statements(&step.rule);
+            let mine: Vec<&Reason> = step
+                .verdict
+                .reasons()
+                .iter()
+                .filter(|r| !jev.iter().any(|s| about(r, s, e)))
+                .collect();
+            if step.verdict == slice_core::rules::Verdict::Ready {
                 panel = panel.child(line(
                     &icons::CIRCLE_CHECK,
                     m.success,
@@ -337,13 +345,24 @@ fn details(e: &Entry) -> El {
                     m.fg,
                 ));
             }
-            for r in mine {
+            for r in &mine {
                 panel = panel.child(line(
                     &icons::USER,
                     m.fg_muted,
                     format!("Your rule {}: {}", step.rule, r.text),
                     m.fg,
                 ));
+            }
+            if !jev.is_empty() {
+                if mine.is_empty() && step.verdict != slice_core::rules::Verdict::Ready {
+                    panel = panel.child(line(
+                        &icons::USER,
+                        m.fg_muted,
+                        format!("Your rule {}: what Jev says", step.rule),
+                        m.fg,
+                    ));
+                }
+                panel = panel.child(jev_step(q, e, step, jev, k));
             }
         }
     }
@@ -478,14 +497,150 @@ fn item(
                 ),
         );
     }
-    if expanded {
-        block = block.child(details(e));
+    if expanded && let Some(q) = merge_queue::queue(s) {
+        block = block.child(details(q, e, k));
     }
     block
 }
 
 /// The Merge button and the GitHub link.
 const ACTIONS_W: f32 = 128.0;
+
+/// Whether `r`, one of a step's reasons, is about Jev statement `s`: the step's Jev lines show it instead.
+fn about(r: &Reason, s: &JevStatement, e: &Entry) -> bool {
+    if r.id != Id::Jev {
+        return false;
+    }
+    let unreadable = matches!(jev_state(e, &s.statement), Some(JevState::Unreadable(label)) if *label == r.evidence);
+    r.evidence == s.statement || r.text.contains(&format!("“{}”", s.statement)) || unreadable
+}
+
+fn jev_state<'a>(e: &'a Entry, statement: &str) -> Option<&'a JevState> {
+    e.snap
+        .jev
+        .iter()
+        .rev()
+        .find(|r| r.statement == statement)
+        .map(|r| &r.state)
+}
+
+/// The chunk that decides a scored statement, as core's reason names it: the lowest score for an at-least bound, the
+/// highest for an at-most one, a score that isn't a number deciding first either way.
+fn deciding(scores: &[ChunkScore], bound: Bound) -> Option<&ChunkScore> {
+    match bound {
+        Bound::AtLeast(_) => {
+            let key = |c: &ChunkScore| if c.score.is_nan() { f64::NEG_INFINITY } else { c.score };
+            scores.iter().min_by(|a, b| key(a).total_cmp(&key(b)))
+        }
+        Bound::AtMost(_) => {
+            let key = |c: &ChunkScore| if c.score.is_nan() { f64::INFINITY } else { c.score };
+            // The first of equal highs, as core names it: max_by keeps the last, so compare reversed.
+            scores.iter().rev().max_by(|a, b| key(a).total_cmp(&key(b)))
+        }
+    }
+}
+
+/// A personal step's Jev statements, each with what decides it and, when the merge App scores it on this pull
+/// request, a mark saying so. The step's actions: Re-run when Slice scores one of them, and the link to connect Jev
+/// when there's no key or Jev refused it.
+fn jev_step(q: &MergeQueue, e: &Entry, step: &Step, jev: &[JevStatement], k: &Kit) -> El {
+    let m = colors();
+    let n = e.number;
+    let running = q.jev_running(n);
+    let mut lines = col().w_full().gap(6.0).pl(24.0);
+    let mut connect = None;
+    let mut slices = false;
+    for s in jev {
+        let app = q.app_scores(e, &s.statement);
+        slices |= !app;
+        let quoted = format!("“{}”", s.statement);
+        let unmet = step
+            .verdict
+            .reasons()
+            .iter()
+            .find(|r| about(r, s, e))
+            .map(|r| r.text.clone());
+        let (icon, color, words): (Option<&'static rune::Icon>, rune::Color, String) =
+            match jev_state(e, &s.statement) {
+                Some(JevState::Pending) | None => (None, m.fg_muted, format!("{quoted}: Slice is asking Jev")),
+                Some(JevState::Unavailable(why)) => {
+                    if why == merge_queue::JEV_NO_KEY {
+                        connect = Some("Connect Jev in Settings");
+                    } else if why == crate::jev::REFUSED {
+                        connect = Some("Connect Jev again in Settings");
+                    }
+                    (Some(&icons::HISTORY), m.warning, format!("{quoted}: {why}"))
+                }
+                Some(JevState::Scored(scores)) => match (unmet, deciding(scores, s.bound)) {
+                    (Some(text), _) => (Some(&icons::CIRCLE_X), m.danger, text),
+                    (None, Some(c)) => (
+                        Some(&icons::CIRCLE_CHECK),
+                        m.success,
+                        match s.bound {
+                            Bound::AtLeast(n) => format!(
+                                "{quoted}: lowest chunk {} scored {:.2}, needs {}",
+                                c.chunk, c.score, n.0
+                            ),
+                            Bound::AtMost(n) => format!(
+                                "{quoted}: highest chunk {} scored {:.2}, must be at most {}",
+                                c.chunk, c.score, n.0
+                            ),
+                        },
+                    ),
+                    (None, None) => (Some(&icons::CIRCLE_CHECK), m.success, quoted.clone()),
+                },
+                Some(JevState::Unreadable(label)) => (
+                    Some(&icons::CIRCLE_X),
+                    m.danger,
+                    unmet.unwrap_or_else(|| format!("{quoted}: Jev can't read {label}")),
+                ),
+            };
+        // Until the App reports, the line already says it's the App's.
+        let mark = app
+            && jev_state(e, &s.statement).is_some_and(
+                |state| !matches!(state, JevState::Unavailable(why) if why == merge_queue::APP_JEV),
+            );
+        lines = lines.child(match icon {
+            Some(icon) if mark => line(icon, color, words, m.fg).child(
+                text("Scored by the merge App")
+                    .font(ty::LABEL)
+                    .color(m.fg_muted),
+            ),
+            Some(icon) => line(icon, color, words, m.fg),
+            None => row()
+                .w_full()
+                .gap(8.0)
+                .child(Spinner::new().size(12.0).color(m.fg_muted).build(k).mt(2.0))
+                .child(text(words).wrap().shrink().min_w(0.0).font(ty::LABEL).color(m.fg_muted)),
+        });
+    }
+    let key = format!("queue/jev/{n}/{}", step.rule);
+    let mut actions = row().gap(12.0).center_y().mt(2.0);
+    if let Some(words) = connect {
+        actions = actions.child(
+            Link::new(words)
+                .underline(LinkUnderline::Always)
+                .on_press(|s: &mut State| {
+                    crate::views::settings::open(s, crate::state::SettingsTab::GuidedReview)
+                })
+                .build(k)
+                .key(format!("{key}/connect")),
+        );
+    }
+    if slices && connect != Some("Connect Jev in Settings") {
+        actions = actions.child(
+            Button::new("Re-run")
+                .control_size(ControlSize::Small)
+                .icon(&icons::REFRESH_CW)
+                .help("Ask Jev again about this pull request's latest commit")
+                .disabled(running)
+                .on_press(move |s: &mut State| merge_queue::rerun_jev(s, n))
+                .build(k)
+                .key(format!("{key}/rerun")),
+        );
+    }
+    lines.child(actions)
+}
 
 fn rules_button(key: &str, primary: bool, k: &Kit) -> El {
     let b = Button::new("Merge rules")

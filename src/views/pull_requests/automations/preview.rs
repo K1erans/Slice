@@ -166,12 +166,20 @@ fn merge_card(s: &State, n: u32, j: &Judged) -> El {
     c
 }
 
-/// The merge draft against every pull request in the merge queue.
-fn merge_list(s: &State, rule: &MergeRule) -> (El, String) {
+/// The merge draft against every pull request in the merge queue, under the review settings the queue judges its
+/// kind of rule with: a shared rule with the repository's file, or the built-in settings without one, as the merge
+/// App does; a personal rule with this device's sensitive paths while there is no file.
+fn merge_list(s: &State, rule: &MergeRule, shared: bool) -> (El, String) {
     let m = colors();
     let trusted = merge::trusted(s);
-    let settings = crate::merge_queue::review_settings(s);
     let queue = crate::merge_queue::queue(s);
+    let settings = if shared {
+        queue
+            .and_then(|q| q.settings.as_ref())
+            .map_or_else(rules::ReviewSettings::default, |f| f.in_force().clone())
+    } else {
+        crate::merge_queue::review_settings(s)
+    };
     let broken = queue.is_some_and(|q| matches!(q.settings, Some(rules::SettingsFile::Broken(_))));
     let entries = queue.map(|q| q.entries.as_slice()).unwrap_or(&[]);
     let judged: Vec<(u32, Judged)> = entries
@@ -203,7 +211,11 @@ fn merge_list(s: &State, rule: &MergeRule) -> (El, String) {
 pub(super) fn view(s: &State, ed: &Editor, k: &Kit) -> El {
     let m = colors();
     let (list, count) = match merge::draft_rule(ed) {
-        Some(rule) => merge_list(s, &rule),
+        Some(rule) => merge_list(
+            s,
+            &rule,
+            ed.merge.as_ref().is_some_and(|m| m.scope == merge::Scope::Shared),
+        ),
         None => automation_list(s, &ed.draft, k),
     };
     col()

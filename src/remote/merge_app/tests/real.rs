@@ -7,6 +7,7 @@
 use super::*;
 use crate::merge_app::calls::{self as seams, Calls, Real};
 use crate::merge_app::{MergeApps, Reading, SetUp, Step};
+use crate::remote::merge_app::{BuildId, InstallFailed, OnServer};
 use slice_core::merge_app::{Grant, Owner};
 use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -56,7 +57,8 @@ fn real_binaries() -> Vec<Candidate> {
 }
 
 /// A loopback stand-in for GitHub's `POST /app-manifests/<code>/conversions`: answers 201 with an App holding [`PEM`]
-/// for any code, and records each request line.
+/// for any code, and records each request line. As on GitHub, each conversion is a new App: `slice-merge-kk` (ID
+/// 4242) first, then `slice-merge-kk-2` (4243) and so on.
 struct FakeGithub {
     url: String,
     requests: Arc<Mutex<Vec<String>>>,
@@ -123,12 +125,24 @@ fn answer(stream: TcpStream, seen: &Mutex<Vec<String>>) {
     let mut body = vec![0; length];
     let _ = reader.read_exact(&mut body);
     let line = first.trim().to_owned();
-    seen.lock().unwrap().push(line.clone());
+    let made = {
+        let mut seen = seen.lock().unwrap();
+        let made = seen
+            .iter()
+            .filter(|l| l.starts_with("POST /app-manifests/"))
+            .count();
+        seen.push(line.clone());
+        made
+    };
     let path = line.split(' ').nth(1).unwrap_or("");
     let (status, json) =
         if line.starts_with("POST /app-manifests/") && path.ends_with("/conversions") {
+            let slug = match made {
+                0 => "slice-merge-kk".to_owned(),
+                n => format!("slice-merge-kk-{}", n + 1),
+            };
             let app = serde_json::json!({
-                "id": 4242, "slug": "slice-merge-kk", "node_id": "A_1", "name": "Slice merge (kk)",
+                "id": 4242 + made, "slug": slug, "node_id": "A_1", "name": "Slice merge (kk)",
                 "owner": {"login": "kk", "type": "User"},
                 "html_url": "https://github.com/apps/slice-merge-kk",
                 "client_id": "Iv1.test", "client_secret": "client-secret-test",
@@ -181,7 +195,7 @@ impl Host2 {
         let tools = tools();
         let github = FakeGithub::start();
         let ssh = FakeSsh::login(&format!(
-            "unset XDG_STATE_HOME XDG_CONFIG_HOME XDG_DATA_HOME; SLICE_MERGE_TOOLS={}; SLICE_MERGE_API_URL={}; export SLICE_MERGE_TOOLS SLICE_MERGE_API_URL; ",
+            "unset XDG_STATE_HOME XDG_CONFIG_HOME XDG_DATA_HOME; SLICE_MERGE_TOOLS={}; SLICE_MERGE_API_URL={}; SLICE_MERGE_WATCH_SECS=0; export SLICE_MERGE_TOOLS SLICE_MERGE_API_URL SLICE_MERGE_WATCH_SECS; ",
             tools.path().display(),
             github.url
         ));
@@ -249,8 +263,22 @@ impl Calls for Through {
         url("http://127.0.0.1:1/start".into());
         Ok(self.code.clone())
     }
-    fn deploy(&self, host: &Host, grant: &Grant) -> crate::local::Result<Status> {
-        super::deploy(host, grant, &real_binaries())
+    fn stage(&self, host: &Host) -> crate::local::Result<BuildId> {
+        super::stage(host, &real_binaries())
+    }
+    fn install(
+        &self,
+        host: &Host,
+        id: &BuildId,
+        grant: &Grant,
+    ) -> std::result::Result<Status, InstallFailed> {
+        super::install(host, id, grant)
+    }
+    fn apps(&self, host: &Host, id: &BuildId) -> crate::local::Result<Vec<OnServer>> {
+        Real.apps(host, id)
+    }
+    fn uninstall(&self, host: &Host, app: &AppName) -> crate::local::Result<()> {
+        Real.uninstall(host, app)
     }
     fn upgrade(&self, host: &Host, app: &AppName) -> crate::local::Result<()> {
         super::upgrade(host, app, &real_binaries()).map(drop)
@@ -305,6 +333,17 @@ fn read_status(apps: &MergeApps) -> Option<&Status> {
 
 /// Sets up the App on `server` through [`MergeApps`], as Settings does, with `config` as Slice's config folder.
 fn set_up_through_slice(server: &Host2, config: &Path) -> MergeApps {
+    set_up_through_slice_until(server, config, |step| {
+        matches!(step, Step::Done { .. } | Step::Failed(_))
+    })
+}
+
+/// [`set_up_through_slice`] until the setup's step is one `done` accepts.
+fn set_up_through_slice_until(
+    server: &Host2,
+    config: &Path,
+    done: impl Fn(&Step) -> bool,
+) -> MergeApps {
     seams::install(Arc::new(Through {
         code: "code-one".into(),
         dir: config.to_owned(),
@@ -312,10 +351,7 @@ fn set_up_through_slice(server: &Host2, config: &Path) -> MergeApps {
     let mut apps = MergeApps::default();
     apps.start_setup("kk".into(), server.host.clone());
     settle(&mut apps, |a| {
-        matches!(
-            a.setup.as_ref().map(|s| &s.step),
-            Some(Step::Done { .. } | Step::Failed(_))
-        )
+        a.setup.as_ref().is_some_and(|s| done(&s.step))
     });
     apps
 }
@@ -351,25 +387,33 @@ fn am32_a_fresh_deploy_starts_the_service_and_a_second_upgrades_in_place() {
     assert_eq!(config["app_id"], 4242);
     assert_eq!(mode(&server.home().join(slice_core::merge_app::BIN)), 0o700);
 
-    // Again, with a hand-set field: the same App is upgraded in place, and the field stays.
-    let mut config = config;
-    config["interval_secs"] = 300.into();
-    fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    // Again, as GitHub does it: a second setup is a new App, with its own folder and service, while the first keeps
+    // its own until Slice stops it.
     let again = deploy(&server.host, &grant("code-two"), &real_binaries()).unwrap();
-    assert_eq!(again.app, kk());
-    assert_eq!(again.interval_secs, 300);
+    let kk2 = AppName::parse("slice-merge-kk-2").unwrap();
+    assert_eq!(again.app, kk2);
+    assert_eq!(again.app_id, 4243);
     assert_eq!(fs::read_to_string(dir.join("app.pem")).unwrap(), PEM);
-    let apps: Vec<_> = fs::read_dir(dir.parent().unwrap())
+    let mut apps: Vec<_> = fs::read_dir(dir.parent().unwrap())
         .unwrap()
         .flatten()
+        .map(|e| e.file_name().into_string().unwrap())
         .collect();
-    assert_eq!(apps.len(), 1, "one App folder");
+    apps.sort();
+    assert_eq!(apps, ["slice-merge-kk", "slice-merge-kk-2"]);
+    let unit2 = "slice-merge-slice-merge-kk-2.service";
+    assert!(
+        server
+            .calls()
+            .contains(&format!("systemctl --user restart {unit2}"))
+    );
+    // The first App's service runs on: only tried, so a stopped one would stay stopped.
     assert_eq!(
         server
             .calls()
             .matches(&format!("systemctl --user restart {unit}"))
             .count(),
-        2
+        1
     );
     // The staging folders are gone: only the installed binary is left beside them.
     let staging = server.home().join(slice_core::merge_app::STAGING);
@@ -377,6 +421,282 @@ fn am32_a_fresh_deploy_starts_the_service_and_a_second_upgrades_in_place() {
         .map(|d| d.flatten().filter(|e| e.path().is_dir()).count())
         .unwrap_or(0);
     assert_eq!(left, 0);
+}
+
+#[test]
+fn setting_up_again_keeps_the_old_app_listed_until_stop_and_remove_takes_it_off_the_server() {
+    let server = Host2::new("merge-real-again");
+    let config = tempfile::tempdir().unwrap();
+    let mut apps = set_up_through_slice(&server, config.path());
+    // Set up again, as Settings does: GitHub makes a new App.
+    seams::install(Arc::new(Through {
+        code: "code-two".into(),
+        dir: config.path().to_owned(),
+    }));
+    apps.start_setup("kk".into(), server.host.clone());
+    let kk2 = AppName::parse("slice-merge-kk-2").unwrap();
+    settle(
+        &mut apps,
+        |a| matches!(a.setup.as_ref().map(|s| &s.step), Some(Step::Done { set_up, .. }) if set_up.app == kk2),
+    );
+    let listed: Vec<(AppName, Option<AppName>)> = apps
+        .list
+        .iter()
+        .map(|a| (a.app.clone(), a.replaced_by.clone()))
+        .collect();
+    assert_eq!(listed, [(kk(), Some(kk2.clone())), (kk2.clone(), None)]);
+    assert_eq!(apps.for_owner("kk").unwrap().app, kk2);
+    assert!(
+        server.app_dir().join("app.pem").exists(),
+        "the old App still runs"
+    );
+
+    apps.remove(&kk(), &Login::parse("kk").unwrap());
+    settle(&mut apps, |a| a.removing.is_none());
+    assert_eq!(apps.remove_error, None);
+    assert_eq!(
+        apps.list.iter().map(|a| a.app.clone()).collect::<Vec<_>>(),
+        std::slice::from_ref(&kk2)
+    );
+    assert_eq!(apps.removed.as_ref().map(|a| a.app.clone()), Some(kk()));
+    let calls = server.calls();
+    assert!(
+        calls.contains("systemctl --user disable --now slice-merge-slice-merge-kk.service"),
+        "{calls}"
+    );
+    assert!(!server.app_dir().exists(), "its folder is moved aside");
+    let removed = server.home().join(".config/slice-merge/removed");
+    let kept: Vec<_> = fs::read_dir(&removed).unwrap().flatten().collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        fs::read_to_string(kept[0].path().join("app.pem")).unwrap(),
+        PEM,
+        "the key is never deleted"
+    );
+    // It was paused before it stopped, and the new App is untouched.
+    let pause: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(server.state_dir().join("pause.json")).unwrap())
+            .unwrap();
+    assert_eq!(pause["all"]["by"], "kk", "{pause}");
+    assert!(
+        server
+            .home()
+            .join(".config/slice-merge/apps/slice-merge-kk-2/app.pem")
+            .exists()
+    );
+    let list = fs::read_to_string(config.path().join(crate::merge_app::FILE)).unwrap();
+    assert!(!list.contains("\"slice-merge-kk\""), "{list}");
+    // Removing it again: the server no longer has it, so nothing is left to do.
+    assert_eq!(super::uninstall(&server.host, &kk()), Ok(()));
+}
+
+#[test]
+fn a_setup_whose_service_manager_doesnt_answer_keeps_the_code_and_try_again_installs_the_same_app()
+{
+    let server = Host2::new("merge-real-no-bus");
+    let config = tempfile::tempdir().unwrap();
+    // A systemctl that can't reach the user's manager, as on a server without a user bus.
+    let systemctl = server.tools.path().join("systemctl");
+    let working = fs::read_to_string(&systemctl).unwrap();
+    executable(
+        &systemctl,
+        "#!/bin/sh\necho 'Failed to connect to bus: No medium found' >&2\nexit 1\n",
+    );
+    let mut apps = set_up_through_slice(&server, config.path());
+    let Some(Step::Failed(e)) = apps.setup.as_ref().map(|s| &s.step) else {
+        panic!("{:?}", apps.setup);
+    };
+    assert!(e.contains("service manager doesn't answer"), "{e}");
+    assert!(server.github.requests().is_empty(), "the code is unspent");
+    assert!(apps.keeps_code("kk"));
+    assert!(apps.list.is_empty());
+
+    executable(&systemctl, &working);
+    seams::install(Arc::new(Through {
+        code: "code-unused".into(),
+        dir: config.path().to_owned(),
+    }));
+    apps.start_setup("kk".into(), server.host.clone());
+    settle(&mut apps, |a| {
+        matches!(
+            a.setup.as_ref().map(|s| &s.step),
+            Some(Step::Done { .. } | Step::Failed(_))
+        )
+    });
+    assert!(
+        matches!(
+            apps.setup.as_ref().map(|s| &s.step),
+            Some(Step::Done { .. })
+        ),
+        "{:?}",
+        apps.setup
+    );
+    assert_eq!(
+        server.github.requests(),
+        ["POST /app-manifests/code-one/conversions HTTP/1.1"],
+        "the kept code, not a new App"
+    );
+}
+
+#[test]
+fn an_install_that_fails_after_the_exchange_is_remembered_and_finished_by_an_upgrade() {
+    let server = Host2::new("merge-real-unfinished");
+    let config = tempfile::tempdir().unwrap();
+    // systemctl answers, but can't start the service.
+    let systemctl = server.tools.path().join("systemctl");
+    let working = fs::read_to_string(&systemctl).unwrap();
+    let dir = server.tools.path().display().to_string();
+    executable(
+        &systemctl,
+        &format!(
+            "#!/bin/sh\necho \"systemctl $*\" >> '{dir}/calls'\ncase \"$*\" in\n*\" restart \"*) echo 'Job failed.' >&2; exit 1;;\nesac\nexit 0\n"
+        ),
+    );
+    let mut apps = set_up_through_slice_until(&server, config.path(), |step| {
+        matches!(
+            step,
+            Step::Unfinished { .. } | Step::Done { .. } | Step::Failed(_)
+        )
+    });
+    let Some(Step::Unfinished {
+        set_up,
+        error,
+        key_saved: true,
+    }) = apps.setup.as_ref().map(|s| &s.step)
+    else {
+        panic!("{:?}", apps.setup);
+    };
+    assert_eq!((set_up.app.clone(), set_up.app_id), (kk(), 4242));
+    assert!(error.contains("Job failed"), "{error}");
+    assert_eq!(apps.list.len(), 1, "remembered");
+
+    executable(&systemctl, &working);
+    apps.finish_install(&kk());
+    settle(&mut apps, |a| {
+        a.upgrading.is_none() && read_status(a).is_some()
+    });
+    assert_eq!(apps.upgrade_error, None);
+    assert!(apps.setup.is_none());
+    assert_eq!(read_status(&apps).unwrap().service, Service::Running);
+}
+
+#[test]
+fn an_install_whose_answer_never_arrives_is_found_on_the_server_and_remembered() {
+    let server = Host2::new("merge-real-lost");
+    let config = tempfile::tempdir().unwrap();
+    // `slice-merge install` dies after its work, before it answers (as when ssh drops): `loginctl`, which it runs
+    // last, kills it once.
+    let dir = server.tools.path().display().to_string();
+    executable(
+        &server.tools.path().join("loginctl"),
+        &format!(
+            "#!/bin/sh\nif [ -e '{dir}/kill-once' ]; then rm '{dir}/kill-once'; kill -9 $PPID; fi\necho \"loginctl $*\" >> '{dir}/calls'\necho Linger=yes\n"
+        ),
+    );
+    fs::write(server.tools.path().join("kill-once"), "").unwrap();
+    let apps = set_up_through_slice(&server, config.path());
+    let Some(Step::Done { set_up, status }) = apps.setup.as_ref().map(|s| &s.step) else {
+        panic!("{:?}", apps.setup);
+    };
+    assert!(
+        !server.tools.path().join("kill-once").exists(),
+        "it was killed"
+    );
+    assert_eq!((set_up.app.clone(), set_up.app_id), (kk(), 4242));
+    assert_eq!(status.service, Service::Running);
+    assert_eq!(
+        apps.list.len(),
+        1,
+        "remembered, so Pause and Stop and remove reach it"
+    );
+    assert!(!apps.keeps_code("kk"), "the code is spent");
+    assert_eq!(server.github.requests().len(), 1);
+}
+
+#[test]
+fn try_again_with_a_kept_code_lists_with_the_staged_build_when_the_installed_one_predates_apps() {
+    let server = Host2::new("merge-real-old-build");
+    let config = tempfile::tempdir().unwrap();
+    // The installed slice-merge is a build from before `apps`: it answers with its usage and exit 1.
+    let old = server.home().join(slice_core::merge_app::BIN);
+    executable(
+        &old,
+        "#!/bin/sh\necho \"slice-merge: usage: slice-merge [--config <path> | --app <name>] <run | status>\" >&2\nexit 1\n",
+    );
+    seams::install(Arc::new(Through {
+        code: "unused".into(),
+        dir: config.path().to_owned(),
+    }));
+    let mut apps = MergeApps::default();
+    // A code an earlier setup kept, as an install whose answer was lost leaves one: Try again checks first.
+    apps.keep_code_for_scene("kk", Some(server.host.clone()));
+    apps.start_setup("kk".into(), server.host.clone());
+    settle(&mut apps, |a| {
+        matches!(
+            a.setup.as_ref().map(|s| &s.step),
+            Some(Step::Done { .. } | Step::Failed(_))
+        )
+    });
+    let Some(Step::Done { set_up, status }) = apps.setup.as_ref().map(|s| &s.step) else {
+        panic!("{:?}", apps.setup);
+    };
+    assert_eq!((set_up.app.clone(), set_up.app_id), (kk(), 4242));
+    assert_eq!(status.service, Service::Running);
+    assert_eq!(
+        server.github.requests(),
+        ["POST /app-manifests/scene/conversions HTTP/1.1"],
+        "Try again installed with the kept code"
+    );
+    assert!(!apps.keeps_code("kk"));
+}
+
+#[test]
+fn another_code_s_app_is_left_alone_after_a_lost_answer() {
+    let server = Host2::new("merge-real-teammate");
+    let config = tempfile::tempdir().unwrap();
+    // A teammate's App on the same host, installed by their Slice with their own code, and one an older build
+    // installed.
+    for (app, id, fingerprint) in [
+        (
+            "slice-merge-teammate",
+            9999,
+            Some(slice_core::fingerprint::code_fingerprint(
+                "a-teammates-code",
+            )),
+        ),
+        ("slice-merge-older", 9998, None),
+    ] {
+        let dir = server.home().join(".config/slice-merge/apps").join(app);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            serde_json::json!({"app_id": id, "key_path": dir.join("app.pem")}).to_string(),
+        )
+        .unwrap();
+        if let Some(fingerprint) = fingerprint {
+            fs::write(dir.join("installed"), fingerprint).unwrap();
+        }
+    }
+    // The install dies after its work, before it answers.
+    let dir = server.tools.path().display().to_string();
+    executable(
+        &server.tools.path().join("loginctl"),
+        &format!(
+            "#!/bin/sh\nif [ -e '{dir}/kill-once' ]; then rm '{dir}/kill-once'; kill -9 $PPID; fi\necho \"loginctl $*\" >> '{dir}/calls'\necho Linger=yes\n"
+        ),
+    );
+    fs::write(server.tools.path().join("kill-once"), "").unwrap();
+    let apps = set_up_through_slice(&server, config.path());
+    let Some(Step::Done { set_up, .. }) = apps.setup.as_ref().map(|s| &s.step) else {
+        panic!("{:?}", apps.setup);
+    };
+    assert_eq!((set_up.app.clone(), set_up.app_id), (kk(), 4242));
+    let listed: Vec<&str> = apps.list.iter().map(|a| a.app.as_str()).collect();
+    assert_eq!(
+        listed,
+        ["slice-merge-kk"],
+        "the teammate's App stays unknown"
+    );
 }
 
 #[test]
@@ -397,6 +717,7 @@ fn am31_the_key_ends_up_in_app_pem_and_nowhere_else() {
             app: kk(),
             app_id: 4242,
             host: server.host.clone(),
+            replaced_by: None,
         }
     );
     assert_eq!(status.service, Service::Running);
@@ -615,7 +936,7 @@ fn merge_app_over_real_ssh() {
     let tools = tools();
     let github = FakeGithub::start();
     let sshd = crate::remote::test_sshd::Sshd::start_with(&format!(
-        "ForceCommand env -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u XDG_DATA_HOME HOME={} SLICE_MERGE_TOOLS={} SLICE_MERGE_API_URL={} /bin/sh -c \"$SSH_ORIGINAL_COMMAND\"\n",
+        "ForceCommand env -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u XDG_DATA_HOME HOME={} SLICE_MERGE_TOOLS={} SLICE_MERGE_API_URL={} SLICE_MERGE_WATCH_SECS=0 /bin/sh -c \"$SSH_ORIGINAL_COMMAND\"\n",
         home.path().display(),
         tools.path().display(),
         github.url

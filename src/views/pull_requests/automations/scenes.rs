@@ -281,6 +281,7 @@ fn snapshots(s: &State) -> Vec<(u32, Snapshot)> {
                         description: String::new(),
                         summary: String::new(),
                         updated_at: 0,
+                        suite: String::new(),
                     }];
                     snap.labels = vec!["backend".into()];
                     snap.reviews = vec![approve("priya", &p.head_sha)];
@@ -305,12 +306,17 @@ fn merge_queue(s: &mut State, file: MergeRules) {
     );
     let file = RulesFile::Rules(file);
     let personal = merge_queue::personal(s);
-    let settings = merge_queue::settings_file(s);
+    // Shared rules use the repository's review settings (built in without a file, as the queue and the App do);
+    // personal rules this device's fallback.
+    let shared = merge_queue::queue(s)
+        .and_then(|q| q.settings.clone())
+        .unwrap_or(rules::SettingsFile::Missing);
+    let mine = merge_queue::review_settings(s);
     let entries = snapshots(s)
         .into_iter()
         .map(|(number, snap)| merge_queue::Entry {
             number,
-            decision: rules::decide(&file, &settings, &personal, &snap),
+            decision: rules::decide_with_personal_settings(&file, &shared, &mine, &personal, &snap),
             snap,
         })
         .collect();
@@ -438,9 +444,10 @@ fn bot_posts(s: &mut State) {
         at,
     };
     ui_mut(s).bots.posts = Some(vec![
+        // Re-reviewed after a push: the last score in the post is the one merge rules read (4).
         post(
             1482,
-            "**Confidence score: 4/5**\n\nSafe to merge after the nit.",
+            "Previous confidence score: 2/5\n\n**Confidence score: 4/5**\n\nSafe to merge after the nit.",
             400,
         ),
         post(
@@ -448,6 +455,8 @@ fn bot_posts(s: &mut State) {
             "Confidence score: 2 / 5. The retry loop never backs off.",
             300,
         ),
+        // Newer than its scored post: the merge rules still read 2 there.
+        post(1479, "Reviewed 1 new commit. No new comments.", 350),
         post(1475, "Greptile is reviewing this pull request…", 200),
         post(1471, "### Summary\nConfidence score: **5/5**", 100),
     ]);
@@ -494,6 +503,32 @@ pub fn scene_review_save(s: &mut State) {
     super::review::edit(s, &mut tx);
     super::review::scene_change(s, "coderabbitai[bot]", "Score: {n}/10", Some("payments/**"));
     super::review::save(s);
+}
+
+/// The file changed on GitHub after the review settings editor opened: the save dialog says so and offers Reload.
+pub fn scene_review_conflict(s: &mut State) {
+    scene_review(s);
+    bot_posts(s);
+    let mut tx = rune::Tx::default();
+    super::review::edit(s, &mut tx);
+    super::review::scene_change(s, "coderabbitai[bot]", "Score: {n}/10", Some("payments/**"));
+    // A teammate's commit, read by the queue while the editor stayed open.
+    if let Some(read) = s.github.live.as_mut().and_then(|l| l.merge.settings_read.as_mut()) {
+        read.blob = Some("d41c07be2f".into());
+    }
+    super::review::save(s);
+}
+
+/// The shared rules file changed on GitHub after the merge rule editor opened: the save dialog says so and offers
+/// Reload.
+pub fn scene_merge_conflict(s: &mut State) {
+    scene_merge_editor(s);
+    super::merge::set(s, |m| m.approvals = 2);
+    if let Some(read) = s.github.live.as_mut().and_then(|l| l.merge.read.as_mut()) {
+        read.blob = Some("e8a1f4c370".into());
+    }
+    let mut tx = rune::Tx::default();
+    super::merge::save(s, &mut tx);
 }
 
 /// A merge rule reading greptile's score while the review settings have no template for it.

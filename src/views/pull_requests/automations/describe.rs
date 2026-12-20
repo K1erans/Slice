@@ -5,7 +5,7 @@ use crate::automations::eval::{Need, Verdict};
 use crate::automations::risk::Tier;
 use crate::automations::{Action, Authors, Condition, Job, Rule};
 use crate::guide::DoorKind;
-use slice_core::rules::{BotScore, Mode, Score};
+use slice_core::rules::{BotScore, Bound, Mode, Score};
 
 /// What the draft in the editor is, for which conditions it may hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,7 +234,10 @@ pub(super) fn condition(c: &Condition) -> String {
             bot.at_least.0
         ),
         Condition::Jev(statements) => match statements.as_slice() {
-            [one] => format!("Jev: {} at least {}", one.statement, one.at_least.0),
+            [one] => match one.bound {
+                Bound::AtLeast(n) => format!("Jev: “{}” at least {}", one.statement, n.0),
+                Bound::AtMost(n) => format!("Jev: “{}” at most {}", one.statement, n.0),
+            },
             many => format!("Jev on {} statements", many.len()),
         },
         Condition::AllFilesReviewed => "you reviewed every file".into(),

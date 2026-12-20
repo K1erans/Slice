@@ -414,7 +414,7 @@ fn a_failed_save_keeps_the_dialog_and_the_editors_changes() {
         page::scene_merge_github(
             s,
             Ok(false),
-            Err("gh: .github/slice-merge.yml does not match 5b1f0c2e9a (HTTP 409)".into()),
+            Err("gh: Validation Failed (HTTP 422)".into()),
         )
     });
     click(&mut rt, "automations/merge/approvals/plus");
@@ -426,7 +426,7 @@ fn a_failed_save_keeps_the_dialog_and_the_editors_changes() {
         "kept open"
     );
     assert!(
-        shows(&rt, "does not match 5b1f0c2e9a (HTTP 409)"),
+        shows(&rt, "Validation Failed (HTTP 422)"),
         "GitHub's reason"
     );
     click(&mut rt, "automations/merge/save/cancel");
@@ -510,4 +510,336 @@ fn deleting_a_shared_rule_shows_its_removal_and_a_personal_one_asks_first() {
     click(&mut rt, "automations/merge/delete/confirm");
     assert!(personal(&rt).is_empty());
     assert!(rt.find("automations/merge/personal/0").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Saving against the file the edit started from (item 19)
+
+fn conflict_shown(rt: &Runtime<State>) -> bool {
+    rt.find("automations/merge/save/conflict").is_some()
+        && shows(rt, "The file changed since you started editing")
+}
+
+#[test]
+fn a_shared_rule_saved_after_the_file_changed_says_so_and_reloads_under_the_rule() {
+    let mut rt = open(page::scene_merge_conflict);
+    assert!(conflict_shown(&rt));
+    // Confirm is off: nothing is sent.
+    rt.click("automations/merge/save/confirm");
+    run(&mut rt, 0.5);
+    assert!(conflict_shown(&rt), "still waiting for a reload");
+    assert!(!shows(&rt, "Opened pull request #1490"));
+    click(&mut rt, "automations/merge/save/conflict/reload");
+    assert!(rt.find("automations/merge/save/diff").is_none(), "the dialog closed");
+    assert!(editor_open(&rt), "the rule stays in the editor");
+    assert_eq!(
+        text_of(&rt, "automations/merge/approvals/value").as_deref(),
+        Some("2"),
+        "with its edits"
+    );
+    // Now against the newest file.
+    click(&mut rt, "automations/editor/confirm");
+    assert!(rt.find("automations/merge/save/diff").is_some());
+    assert!(!conflict_shown(&rt));
+    click(&mut rt, "automations/merge/save/confirm");
+    for _ in 0..20 {
+        run(&mut rt, 0.1);
+    }
+    assert!(rt.find("automations/merge/opened").is_some(), "saved");
+}
+
+#[test]
+fn github_refusing_a_stale_shared_save_offers_to_reload() {
+    let mut rt = open(page::scene_merge_editor);
+    rt.update(|s, _| {
+        page::scene_merge_github(
+            s,
+            Ok(false),
+            Err("gh: .github/slice-merge.yml does not match 5b1f0c2e9a (HTTP 409) Slice made the branch \
+                 slice/merge-rules-1 on GitHub and left it there."
+                .into()),
+        )
+    });
+    click(&mut rt, "automations/merge/approvals/plus");
+    click(&mut rt, "automations/editor/confirm");
+    assert!(!conflict_shown(&rt), "the queue's read is the one the edit started from");
+    click(&mut rt, "automations/merge/save/confirm");
+    for _ in 0..20 {
+        run(&mut rt, 0.1);
+    }
+    assert!(conflict_shown(&rt));
+    assert!(rt.find("automations/merge/save/error").is_none());
+}
+
+#[test]
+fn the_conflict_scenes_show_the_callout() {
+    for scene in [page::scene_merge_conflict, page::scene_review_conflict] {
+        let mut rt = app();
+        rt.set_viewport((1440., 1500.), 1.);
+        rt.update(move |s, _| scene(s));
+        run(&mut rt, 0.3);
+        assert!(conflict_shown(&rt));
+        assert!(rt.find("automations/merge/save/conflict/reload").is_some());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The review settings' bot template live test (items 10, 25)
+
+/// The live test's line for pull request `pr` under bot row 0.
+fn live_line(rt: &Runtime<State>, pr: u32) -> Option<String> {
+    text_of(rt, &format!("automations/review/edit/bot/0/test/{pr}"))
+}
+
+fn review_editor_with(posts: Vec<crate::github::BotPost>) -> Runtime<State> {
+    let mut rt = app();
+    rt.set_viewport((1440., 2400.), 1.);
+    rt.update(move |s, _| {
+        page::scene_review_editor(s);
+        crate::views::pull_requests::automations::condition_scenes::bot_posts(s, posts.clone());
+    });
+    run(&mut rt, 0.3);
+    rt
+}
+
+fn greptile(pr: u32, text: &str, at: i64) -> crate::github::BotPost {
+    crate::github::BotPost {
+        pr,
+        author: "greptile-apps[bot]".into(),
+        text: text.into(),
+        at,
+    }
+}
+
+#[test]
+fn the_live_test_shows_the_newest_post_the_template_matches_on_each_pull_request() {
+    let rt = review_editor_with(vec![
+        // #7: the newest post has no score; the older one has, and the merge rules read it.
+        greptile(7, "Actionable comments posted: 2", 200),
+        greptile(7, "Confidence score: 4/5", 100),
+        // #8: two scored posts: the newest wins.
+        greptile(8, "Confidence score: 2/5", 90),
+        greptile(8, "Confidence score: 5/5", 80),
+        // #9: nothing matches.
+        greptile(9, "Reviewing…", 70),
+        greptile(9, "No issues found", 60),
+        // Another bot's score never counts for greptile.
+        crate::github::BotPost {
+            pr: 9,
+            author: "coderabbitai[bot]".into(),
+            text: "Confidence score: 5/5".into(),
+            at: 300,
+        },
+    ]);
+    assert_eq!(live_line(&rt, 7).as_deref(), Some("#7: 4"));
+    assert_eq!(live_line(&rt, 8).as_deref(), Some("#8: 2"));
+    assert_eq!(live_line(&rt, 9).as_deref(), Some("#9: no match"));
+    // Newest pull request first, each once.
+    let keys: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| e.key)
+        .filter(|k| {
+            k.strip_prefix("automations/review/edit/bot/0/test/")
+                .is_some_and(|rest| rest.parse::<u32>().is_ok())
+        })
+        .collect();
+    assert_eq!(
+        keys,
+        [7, 8, 9].map(|n| format!("automations/review/edit/bot/0/test/{n}"))
+    );
+}
+
+#[test]
+fn the_live_test_shows_the_number_read_from_each_post_the_last_match_in_it() {
+    let mut huge = "Confidence score: 1/5. ".repeat(5_000);
+    huge.push_str("Confidence score: 3/5");
+    let rt = review_editor_with(vec![
+        greptile(1, "Previous confidence score: 5/5. Confidence score: 2/5", 900),
+        greptile(2, "Confidence score: 3/5\n\nAfter the fix: Confidence score: 4.5/5", 800),
+        greptile(3, "  CONFIDENCE   SCORE :  1 / 5  ", 700),
+        greptile(4, "Confidence score: 4/5 and later Confidence score: -2/5", 600),
+        greptile(5, &huge, 500),
+        greptile(6, "", 400),
+        greptile(7, "   \n\t ", 300),
+        greptile(8, "Confidence score: 5/5 as quoted: `Confidence score: 1/5`", 200),
+    ]);
+    for (pr, want) in [
+        (1, "#1: 2"),
+        (2, "#2: 4.5"),
+        (3, "#3: 1"),
+        (4, "#4: 4"),
+        (5, "#5: 3"),
+        (6, "#6: no match"),
+        (7, "#7: no match"),
+        (8, "#8: 5"),
+    ] {
+        assert_eq!(live_line(&rt, pr).as_deref(), Some(want), "#{pr}");
+    }
+}
+
+#[test]
+fn the_live_test_reads_scores_as_slice_core_does() {
+    use slice_core::rules::bot;
+    let texts = [
+        "**Confidence score: 4/5**",
+        "Confidence score: 2 / 5. The retry loop never backs off.",
+        "> Confidence score: 5/5\n\nConfidence score: 1/5",
+        "~~Confidence score: 5/5~~ Confidence score: 1/5",
+        "Previous confidence score: 5/5. Confidence score: 2/5",
+        "Confidence score: 4/50",
+        "<!-- Confidence score: 5/5 --> Confidence score: 3/5",
+        "`Confidence score: 5/5` Confidence score: 3/5",
+    ];
+    let posts: Vec<_> = texts
+        .iter()
+        .enumerate()
+        .map(|(i, t)| greptile(100 + i as u32, t, 1000 - i as i64))
+        .collect();
+    let rt = review_editor_with(posts);
+    for (i, t) in texts.iter().enumerate() {
+        let pr = 100 + i as u32;
+        let want = match bot::find(&bot::clean(t), "Confidence score: {n}/5") {
+            Some(n) => format!("#{pr}: {n}"),
+            None => format!("#{pr}: no match"),
+        };
+        assert_eq!(live_line(&rt, pr), Some(want), "{t}");
+    }
+}
+
+#[test]
+fn the_editor_refuses_exactly_the_templates_the_settings_file_refuses() {
+    use slice_core::rules::parse_settings;
+    for template in [
+        "Confidence: {n}/5",
+        "{n}",
+        " {n} ",
+        "{n}/5",
+        "Score {n} and {n}",
+        "No placeholder",
+        "Score: {N}",
+    ] {
+        let yaml = format!(
+            "bots:\n  \"greptile-apps[bot]\": {{ find: {} }}\n",
+            serde_json::to_string(template.trim()).unwrap()
+        );
+        let refused = parse_settings(&yaml).err().map(|e| e.message);
+        let mut rt = app();
+        rt.set_viewport((1440., 2400.), 1.);
+        rt.update(|s, _| page::scene_review_editor(s));
+        run(&mut rt, 0.3);
+        click(&mut rt, "automations/review/edit/bot/1/remove");
+        click(&mut rt, "automations/review/edit/bot/0/find");
+        ctrl(&mut rt, 'a', false);
+        type_text(&mut rt, template);
+        run(&mut rt, 0.2);
+        let live = text_of(&rt, "automations/review/edit/bot/0/test/note");
+        click(&mut rt, "automations/review/edit/save");
+        let error = text_of(&rt, "automations/review/edit/error");
+        match &refused {
+            Some(why) => {
+                assert_eq!(
+                    live.as_deref(),
+                    Some(format!("The template won't work: {why}.").as_str()),
+                    "{template:?}"
+                );
+                assert_eq!(
+                    error.as_deref(),
+                    Some(format!("greptile-apps[bot]'s template won't work: {why}.").as_str()),
+                    "{template:?}"
+                );
+            }
+            None => {
+                assert!(
+                    !live.as_deref().unwrap_or_default().starts_with("The template won't work"),
+                    "{template:?}: {live:?}"
+                );
+                assert!(
+                    rt.find("automations/merge/save/diff").is_some(),
+                    "{template:?} saves: {error:?}"
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Which sensitive list each part uses (item 17)
+
+#[test]
+fn the_page_says_which_sensitive_list_each_part_uses() {
+    let on = |scene: fn(&mut State)| {
+        let mut rt = app();
+        rt.set_viewport((1440., 2400.), 1.);
+        rt.update(move |s, _| scene(s));
+        run(&mut rt, 0.3);
+        rt
+    };
+    let rt = on(page::scene_review_missing);
+    assert!(shows(&rt, "shared rules and the merge App use Slice’s built-in sensitive paths"));
+    assert!(shows(
+        &rt,
+        "Your personal rules, Automations and AI review use these until the repository has .github/slice-review.yml; \
+         shared rules use Slice’s built-in list, as the merge App does."
+    ));
+    let rt = on(page::scene_review);
+    assert!(shows(
+        &rt,
+        "Not in use: the repository's .github/slice-review.yml sets the sensitive paths. Your personal rules, \
+         Automations and AI review fall back to these if the file goes."
+    ));
+    let rt = on(page::scene_review_broken);
+    assert!(shows(&rt, "so everything uses Slice’s built-in sensitive paths until it is fixed."));
+}
+
+#[test]
+fn a_shared_drafts_preview_judges_with_the_repositorys_settings_and_a_personal_one_with_the_device_list() {
+    use slice_core::rules::{Changed, SettingsFile};
+    let mut rt = open(page::scene_merge_list);
+    rt.set_viewport((1440., 1600.), 1.);
+    rt.update(|s, _| {
+        let mut stored = engine::rules(s).clone();
+        stored.sensitive = vec!["src/payments/**".into()];
+        engine::save_rules(s, stored).unwrap();
+        let q = &mut s.github.live.as_mut().unwrap().merge;
+        q.settings = Some(SettingsFile::Missing);
+        for e in &mut q.entries {
+            e.snap.files = Some(vec![Changed {
+                path: "src/payments/charge.rs".into(),
+                added: 2,
+                removed: 1,
+            }]);
+        }
+    });
+    run(&mut rt, 0.2);
+    click(&mut rt, "automations/merge/add");
+    click(&mut rt, "automations/merge/scope/segment0");
+    click(&mut rt, "automations/editor/add-condition-trigger");
+    click(&mut rt, "automations/editor/add-condition/group/changes");
+    click(&mut rt, "automations/editor/add-condition/risk");
+    let verdict = "automations/preview/1482/verdict";
+    assert_eq!(
+        text_of(&rt, verdict).as_deref(),
+        Some("Doesn’t apply"),
+        "a shared rule judges risk with the built-in list, as the queue and the App do"
+    );
+    click(&mut rt, "automations/merge/scope/segment1");
+    assert_ne!(
+        text_of(&rt, verdict).as_deref(),
+        Some("Doesn’t apply"),
+        "a personal rule judges risk with this device's list"
+    );
+    // A review settings file wins over both.
+    rt.update(|s, _| {
+        s.github.live.as_mut().unwrap().merge.settings =
+            Some(SettingsFile::Settings(slice_core::rules::ReviewSettings {
+                sensitive: vec!["src/**".into()],
+                ..slice_core::rules::ReviewSettings::NONE
+            }));
+    });
+    run(&mut rt, 0.2);
+    assert_ne!(text_of(&rt, verdict).as_deref(), Some("Doesn’t apply"));
+    click(&mut rt, "automations/merge/scope/segment0");
+    assert_ne!(text_of(&rt, verdict).as_deref(), Some("Doesn’t apply"));
 }

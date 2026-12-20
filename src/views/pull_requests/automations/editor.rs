@@ -9,6 +9,7 @@ use rune_kit::{Kit, Select, SelectAppearance, SelectOption, TextInput};
 use super::{actions, conditions, merge, preview, ui, ui_mut};
 use crate::automations::{Action, Authors, Condition, Event, Rule, engine, store};
 use crate::state::State;
+use slice_core::rules::{Bound, Score};
 use crate::theme::{colors, ty};
 
 /// Height of the dialog's two columns: what the window leaves after the dialog's title and footer. The rule
@@ -32,8 +33,8 @@ pub(super) struct Editor {
     pub(super) merge: Option<super::merge::Settings>,
 }
 
-/// The text a condition is edited as. A Jev condition's is its statements, one per line; its minimum, and a bot
-/// score's fields, live beside the editor (`bots::Field`).
+/// The text a condition is edited as. A Jev condition's is its statements, one per line; each statement's number,
+/// and a bot score's fields, live beside the editor (`bots::Field`).
 pub(super) fn text_of(c: &Condition) -> String {
     match c {
         Condition::Author(Authors::List(who)) => who.join(", "),
@@ -64,9 +65,17 @@ fn split(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// A Jev statement's starting number when it should be true (`at_least`) and when it should be false (`at_most`),
+/// from TypeSafe's guidance.
+pub(super) const WHEN_TRUE: f64 = 0.7;
+pub(super) const WHEN_FALSE: f64 = 0.3;
+
+/// How a new Jev statement starts: it should be true, scoring at least [`WHEN_TRUE`].
+const NEW_STATEMENT: Bound = Bound::AtLeast(Score(WHEN_TRUE));
+
 /// Reads `text` into `c`. A number that isn't one leaves the number as it was; Save says so. A Jev statement keeps
-/// its minimum while its words stay, or, while the number of statements stays, while it stays on its line (an edit
-/// in place); any other takes the first statement's (0.8 when there is none).
+/// its direction and number while its words stay, or, while the number of statements stays, while it stays on its
+/// line (an edit in place); any other starts as [`NEW_STATEMENT`].
 pub(super) fn apply_text(c: &mut Condition, text: &str) {
     match c {
         Condition::Author(Authors::List(list))
@@ -85,9 +94,6 @@ pub(super) fn apply_text(c: &mut Condition, text: &str) {
             }
         }
         Condition::Jev(statements) => {
-            let first = statements
-                .first()
-                .map_or(slice_core::rules::Score(0.8), |s| s.at_least);
             let lines: Vec<&str> = text
                 .lines()
                 .map(str::trim)
@@ -99,11 +105,11 @@ pub(super) fn apply_text(c: &mut Condition, text: &str) {
                 .enumerate()
                 .map(|(j, line)| slice_core::rules::JevStatement {
                     statement: (*line).to_owned(),
-                    at_least: statements
+                    bound: statements
                         .iter()
                         .find(|s| s.statement == *line)
                         .or_else(|| statements.get(j).filter(|_| in_place))
-                        .map_or(first, |s| s.at_least),
+                        .map_or(NEW_STATEMENT, |s| s.bound),
                 })
                 .collect();
         }

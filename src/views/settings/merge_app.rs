@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use rune::{El, TextEdit, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Field, Kit, TextInput};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Field, Kit, TextInput};
 use slice_core::merge_app::{AppName, Login, Service, Status, install_url};
 
 use super::{group, page_title};
@@ -27,6 +27,8 @@ pub struct MergeAppUi {
     pub owner: TextEdit,
     /// The server, as `ssh` names it.
     pub host: TextEdit,
+    /// The App whose Stop and remove asks for confirmation.
+    pub confirm_remove: Option<AppName>,
 }
 
 /// A status read younger than this isn't read again when the page opens.
@@ -156,6 +158,18 @@ fn open_link(s: &mut State, url: &str, tx: &mut Tx) {
     }
 }
 
+/// Stop and remove, confirmed: pauses `app` as the viewer (else its owner), stops it on its server and forgets it.
+fn remove(s: &mut State, app: &AppName) {
+    s.settings_ui.merge_app.confirm_remove = None;
+    let by = viewer(s).or_else(|| {
+        let owner = s.merge_apps.list.iter().find(|a| &a.app == app)?;
+        Login::parse(&owner.owner).ok()
+    });
+    if let Some(by) = by {
+        s.merge_apps.remove(app, &by);
+    }
+}
+
 /// Pause everything (`pause`, keeping branches updated when the switch says so) or resume it on `app`'s server, as
 /// the viewer.
 fn send(s: &mut State, app: &AppName, pause: bool) {
@@ -250,8 +264,118 @@ fn upgrade_button(s: &State, a: &SetUp, status: Option<&Status>, k: &Kit, key: &
     )
 }
 
+/// Where GitHub keeps the App's Delete button, for the sentences that ask the user to delete it there.
+fn delete_on_github(app: &AppName) -> String {
+    format!("Delete it on GitHub too: Developer settings → GitHub Apps → {app} → Advanced.")
+}
+
+/// The name line: the App's name, a badge when one is given, then "owner · on host".
+fn name_line(a: &SetUp, badge: Option<El>, m: &crate::theme::Colors) -> El {
+    row()
+        .gap(6.0)
+        .center_y()
+        .min_w(0.0)
+        .child(
+            text(a.app.to_string())
+                .font(ty::LABEL_MEDIUM)
+                .color(m.fg)
+                .truncate(),
+        )
+        .children(badge)
+        .child(ui::meta_dot())
+        .child(
+            text(format!("{} · on {}", a.owner, a.host.as_str()))
+                .font(ty::META)
+                .color(m.fg_muted)
+                .truncate(),
+        )
+}
+
+/// A coral or gold line in a row.
+fn line(key: String, words: String, color: rune::Color) -> El {
+    text(words)
+        .key(key)
+        .font(ty::LABEL)
+        .color(color)
+        .wrap()
+        .w_full()
+}
+
+/// An App a later setup replaced: its status, a gold line saying it still runs and what to do, and Stop and remove
+/// from server ("Removing…" while it runs).
+fn replaced_row(s: &State, a: &SetUp, by: &AppName, k: &Kit) -> El {
+    let m = colors();
+    let key = format!("settings/merge-app/app/{}", a.app);
+    let (sentence, color) = status_text(s, a);
+    let badge = Badge::new("Replaced")
+        .variant(BadgeVariant::Warning)
+        .build(k)
+        .key(format!("{key}/replaced"));
+    let remove = remove_button(s, a, k, &key);
+    let mut info = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(name_line(a, Some(badge), &m))
+        .child(line(format!("{key}/status"), sentence, color))
+        .child(line(
+            format!("{key}/replaced-line"),
+            format!(
+                "Replaced by {by}, but it still runs on {} and can merge. Stop it there, then delete it on GitHub.",
+                a.host.as_str()
+            ),
+            m.warning,
+        ));
+    if let Some(e) = remove_error(s, a) {
+        info = info.child(line(format!("{key}/remove-error"), e.clone(), m.danger));
+    }
+    col()
+        .key(key.clone())
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(info)
+        .child(
+            row()
+                .key(format!("{key}/actions"))
+                .flex_wrap()
+                .gap(4.0)
+                .center_y()
+                .child(remove),
+        )
+}
+
+/// Stop and remove from server…, which asks first ("Removing…" while it runs).
+fn remove_button(s: &State, a: &SetUp, k: &Kit, key: &str) -> El {
+    let this = s.merge_apps.removing.as_ref() == Some(&a.app);
+    let label = if this {
+        "Removing…"
+    } else {
+        "Stop and remove from server…"
+    };
+    let app = a.app.clone();
+    small(label, ButtonVariant::Danger)
+        .disabled(s.merge_apps.busy())
+        .on_press(move |s: &mut State| s.settings_ui.merge_app.confirm_remove = Some(app.clone()))
+        .build(k)
+        .key(format!("{key}/remove"))
+}
+
+/// The last Stop and remove's error, when it was `a`'s.
+fn remove_error<'a>(s: &'a State, a: &SetUp) -> Option<&'a String> {
+    s.merge_apps
+        .remove_error
+        .as_ref()
+        .filter(|(x, _)| *x == a.app)
+        .map(|(_, e)| e)
+}
+
 /// One App: its name, owner and server, its version next to Slice's, status sentence, who paused, and its buttons.
 fn app_row(s: &State, a: &SetUp, k: &Kit) -> El {
+    if let Some(by) = &a.replaced_by {
+        return replaced_row(s, a, by, k);
+    }
     let m = colors();
     let key = format!("settings/merge-app/app/{}", a.app);
     let (sentence, color) = status_text(s, a);
@@ -301,35 +425,16 @@ fn app_row(s: &State, a: &SetUp, k: &Kit) -> El {
         .w_full()
         .min_w(0.0)
         .gap(2.0)
-        .child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .min_w(0.0)
-                .child(
-                    text(a.app.to_string())
-                        .font(ty::LABEL_MEDIUM)
-                        .color(m.fg)
-                        .truncate(),
-                )
-                .child(ui::meta_dot())
-                .child(
-                    text(format!("{} · on {}", a.owner, a.host.as_str()))
-                        .font(ty::META)
-                        .color(m.fg_muted)
-                        .truncate(),
-                )
-                .children(status.map(|st| {
-                    let color = if outdated(st) { m.warning } else { m.fg_muted };
-                    row().gap(6.0).center_y().child(ui::meta_dot()).child(
-                        text(version_line(st))
-                            .key(format!("{key}/version"))
-                            .font(ty::META)
-                            .color(color)
-                            .truncate(),
-                    )
-                })),
-        )
+        .child(name_line(a, None, &m).children(status.map(|st| {
+            let color = if outdated(st) { m.warning } else { m.fg_muted };
+            row().gap(6.0).center_y().child(ui::meta_dot()).child(
+                text(version_line(st))
+                    .key(format!("{key}/version"))
+                    .font(ty::META)
+                    .color(color)
+                    .truncate(),
+            )
+        })))
         .child(
             text(sentence)
                 .key(format!("{key}/status"))
@@ -363,7 +468,13 @@ fn app_row(s: &State, a: &SetUp, k: &Kit) -> El {
                 .w_full(),
         );
     }
+    if let Some(e) = remove_error(s, a) {
+        info = info.child(line(format!("{key}/remove-error"), e.clone(), m.danger));
+    }
     let upgrade = upgrade_button(s, a, status, k, &key);
+    // A status read that failed (the App isn't there, or its install never finished) gets a way out.
+    let remove = matches!(s.merge_apps.status.get(&a.app), Some(Reading::Failed(_)))
+        .then(|| remove_button(s, a, k, &key));
     // The App's own controls, then its setup links under them, both from the left on every row.
     let controls = row()
         .flex_wrap()
@@ -371,7 +482,8 @@ fn app_row(s: &State, a: &SetUp, k: &Kit) -> El {
         .center_y()
         .children(upgrade)
         .child(pause)
-        .children(keep.map(|k| k.mx(8.0)));
+        .children(keep.map(|k| k.mx(8.0)))
+        .children(remove);
     let links = row()
         .flex_wrap()
         .gap(4.0)
@@ -428,6 +540,37 @@ fn list(s: &State, k: &Kit) -> El {
                     .color(m.fg_muted)
                     .wrap()
                     .w_full(),
+                ),
+        );
+    }
+    if let Some(gone) = &s.merge_apps.removed {
+        rows.push(
+            row()
+                .key("settings/merge-app/removed")
+                .w_full()
+                .px(16.0)
+                .py(12.0)
+                .gap(16.0)
+                .center_y()
+                .child(
+                    text(format!(
+                        "{} is stopped on {} and its folder there is kept aside. {}",
+                        gone.app,
+                        gone.host.as_str(),
+                        delete_on_github(&gone.app)
+                    ))
+                    .font(ty::LABEL)
+                    .color(m.warning)
+                    .wrap()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+                )
+                .child(
+                    small("Dismiss", ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| s.merge_apps.dismiss_removed())
+                        .build(k)
+                        .key("settings/merge-app/removed/dismiss"),
                 ),
         );
     }
@@ -495,7 +638,7 @@ fn form(s: &State, k: &Kit) -> Vec<El> {
         && let Some(existing) = s.merge_apps.for_owner(o)
     {
         owner_help = format!(
-            "{} already has {} on {}. Setting up again replaces it here.",
+            "{} already has {} on {}. Setting up again creates a new App; the old one stays listed until you stop and remove it.",
             existing.owner,
             existing.app,
             existing.host.as_str()
@@ -629,10 +772,26 @@ fn body(line: String, color: rune::Color) -> El {
 }
 
 /// The running or finished setup.
-fn step(setup: &Setup, k: &Kit) -> El {
+fn step(s: &State, setup: &Setup, k: &Kit) -> El {
     let m = colors();
     let host = setup.host.as_str();
     match &setup.step {
+        Step::Preparing => step_block(
+            "preparing",
+            format!("Getting {host} ready"),
+            body(
+                format!(
+                    "Checking {host} and copying the App there, so GitHub only creates it once the server can run it. This takes a few seconds."
+                ),
+                m.fg_muted,
+            ),
+            vec![
+                small("Cancel", ButtonVariant::Ghost)
+                    .on_press(|s: &mut State| s.merge_apps.cancel_setup())
+                    .build(k)
+                    .key("settings/merge-app/cancel"),
+            ],
+        ),
         Step::Creating { url } => {
             let url = url.clone();
             step_block(
@@ -700,12 +859,117 @@ fn step(setup: &Setup, k: &Kit) -> El {
                 ],
             )
         }
+        Step::Unfinished {
+            set_up,
+            error,
+            key_saved: false,
+        } => {
+            let app = set_up.app.clone();
+            let forgetting = s.merge_apps.removing.as_ref() == Some(&app);
+            let error = match &s.merge_apps.remove_error {
+                Some((x, e)) if *x == app => e.clone(),
+                _ => error.clone(),
+            };
+            let forget = ui::primary_when_actionable(
+                Button::new(if forgetting {
+                    "Forgetting…"
+                } else {
+                    "Forget it"
+                })
+                .disabled(s.merge_apps.busy())
+                .on_press(move |s: &mut State| remove(s, &app)),
+                !s.merge_apps.busy(),
+                k,
+            )
+            .key("settings/merge-app/forget");
+            step_block(
+                "unfinished",
+                format!("{} can't run", set_up.app),
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .child(body(error, m.danger).key("settings/merge-app/unfinished/error"))
+                    .child(
+                        body(
+                            format!(
+                                "GitHub created it, but its key never reached {host}, so it can't be finished. Forget it here, then set up again. {}",
+                                delete_on_github(&set_up.app)
+                            ),
+                            m.fg_muted,
+                        )
+                        .key("settings/merge-app/unfinished/lost"),
+                    ),
+                vec![
+                    forget,
+                    Button::new("Close")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| s.merge_apps.cancel_setup())
+                        .build(k)
+                        .key("settings/merge-app/close"),
+                ],
+            )
+        }
+        Step::Unfinished { set_up, error, .. } => {
+            let app = set_up.app.clone();
+            let finishing = s.merge_apps.upgrading.as_ref() == Some(&app);
+            let error = match &s.merge_apps.upgrade_error {
+                Some((x, e)) if *x == app => e.clone(),
+                _ => error.clone(),
+            };
+            let finish = ui::primary_when_actionable(
+                Button::new(if finishing {
+                    "Finishing…"
+                } else {
+                    "Finish install"
+                })
+                .disabled(s.merge_apps.busy())
+                .on_press(move |s: &mut State| s.merge_apps.finish_install(&app)),
+                !s.merge_apps.busy(),
+                k,
+            )
+            .key("settings/merge-app/finish");
+            step_block(
+                "unfinished",
+                format!("{} isn't running yet", set_up.app),
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .child(body(error, m.danger).key("settings/merge-app/unfinished/error"))
+                    .child(body(
+                        format!(
+                            "GitHub created it and {host} has its key, so Slice keeps it in the list. Fix what the error says, then finish the install."
+                        ),
+                        m.fg_muted,
+                    )),
+                vec![
+                    finish,
+                    Button::new("Close")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| s.merge_apps.cancel_setup())
+                        .build(k)
+                        .key("settings/merge-app/close"),
+                ],
+            )
+        }
         Step::Failed(e) => {
             let (owner, host) = (setup.owner.clone(), setup.host.clone());
+            let mut text = col()
+                .w_full()
+                .gap(2.0)
+                .child(body(e.clone(), m.danger).key("settings/merge-app/failed/error"));
+            if s.merge_apps.keeps_code(&setup.owner) {
+                text = text.child(
+                    body(
+                        "GitHub already created the App. Try again installs that one, without opening GitHub, for up to an hour.".into(),
+                        m.fg_muted,
+                    )
+                    .key("settings/merge-app/failed/kept"),
+                );
+            }
             step_block(
                 "failed",
                 "Setup stopped".into(),
-                body(e.clone(), m.danger).key("settings/merge-app/failed/error"),
+                text,
                 vec![
                     small("Try again", ButtonVariant::Neutral)
                         .on_press(move |s: &mut State| {
@@ -723,10 +987,38 @@ fn step(setup: &Setup, k: &Kit) -> El {
     }
 }
 
+/// Stop and remove's confirmation.
+fn confirm_remove(s: &State, app: &AppName, k: &Kit, layer: &mut Vec<El>) {
+    let Some(a) = s.merge_apps.list.iter().find(|a| &a.app == app) else {
+        return;
+    };
+    let target = app.clone();
+    ui::confirm_dialog(
+        "settings/merge-app/confirm-remove",
+        format!("Stop and remove {app}?"),
+        "Stop and remove",
+        ui::ConfirmTone::Danger,
+    )
+    .description(format!(
+        "Slice pauses it, stops its service on {} and moves its folder there aside, key included. Then it no longer merges anything. {}",
+        a.host.as_str(),
+        delete_on_github(app)
+    ))
+    .enabled(!s.merge_apps.busy())
+    .on_confirm(move |s: &mut State| remove(s, &target))
+    .build(
+        |s: &mut State| s.settings_ui.merge_app.confirm_remove = None,
+        k,
+        layer,
+    );
+}
+
 pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    let _ = layer;
+    if let Some(app) = &s.settings_ui.merge_app.confirm_remove {
+        confirm_remove(s, app, k, layer);
+    }
     let setup = match &s.merge_apps.setup {
-        Some(setup) => vec![step(setup, k)],
+        Some(setup) => vec![step(s, setup, k)],
         None => form(s, k),
     };
     col()
@@ -751,6 +1043,7 @@ fn app(owner: &str, name: &str, id: u64, host: &str) -> SetUp {
         app: AppName::parse(name).expect("scene App name"),
         app_id: id,
         host: Host::parse(host).expect("scene host"),
+        replaced_by: None,
     }
 }
 
@@ -790,6 +1083,7 @@ pub fn scene_empty(s: &mut State) {
     s.settings_ui.merge_app = MergeAppUi {
         owner: TextEdit::new("acme"),
         host: TextEdit::new("devbox"),
+        ..MergeAppUi::default()
     };
     open(s);
 }
@@ -817,6 +1111,7 @@ pub fn scene_list(s: &mut State) {
     s.settings_ui.merge_app = MergeAppUi {
         owner: TextEdit::new("kk"),
         host: TextEdit::new("devbox"),
+        ..MergeAppUi::default()
     };
     open(s);
 }
@@ -862,6 +1157,90 @@ pub fn scene_done(s: &mut State) {
     );
 }
 
+/// Checking the server and copying the App there, before GitHub.
+pub fn scene_preparing(s: &mut State) {
+    with_setup(s, Step::Preparing);
+}
+
+/// GitHub made the App but its service didn't start: Finish install.
+pub fn scene_unfinished(s: &mut State) {
+    let set_up = app("acme", "slice-merge-acme", 102, "devbox");
+    s.merge_apps.list = vec![set_up.clone()];
+    s.merge_apps.status.insert(
+        set_up.app.clone(),
+        Reading::Failed("The merge App on devbox said: systemctl --user restart slice-merge-slice-merge-acme.service failed: Failed to connect to bus: No medium found".into()),
+    );
+    with_setup(
+        s,
+        Step::Unfinished {
+            set_up,
+            error: "The merge App on devbox said: systemctl --user restart slice-merge-slice-merge-acme.service failed: Failed to connect to bus: No medium found".into(),
+            key_saved: true,
+        },
+    );
+}
+
+/// GitHub made the App but its key never reached the server: Forget it. The App that runs for acme stays.
+pub fn scene_unfinished_lost(s: &mut State) {
+    let live = app("acme", "slice-merge-acme", 102, "devbox");
+    let lost = app("acme", "slice-merge-acme-2", 105, "devbox");
+    s.merge_apps
+        .status
+        .insert(live.app.clone(), read(status(&live)));
+    s.merge_apps.status.insert(
+        lost.app.clone(),
+        Reading::Failed("The merge App isn't installed on devbox.".into()),
+    );
+    s.merge_apps.list = vec![live, lost.clone()];
+    with_setup(
+        s,
+        Step::Unfinished {
+            set_up: lost,
+            error: "The merge App on devbox said: Can't create the App folder /home/kk/.config/slice-merge/apps/slice-merge-acme-2: No space left on device (os error 28)".into(),
+            key_saved: false,
+        },
+    );
+}
+
+/// The install failed before the server spent GitHub's code: Try again installs the same App.
+pub fn scene_failed_kept(s: &mut State) {
+    s.merge_apps.keep_code_for_scene("acme", None);
+    with_setup(
+        s,
+        Step::Failed("Slice couldn't copy the merge App to devbox. Check the free space in your home folder there.".into()),
+    );
+}
+
+/// Set up again made a new App for kk: the old one is listed as replaced until it is stopped and removed.
+pub fn scene_replaced(s: &mut State) {
+    let mut old = app("kk", "slice-merge-kk", 101, "devbox");
+    let new = app("kk", "slice-merge-kk-2", 104, "build-01");
+    old.replaced_by = Some(new.app.clone());
+    let apps = &mut s.merge_apps;
+    apps.status.insert(old.app.clone(), read(status(&old)));
+    apps.status.insert(new.app.clone(), read(status(&new)));
+    apps.list = vec![old, new];
+    s.settings_ui.merge_app = MergeAppUi {
+        owner: TextEdit::new("kk"),
+        host: TextEdit::new("devbox"),
+        ..MergeAppUi::default()
+    };
+    open(s);
+}
+
+/// Stop and remove asks first.
+pub fn scene_replaced_confirm(s: &mut State) {
+    scene_replaced(s);
+    s.settings_ui.merge_app.confirm_remove = Some(s.merge_apps.list[0].app.clone());
+}
+
+/// The old App is stopped and forgotten: delete it on GitHub too.
+pub fn scene_removed(s: &mut State) {
+    scene_replaced(s);
+    let old = s.merge_apps.list.remove(0);
+    s.merge_apps.removed = Some(old);
+}
+
 /// The deploy failed: no binary for the server's platform.
 pub fn scene_failed(s: &mut State) {
     with_setup(
@@ -882,6 +1261,7 @@ fn one_app(s: &mut State, status: impl FnOnce(&SetUp) -> Status) {
     s.settings_ui.merge_app = MergeAppUi {
         owner: TextEdit::new("kk"),
         host: TextEdit::new("devbox"),
+        ..MergeAppUi::default()
     };
     open(s);
 }

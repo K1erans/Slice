@@ -2,8 +2,9 @@
 //! it, and its editor. Sensitive paths, Jev skips, and each review bot's score template, tried live on the bot's
 //! recent posts (AM-17). Saved as a commit or a pull request through the merge rules' save dialog, after its diff.
 //!
-//! Without the file Slice uses this device's sensitive paths (the page's last section) and offers to create it. A
-//! broken file shows its line and can't be edited here until it is fixed on GitHub.
+//! Without the file shared verdicts use the built-in settings, as the merge App does, while personal rules,
+//! Automations and AI review use this device's sensitive paths (the page's last section); the section says so and
+//! offers to create the file. A broken file shows its line and can't be edited here until it is fixed on GitHub.
 
 use rune::{El, TextEdit, Tx, col, row, text};
 use rune_kit::{
@@ -40,6 +41,10 @@ struct Draft {
     bots: Vec<BotDraft>,
     /// The repository has no file yet: saving creates it.
     creating: bool,
+    /// The file's text when editing started, and its blob (`None`: there was no file). Saving replaces exactly
+    /// this version, so a teammate's newer commit is never written over.
+    old: String,
+    blob: Option<String>,
     /// Why the last save couldn't start.
     error: Option<String>,
 }
@@ -90,6 +95,9 @@ pub(super) fn edit(s: &mut State, tx: &mut Tx) {
         Read::Missing => (crate::merge_queue::review_settings(s), true),
         _ => return,
     };
+    let read = crate::merge_queue::queue(s).and_then(|q| q.settings_read.as_ref());
+    let old = read.and_then(|r| r.yaml.clone()).unwrap_or_default();
+    let blob = read.and_then(|r| r.blob.clone());
     let lines = |list: &[String]| TextEdit::new(list.join("\n"));
     let draft = Draft {
         sensitive: lines(&settings.sensitive),
@@ -103,13 +111,16 @@ pub(super) fn edit(s: &mut State, tx: &mut Tx) {
             })
             .collect(),
         creating,
+        old,
+        blob,
         error: None,
     };
     ui_mut(s).review.draft = Some(draft);
     bots::want(s, tx);
 }
 
-fn cancel(s: &mut State) {
+/// Drops the editor and its edits.
+pub(super) fn cancel(s: &mut State) {
     ui_mut(s).review.draft = None;
 }
 
@@ -141,6 +152,12 @@ fn globs(text: &str) -> Vec<String> {
     out
 }
 
+/// Why `find` can't be a bot template, in slice-core's words ("the template needs exactly one {n}"): the check the
+/// settings parser runs ([`rules::bot::validate`]), so the editor never accepts a template the file refuses.
+fn template_problem(find: &str) -> Option<String> {
+    rules::bot::validate(find).err()
+}
+
 /// The draft as settings, or what to fix first. Blank bot rows are left out.
 fn settings_of(d: &Draft) -> Result<ReviewSettings, String> {
     let mut bots: Vec<BotTemplate> = Vec::new();
@@ -157,10 +174,8 @@ fn settings_of(d: &Draft) -> Result<ReviewSettings, String> {
                 "Add the text {login}'s score sits in, with {{n}} for the score."
             ));
         }
-        if find.matches("{n}").count() != 1 {
-            return Err(format!(
-                "Put {{n}} once in {login}'s template, where the score goes."
-            ));
+        if let Some(why) = template_problem(find) {
+            return Err(format!("{login}'s template won't work: {why}."));
         }
         if bots
             .iter()
@@ -182,17 +197,15 @@ fn settings_of(d: &Draft) -> Result<ReviewSettings, String> {
     })
 }
 
-/// Opens the save dialog with the file's diff, or says why it can't.
+/// Opens the save dialog with the diff against the file as editing started, or says why it can't. The dialog says
+/// when the file has changed since.
 pub(super) fn save(s: &mut State) {
     let Some(d) = draft(s) else { return };
-    let creating = d.creating;
+    let (creating, old, blob) = (d.creating, d.old.clone(), d.blob.clone());
     let checked = settings_of(d).and_then(|settings| {
         rules::settings_to_yaml(&settings)
             .map_err(|e| format!("Slice can’t write these settings: {e}."))
     });
-    let read = crate::merge_queue::queue(s).and_then(|q| q.settings_read.as_ref());
-    let old = read.and_then(|r| r.yaml.clone()).unwrap_or_default();
-    let blob = read.and_then(|r| r.blob.clone());
     let result = checked.and_then(|yaml| {
         if yaml == old {
             return Err("Nothing changed in the review settings.".into());
@@ -520,7 +533,8 @@ fn bot_row(s: &State, i: usize, b: &BotDraft, k: &Kit) -> El {
         .child(live_test(s, &key, b))
 }
 
-/// The template tried on the bot's newest post on each recent pull request: "#142: 4" or "#137: no match".
+/// The template tried on the bot's posts on each recent pull request, as merge rules read them: the score in its
+/// newest post the template matches ("#142: 4"), or "#137: no match" when none does.
 fn live_test(s: &State, key: &str, b: &BotDraft) -> El {
     let m = colors();
     let key = format!("{key}/test");
@@ -567,8 +581,7 @@ fn live_test(s: &State, key: &str, b: &BotDraft) -> El {
             )
         }));
     }
-    let posts = bots.newest_by(from);
-    if posts.is_empty() {
+    if !bots.logins().iter().any(|(l, _)| l.eq_ignore_ascii_case(from)) {
         return c.child(says(format!(
             "{from} hasn't posted on the last {} pull requests. The template still works once it does.",
             bots::RECENT
@@ -580,23 +593,18 @@ fn live_test(s: &State, key: &str, b: &BotDraft) -> El {
                 .into(),
         ));
     }
-    if find.matches("{n}").count() != 1 {
-        return c.child(says("Put {n} once, where the score goes.".into()));
+    if let Some(why) = template_problem(find) {
+        return c.child(says(format!("The template won't work: {why}.")));
     }
     let mut c = c.child(
-        text(format!("{from}'s newest post on each pull request"))
+        text(format!("What merge rules read from {from}'s recent posts"))
             .font(ty::META)
             .color(m.fg_muted),
     );
-    for post in posts {
-        let found = rules::bot::find(&rules::bot::clean(&post.text), find);
+    for (pr, found) in bots.scores(from, find) {
         let (icon, color, line) = match found {
-            Some(n) => (
-                &icons::CIRCLE_CHECK,
-                m.success,
-                format!("#{}: {n}", post.pr),
-            ),
-            None => (&icons::MINUS, m.fg_faint, format!("#{}: no match", post.pr)),
+            Some(n) => (&icons::CIRCLE_CHECK, m.success, format!("#{pr}: {n}")),
+            None => (&icons::MINUS, m.fg_faint, format!("#{pr}: no match")),
         };
         c = c.child(
             row()
@@ -605,7 +613,7 @@ fn live_test(s: &State, key: &str, b: &BotDraft) -> El {
                 .child(rune::icon(icon, 14.0).color(color))
                 .child(
                     text(line)
-                        .key(format!("{key}/{}", post.pr))
+                        .key(format!("{key}/{pr}"))
                         .font(ty::LABEL)
                         .color(if found.is_some() { m.fg } else { m.fg_muted }),
                 ),
@@ -820,8 +828,9 @@ pub(super) fn section_view(s: &State, k: &Kit) -> El {
             &icons::FILE,
             Some("This repository has no review settings file yet"),
             format!(
-                "Slice uses this device's sensitive paths, set at the bottom of this page, until {SETTINGS_PATH} is \
-                 on {}. With the file, Slice, the merge App and your team read the same settings.",
+                "Until {SETTINGS_PATH} is on {}, shared rules and the merge App use Slice’s built-in sensitive \
+                 paths, and your personal rules, Automations and AI review use this device’s, set at the bottom of \
+                 this page. With the file, everyone reads the same settings.",
                 branch(s)
             ),
         )])),

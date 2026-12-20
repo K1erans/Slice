@@ -44,6 +44,9 @@ pub(super) struct Settings {
     pub(super) approvals: u32,
     /// The rule as it was before editing, by scope and name; `None` for a new rule.
     pub(super) was: Option<(Scope, String)>,
+    /// The shared file's blob when editing started (`Some(None)`: there was no file), the version a shared save
+    /// replaces; `None` when the file wasn't read yet.
+    pub(super) base: Option<Option<String>>,
 }
 
 /// The page's merge rule state (`AutomationsUi.merge`).
@@ -59,6 +62,8 @@ pub(super) struct MergeUi {
     opened: Option<(u32, String)>,
     /// Fixed GitHub answers for scenes and tests, which must not call GitHub.
     pub(super) canned: Option<Canned>,
+    /// The file a conflicted save asked to read again: its editor follows the newest version once the read lands.
+    pub(super) reload: Option<&'static str>,
 }
 
 /// The shared rules file as the merge queue last read it.
@@ -242,6 +247,9 @@ pub(super) fn door_callout(s: &State, k: &Kit) -> El {
 /// Opens the editor on merge rule `i` of `scope`, or on a new merge rule.
 pub(super) fn open(s: &mut State, which: Option<(Scope, usize)>) {
     let personal = personal(s);
+    let base = crate::merge_queue::queue(s)
+        .and_then(|q| q.read.as_ref())
+        .map(|r| r.blob.clone());
     let found = which.and_then(|(scope, i)| {
         let list = match scope {
             Scope::Shared => shared_rules(s),
@@ -256,6 +264,7 @@ pub(super) fn open(s: &mut State, which: Option<(Scope, usize)>) {
             method: r.merge_method,
             approvals: r.approvals,
             was: Some((*scope, r.name.clone())),
+            base: base.clone(),
         },
         None => Settings {
             // A file Slice can't read can't take a new rule.
@@ -267,6 +276,7 @@ pub(super) fn open(s: &mut State, which: Option<(Scope, usize)>) {
             method: methods(s).first().copied().unwrap_or_default(),
             approvals: 1,
             was: None,
+            base,
         },
     };
     let (name, conditions) = found.map_or_else(Default::default, |(_, r)| (r.name, r.conditions));
@@ -389,11 +399,12 @@ pub(super) fn save(s: &mut State, tx: &mut Tx) {
     let Some(m) = ed.merge.clone() else { return };
     let checked = problem(s, ed, &m).map_or_else(|| Ok(rule_of(ed, &m)), Err);
     let was = m.was.filter(|(scope, _)| *scope == m.scope).map(|(_, n)| n);
+    let base = m.base;
     let done = checked.and_then(|rule| {
         let warning = no_template(s, &rule.conditions);
         match m.scope {
             Scope::Personal => save_personal(s, rule, was, warning, tx),
-            Scope::Shared => save::start(s, save::Change::Put { rule, was }, warning),
+            Scope::Shared => save::start(s, save::Change::Put { rule, was, base }, warning),
         }
     });
     if let Err(why) = done

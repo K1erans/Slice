@@ -13,7 +13,7 @@ mod graphql;
 mod merge;
 pub(crate) mod merge_app;
 
-pub use merge::{BotPost, HeadFiles, RULES_PATH, RulesRead, SaveHow, Saved};
+pub use merge::{BotPost, Fetched, FilePatch, HeadFiles, PrRead, RULES_PATH, RulesRead, SaveHow, Saved};
 
 pub type Result<T> = std::result::Result<T, String>;
 

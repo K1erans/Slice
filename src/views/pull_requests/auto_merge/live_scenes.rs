@@ -59,6 +59,7 @@ fn ci(head: &str, state: CheckState) -> CommitCheck {
         description: String::new(),
         summary: String::new(),
         updated_at: SINCE + 600,
+        suite: String::new(),
     }
 }
 
@@ -259,6 +260,7 @@ pub(crate) fn set_up() -> crate::merge_app::SetUp {
         app: AppName::parse("slice-merge-acme").unwrap(),
         app_id: 101,
         host: crate::remote::Host::parse("devbox").unwrap(),
+        replaced_by: None,
     }
 }
 
@@ -457,4 +459,122 @@ fn open_log(s: &mut State) {
         .logs
         .insert((set_up().app, "acme/slice".into()), read(log()));
     s.prs_ui.auto_merge.live.show_log(true);
+}
+
+// --- Personal Jev (`auto-merge-live-jev-*`) ---
+
+/// The viewer's personal rule that asks Jev, beside [`personal`]'s.
+fn jev_rule() -> MergeRule {
+    let statement = |s: &str, at_least: f64| rules::JevStatement {
+        statement: s.into(),
+        bound: rules::Bound::AtLeast(rules::Score(at_least)),
+    };
+    MergeRule {
+        name: "Check it with Jev".into(),
+        mode: Mode::Ask,
+        merge_method: Method::Squash,
+        approvals: 0,
+        conditions: vec![Condition::Jev(vec![
+            statement("keeps card numbers out of logs", 0.8),
+            statement("retries a failed refund at most once", 0.7),
+        ])],
+    }
+}
+
+/// The queue with [`jev_rule`] too, its two statements in `states` on every pull request, and #1482 expanded.
+fn jev(s: &mut State, states: [rules::JevState; 2]) {
+    jev_under(s, RULES, states);
+}
+
+/// [`jev`] under the rules file `yaml`.
+fn jev_under(s: &mut State, yaml: &str, states: [rules::JevState; 2]) {
+    let file = file(Some(yaml));
+    let rule = jev_rule();
+    let statements = match &rule.conditions[0] {
+        Condition::Jev(list) => list.clone(),
+        _ => unreachable!("the rule is one Jev condition"),
+    };
+    let mut personal = personal();
+    personal.push(rule.clone());
+    let settings = rules::SettingsFile::Missing.or_device(Vec::new());
+    let entries = snapshots()
+        .into_iter()
+        .map(|(number, mut snap)| {
+            snap.jev = statements
+                .iter()
+                .zip(states.clone())
+                .map(|(s, state)| rules::JevResult {
+                    statement: s.statement.clone(),
+                    state,
+                })
+                .collect();
+            Entry {
+                number,
+                decision: rules::decide(&file, &settings, &personal, &snap),
+                snap,
+            }
+        })
+        .collect();
+    connected(
+        s,
+        MergeQueue {
+            file: Some(file),
+            entries,
+            jev_rules: vec![(rule.name, statements)],
+            ..MergeQueue::default()
+        },
+    );
+    s.prs_ui.auto_merge.live.expand(1482);
+}
+
+fn scored(chunk: &str, score: f64) -> rules::JevState {
+    rules::JevState::Scored(vec![rules::ChunkScore {
+        chunk: chunk.into(),
+        score,
+    }])
+}
+
+/// Slice scored both statements: one met, one under its minimum.
+pub(crate) fn jev_scored(s: &mut State) {
+    jev(
+        s,
+        [
+            scored("src/refunds/ledger.rs:41-88", 0.94),
+            scored("src/refunds/api.rs:12-30", 0.41),
+        ],
+    );
+}
+
+/// No Jev key is connected: the step waits with a link to Settings.
+pub(crate) fn jev_no_key(s: &mut State) {
+    let none = || rules::JevState::Unavailable(crate::merge_queue::JEV_NO_KEY.into());
+    jev(s, [none(), none()]);
+}
+
+/// Jev turned the key down.
+pub(crate) fn jev_refused(s: &mut State) {
+    let refused = || rules::JevState::Unavailable(crate::jev::REFUSED.into());
+    jev(s, [refused(), refused()]);
+}
+
+/// Slice is asking Jev.
+pub(crate) fn jev_running(s: &mut State) {
+    jev(s, [rules::JevState::Pending, rules::JevState::Pending]);
+}
+
+/// The shared rule Reviewed changes names the first statement, so on #1482 the merge App scored it and Slice the
+/// other: the App's line is marked, and Re-run stays for Slice's.
+pub(crate) fn jev_app(s: &mut State) {
+    let yaml = RULES.replace(
+        "      no_unresolved_threads: true\n",
+        "      no_unresolved_threads: true\n      jev:\n        - { statement: \"keeps card numbers out of logs\", at_least: 0.8 }\n",
+    );
+    jev_under(
+        s,
+        &yaml,
+        [
+            scored("src/refunds/ledger.rs:41-88", 0.94),
+            scored("src/refunds/api.rs:12-30", 0.83),
+        ],
+    );
 }

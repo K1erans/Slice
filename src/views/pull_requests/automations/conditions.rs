@@ -6,11 +6,11 @@ use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit, Menu,
     MenuEntry, MenuItem, Placement, SegmentedControl, TextArea, TextInput,
 };
-use slice_core::rules::{self, MergeRule, MergeRules, Mode, Score};
+use slice_core::rules::{self, Bound, MergeRule, MergeRules, Mode, Score};
 
 use super::bots::{self, Field, Slot};
 use super::describe::{Target, kind, kinds_for, target};
-use super::editor::{Editor, change, heading, text_mut, toggle_open, typed};
+use super::editor::{Editor, WHEN_FALSE, WHEN_TRUE, change, heading, text_mut, toggle_open, typed};
 use super::{ui, ui_mut};
 use crate::automations::risk::Tier;
 use crate::automations::{Authors, Condition};
@@ -78,9 +78,9 @@ fn value_of(c: &Condition, slot: Slot) -> String {
     match (c, slot) {
         (Condition::BotScore(bot), Slot::From) => bot.from.clone(),
         (Condition::BotScore(bot), Slot::Minimum) => number(bot.at_least.0),
-        (Condition::Jev(statements), Slot::Minimum) => {
-            number(statements.first().map_or(0.8, |s| s.at_least.0))
-        }
+        (Condition::Jev(statements), Slot::Statement(j)) => statements
+            .get(j)
+            .map_or_else(String::new, |st| number(st.bound.score().0)),
         _ => String::new(),
     }
 }
@@ -88,12 +88,8 @@ fn value_of(c: &Condition, slot: Slot) -> String {
 /// The typed text of condition `i`'s extra field, when it is still that condition's.
 fn extra<'a>(s: &'a State, ed: &Editor, i: usize, slot: Slot) -> Option<&'a Field> {
     let c = ed.draft.conditions.get(i)?;
-    let empty_jev = matches!(c, Condition::Jev(list) if list.is_empty());
     ui(s).bots.fields.iter().find(|f| {
-        f.rule == ed.draft.id
-            && f.index == i
-            && f.slot == slot
-            && (empty_jev || f.applied == value_of(c, slot))
+        f.rule == ed.draft.id && f.index == i && f.slot == slot && f.applied == value_of(c, slot)
     })
 }
 
@@ -139,8 +135,8 @@ fn extra_mut(s: &mut State, i: usize, slot: Slot) -> &mut TextEdit {
     &mut bots.fields[at].edit
 }
 
-/// Condition `i` follows its extra field's text: a Jev minimum sets every statement's. A minimum that isn't a number
-/// leaves the condition as it was.
+/// Condition `i` follows its extra field's text: a Jev statement's number sets that statement's minimum or maximum. A
+/// number that isn't one leaves the condition as it was.
 fn extra_typed(s: &mut State, i: usize, slot: Slot) {
     let Some(ed) = ui(s).editor.as_ref() else {
         return;
@@ -156,11 +152,9 @@ fn extra_typed(s: &mut State, i: usize, slot: Slot) {
                     bot.at_least = Score(v);
                 }
             }
-            (Condition::Jev(statements), Slot::Minimum) => {
-                if let Some(v) = minimum {
-                    for st in statements {
-                        st.at_least = Score(v);
-                    }
+            (Condition::Jev(statements), Slot::Statement(j)) => {
+                if let (Some(v), Some(st)) = (minimum, statements.get_mut(j)) {
+                    st.bound = st.bound.with_score(Score(v));
                 }
             }
             _ => return,
@@ -186,41 +180,84 @@ fn extra_typed(s: &mut State, i: usize, slot: Slot) {
     }
 }
 
-/// A Jev condition's statements follow their text, each keeping its own minimum (see `editor::apply_text`). The
-/// first statements typed take the minimum field's value, which may be typed before them.
-fn jev_typed(s: &mut State, i: usize) {
-    let was_empty = ui(s).editor.as_ref().is_some_and(|ed| {
-        matches!(ed.draft.conditions.get(i), Some(Condition::Jev(list)) if list.is_empty())
+/// Statement `j` of Jev condition `i` should be true (`at_least`) or false (`at_most`).
+fn should_be(s: &mut State, i: usize, j: usize, truth: bool) {
+    set(s, i, |c| {
+        if let Condition::Jev(statements) = c
+            && let Some(st) = statements.get_mut(j)
+        {
+            st.bound = directed(st.bound, truth);
+        }
     });
-    typed(s, i);
-    if was_empty {
-        extra_typed(s, i, Slot::Minimum);
+}
+
+/// `bound` turned to say the statement should be true (`at_least`) or false (`at_most`). The untouched default
+/// follows the direction (0.7 when true, 0.3 when false, from TypeSafe's guidance); any other number stays.
+fn directed(bound: Bound, truth: bool) -> Bound {
+    match (bound, truth) {
+        (Bound::AtMost(Score(v)), true) => {
+            Bound::AtLeast(Score(if v == WHEN_FALSE { WHEN_TRUE } else { v }))
+        }
+        (Bound::AtLeast(Score(v)), false) => {
+            Bound::AtMost(Score(if v == WHEN_TRUE { WHEN_FALSE } else { v }))
+        }
+        (same, _) => same,
     }
 }
 
-/// The Jev row's note: how statements are scored, or, when their minimums differ, each statement's minimum (the
-/// field shows the first's, and typing one there sets them all).
-fn jev_note(ed: &Editor, i: usize, key: &str) -> El {
+/// Each statement of Jev condition `i`, with whether it should be true or false and its number beside it.
+fn jev_statements(s: &State, ed: &Editor, i: usize, key: &str, k: &Kit) -> El {
+    let m = colors();
     let statements = match ed.draft.conditions.get(i) {
         Some(Condition::Jev(list)) => list.as_slice(),
         _ => &[],
     };
-    let mixed = statements.iter().any(|st| st.at_least != statements[0].at_least);
-    if !mixed {
-        return note("One statement per line. Jev scores the changed code against each, from 0 to 1.");
-    }
-    statements.iter().enumerate().fold(
-        col()
-            .w_full()
-            .gap(2.0)
-            .child(note("Minimums differ. A minimum typed here sets every statement’s.")),
-        |list, (j, st)| {
+    statements
+        .iter()
+        .enumerate()
+        .fold(col().w_full().gap(10.0), |list, (j, st)| {
+            let truth = matches!(st.bound, Bound::AtLeast(_));
             list.child(
-                note(&format!("At least {}: {}", number(st.at_least.0), st.statement))
-                    .key(format!("{key}/minimum/{j}")),
+                col()
+                    .key(format!("{key}/statement/{j}"))
+                    .w_full()
+                    .gap(4.0)
+                    .child(
+                        text(st.statement.clone())
+                            .font(ty::LABEL)
+                            .color(m.fg)
+                            .wrap()
+                            .w_full(),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                SegmentedControl::new(
+                                    &["Should be true", "Should be false"],
+                                    Some(usize::from(!truth)),
+                                )
+                                .label(format!("Whether “{}” should be true", st.statement))
+                                .fit()
+                                .on_pick(move |s: &mut State, choice: usize, _: &mut Tx| {
+                                    should_be(s, i, j, choice == 0)
+                                })
+                                .build(k)
+                                .key(format!("{key}/statement/{j}/direction")),
+                            )
+                            .child(row().w(128.0).child(extra_field(
+                                s,
+                                ed,
+                                i,
+                                Slot::Statement(j),
+                                None,
+                                k,
+                            ))),
+                    ),
             )
-        },
-    )
+        })
 }
 
 /// Why condition `i`'s extra fields can't be saved, if they can't.
@@ -242,9 +279,10 @@ pub(super) fn field_problem(s: &State, ed: &Editor, i: usize) -> Option<String> 
             }
             None
         }
-        Condition::Jev(_) if !matches!(minimum(Slot::Minimum), Some(v) if (0.0..=1.0).contains(&v)) => {
-            Some("Jev's minimum takes a number from 0 to 1.".into())
-        }
+        Condition::Jev(statements) => statements.iter().enumerate().find_map(|(j, st)| {
+            (!matches!(minimum(Slot::Statement(j)), Some(v) if (0.0..=1.0).contains(&v)))
+                .then(|| format!("Jev: “{}” takes a number from 0 to 1.", st.statement))
+        }),
         _ => None,
     }
 }
@@ -342,19 +380,24 @@ fn extra_field(
     trailing: Option<El>,
     k: &Kit,
 ) -> El {
-    let jev = matches!(ed.draft.conditions.get(i), Some(Condition::Jev(_)));
-    let (label, placeholder) = match slot {
-        Slot::From => ("From", "greptile-apps[bot]"),
-        Slot::Minimum if jev => ("At least", "0.8"),
-        Slot::Minimum => ("At least", "4"),
+    let (label, placeholder) = match (slot, ed.draft.conditions.get(i)) {
+        (Slot::From, _) => ("From", "greptile-apps[bot]"),
+        (Slot::Minimum, _) => ("At least", "4"),
+        (Slot::Statement(j), Some(Condition::Jev(list)))
+            if matches!(list.get(j), Some(st) if matches!(st.bound, Bound::AtMost(_))) =>
+        {
+            ("At most", "0.3")
+        }
+        (Slot::Statement(_), _) => ("At least", "0.7"),
     };
     let edit = extra(s, ed, i, slot).map_or_else(
         || TextEdit::new(extra_text(s, ed, i, slot)),
         |f| f.edit.clone(),
     );
     let part = match slot {
-        Slot::From => "from",
-        Slot::Minimum => "at-least",
+        Slot::From => "from".to_owned(),
+        Slot::Minimum => "at-least".to_owned(),
+        Slot::Statement(j) => format!("statement/{j}/score"),
     };
     let mut input = TextInput::new(&edit)
         .label(label.to_owned())
@@ -721,32 +764,19 @@ fn control(s: &State, ed: &Editor, i: usize, k: &Kit, layer: &mut Vec<El>) -> El
             .child(
                 TextArea::new(&ed.texts[i])
                     .label("Statements")
-                    .placeholder("Makes no network calls")
+                    .placeholder("Makes network calls")
                     .spellcheck(true)
                     .width(None)
                     .auto_grow(2, 6)
                     .on_edit(move |s: &mut State| text_mut(s, i))
-                    .on_change(move |s: &mut State, _: &mut Tx| jev_typed(s, i))
+                    .on_change(move |s: &mut State, _: &mut Tx| typed(s, i))
                     .build(k)
                     .key(format!("{key}/input")),
             )
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        row().w(128.0).child(extra_field(
-                            s,
-                            ed,
-                            i,
-                            Slot::Minimum,
-                            None,
-                            k,
-                        )),
-                    )
-                    .child(col().grow(1.0).shrink().min_w(0.0).child(jev_note(ed, i, &key))),
-            ),
+            .child(note(
+                "One statement per line. Jev scores how true each is of the changed code, from 0 to 1.",
+            ))
+            .child(jev_statements(s, ed, i, &key, k)),
         Condition::AllFilesReviewed => note("You marked every changed file viewed."),
         Condition::NoUnpublishedComments => {
             note("You have no drafted review comments waiting to be published.")

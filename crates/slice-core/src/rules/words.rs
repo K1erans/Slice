@@ -55,7 +55,17 @@ pub(super) fn door_kind(d: DoorKind) -> String {
     d.label().to_lowercase()
 }
 
-/// Waiting for the changed files (paths, counts, risk tier).
-pub(super) fn files_unknown(id: Id) -> Check {
-    Check::Unmet(Reason::waiting(id, "", "Changed files not read yet"))
+/// The changed files (paths, counts, risk tier) aren't known: Blocked when there are too many to read, so they never
+/// will be; Waiting otherwise.
+pub(super) fn files_unknown(id: Id, snap: &Snapshot) -> Check {
+    Check::Unmet(files_unknown_reason(id, snap))
+}
+
+/// [`files_unknown`]'s reason.
+pub(super) fn files_unknown_reason(id: Id, snap: &Snapshot) -> Reason {
+    if snap.too_many_files {
+        Reason::blocked(id, "", "Too many changed files to read")
+    } else {
+        Reason::waiting(id, "", "Changed files not read yet")
+    }
 }

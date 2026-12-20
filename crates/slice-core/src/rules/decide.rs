@@ -7,7 +7,7 @@ use super::review;
 use super::settings::{ReviewSettings, SETTINGS_PATH, SettingsFile};
 use super::snapshot::{CheckState, Mergeable, PrState, ReviewDecision, ReviewState, Snapshot};
 use super::verdict::{Reason, Verdict};
-use super::words::has_label;
+use super::words::{files_unknown_reason, has_label};
 
 /// The shared rules file as the caller found it on the default branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,6 +128,19 @@ pub fn decide(
     personal: &[MergeRule],
     snap: &Snapshot,
 ) -> Decision {
+    decide_with_personal_settings(file, settings, settings.in_force(), personal, snap)
+}
+
+/// [`decide`], with the personal rules judged under `personal_settings` instead of the shared file's: Slice judges
+/// shared rules with the repository's file (or the built-in settings when it has none), as the merge App does, and
+/// the viewer's own rules with this device's fallback.
+pub fn decide_with_personal_settings(
+    file: &RulesFile,
+    settings: &SettingsFile,
+    personal_settings: &ReviewSettings,
+    personal: &[MergeRule],
+    snap: &Snapshot,
+) -> Decision {
     let in_force = settings.in_force();
     let settings_broken = match settings {
         SettingsFile::Broken(error) => Some(Reason::blocked(
@@ -168,7 +181,8 @@ pub fn decide(
             (shared, skipped, rules.trusted.as_slice())
         }
     };
-    let (steps, warnings) = personal_steps(personal, shared.as_ref(), snap, trusted, in_force);
+    let (steps, warnings) =
+        personal_steps(personal, shared.as_ref(), snap, trusted, personal_settings);
     Decision {
         shared,
         skipped,
@@ -296,7 +310,15 @@ fn judge(rule: &MergeRule, snap: &Snapshot, ctx: &Ctx, floor: Floor) -> (Applies
         }),
         Check::Holds(_) | Check::Skips(_) => {}
     }
-    reasons.extend(unmet);
+    // A condition that says what a floor item already said (too many changed files) adds no line.
+    for reason in unmet {
+        if !reasons
+            .iter()
+            .any(|r| r.severity == reason.severity && r.text == reason.text)
+        {
+            reasons.push(reason);
+        }
+    }
     met.extend(held);
     (Applies::Yes(Verdict::from_reasons(reasons)), met)
 }
@@ -368,6 +390,9 @@ fn floor(snap: &Snapshot, rule: &MergeRule) -> Floor {
     } else {
         floor.reasons.extend(changes);
     }
+    if rule.mode == Mode::Automatic {
+        floor.reasons.extend(rules_changes(snap));
+    }
     if has_label(snap, DO_NOT_MERGE) {
         floor.reasons.push(Reason::blocked(
             Id::DoNotMerge,
@@ -381,6 +406,67 @@ fn floor(snap: &Snapshot, rule: &MergeRule) -> Floor {
 }
 
 const DO_NOT_MERGE: &str = "do-not-merge";
+
+/// Automatic rules only: one Blocked reason for each kind of file that decides how pull requests merge which the
+/// pull request changes, by new or old path, naming the first such path. Merging it would let it loosen the rules for
+/// itself and every pull request after it, so a person merges it. Paths compare ignoring ASCII case: a look-alike only
+/// costs a manual merge. Nothing when none is changed: like the head being known, that line would say nothing.
+fn rules_changes(snap: &Snapshot) -> Vec<Reason> {
+    let Some(files) = snap.files.as_deref() else {
+        return vec![files_unknown_reason(Id::RulesChange, snap)];
+    };
+    let paths: Vec<&str> = files
+        .iter()
+        .map(|f| f.path.as_str())
+        .chain(snap.moved_from.iter().map(String::as_str))
+        .collect();
+    KINDS
+        .iter()
+        .enumerate()
+        .filter_map(|(kind, what)| {
+            let path = paths.iter().find(|p| rules_kind(p) == Some(kind))?;
+            Some(Reason::blocked(
+                Id::RulesChange,
+                *path,
+                format!("Changes {what} ({path}): merge it in Slice or on GitHub"),
+            ))
+        })
+        .collect()
+}
+
+/// What each kind of rules file is, as [`rules_kind`] numbers them.
+const KINDS: [&str; 4] = [
+    "the merge rules",
+    "the review settings",
+    "a workflow",
+    "the code owners",
+];
+
+/// Which of [`KINDS`] `path` is, ignoring ASCII case.
+fn rules_kind(path: &str) -> Option<usize> {
+    let under_workflows = path
+        .get(..WORKFLOWS.len())
+        .is_some_and(|dir| dir.eq_ignore_ascii_case(WORKFLOWS))
+        && path.len() > WORKFLOWS.len();
+    if path.eq_ignore_ascii_case(RULES_PATH) {
+        Some(0)
+    } else if path.eq_ignore_ascii_case(SETTINGS_PATH) {
+        Some(1)
+    } else if under_workflows {
+        Some(2)
+    } else if CODEOWNERS.iter().any(|c| path.eq_ignore_ascii_case(c)) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// The shared rules file.
+const RULES_PATH: &str = ".github/slice-merge.yml";
+/// GitHub Actions workflows: a workflow can post any check result.
+const WORKFLOWS: &str = ".github/workflows/";
+/// Where GitHub reads code owners from.
+const CODEOWNERS: [&str; 3] = ["CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS"];
 
 /// GitHub's mergeability. A draft says nothing here: the state already did.
 fn mergeable(snap: &Snapshot, rule: &MergeRule) -> Option<Reason> {

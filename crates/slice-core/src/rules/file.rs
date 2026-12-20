@@ -3,9 +3,10 @@
 //!
 //! Globs name paths from the repository root. A bare name like `migrations` matches only a file of that name; write
 //! `migrations/**` for everything under the folder. A glob that could never match (`migrations/`, `./x`, `a//b`,
-//! `!x`) is an error, never a condition that silently stops holding.
+//! `!x`) is an error, never a condition that silently stops holding, and so, in `only_touches` and `never_touches`,
+//! is a bare name that could be a folder (`migrations`, `src/auth`): write `migrations/**` or `**/migrations`.
 
-use super::condition::{Authors, BotScore, Condition, JevStatement, Mode, Score};
+use super::condition::{Authors, BotScore, Bound, Condition, JevStatement, Mode, Score};
 use super::risk::Tier;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -123,8 +124,15 @@ pub fn parse(yaml: &str, options: ParseOptions) -> Result<MergeRules, ParseError
                 format!("two rules are named `{}`; names must be unique", name.value),
             ));
         }
-        let conditions = match rule.when {
-            Some(when) => conditions(when, rule.mode, options)?,
+        let conditions = match needs(rule.when, NO_CONDITIONS)? {
+            Some(when) => {
+                let place = Spanned::new((), when.referenced, when.defined);
+                let conditions = conditions(when.value, rule.mode, options)?;
+                if conditions.is_empty() {
+                    return Err(at(&place, NO_CONDITIONS.into()));
+                }
+                conditions
+            }
             None => Vec::new(),
         };
         rules.push(MergeRule {
@@ -254,8 +262,13 @@ struct RuleIn {
     #[serde(default)]
     merge_method: Method,
     approvals: u32,
-    when: Option<WhenIn>,
+    #[serde(default, deserialize_with = "given")]
+    when: Given<WhenIn>,
 }
+
+/// The error for a `when` with nothing under it (`when:`, `when: ~`, `when: {}`), which would otherwise read as no
+/// conditions and apply the rule to every pull request.
+const NO_CONDITIONS: &str = "when needs conditions; leave it out to apply to every pull request";
 
 /// A `when` key: `None` when absent, a `None` value when written with no value (`key:`, `key: ~`), which is an
 /// error rather than a condition quietly left out.
@@ -358,7 +371,8 @@ struct BotIn {
 #[serde(deny_unknown_fields)]
 struct JevIn {
     statement: Spanned<String>,
-    at_least: Spanned<f64>,
+    at_least: Option<Spanned<f64>>,
+    at_most: Option<Spanned<f64>>,
 }
 
 fn conditions(
@@ -398,13 +412,13 @@ fn conditions(
         );
     }
     if let Some(list) = needs(when.touches, "touches needs at least one glob")? {
-        out.push(Condition::ChangedPaths(globs(list, "touches")?));
+        out.push(Condition::ChangedPaths(globs(list, "touches", false)?));
     }
     if let Some(list) = needs(when.only_touches, "only_touches needs at least one glob")? {
-        out.push(Condition::OnlyTouches(globs(list, "only_touches")?));
+        out.push(Condition::OnlyTouches(globs(list, "only_touches", true)?));
     }
     if let Some(list) = needs(when.never_touches, "never_touches needs at least one glob")? {
-        out.push(Condition::NeverTouches(globs(list, "never_touches")?));
+        out.push(Condition::NeverTouches(globs(list, "never_touches", true)?));
     }
     if let Some(n) = needs(when.files_at_most, "files_at_most needs a number")? {
         out.push(Condition::FilesAtMost(n.value));
@@ -493,16 +507,33 @@ fn conditions(
             if item.statement.value.trim().is_empty() {
                 return Err(at(&item.statement, "a Jev statement can't be empty".into()));
             }
-            let at_least = score(&item.at_least)?;
-            if !(0.0..=1.0).contains(&at_least.0) {
+            let (number, bound, name): (_, fn(Score) -> Bound, _) =
+                match (item.at_least, item.at_most) {
+                    (Some(n), None) => (n, Bound::AtLeast, "minimum"),
+                    (None, Some(n)) => (n, Bound::AtMost, "maximum"),
+                    (None, None) => {
+                        return Err(at(
+                            &item.statement,
+                            "a Jev statement needs `at_least` or `at_most`".into(),
+                        ));
+                    }
+                    (Some(_), Some(n)) => {
+                        return Err(at(
+                            &n,
+                            "a Jev statement takes `at_least` or `at_most`, not both".into(),
+                        ));
+                    }
+                };
+            let limit = score(&number)?;
+            if !(0.0..=1.0).contains(&limit.0) {
                 return Err(at(
-                    &item.at_least,
-                    format!("a Jev minimum is between 0 and 1, not {}", at_least.0),
+                    &number,
+                    format!("a Jev {name} is between 0 and 1, not {}", limit.0),
                 ));
             }
             statements.push(JevStatement {
                 statement: item.statement.value,
-                at_least,
+                bound: bound(limit),
             });
         }
         out.push(Condition::Jev(statements));
@@ -548,14 +579,44 @@ fn names(list: List, key: &str) -> Result<Vec<String>, ParseError> {
         .collect()
 }
 
-fn globs(list: List, key: &str) -> Result<Vec<String>, ParseError> {
+/// Path globs, at least one, each checked. With `no_bare_names`, a glob that could name a folder or a file is refused
+/// too ([`folder_or_file`]).
+fn globs(list: List, key: &str, no_bare_names: bool) -> Result<Vec<String>, ParseError> {
     if list.value.is_empty() {
         return Err(empty(&list, key));
     }
     list.value
         .into_iter()
-        .map(|glob| checked_glob(glob, KEEP_OUT))
+        .map(|glob| {
+            let pattern = glob.value.trim();
+            let problem = glob_problem(pattern, KEEP_OUT)
+                .or_else(|| no_bare_names.then(|| folder_or_file(pattern)).flatten());
+            match problem {
+                Some(message) => Err(at(&glob, message)),
+                None => Ok(glob.value),
+            }
+        })
         .collect()
+}
+
+/// Why `pattern` (already trimmed) is ambiguous in `only_touches` and `never_touches`: with no wildcard (`*`, `?`)
+/// and no extension-like dot in its last segment (a dot after its first character and before its last, as in
+/// `Cargo.toml` or `src/auth.d`), it reads like a folder (`migrations`, `src/auth`, `.github`) but matches only a
+/// file of that name, so a rule meant to keep a folder out would let it through. A leading dot is no extension:
+/// `.github` and `.circleci` are folders as often as `.env` is a file. The parser can't tell which was meant, so it
+/// asks.
+fn folder_or_file(pattern: &str) -> Option<String> {
+    let last = pattern.rsplit('/').next().unwrap_or(pattern);
+    let dotted = last
+        .char_indices()
+        .any(|(at, c)| c == '.' && at > 0 && at + 1 < last.len());
+    if pattern.contains(['*', '?', '[']) || dotted {
+        return None;
+    }
+    Some(format!(
+        "glob `{pattern}` could be a folder: write `{pattern}/**` for everything in it, or `**/{pattern}` for a \
+         file of that name"
+    ))
 }
 
 /// The rules file's advice for a glob starting with `!`.
@@ -880,7 +941,10 @@ struct BotOut<'a> {
 #[derive(Serialize)]
 struct JevOut<'a> {
     statement: &'a str,
-    at_least: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at_least: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at_most: Option<f64>,
 }
 
 fn rule_out(rule: &MergeRule) -> Result<RuleOut<'_>, String> {
@@ -924,9 +988,16 @@ fn rule_out(rule: &MergeRule) -> Result<RuleOut<'_>, String> {
                 .replace(
                     statements
                         .iter()
-                        .map(|s| JevOut {
-                            statement: &s.statement,
-                            at_least: s.at_least.0,
+                        .map(|s| {
+                            let (at_least, at_most) = match s.bound {
+                                Bound::AtLeast(n) => (Some(n.0), None),
+                                Bound::AtMost(n) => (None, Some(n.0)),
+                            };
+                            JevOut {
+                                statement: &s.statement,
+                                at_least,
+                                at_most,
+                            }
                         })
                         .collect(),
                 )

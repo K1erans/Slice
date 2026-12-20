@@ -104,7 +104,7 @@ fn unknown_keys_are_errors_naming_their_line() {
         ("risk:\n  sensitiv: []\n", 2, "sensitiv"),
         ("jev:\n  skip: []\n  only: []\n", 3, "only"),
         (
-            "bots:\n  b:\n    find: \"{n}\"\n    at_least: 4\n",
+            "bots:\n  b:\n    find: \"Score {n}\"\n    at_least: 4\n",
             4,
             "at_least",
         ),
@@ -168,8 +168,15 @@ fn whitespace_padded_globs_and_logins_are_kept_as_written_and_still_work() {
 }
 
 #[test]
-fn a_bot_template_needs_exactly_one_n() {
-    for find in ["Confidence score: /5", "{n}/{n}", ""] {
+fn a_bot_template_needs_one_readable_n_and_text_around_it() {
+    for find in [
+        "Confidence score: /5",
+        "{n}/{n}",
+        "",
+        "{n}",
+        "**{n}**",
+        "`{n}`/5",
+    ] {
         let yaml = format!("bots:\n  b:\n    find: \"{find}\"\n");
         let e = err(&yaml);
         assert_eq!(e.line, 3, "{find:?}: {e}");
@@ -179,17 +186,17 @@ fn a_bot_template_needs_exactly_one_n() {
 
 #[test]
 fn a_bot_listed_twice_is_an_error_even_in_another_case() {
-    let e = err("bots:\n  b: { find: \"{n}\" }\n  \" B \": { find: \"{n}/5\" }\n");
+    let e = err("bots:\n  b: { find: \"Score {n}\" }\n  \" B \": { find: \"{n}/5\" }\n");
     assert_eq!(e.line, 3, "{e}");
     assert!(e.message.contains("twice"), "{e}");
-    let e = err("bots:\n  b: { find: \"{n}\" }\n  b: { find: \"{n}/5\" }\n");
+    let e = err("bots:\n  b: { find: \"Score {n}\" }\n  b: { find: \"{n}/5\" }\n");
     assert_eq!(e.line, 3, "{e}");
     assert!(e.message.contains("twice"), "{e}");
 }
 
 #[test]
 fn a_blank_bot_login_is_an_error() {
-    let e = err("bots:\n  \" \": { find: \"{n}\" }\n");
+    let e = err("bots:\n  \" \": { find: \"Score {n}\" }\n");
     assert_eq!(e.line, 2, "{e}");
     assert!(e.message.contains("login"), "{e}");
 }
@@ -266,7 +273,7 @@ fn settings_the_parser_refuses_are_not_written() {
             ..ReviewSettings::default()
         },
         ReviewSettings {
-            bots: vec![bot("b", "{n}"), bot("B", "{n}/5")],
+            bots: vec![bot("b", "Score {n}"), bot("B", "{n}/5")],
             ..ReviewSettings::default()
         },
     ];

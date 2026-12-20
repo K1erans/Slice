@@ -1,5 +1,5 @@
 use super::*;
-use crate::rules::condition::{Authors, BotScore, JevStatement, Score};
+use crate::rules::condition::{Authors, BotScore, Bound, JevStatement, Score};
 use crate::rules::risk::Tier;
 use std::time::{Duration, Instant};
 
@@ -89,7 +89,7 @@ fn the_design_docs_example_parses_to_the_expected_rules_and_round_trips() {
                     }),
                     Condition::Jev(vec![JevStatement {
                         statement: "makes no network calls".into(),
-                        at_least: Score(0.9),
+                        bound: Bound::AtLeast(Score(0.9)),
                     }]),
                 ],
             },
@@ -149,7 +149,7 @@ fn every_condition_comes_out_in_key_order_whatever_the_file_order_and_round_trip
             }),
             Condition::Jev(vec![JevStatement {
                 statement: "no network".into(),
-                at_least: Score(1.0),
+                bound: Bound::AtLeast(Score(1.0)),
             }]),
         ]
     );
@@ -177,12 +177,13 @@ fn a_minimal_file_takes_the_defaults() {
 }
 
 #[test]
-fn an_empty_when_and_an_empty_rules_list_are_allowed() {
+fn a_rule_without_when_and_an_empty_rules_list_are_allowed() {
     let rules = ok(
-        "version: 1\nrules:\n  - name: A\n    mode: ask\n    merge_method: rebase\n    approvals: 0\n    when: {}\n",
+        "version: 1\nrules:\n  - name: A\n    mode: ask\n    merge_method: rebase\n    approvals: 0\n",
     );
     assert_eq!(rules.rules[0].conditions, vec![]);
     assert_eq!(rules.rules[0].merge_method, Method::Rebase);
+    round_trips(&rules);
     assert_eq!(ok("version: 1\nrules: []\n").rules, vec![]);
     round_trips(&ok("version: 1\nrules: []\n"));
 }
@@ -696,26 +697,195 @@ fn every_glob_that_can_match_is_still_accepted() {
         "**",
         "*",
         "?",
-        "migrations",
         "migrations/**",
+        "**/migrations",
+        "**/Dockerfile",
+        "Cargo.toml",
+        "src/lib.rs",
         "src/**/*.rs",
         "**/*.md",
         ".github/**",
-        "docs/.hidden",
         "a.b/c..d",
+        "src/auth.d",
+        "x/.env.local",
         "...",
         "*.",
         "a/**/b",
         " src/** ",
-        "dir name/with space",
-        "tilde~/x",
-        "bang!",
+        "dir name/with space*",
+        "tilde~/x?",
+        "bang!*",
     ] {
         let rules = ok(&one_rule(&format!("      never_touches: [\"{glob}\"]\n")));
         assert_eq!(
             rules.rules[0].conditions,
             vec![Condition::NeverTouches(vec![glob.to_string()])],
             "{glob}"
+        );
+    }
+}
+
+/// Bare names with no wildcard and no extension-like dot in their last segment (none, or only a leading one): a
+/// folder or a file, the parser can't tell.
+const FOLDER_OR_FILE: [&str; 13] = [
+    ".github",
+    ".circleci",
+    ".env",
+    "src/.config",
+    "config/.secrets",
+    "docs/.hidden",
+    "migrations",
+    "src/auth",
+    "Dockerfile",
+    "Makefile",
+    "dir name/with space",
+    "tilde~/x",
+    "trailing.",
+];
+
+#[test]
+fn a_bare_name_in_only_or_never_touches_is_refused_on_its_line_with_both_readings() {
+    for key in ["only_touches", "never_touches"] {
+        for glob in FOLDER_OR_FILE {
+            let e = err(&one_rule(&format!(
+                "      {key}:\n        - docs/**\n        - \"  {glob} \"\n"
+            )));
+            assert_eq!(e.line, 9, "{key} {glob}: {e}");
+            assert_eq!(
+                e.message,
+                format!(
+                    "glob `{glob}` could be a folder: write `{glob}/**` for everything in it, or `**/{glob}` for a \
+                     file of that name"
+                ),
+                "{key} {glob}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_bare_name_is_still_a_file_name_in_touches() {
+    for glob in FOLDER_OR_FILE {
+        let rules = ok(&one_rule(&format!("      touches: [\"{glob}\"]\n")));
+        assert_eq!(
+            rules.rules[0].conditions,
+            vec![Condition::ChangedPaths(vec![glob.to_string()])],
+            "{glob}"
+        );
+    }
+}
+
+#[test]
+fn a_glob_that_can_never_match_keeps_its_own_advice_over_the_folder_one() {
+    let e = err(&one_rule("      only_touches: [\"migrations/\"]\n"));
+    assert!(e.message.contains("ends with a slash"), "{e}");
+    let e = err(&one_rule("      never_touches: [\"!migrations\"]\n"));
+    assert!(e.message.contains("`!`"), "{e}");
+}
+
+#[test]
+fn the_suggested_spellings_match_what_the_bare_name_could_mean() {
+    use crate::rules::glob::glob;
+    assert!(glob("migrations/**", "migrations/0042_drop_users.sql"));
+    assert!(glob("src/auth/**", "src/auth/session.rs"));
+    assert!(glob("**/Dockerfile", "Dockerfile"));
+    assert!(glob("**/Dockerfile", "deploy/Dockerfile"));
+    assert!(glob("**/migrations", "migrations"));
+    assert!(!glob("**/Dockerfile", "Dockerfile.dev"));
+}
+
+/// The tear test's scenario: `never_touches: [migrations, src/auth]` kept neither folder out of an automatic merge.
+#[test]
+fn never_touches_with_bare_folder_names_no_longer_lets_an_automatic_rule_merge() {
+    use crate::rules::{Changed, Mergeable, RulesFile, SettingsFile, Snapshot, Verdict, decide};
+    let snap = Snapshot {
+        author: "sam".into(),
+        base: "main".into(),
+        head_ref: "sam/x".into(),
+        head: "4f2a9c1".into(),
+        head_since: Some(1_000),
+        mergeable: Mergeable::Clean,
+        files: Some(vec![
+            Changed {
+                path: "migrations/0042_drop_users.sql".into(),
+                added: 3,
+                removed: 0,
+            },
+            Changed {
+                path: "src/auth/session.rs".into(),
+                added: 2,
+                removed: 0,
+            },
+        ]),
+        ..Snapshot::default()
+    };
+    let file = |globs: &str| match parse(
+        &automatic_rule(&format!("      never_touches: [{globs}]\n")),
+        ParseOptions::default(),
+    ) {
+        Ok(rules) => RulesFile::Rules(rules),
+        Err(e) => RulesFile::Broken(e),
+    };
+    let broken = file("\"migrations\", \"src/auth\"");
+    assert!(matches!(broken, RulesFile::Broken(_)), "{broken:?}");
+    let shared = decide(&broken, &SettingsFile::Missing, &[], &snap)
+        .shared
+        .expect("a broken file blocks");
+    assert!(
+        matches!(shared.verdict, Verdict::Blocked(_)),
+        "{:?}",
+        shared.verdict
+    );
+    assert_eq!(
+        decide(
+            &file("\"migrations/**\", \"src/auth/**\""),
+            &SettingsFile::Missing,
+            &[],
+            &snap
+        )
+        .shared,
+        None
+    );
+}
+
+/// rv1's scenario: `never_touches: [.circleci]` read as a file name, so a pull request changing
+/// `.circleci/config.yml` merged automatically. Now the name is refused and the broken file blocks.
+#[test]
+fn never_touches_with_a_bare_dot_folder_no_longer_lets_an_automatic_rule_merge() {
+    use crate::rules::{Changed, Mergeable, RulesFile, SettingsFile, Snapshot, Verdict, decide};
+    for (folder, path) in [
+        (".circleci", ".circleci/config.yml"),
+        (".github", ".github/dependabot.yml"),
+    ] {
+        let snap = Snapshot {
+            author: "sam".into(),
+            base: "main".into(),
+            head_ref: "sam/x".into(),
+            head: "4f2a9c1".into(),
+            head_since: Some(1_000),
+            mergeable: Mergeable::Clean,
+            files: Some(vec![Changed {
+                path: path.into(),
+                added: 1,
+                removed: 0,
+            }]),
+            ..Snapshot::default()
+        };
+        let rules = match parse(
+            &automatic_rule(&format!("      never_touches: [\"{folder}\"]\n")),
+            ParseOptions::default(),
+        ) {
+            Ok(rules) => RulesFile::Rules(rules),
+            Err(e) => RulesFile::Broken(e),
+        };
+        assert!(matches!(rules, RulesFile::Broken(_)), "{folder}: {rules:?}");
+        let shared = decide(&rules, &SettingsFile::Missing, &[], &snap)
+            .shared
+            .expect("a broken file blocks");
+        assert!(
+            matches!(shared.verdict, Verdict::Blocked(_)),
+            "{folder}: {:?}",
+            shared.verdict
         );
     }
 }
@@ -830,13 +1000,65 @@ fn personal_only_keys_are_refused_even_with_no_value() {
 }
 
 #[test]
-fn a_null_when_still_applies_to_every_pull_request() {
-    for when in ["    when:\n", "    when: ~\n", "    when: {}\n"] {
-        let rules = ok(&format!(
-            "version: 1\nrules:\n  - name: R\n    mode: ask\n    approvals: 1\n{when}"
-        ));
-        assert!(rules.rules[0].conditions.is_empty(), "{when}");
+fn a_when_with_nothing_under_it_is_an_error_on_its_line() {
+    for when in [
+        "    when:\n",
+        "    when: ~\n",
+        "    when: null\n",
+        "    when: {}\n",
+        "    when: {   }\n",
+        "    when:\n      # only_touches: [\"docs/**\"]\n",
+    ] {
+        for mode in ["ask", "automatic"] {
+            let e = err(&format!(
+                "version: 1\nrules:\n  - name: R\n    mode: {mode}\n    approvals: 1\n{when}"
+            ));
+            assert_eq!(e.line, 6, "{when:?}: {e}");
+            assert_eq!(
+                e.message, "when needs conditions; leave it out to apply to every pull request",
+                "{when:?}"
+            );
+        }
     }
+    // The second rule's empty `when` names its own line.
+    let e = err(
+        "version: 1\nrules:\n  - name: A\n    mode: ask\n    approvals: 1\n    when:\n      lines_under: 3\n  - name: B\n    mode: ask\n    approvals: 1\n    when: {}\n",
+    );
+    assert_eq!(e.line, 11, "{e}");
+}
+
+/// The tear test's scenario: commenting out a docs-only rule's only condition made it merge a 400-line auth change.
+#[test]
+fn an_automatic_rule_with_its_conditions_commented_out_merges_nothing() {
+    use crate::rules::{Changed, Mergeable, RulesFile, SettingsFile, Snapshot, Verdict, decide};
+    let yaml = "version: 1\nrules:\n  - name: Docs\n    mode: automatic\n    approvals: 0\n    when:\n      # only_touches: [\"docs/**\"]\n";
+    let file = match parse(yaml, ParseOptions::default()) {
+        Ok(rules) => RulesFile::Rules(rules),
+        Err(e) => RulesFile::Broken(e),
+    };
+    assert!(matches!(file, RulesFile::Broken(_)), "{file:?}");
+    let snap = Snapshot {
+        author: "sam".into(),
+        base: "main".into(),
+        head_ref: "sam/x".into(),
+        head: "4f2a9c1".into(),
+        head_since: Some(1_000),
+        mergeable: Mergeable::Clean,
+        files: Some(vec![Changed {
+            path: "src/auth/login.rs".into(),
+            added: 400,
+            removed: 0,
+        }]),
+        ..Snapshot::default()
+    };
+    let shared = decide(&file, &SettingsFile::Missing, &[], &snap)
+        .shared
+        .expect("a broken file blocks");
+    assert!(
+        matches!(shared.verdict, Verdict::Blocked(_)),
+        "{:?}",
+        shared.verdict
+    );
 }
 
 #[test]
@@ -982,6 +1204,8 @@ fn to_yaml_refuses_what_parse_would_refuse_or_read_back_differently() {
         single(vec![Condition::RiskTier(vec![])]),
         single(vec![Condition::NeverTouches(strings(&["/abs"]))]),
         single(vec![Condition::NeverTouches(strings(&["migrations/"]))]),
+        single(vec![Condition::NeverTouches(strings(&["migrations"]))]),
+        single(vec![Condition::OnlyTouches(strings(&["src/auth"]))]),
         single(vec![Condition::BotScore(BotScore {
             from: "b".into(),
             at_least: Score(f64::NAN),
@@ -997,7 +1221,7 @@ fn to_yaml_refuses_what_parse_would_refuse_or_read_back_differently() {
         },
         single(vec![Condition::Jev(vec![JevStatement {
             statement: "s".into(),
-            at_least: Score(2.0),
+            bound: Bound::AtLeast(Score(2.0)),
         }])]),
     ];
     let mut blank = single(vec![]);
@@ -1013,7 +1237,7 @@ fn to_yaml_refuses_what_parse_would_refuse_or_read_back_differently() {
     // A Jev condition in an automatic rule is judged as the reader with Jev allowed judges it.
     let mut jev = single(vec![Condition::Jev(vec![JevStatement {
         statement: "s".into(),
-        at_least: Score(0.5),
+        bound: Bound::AtLeast(Score(0.5)),
     }])]);
     jev.rules[0].mode = Mode::Automatic;
     round_trips(&jev);
@@ -1069,4 +1293,116 @@ fn the_parsers_own_wording_never_reaches_the_reader() {
     let tier = err(&one_rule("      risk_tier: [Full]\n"));
     assert!(tier.message.contains("`Full`"), "{tier}");
     assert!(tier.message.contains("trivial"), "{tier}");
+}
+
+#[test]
+fn a_jev_statement_takes_at_most() {
+    let rules = ok(&one_rule(
+        "      jev:\n        - { statement: makes network calls, at_most: 0.3 }\n        - { statement: is tested, at_least: 0.7 }\n",
+    ));
+    assert_eq!(
+        rules.rules[0].conditions,
+        vec![Condition::Jev(vec![
+            JevStatement {
+                statement: "makes network calls".into(),
+                bound: Bound::AtMost(Score(0.3)),
+            },
+            JevStatement {
+                statement: "is tested".into(),
+                bound: Bound::AtLeast(Score(0.7)),
+            },
+        ])]
+    );
+    for edge in ["0", "1", "0.0", "1.0"] {
+        ok(&one_rule(&format!(
+            "      jev:\n        - {{ statement: s, at_most: {edge} }}\n"
+        )));
+    }
+}
+
+#[test]
+fn a_jev_statement_needs_exactly_one_of_at_least_and_at_most() {
+    let e = err(&one_rule(
+        "      jev:\n        - statement: s\n          at_least: 0.7\n          at_most: 0.3\n",
+    ));
+    assert_eq!(
+        (e.line, e.message.as_str()),
+        (
+            10,
+            "a Jev statement takes `at_least` or `at_most`, not both"
+        )
+    );
+    let e = err(&one_rule("      jev:\n        - { statement: s }\n"));
+    assert_eq!(
+        (e.line, e.message.as_str()),
+        (8, "a Jev statement needs `at_least` or `at_most`")
+    );
+    let e = err(&one_rule(
+        "      jev:\n        - { statement: a, at_most: 0.3 }\n        - statement: b\n",
+    ));
+    assert_eq!(e.line, 9, "{e}");
+}
+
+#[test]
+fn a_jev_maximum_is_a_finite_number_within_zero_and_one() {
+    for (bad, message) in [
+        ("1.5", "a Jev maximum is between 0 and 1, not 1.5"),
+        ("-0.1", "a Jev maximum is between 0 and 1, not -0.1"),
+        (".nan", "a score must be a number, not NaN"),
+        (".inf", "a score must be a number, not inf"),
+    ] {
+        let e = err(&one_rule(&format!(
+            "      jev:\n        - {{ statement: s, at_most: {bad} }}\n"
+        )));
+        assert_eq!((e.line, e.message.as_str()), (8, message), "{bad}");
+    }
+    let e = err(&one_rule(
+        "      jev:\n        - { statement: s, at_most: \"0.3\" }\n",
+    ));
+    assert_eq!(e.line, 8, "{e}");
+}
+
+#[test]
+fn to_yaml_writes_the_bound_that_is_set() {
+    let rules = single(vec![Condition::Jev(vec![
+        JevStatement {
+            statement: "makes network calls".into(),
+            bound: Bound::AtMost(Score(0.3)),
+        },
+        JevStatement {
+            statement: "is tested".into(),
+            bound: Bound::AtLeast(Score(0.7)),
+        },
+    ])]);
+    let yaml = to_yaml(&rules).unwrap();
+    assert!(yaml.contains("at_most: 0.3"), "{yaml}");
+    assert!(yaml.contains("at_least: 0.7"), "{yaml}");
+    assert_eq!(yaml.matches("at_most").count(), 1, "{yaml}");
+    assert_eq!(yaml.matches("at_least").count(), 1, "{yaml}");
+    round_trips(&rules);
+    let bad = single(vec![Condition::Jev(vec![JevStatement {
+        statement: "s".into(),
+        bound: Bound::AtMost(Score(-1.0)),
+    }])]);
+    assert!(to_yaml(&bad).expect_err("out of range").contains("line "));
+}
+
+#[test]
+fn a_saved_jev_statement_reads_back_with_its_bound() {
+    let old = r#"{"statement":"makes no network calls","at_least":0.9}"#;
+    assert_eq!(
+        serde_json::from_str::<JevStatement>(old).unwrap(),
+        JevStatement {
+            statement: "makes no network calls".into(),
+            bound: Bound::AtLeast(Score(0.9)),
+        }
+    );
+    let new = JevStatement {
+        statement: "makes network calls".into(),
+        bound: Bound::AtMost(Score(0.3)),
+    };
+    let json = serde_json::to_string(&new).unwrap();
+    assert_eq!(json, r#"{"statement":"makes network calls","at_most":0.3}"#);
+    assert_eq!(serde_json::from_str::<JevStatement>(&json).unwrap(), new);
+    assert!(serde_json::from_str::<JevStatement>(r#"{"statement":"s"}"#).is_err());
 }

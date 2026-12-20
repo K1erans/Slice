@@ -4,6 +4,7 @@ pub mod actions;
 mod command;
 pub mod context;
 pub mod exec;
+pub mod fingerprint;
 #[cfg(any(test, feature = "fixture"))]
 pub mod fixture;
 pub mod harness;

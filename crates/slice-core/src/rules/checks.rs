@@ -98,20 +98,22 @@ pub(super) fn declared_door_matches(snap: &Snapshot, trusted: &[String]) -> Chec
 pub(super) struct CheckResult<'a> {
     /// The name, trimmed.
     pub name: &'a str,
-    /// The worst of the newest check run and the newest status by this name.
+    /// The worst of the newest result in each group reporting this name: each check suite's runs, and the statuses.
     pub state: CheckState,
     /// Branch protection requires either of them.
     pub required: bool,
 }
 
-/// Each name reported on the head, in the order names first appear. A name reported both as a check run and as a
-/// status takes the worse of the two newest: failed or cancelled over pending over passed.
+/// Each name reported on the head, in the order names first appear. Results group by kind, name and check suite
+/// ([`CommitCheck::suite`]); the last of a group in snapshot order (oldest first) counts, so a re-run replaces the run
+/// before it. A name reported by several groups (two workflows' `test` jobs, another App's run, a status) takes the
+/// worst: failed over cancelled over pending over passed, so a passing run never hides a failed one.
 pub(super) fn results_on_head(snap: &Snapshot) -> Vec<CheckResult<'_>> {
     let mut newest: Vec<&CommitCheck> = Vec::new();
     for c in on_head(snap) {
         match newest
             .iter_mut()
-            .find(|n| n.kind == c.kind && n.name.trim() == c.name.trim())
+            .find(|n| n.kind == c.kind && n.suite == c.suite && n.name.trim() == c.name.trim())
         {
             Some(n) => *n = c,
             None => newest.push(c),

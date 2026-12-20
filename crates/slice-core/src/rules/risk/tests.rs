@@ -1,4 +1,4 @@
-use super::{Tier, defaults, tier};
+use super::{Tier, defaults, size, tier, tier_with_renames};
 use crate::rules::snapshot::Changed;
 
 fn file(path: &str, added: usize, removed: usize) -> Changed {
@@ -81,11 +81,100 @@ fn a_sensitive_path_makes_even_a_tiny_change_full() {
 }
 
 #[test]
-fn noise_files_count_for_nothing() {
+fn lock_files_count_for_no_size() {
+    let files = vec![
+        file("src/main.rs", 3, 0),
+        file("Cargo.lock", 500, 400),
+        file("web/package-lock.json", 9000, 0),
+        file("go.sum", 0, 70),
+    ];
+    assert_eq!(size(&files), (3, 1));
+    assert_eq!(tier(&files, &defaults()), Tier::Trivial);
+}
+
+#[test]
+fn minified_bundled_and_map_files_count_toward_size() {
+    for path in [
+        "web/app.min.js",
+        "static/site.min.css",
+        "out/main.bundle.js",
+        "out/main.js.map",
+    ] {
+        let files = vec![file("src/main.rs", 3, 0), file(path, 40, 2)];
+        assert_eq!(size(&files), (45, 2), "{path}");
+        assert_eq!(tier(&files, &defaults()), Tier::Lite, "{path}");
+    }
+    let mut many = vec![file("src/main.rs", 1, 0)];
+    many.extend((0..60).map(|i| file(&format!("web/b{i}.min.js"), 1, 0)));
+    assert_eq!(size(&many), (61, 61));
+    assert_eq!(tier(&many, &defaults()), Tier::Full, "61 files");
+}
+
+#[test]
+fn a_sensitive_noise_file_still_makes_the_change_full() {
     let sensitive = defaults();
-    let mut files = vec![file("src/main.rs", 3, 0), file("Cargo.lock", 500, 400)];
-    files.extend((0..60).map(|i| file(&format!("web/auth/b{i}.min.js"), 10, 0)));
-    assert_eq!(tier(&files, &sensitive), Tier::Trivial);
+    for path in [
+        "web/auth/login.min.js",
+        "src/crypto/keys.js.map",
+        "config/app_secret.js.map",
+    ] {
+        assert_eq!(
+            tier(&[file("src/main.rs", 1, 0), file(path, 1, 0)], &sensitive),
+            Tier::Full,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn sensitive_globs_match_any_capitalisation() {
+    let sensitive = defaults();
+    for path in [
+        "src/Auth/LoginController.cs",
+        "src/main/java/com/x/Security/TokenFilter.java",
+        "lib/CRYPTO/aes.rs",
+        "config/Secrets.yml",
+        "config/SECRET_KEY",
+    ] {
+        assert_eq!(tier(&[file(path, 3, 0)], &sensitive), Tier::Full, "{path}");
+    }
+    assert_eq!(
+        tier(
+            &[file("Billing/Invoice.rs", 1, 0)],
+            &[" billing/** ".into()]
+        ),
+        Tier::Full,
+        "the repository's own globs too"
+    );
+    assert_eq!(
+        tier(&[file("src/OAuth.rs", 1, 0)], &sensitive),
+        Tier::Trivial
+    );
+}
+
+#[test]
+fn a_rename_out_of_a_sensitive_folder_is_full() {
+    let sensitive = defaults();
+    let files = [file("src/util/check.rs", 3, 0)];
+    assert_eq!(
+        tier_with_renames(&files, &["src/auth/check.rs".into()], &sensitive),
+        Tier::Full
+    );
+    assert_eq!(
+        tier_with_renames(&files, &["src/Auth/check.rs".into()], &sensitive),
+        Tier::Full,
+        "the old path ignores case too"
+    );
+    assert_eq!(
+        tier_with_renames(&files, &["src/old/check.rs".into()], &sensitive),
+        Tier::Trivial
+    );
+    assert_eq!(tier_with_renames(&files, &[], &sensitive), Tier::Trivial);
+    assert_eq!(
+        tier_with_renames(&[], &["src/auth/gone.rs".into()], &sensitive),
+        Tier::Full,
+        "an old path alone counts"
+    );
 }
 
 #[test]

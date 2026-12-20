@@ -18,10 +18,11 @@ pub struct Snapshot {
     /// The head commit id. Approvals, statuses and checks count only when their commit is this one. Empty: not known
     /// yet, and then nothing is on the head.
     pub head: String,
-    /// When this head arrived, in Unix seconds, from times GitHub sets: the later of the head commit's earliest check
-    /// suite and the newest force push onto it. Never when a caller first saw it (a bot's one edit per push could
-    /// then look stale forever) and never the author-controlled commit date. A plain comment speaks for the head
-    /// only if it was last edited later. `None`: not known.
+    /// When this head arrived on the pull request, in Unix seconds: the later of the times GitHub sets (the head
+    /// commit's earliest check suite, the newest force push onto it) and, where known, when the merge App first saw
+    /// this head on this pull request (a fast-forward to a commit pushed earlier elsewhere sets no GitHub time).
+    /// Slice takes the App's time from its [`super::app_report`]. Never the author-controlled commit date. A plain
+    /// comment speaks for the head only if it was last edited later. `None`: not known.
     pub head_since: Option<i64>,
     /// Open, draft, merged or closed.
     pub state: PrState,
@@ -31,9 +32,12 @@ pub struct Snapshot {
     pub body: String,
     /// Label names, as GitHub returns them.
     pub labels: Vec<String>,
-    /// Changed files at this head, noise included (counts leave noise out). `None`: not read yet, or the list is
+    /// Changed files at this head, noise included (size counts leave lock files out). `None`: not read yet, or the list is
     /// incomplete: GitHub lists at most 3,000 files, and a caller that got that many passes `None`.
     pub files: Option<Vec<Changed>>,
+    /// The pull request changes more files than GitHub lists (past 3,000), so `files` stays `None` for good: path
+    /// conditions are Blocked rather than waiting, and Jev can't read the change. Ignored while `files` is `Some`.
+    pub too_many_files: bool,
     /// The old paths of files renamed at this head. Path conditions count them as touched too.
     pub moved_from: Vec<String>,
     /// GitHub's mergeability for this head.
@@ -167,6 +171,11 @@ pub struct CommitCheck {
     pub summary: String,
     /// When it last changed, in Unix seconds, as GitHub set it (a check run's completion or start, a status's update).
     pub updated_at: i64,
+    /// Where a check run ran: its GitHub App and check suite, as `<app id>/<suite id>`. A re-run in the same suite
+    /// replaces the earlier run; a same-named run from another suite or App is a separate result, and the worst
+    /// result of a name counts. Empty for a commit status (the newest status per context counts, as on GitHub), and
+    /// for a check run whose suite isn't known (all such runs of a name then count as one suite).
+    pub suite: String,
 }
 
 /// Which GitHub API reported it.
@@ -227,7 +236,7 @@ pub struct Viewer {
 }
 
 /// Jev's answer for one statement about this head's changed code.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JevResult {
     /// The statement, exactly as the rule spells it.
     pub statement: String,
@@ -236,7 +245,7 @@ pub struct JevResult {
 }
 
 /// Jev's progress on one statement.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum JevState {
     /// Scoring hasn't finished.
     Pending,
@@ -250,7 +259,7 @@ pub enum JevState {
 }
 
 /// Jev's score for one chunk of changed code.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChunkScore {
     /// Which code: `path:start-end` in the new file, as [`super::jev::Chunk::label`] gives it.
     pub chunk: String,

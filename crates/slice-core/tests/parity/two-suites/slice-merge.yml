@@ -1,0 +1,7 @@
+version: 1
+rules:
+  - name: Tested
+    mode: ask
+    approvals: 0
+    when:
+      checks_passed: ["test"]

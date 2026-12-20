@@ -48,9 +48,11 @@ pub struct ReviewSettings {
 pub struct BotTemplate {
     /// The bot's login (`greptile-apps[bot]`), as written.
     pub login: String,
-    /// A template with exactly one `{n}` where the score goes (`Confidence score: {n}/5`). Not a regular expression:
-    /// post and template are compared after markdown is stripped, whitespace collapsed and case ignored, and spacing
-    /// between parts doesn't matter (`{n}/5` reads "4 / 5"). `{n}` is a whole number or a decimal (`4`, `4.5`).
+    /// A template with exactly one `{n}` where the score goes and some text around it (`Confidence score: {n}/5`).
+    /// Not a regular expression: post and template are compared as the text GitHub shows (quotes, code, comments,
+    /// struck-through text and the like left out, see [`super::bot::clean`]), whitespace collapsed and case ignored,
+    /// and spacing between parts doesn't matter (`{n}/5` reads "4 / 5"). `{n}` is a whole number or a decimal
+    /// (`4`, `4.5`).
     pub find: String,
 }
 
@@ -125,7 +127,8 @@ impl SettingsFile {
 
 /// `yaml` as review settings. An empty file, one of comments only, `{}`, and a document that is only `---`, `~` or
 /// `null` are the built-in defaults. Unknown keys (`version` among them), a key with no value, a glob that can never
-/// match, a bot template without exactly one `{n}`, a blank bot login and a bot listed twice (ignoring case and
+/// match, a bot template [`super::bot::find`] can't use (not exactly one `{n}`, no text besides it, or its `{n}`
+/// in text a post is read without, such as code or a quote), a blank bot login and a bot listed twice (ignoring case and
 /// surrounding spaces) are each an error naming its line.
 pub fn parse_settings(yaml: &str) -> Result<ReviewSettings, ParseError> {
     let file: FileIn = match serde_saphyr::from_str_with_options(yaml, options_for_rules()) {

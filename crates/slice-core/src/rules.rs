@@ -64,6 +64,7 @@
 //! }
 //! ```
 
+pub mod app_report;
 pub mod bot;
 mod checks;
 mod condition;
@@ -84,10 +85,11 @@ mod words;
 
 pub use checks::DOOR_STATUS;
 pub use condition::{
-    Authors, BotScore, Check, Condition, Ctx, Id, JevStatement, Mode, Score, check,
+    Authors, BotScore, Bound, Check, Condition, Ctx, Id, JevStatement, Mode, Score, check,
 };
 pub use decide::{
-    Applies, Decision, Met, Outcome, RuleRef, RulesFile, Skip, Step, decide, evaluate,
+    Applies, Decision, Met, Outcome, RuleRef, RulesFile, Skip, Step, decide,
+    decide_with_personal_settings, evaluate,
 };
 pub use doors::DoorKind;
 pub use file::{MergeRule, MergeRules, Method, ParseError, ParseOptions, VERSION, parse, to_yaml};

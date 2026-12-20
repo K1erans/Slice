@@ -28,7 +28,7 @@ pub enum Condition {
     Label(String),
     /// At least one changed file matches at least one glob.
     ChangedPaths(Vec<String>),
-    /// Added plus removed lines, noise files left out, are fewer than this.
+    /// Added plus removed lines, lock files left out, are fewer than this.
     SizeUnder(usize),
     /// The risk tier is one of these.
     RiskTier(Vec<Tier>),
@@ -42,9 +42,9 @@ pub enum Condition {
     LabelAbsent(String),
     /// Every changed file, and every old path of a renamed one, matches at least one glob.
     OnlyTouches(Vec<String>),
-    /// No changed file, and no old path of a renamed one, matches any glob.
+    /// No changed file, and no old path of a renamed one, matches any glob (ignoring case).
     NeverTouches(Vec<String>),
-    /// At most this many changed files, noise files left out.
+    /// At most this many changed files, noise files included.
     FilesAtMost(usize),
     /// One of these logins approved (counted as the rule's mode counts approvals).
     ApprovedBy(Vec<String>),
@@ -58,7 +58,7 @@ pub enum Condition {
     DeclaredDoorMatches,
     /// A review bot's score is at or above a minimum.
     BotScore(BotScore),
-    /// Every statement, scored by Jev on every chunk of changed code, at or above its minimum.
+    /// Every statement, scored by Jev on every chunk of changed code, within its bound.
     Jev(Vec<JevStatement>),
     /// Personal Ask me rules only: the viewer marked every changed file viewed.
     AllFilesReviewed,
@@ -87,16 +87,45 @@ pub struct BotScore {
     pub at_least: Score,
 }
 
-/// One statement Jev scores the changed code against, with its minimum.
+/// One statement Jev scores the changed code against, with the bound every chunk's score must keep.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JevStatement {
-    /// Plain language about the changed code ("makes no network calls").
+    /// Plain language about the changed code ("makes network calls").
     pub statement: String,
-    /// From 0 to 1.
-    pub at_least: Score,
+    /// Stored beside the statement as `at_least` or `at_most`, as the rules file spells it, so rules saved before
+    /// `at_most` existed still load.
+    #[serde(flatten)]
+    pub bound: Bound,
 }
 
-/// A minimum score. Always finite: parsing refuses anything else, which is what makes it `Eq`.
+/// Where every chunk's Jev score must sit, from 0 to 1. Exactly one per statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bound {
+    /// At or above the number: the statement should be true of the changed code.
+    AtLeast(Score),
+    /// At or below the number: the statement should be false of the changed code.
+    AtMost(Score),
+}
+
+impl Bound {
+    /// The number, whichever way it bounds.
+    pub fn score(self) -> Score {
+        match self {
+            Self::AtLeast(n) | Self::AtMost(n) => n,
+        }
+    }
+
+    /// The same direction with another number.
+    pub fn with_score(self, n: Score) -> Bound {
+        match self {
+            Self::AtLeast(_) => Self::AtLeast(n),
+            Self::AtMost(_) => Self::AtMost(n),
+        }
+    }
+}
+
+/// A score bound. Always finite: parsing refuses anything else, which is what makes it `Eq`.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Score(pub f64);
@@ -124,6 +153,9 @@ pub enum Id {
     ChangesRequested,
     /// The do-not-merge label.
     DoNotMerge,
+    /// Automatic rules only: the pull request changes the merge rules, the review settings, a workflow or the code
+    /// owners, so it never merges itself.
+    RulesChange,
     // A rule's own field.
     /// The rule's `approvals`.
     Approvals,

@@ -86,7 +86,7 @@ pub(super) fn label(label: &str, snap: &Snapshot) -> Check {
 /// A changed file matches one of `patterns`.
 pub(super) fn changed_paths(patterns: &[String], snap: &Snapshot) -> Check {
     let Some(files) = snap.files.as_deref() else {
-        return files_unknown(Id::ChangedPaths);
+        return files_unknown(Id::ChangedPaths, snap);
     };
     let hit = files
         .iter()
@@ -97,10 +97,10 @@ pub(super) fn changed_paths(patterns: &[String], snap: &Snapshot) -> Check {
     }
 }
 
-/// Fewer than `limit` lines changed, noise left out.
+/// Fewer than `limit` lines changed, lock files left out.
 pub(super) fn size_under(limit: usize, snap: &Snapshot) -> Check {
     let Some(files) = snap.files.as_deref() else {
-        return files_unknown(Id::SizeUnder);
+        return files_unknown(Id::SizeUnder, snap);
     };
     let (lines, _) = risk::size(files);
     holds(
@@ -110,12 +110,13 @@ pub(super) fn size_under(limit: usize, snap: &Snapshot) -> Check {
     )
 }
 
-/// The risk tier is one of `tiers`, with `sensitive` the review settings' sensitive globs.
+/// The risk tier is one of `tiers`, with `sensitive` the review settings' sensitive globs, checked against renamed
+/// files' old paths too.
 pub(super) fn risk_tier(tiers: &[Tier], snap: &Snapshot, sensitive: &[String]) -> Check {
     let Some(files) = snap.files.as_deref() else {
-        return files_unknown(Id::RiskTier);
+        return files_unknown(Id::RiskTier, snap);
     };
-    let tier = risk::tier(files, sensitive);
+    let tier = risk::tier_with_renames(files, &snap.moved_from, sensitive);
     let (lines, count) = risk::size(files);
     let said = format!(
         "Risk tier {} ({}, {})",

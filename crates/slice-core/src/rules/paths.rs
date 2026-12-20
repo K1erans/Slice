@@ -1,8 +1,7 @@
 //! What-changed and label conditions added for merge rules (AM-06, AM-07). Each decides whether a rule applies.
 
 use super::condition::{Check, Id};
-use super::glob::glob;
-use super::risk;
+use super::glob::{glob, glob_ignoring_case};
 use super::snapshot::Snapshot;
 use super::words::{files_unknown, has_label, or_list, plural};
 
@@ -19,7 +18,7 @@ pub(super) fn label_absent(label: &str, snap: &Snapshot) -> Check {
 /// Skips unless every changed path, and every old path of a renamed file, matches one of `globs`.
 pub(super) fn only_touches(globs: &[String], snap: &Snapshot) -> Check {
     let Some(mut paths) = touched(snap) else {
-        return files_unknown(Id::OnlyTouches);
+        return files_unknown(Id::OnlyTouches, snap);
     };
     match paths.find(|path| !globs.iter().any(|g| glob(g, path))) {
         Some(path) => Check::Skips(format!("Touches {path}")),
@@ -27,24 +26,30 @@ pub(super) fn only_touches(globs: &[String], snap: &Snapshot) -> Check {
     }
 }
 
-/// Skips when any changed path, or old path of a renamed file, matches one of `globs`.
+/// Skips when any changed path, or old path of a renamed file, matches one of `globs`, ignoring case: a capitalised
+/// `src/Auth/` must not slip past `src/auth/**`.
 pub(super) fn never_touches(globs: &[String], snap: &Snapshot) -> Check {
     let Some(mut paths) = touched(snap) else {
-        return files_unknown(Id::NeverTouches);
+        return files_unknown(Id::NeverTouches, snap);
     };
-    let hit = paths.find_map(|path| globs.iter().find(|g| glob(g, path)).map(|g| (path, g)));
+    let hit = paths.find_map(|path| {
+        globs
+            .iter()
+            .find(|g| glob_ignoring_case(g, path))
+            .map(|g| (path, g))
+    });
     match hit {
         Some((path, g)) => Check::Skips(format!("Touches {path} ({})", g.trim())),
         None => Check::Holds(format!("Touches nothing in {}", or_list(globs))),
     }
 }
 
-/// Skips when more than `n` files changed, noise files left out.
+/// Skips when more than `n` files changed, noise files included: a file named like a bundle can hold any code.
 pub(super) fn files_at_most(n: usize, snap: &Snapshot) -> Check {
     let Some(files) = snap.files.as_deref() else {
-        return files_unknown(Id::FilesAtMost);
+        return files_unknown(Id::FilesAtMost, snap);
     };
-    let (_, count) = risk::size(files);
+    let count = files.len();
     let files = plural(count, "file");
     if count <= n {
         Check::Holds(format!("{files}, at most {n}"))

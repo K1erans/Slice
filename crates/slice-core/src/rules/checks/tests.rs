@@ -17,6 +17,7 @@ fn run(name: &str, state: CheckState, commit: &str) -> CommitCheck {
         description: String::new(),
         summary: String::new(),
         updated_at: 0,
+        suite: String::new(),
     }
 }
 
@@ -486,5 +487,123 @@ fn nothing_is_on_an_unknown_head() {
             "ci",
             "ci hasn't reported on the head"
         ))
+    );
+}
+
+fn in_suite(name: &str, state: CheckState, suite: &str) -> CommitCheck {
+    CommitCheck {
+        suite: suite.into(),
+        ..run(name, state, HEAD)
+    }
+}
+
+#[test]
+fn a_same_named_check_in_another_suite_doesnt_hide_a_failure() {
+    // A monorepo: the backend workflow's `test` failed, the frontend workflow's `test` passed later.
+    let snap = pr(vec![
+        in_suite("test", Failed, "15368/100"),
+        in_suite("test", Passed, "15368/200"),
+    ]);
+    assert_eq!(
+        checks_passed(&names(&["test"]), &snap),
+        Check::Unmet(Reason::blocked(Id::ChecksPassed, "test", "test failed"))
+    );
+}
+
+#[test]
+fn another_apps_same_named_pass_doesnt_hide_a_failure_in_any_order() {
+    for checks in [
+        vec![
+            in_suite("test", Failed, "1/10"),
+            in_suite("test", Passed, "2/20"),
+        ],
+        vec![
+            in_suite("test", Passed, "2/20"),
+            in_suite("test", Failed, "1/10"),
+        ],
+    ] {
+        assert_eq!(
+            checks_passed(&names(&["test"]), &pr(checks)),
+            Check::Unmet(Reason::blocked(Id::ChecksPassed, "test", "test failed"))
+        );
+    }
+}
+
+#[test]
+fn a_rerun_in_the_same_suite_replaces_the_earlier_run() {
+    let snap = pr(vec![
+        in_suite("test", Failed, "15368/100"),
+        in_suite("test", Passed, "15368/100"),
+        in_suite("test", Passed, "15368/200"),
+    ]);
+    assert_eq!(
+        checks_passed(&names(&["test"]), &snap),
+        Check::Holds("test passed".into())
+    );
+}
+
+#[test]
+fn across_suites_failed_beats_cancelled_beats_pending_beats_passed() {
+    let cases = [
+        (
+            vec![Passed, Pending],
+            Some(Reason::waiting(
+                Id::ChecksPassed,
+                "test",
+                "test is still running",
+            )),
+        ),
+        (
+            vec![Pending, Cancelled],
+            Some(Reason::blocked(
+                Id::ChecksPassed,
+                "test",
+                "test was cancelled",
+            )),
+        ),
+        (
+            vec![Cancelled, Failed, Passed],
+            Some(Reason::blocked(Id::ChecksPassed, "test", "test failed")),
+        ),
+        (vec![Passed, Passed], None),
+    ];
+    for (states, want) in cases {
+        let checks = states
+            .iter()
+            .enumerate()
+            .map(|(i, s)| in_suite("test", *s, &format!("1/{i}")))
+            .collect();
+        let got = checks_passed(&names(&["test"]), &pr(checks));
+        match want {
+            Some(reason) => assert_eq!(got, Check::Unmet(reason), "{states:?}"),
+            None => assert_eq!(got, Check::Holds("test passed".into()), "{states:?}"),
+        }
+    }
+}
+
+#[test]
+fn suites_on_an_older_commit_dont_count() {
+    let snap = pr(vec![
+        CommitCheck {
+            commit: OLD.into(),
+            ..in_suite("test", Failed, "1/10")
+        },
+        in_suite("test", Passed, "1/20"),
+    ]);
+    assert_eq!(
+        checks_passed(&names(&["test"]), &snap),
+        Check::Holds("test passed".into())
+    );
+}
+
+#[test]
+fn a_padded_name_in_another_suite_is_the_same_name() {
+    let snap = pr(vec![
+        in_suite(" test", Failed, "1/10"),
+        in_suite("test ", Passed, "1/20"),
+    ]);
+    assert_eq!(
+        checks_passed(&names(&["test"]), &snap),
+        Check::Unmet(Reason::blocked(Id::ChecksPassed, "test", "test failed"))
     );
 }

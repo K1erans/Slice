@@ -207,17 +207,95 @@ fn never_touches_holds_on_an_empty_file_list() {
 }
 
 #[test]
-fn files_at_most_holds_at_the_limit_and_leaves_noise_out() {
+fn files_at_most_counts_noise_files() {
     let snap = with_files(vec![
         file("a.rs", 1, 0),
-        file("b.rs", 1, 0),
-        file("c.rs", 0, 1),
         file("Cargo.lock", 50, 50),
         file("dist/app.min.js", 1, 1),
     ]);
     assert_eq!(
         files_at_most(3, &snap),
         Check::Holds("3 files, at most 3".into())
+    );
+    let snap = with_files(vec![
+        file("src/net.min.js", 5_000, 0),
+        file("src/a.js.map", 9_000, 0),
+    ]);
+    assert_eq!(
+        files_at_most(1, &snap),
+        Check::Skips("2 files, more than 1".into())
+    );
+}
+
+#[test]
+fn never_touches_ignores_case() {
+    let snap = with_files(vec![file("src/Auth/Login.cs", 1, 0)]);
+    assert_eq!(
+        never_touches(&globs(&["src/auth/**"]), &snap),
+        Check::Skips("Touches src/Auth/Login.cs (src/auth/**)".into())
+    );
+    let renamed = Snapshot {
+        moved_from: vec!["SRC/AUTH/session.rs".into()],
+        ..with_files(vec![file("src/session.rs", 0, 0)])
+    };
+    assert_eq!(
+        never_touches(&globs(&["src/auth/**"]), &renamed),
+        Check::Skips("Touches SRC/AUTH/session.rs (src/auth/**)".into())
+    );
+}
+
+#[test]
+fn never_touches_applies_to_noise_files() {
+    let snap = with_files(vec![file("migrations/schema.min.js", 1, 0)]);
+    assert_eq!(
+        never_touches(&globs(&["migrations/**"]), &snap),
+        Check::Skips("Touches migrations/schema.min.js (migrations/**)".into())
+    );
+}
+
+#[test]
+fn only_touches_stays_case_sensitive() {
+    let snap = with_files(vec![file("Docs/a.md", 1, 0)]);
+    assert_eq!(
+        only_touches(&globs(&["docs/**"]), &snap),
+        Check::Skips("Touches Docs/a.md".into())
+    );
+}
+
+fn too_many() -> Snapshot {
+    Snapshot {
+        files: None,
+        too_many_files: true,
+        moved_from: vec!["src/a.rs".into()],
+        ..Snapshot::default()
+    }
+}
+
+#[test]
+fn path_conditions_block_when_there_are_too_many_files_to_read() {
+    let g = globs(&["docs/**"]);
+    let blocked = |id| Check::Unmet(Reason::blocked(id, "", "Too many changed files to read"));
+    let snap = too_many();
+    assert_eq!(only_touches(&g, &snap), blocked(Id::OnlyTouches));
+    assert_eq!(never_touches(&g, &snap), blocked(Id::NeverTouches));
+    assert_eq!(files_at_most(5, &snap), blocked(Id::FilesAtMost));
+    assert_eq!(
+        files_at_most(usize::MAX, &snap),
+        blocked(Id::FilesAtMost),
+        "however high the limit"
+    );
+}
+
+#[test]
+fn too_many_files_is_ignored_while_the_files_are_known() {
+    let snap = Snapshot {
+        files: Some(vec![file("docs/a.md", 1, 0)]),
+        moved_from: vec![],
+        ..too_many()
+    };
+    assert_eq!(
+        only_touches(&globs(&["docs/**"]), &snap),
+        Check::Holds("Only touches docs/**".into())
     );
 }
 

@@ -58,6 +58,7 @@ fn check(name: &str, state: CheckState, required: bool, commit: &str) -> CommitC
         description: String::new(),
         summary: String::new(),
         updated_at: 0,
+        suite: String::new(),
     }
 }
 
@@ -1385,5 +1386,311 @@ fn met_lines_leave_out_what_doesnt_hold_and_approvals_when_none_are_needed() {
             Id::RequiredChecks,
             Id::ChangesRequested
         ]
+    );
+}
+
+// The merge-rules floor item: a pull request that changes how pull requests merge never merges itself.
+
+fn touching(paths: &[&str]) -> Snapshot {
+    Snapshot {
+        files: Some(paths.iter().map(|p| changed(p, 2)).collect()),
+        ..pr()
+    }
+}
+
+fn rules_change(path: &str, what: &str) -> Reason {
+    Reason::blocked(
+        Id::RulesChange,
+        path,
+        format!("Changes {what} ({path}): merge it in Slice or on GitHub"),
+    )
+}
+
+#[test]
+fn a_pr_that_changes_the_rules_or_review_settings_never_merges_automatically() {
+    let trivial = rule(
+        "Trivial",
+        Mode::Automatic,
+        vec![Condition::RiskTier(vec![Tier::Trivial])],
+    );
+    for (path, what) in [
+        (".github/slice-merge.yml", "the merge rules"),
+        (".github/slice-review.yml", "the review settings"),
+        (".github/workflows/ci.yml", "a workflow"),
+        (".github/workflows/nested/deploy.yaml", "a workflow"),
+        ("CODEOWNERS", "the code owners"),
+        (".github/CODEOWNERS", "the code owners"),
+        ("docs/CODEOWNERS", "the code owners"),
+    ] {
+        let decision = decide(
+            &file(vec![trivial.clone()]),
+            &SettingsFile::Missing,
+            &[],
+            &touching(&[path]),
+        );
+        assert_eq!(
+            shared(&decision).verdict,
+            Verdict::Blocked(vec![rules_change(path, what)]),
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn an_ask_me_rule_is_unaffected_by_a_rules_change() {
+    let snap = touching(&[".github/slice-merge.yml", ".github/workflows/ci.yml"]);
+    assert_eq!(floor(&snap, Mode::Ask), vec![]);
+    let decision = decide(
+        &file(vec![rule("Ask", Mode::Ask, vec![])]),
+        &SettingsFile::Missing,
+        &[],
+        &snap,
+    );
+    assert_eq!(shared(&decision).verdict, Verdict::Ready);
+    assert_eq!(
+        shared(&decision).met,
+        floor_met(),
+        "no extra line either way"
+    );
+}
+
+#[test]
+fn a_rules_change_is_found_by_any_capitalisation_and_by_its_old_path() {
+    for path in [
+        ".GitHub/Slice-Merge.YML",
+        ".github/WORKFLOWS/x.yml",
+        "codeowners",
+        "Docs/CodeOwners",
+    ] {
+        let reasons = floor(&touching(&["src/lib.rs", path]), Mode::Automatic);
+        assert_eq!(reasons.len(), 1, "{path}");
+        assert_eq!(reasons[0].id, Id::RulesChange, "{path}");
+        assert_eq!(reasons[0].evidence, path, "names the path as the PR has it");
+    }
+    let moved = Snapshot {
+        moved_from: vec![".github/slice-review.yml".into()],
+        ..touching(&["old-review.yml"])
+    };
+    assert_eq!(
+        floor(&moved, Mode::Automatic),
+        vec![rules_change(
+            ".github/slice-review.yml",
+            "the review settings"
+        )]
+    );
+}
+
+#[test]
+fn look_alike_paths_are_not_a_rules_change() {
+    for path in [
+        "src/.github/slice-merge.yml",
+        ".github/slice-merge.yml.bak",
+        ".github/workflows",
+        ".github/workflowsx/ci.yml",
+        "src/CODEOWNERS",
+        "CODEOWNERS.md",
+        " .github/slice-merge.yml",
+        "",
+    ] {
+        assert_eq!(
+            floor(&touching(&[path]), Mode::Automatic),
+            vec![],
+            "{path:?}"
+        );
+    }
+}
+
+#[test]
+fn a_pr_changing_several_kinds_names_each_once() {
+    let snap = touching(&[
+        ".github/workflows/a.yml",
+        "CODEOWNERS",
+        ".github/workflows/b.yml",
+        ".github/slice-merge.yml",
+        ".github/slice-merge.yml",
+    ]);
+    assert_eq!(
+        floor(&snap, Mode::Automatic),
+        vec![
+            rules_change(".github/slice-merge.yml", "the merge rules"),
+            rules_change(".github/workflows/a.yml", "a workflow"),
+            rules_change("CODEOWNERS", "the code owners"),
+        ]
+    );
+}
+
+#[test]
+fn an_automatic_rule_waits_for_the_files_and_blocks_when_there_are_too_many() {
+    let unread = Snapshot {
+        files: None,
+        ..pr()
+    };
+    assert_eq!(
+        floor(&unread, Mode::Automatic),
+        vec![Reason::waiting(
+            Id::RulesChange,
+            "",
+            "Changed files not read yet"
+        )]
+    );
+    assert_eq!(floor(&unread, Mode::Ask), vec![]);
+    let too_many = Snapshot {
+        too_many_files: true,
+        ..unread
+    };
+    assert_eq!(
+        floor(&too_many, Mode::Automatic),
+        vec![Reason::blocked(
+            Id::RulesChange,
+            "",
+            "Too many changed files to read"
+        )]
+    );
+    assert_eq!(floor(&too_many, Mode::Ask), vec![]);
+}
+
+#[test]
+fn too_many_files_blocks_every_path_size_and_risk_condition() {
+    let snap = Snapshot {
+        files: None,
+        too_many_files: true,
+        ..pr()
+    };
+    let conditions = [
+        Condition::ChangedPaths(vec!["src/**".into()]),
+        Condition::SizeUnder(50),
+        Condition::RiskTier(vec![Tier::Trivial]),
+        Condition::OnlyTouches(vec!["src/**".into()]),
+        Condition::NeverTouches(vec!["src/auth/**".into()]),
+        Condition::FilesAtMost(10),
+    ];
+    for condition in conditions {
+        let id = condition.id();
+        let got = evaluate(
+            &rule("Ask", Mode::Ask, vec![condition]),
+            &snap,
+            &[],
+            &ReviewSettings::NONE,
+        );
+        assert_eq!(
+            got,
+            Applies::Yes(Verdict::Blocked(vec![Reason::blocked(
+                id,
+                "",
+                "Too many changed files to read"
+            )])),
+            "{id:?}"
+        );
+    }
+}
+
+/// rv1's scenario: an automatic risk rule listed "Too many changed files to read" twice, once from the floor and
+/// once from its condition.
+#[test]
+fn too_many_files_is_said_once_in_an_automatic_verdict() {
+    let snap = Snapshot {
+        files: None,
+        too_many_files: true,
+        ..pr()
+    };
+    let got = evaluate(
+        &rule(
+            "Trivial",
+            Mode::Automatic,
+            vec![
+                Condition::RiskTier(vec![Tier::Trivial]),
+                Condition::SizeUnder(50),
+            ],
+        ),
+        &snap,
+        &[],
+        &ReviewSettings::NONE,
+    );
+    assert_eq!(
+        got,
+        Applies::Yes(Verdict::Blocked(vec![Reason::blocked(
+            Id::RulesChange,
+            "",
+            "Too many changed files to read"
+        )]))
+    );
+}
+
+#[test]
+fn a_rename_out_of_a_sensitive_folder_is_not_trivial() {
+    let snap = Snapshot {
+        moved_from: vec!["src/auth/check.rs".into()],
+        ..touching(&["src/util/check.rs"])
+    };
+    let trivial = rule(
+        "Trivial",
+        Mode::Automatic,
+        vec![Condition::RiskTier(vec![Tier::Trivial])],
+    );
+    let decision = decide(&file(vec![trivial]), &SettingsFile::Missing, &[], &snap);
+    assert_eq!(decision.shared, None);
+    assert_eq!(
+        decision.skipped[0].text,
+        "Risk tier full (2 lines, 1 file), not trivial"
+    );
+}
+
+#[test]
+fn capitalised_sensitive_folders_are_not_trivial() {
+    let trivial = rule(
+        "Trivial",
+        Mode::Automatic,
+        vec![Condition::RiskTier(vec![Tier::Trivial])],
+    );
+    for path in ["src/Auth/LoginController.cs", "config/Secrets.yml"] {
+        let decision = decide(
+            &file(vec![trivial.clone()]),
+            &SettingsFile::Missing,
+            &[],
+            &touching(&[path]),
+        );
+        assert_eq!(decision.shared, None, "{path}");
+    }
+}
+
+#[test]
+fn a_noise_named_file_counts_toward_files_at_most() {
+    let small = rule(
+        "Small",
+        Mode::Automatic,
+        vec![
+            Condition::OnlyTouches(vec!["src/**".into()]),
+            Condition::SizeUnder(50_000),
+            Condition::FilesAtMost(1),
+        ],
+    );
+    let snap = Snapshot {
+        files: Some(vec![
+            changed("src/net.min.js", 5_000),
+            changed("src/a.js.map", 9_000),
+        ]),
+        ..pr()
+    };
+    let decision = decide(&file(vec![small]), &SettingsFile::Missing, &[], &snap);
+    assert_eq!(decision.shared, None);
+    assert_eq!(decision.skipped[0].text, "2 files, more than 1");
+}
+
+#[test]
+fn a_required_check_failing_in_one_suite_blocks_although_another_passed_later() {
+    let in_suite = |state, suite: &str| CommitCheck {
+        suite: suite.into(),
+        ..check("build", state, true, "h2")
+    };
+    let snap = Snapshot {
+        checks: vec![
+            in_suite(CheckState::Failed, "15368/1"),
+            in_suite(CheckState::Passed, "15368/2"),
+        ],
+        ..pr()
+    };
+    assert_eq!(
+        floor(&snap, Mode::Automatic),
+        vec![Reason::blocked(Id::RequiredChecks, "build", "build failed")]
     );
 }

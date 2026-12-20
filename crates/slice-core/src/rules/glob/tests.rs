@@ -74,3 +74,34 @@ fn hostile_globs_match_in_polynomial_time() {
         );
     }
 }
+
+#[test]
+fn ignoring_case_matches_any_capitalisation_with_the_same_wildcards() {
+    use super::glob_ignoring_case as g;
+    assert!(g("**/auth/**", "src/Auth/LoginController.cs"));
+    assert!(g(
+        "**/security/**",
+        "src/main/java/com/x/Security/TokenFilter.java"
+    ));
+    assert!(g("**/*secret*", "config/Secrets.yml"));
+    assert!(g("**/*secret*", "config/SECRET_KEY"));
+    assert!(g("SRC/AUTH/**", "src/auth/a.rs"));
+    assert!(g("**/ä/**", "x/Ä/y"));
+    assert!(g(" src/** ", "SRC/a.rs"), "padding is trimmed");
+    assert!(!g("**/auth/**", "a/OAuth/x.rs"));
+    assert!(
+        !g("**/auth/**", "a/AUTH"),
+        "still what is below, not the folder"
+    );
+    assert!(
+        !g("*.rs", "src/MAIN.RS"),
+        "* still stays inside one segment"
+    );
+    assert!(!g("", "main"));
+    assert!(!g("   ", ""));
+}
+
+#[test]
+fn plain_glob_stays_case_sensitive() {
+    assert!(!glob("**/auth/**", "src/Auth/x.rs"));
+}

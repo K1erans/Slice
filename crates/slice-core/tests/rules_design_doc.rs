@@ -62,6 +62,7 @@ fn check(name: &str, state: CheckState) -> CommitCheck {
         description: String::new(),
         summary: String::new(),
         updated_at: 0,
+        suite: String::new(),
     }
 }
 
@@ -79,6 +80,7 @@ fn door(by: &str, maintainer: bool, says: &str) -> CommitCheck {
         description: says.into(),
         summary: String::new(),
         updated_at: 0,
+        suite: String::new(),
     }
 }
 
@@ -120,10 +122,10 @@ fn refactor_pr() -> Snapshot {
             updated_at: 1_100,
         }],
         jev: vec![JevResult {
-            statement: "makes no network calls".into(),
+            statement: "makes network calls".into(),
             state: JevState::Scored(vec![ChunkScore {
                 chunk: "src/lib.rs:1-120".into(),
-                score: 0.97,
+                score: 0.03,
             }]),
         }],
         ..docs_pr()
@@ -227,7 +229,7 @@ fn an_approval_of_an_older_commit_still_counts_for_the_ask_me_rule() {
 }
 
 #[test]
-fn a_stale_bot_score_and_a_low_jev_score_hold_the_refactor() {
+fn a_stale_bot_score_and_a_high_jev_score_hold_the_refactor() {
     let mut snap = refactor_pr();
     snap.comments[0].updated_at = 999;
     let waiting = verdict(&snap);
@@ -237,13 +239,13 @@ fn a_stale_bot_score_and_a_low_jev_score_hold_the_refactor() {
     let mut snap = refactor_pr();
     snap.jev[0].state = JevState::Scored(vec![ChunkScore {
         chunk: "src/lib.rs:10-24".into(),
-        score: 0.4,
+        score: 0.92,
     }]);
     let blocked = verdict(&snap);
     assert_eq!(ids(&blocked), [Id::Jev]);
-    assert!(
-        blocked.reasons()[0].text.contains("src/lib.rs:10-24"),
-        "{blocked:?}"
+    assert_eq!(
+        blocked.reasons()[0].text,
+        "“makes network calls”: src/lib.rs:10-24 scored 0.92, must be at most 0.3"
     );
 }
 

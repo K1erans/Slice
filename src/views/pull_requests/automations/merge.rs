@@ -234,7 +234,8 @@ pub(super) fn door_callout(s: &State, k: &Kit) -> El {
         .title("This rule needs a door status")
         .description(
             "It waits for a trusted Slice / door status on each pull request, and none of your automations \
-             posts one. Add an automation that runs a Guided review and publishes its door.",
+             posts one. Add an automation that runs a Guided review and publishes its door. A status counts \
+             only when a maintainer or a login listed under trusted posts it.",
         )
         .action(setup)
         .build(k)

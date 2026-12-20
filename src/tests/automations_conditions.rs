@@ -218,6 +218,27 @@ fn each_text_condition_is_added_edited_and_removed() {
 }
 
 #[test]
+fn a_matrix_check_name_keeps_its_comma() {
+    let mut rt = editor(
+        Draft::Shared(Mode::Ask),
+        vec![Condition::ChecksPassed(vec!["lint".into()])],
+    );
+    // The two checks typed as the field shows them.
+    retype(
+        &mut rt,
+        &format!("{ROW}/input"),
+        "test (ubuntu-latest, stable), lint",
+    );
+    assert_eq!(
+        draft(&rt),
+        vec![Condition::ChecksPassed(vec![
+            "test (ubuntu-latest, stable)".into(),
+            "lint".into()
+        ])]
+    );
+}
+
+#[test]
 fn each_condition_without_a_field_is_added_with_its_meaning_and_removed() {
     let cases = [
         ("threads", Condition::NoUnresolvedThreads, "review thread"),

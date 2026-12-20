@@ -58,7 +58,33 @@ pub(super) fn text_of(c: &Condition) -> String {
 }
 
 fn split(text: &str) -> Vec<String> {
-    text.split([',', '\n'])
+    words(text.split([',', '\n']))
+}
+
+/// Check names, split like [`split`] but not at a comma inside parentheses: a matrix job such as
+/// `test (ubuntu-latest, stable)` is one check.
+fn split_checks(text: &str) -> Vec<String> {
+    let mut depth = 0usize;
+    words(text.split(move |c| match c {
+        '(' => {
+            depth += 1;
+            false
+        }
+        ')' => {
+            depth = depth.saturating_sub(1);
+            false
+        }
+        ',' => depth == 0,
+        '\n' => {
+            depth = 0;
+            true
+        }
+        _ => false,
+    }))
+}
+
+fn words<'a>(parts: impl Iterator<Item = &'a str>) -> Vec<String> {
+    parts
         .map(str::trim)
         .filter(|w| !w.is_empty())
         .map(str::to_owned)
@@ -82,8 +108,8 @@ pub(super) fn apply_text(c: &mut Condition, text: &str) {
         | Condition::ChangedPaths(list)
         | Condition::OnlyTouches(list)
         | Condition::NeverTouches(list)
-        | Condition::ApprovedBy(list)
-        | Condition::ChecksPassed(list) => *list = split(text),
+        | Condition::ApprovedBy(list) => *list = split(text),
+        Condition::ChecksPassed(list) => *list = split_checks(text),
         Condition::BaseBranch(g)
         | Condition::BranchPattern(g)
         | Condition::Label(g)

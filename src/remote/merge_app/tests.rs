@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
 mod real;
 
 /// GitHub's one-time code: a credential until the server has used it.

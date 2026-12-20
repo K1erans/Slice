@@ -9,7 +9,7 @@ This spec replaces section 3 of the [implementation checklist](IMPLEMENTATION_CH
 | # | Decision |
 | --- | --- |
 | 1 | Auto-merge is part of Automations: one engine, one rule format, one editor. Merging is an action. The queue is a read-only view of every PR against the merge rules. |
-| 2 | Each merge rule has a mode: **Ask me** (a Merge button in the queue) or **Merge automatically**. When a PR matches both kinds, automatic wins. |
+| 2 | Each merge rule has a mode: **Ask me** (a Merge button in the queue) or **Merge automatically**. When a PR matches several rules, the verdict closest to merging counts: Ready, then Waiting, then Blocked. Between two Ready rules, the automatic one wins; any other tie goes to the rule listed first. |
 | 3 | Every merge rule gets a fixed floor that can't be removed. Approvals are set per rule and can be zero. |
 | 4 | A self-hosted GitHub App merges while Slice is closed, under its own bot identity. |
 | 5 | The App runs on a server you already manage. There's no serverless option for now. |
@@ -253,9 +253,9 @@ Add `jev [{ statement, at_least | at_most }]`. Each statement takes exactly one 
 - Depends on AM-01 and AM-04.
 
 **AM-13 · Combining rules**
-Given every shared and personal rule for a PR, pick the outcome. Automatic beats **Ask me**. A personal rule can only add conditions to a PR that the shared rules already make Ready.
+Given every shared and personal rule for a PR, pick the outcome: the shared verdict closest to merging, with an automatic rule winning between two Ready ones (decision 2). A personal rule can only add conditions to a PR that the shared rules already make Ready.
 
-Personal rules can hold Jev statements. The App never sees them, so Slice scores them itself (AM-29 does the same for shared rules on the server). Slice uses the desktop Jev client and the key connected in **Settings → Guided review → Connect Jev**, with the same files, chunks, request and model as the App. It asks only for PRs where that personal rule is one of your steps, each time such a PR gets a new head. Scores are cached on this device in `jev-scores.json` (mode 0600) by statement, chunk text and model, so reopening a PR or restarting Slice asks nothing again. The step shows each statement with the chunk that decides it and its score. A statement a shared rule that applies to the PR also names is the App's to score; its line is marked "Scored by the merge App". **Re-run** shows when Slice scores at least one of the step's statements, and asks again for the current head without the cache. Without a key, the step waits with a link to Settings. A refused key says so. A rate limit or another error waits until **Re-run** or a new head. If GitHub won't give the PR's merge base, the step says Slice couldn't read where the PR branches from, and tries again on the next refresh or **Re-run**.
+Personal rules can hold Jev statements. The App never sees them, so Slice scores them itself (AM-29 does the same for shared rules on the server). Slice uses the desktop Jev client and the key connected in **Settings → Guided review → Connect Jev**, with the same files, chunks, request and model as the App. It asks only for PRs where that personal rule is one of your steps, each time such a PR gets a new head, and reads every head's files again when the review settings change which files Jev skips. Scores are cached on this device in `jev-scores.json` (mode 0600) by statement, chunk text and model, so reopening a PR or restarting Slice asks nothing again. The step shows each statement with the chunk that decides it and its score. A statement a shared rule that applies to the PR also names is the App's to score; its line is marked "Scored by the merge App". **Re-run** shows when Slice scores at least one of the step's statements, and asks again for the current head without the cache. Without a key, the step waits with a link to Settings. A refused key says so. A rate limit or another error waits until **Re-run** or a new head. If GitHub won't give the PR's merge base, the step says Slice couldn't read where the PR branches from, and tries again on the next refresh or **Re-run**.
 - Done when: tests cover two matching rules, a personal rule that would loosen merging (ignored, with a warning) and no matching rule (no verdict).
 - Depends on AM-05.
 
@@ -320,7 +320,7 @@ If the rules file is missing, unreadable or the wrong version, merge nothing in 
 - Depends on AM-23.
 
 **AM-25 · Automatic merge**
-When an automatic rule's verdict is Ready, merge with the rule's merge method and the head SHA pinned. Record each attempt and its outcome. After a successful merge, post the [merge comment](#merge-comment).
+When an automatic rule's verdict is Ready, merge with the rule's merge method and the head SHA pinned. The verdict comes from what the poll read at its start, so right before the merge the App reads the PR once more. It doesn't merge when the PR is no longer open, became a draft, got the `do-not-merge` label, or its head or base commit moved; it logs the merge as cancelled and the next poll judges the PR again. The pinned head makes GitHub refuse a push, so what is left is a label or draft change in the moments between that read and GitHub handling the merge. Record each attempt and its outcome. After a successful merge, post the [merge comment](#merge-comment).
 When GitHub refuses the merge, the App sends it again after 10 minutes, or as soon as the head, the PR or the base commit changes. It logs the refusal once while GitHub's message stays the same.
 - Done when: tests cover a successful merge, a push during the merge (which fails safely), and GitHub refusing the merge (shown on the check run, sent again only after 10 minutes or a change). The comment is posted once, only after a successful merge.
 - Depends on AM-23.
@@ -353,13 +353,13 @@ When a webhook secret is configured, listen on a local port, verify each deliver
 ### Phase 4: setup and control from Slice
 
 **AM-31 · Create the App**
-Settings → **Set up merge App** runs GitHub's manifest flow with the permissions the App needs: read and write contents, pull requests and checks, read statuses and metadata. Slice receives the App ID and private key.
-- Done when: the key is held only in memory until AM-32 sends it to the server.
+Settings → **Set up merge App** runs GitHub's manifest flow with the permissions the App needs: read and write contents, pull requests and checks, read statuses and metadata. Slice receives only GitHub's one-time code for the new App, never its private key.
+- Done when: the code is held only in memory until AM-32 passes it to the server, and the key never reaches Slice.
 - User docs: [Set up the App from Slice](MERGE_APP.md#set-up-the-app-from-slice).
 
 **AM-32 · Deploy to the server**
-Over the existing SSH connection, copy the `slice-merge` binary for the host's platform and the private key (mode 0600), write the config, and start the App as a user service (`systemd --user` on Linux, `launchd` on macOS).
-- Done when: setup on a fresh host leaves the service running, and running it again upgrades in place. **Upgrade** in Slice installs the `slice-merge` that Slice carries, with `slice-merge upgrade`, and keeps the App's key, config and state.
+Over the existing SSH connection, copy the `slice-merge` binary for the host's platform and run `slice-merge install` with GitHub's one-time code on its standard input, never on the command line. The server exchanges the code with GitHub for the App and its private key, writes the key as `app.pem` (mode 0600) and the config, and starts the App as a user service (`systemd --user` on Linux, `launchd` on macOS).
+- Done when: setup on a fresh host leaves the service running without the key ever reaching Slice, and running it again upgrades in place. **Upgrade** in Slice installs the `slice-merge` that Slice carries, with `slice-merge upgrade`, and keeps the App's key, config and state.
 - Depends on AM-21 and AM-31.
 - User docs: [What lands on the server](MERGE_APP.md#what-lands-on-the-server) and [Upgrade the App](MERGE_APP.md#upgrade-the-app).
 

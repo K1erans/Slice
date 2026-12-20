@@ -8,7 +8,7 @@ What the App does on each poll, every 30 seconds by default:
 
 - It reads the rules file and the review settings file from the default branch of every repository it is installed on.
 - It posts a `Slice merge` check run on each pull request's head commit with the verdict and its reasons.
-- It merges a Ready pull request under an automatic rule, with the head commit pinned, then comments on the pull request with what the rule checked. When GitHub refuses the merge, the App sends it again after 10 minutes, or as soon as the head, the pull request or the base commit changes.
+- It merges a Ready pull request under an automatic rule, with the head commit pinned, then comments on the pull request with what the rule checked. Right before the merge it reads the pull request once more and doesn't merge when it was closed, became a draft, got the `do-not-merge` label, or its head or base commit moved; the next poll judges it again. Only a label or draft change in the moments between that read and GitHub handling the merge can slip through. When GitHub refuses the merge, the App sends it again after 10 minutes, or as soon as the head, the pull request or the base commit changes.
 - It asks GitHub to update a branch that is behind its base, but only under an automatic rule that needs zero approvals, and only when being behind is the one thing the verdict waits for.
 - It scores the Jev statements of shared rules with its own Typesafe key.
 - It writes every verdict change, merge and pause to its decision log.
@@ -59,7 +59,7 @@ When a step fails, Slice shows the reason under **Setup stopped**. Click **Try a
 
 When the server's answer is lost, for example because the connection dropped, Slice asks the server which Apps it has with `slice-merge apps`. Slice takes an App as the setup's only when the server installed it with this setup's code: install keeps a fingerprint of that code in the App's folder, and Slice compares it with the code it holds. Slice remembers that App with its status. Any other App on the server, such as a teammate's, stays out of Slice's list and replaces nothing. When the server has no such App, the setup stopped and Slice keeps GitHub's code. When Slice can't ask, it says so and keeps the code. Try again with a code kept this way asks that server the same question before it installs. When the server said it didn't use the code, Try again installs right away.
 
-Slice remembers the Apps it set up in `merge-apps.json` in Slice's config folder, `~/.config/slice`. When that file can't be read, **Settings → Merge App** says so, and Slice moves it to `merge-apps.json.broken` before it next saves the list. Each App in **Your merge Apps** shows its owner, its server and its status, with **Pause everything**, **Install on repositories** and **Set up again**. An App that a later setup replaced shows a **Replaced** badge and **Stop and remove from server…** instead. An App whose status can't be read also offers **Stop and remove from server…**. See [Set up again](#set-up-again).
+Slice remembers the Apps it set up in `merge-apps.json` in Slice's config folder, `~/.config/slice`. When that file can't be read, **Settings → Merge App** says so, and Slice moves it to `merge-apps.json.broken` before it next saves the list. Each App in **Your merge Apps** shows its owner, its server and its status, with **Pause everything**, **Install on repositories** and **Set up again**. When the App runs another build than Slice, **Upgrade** comes first. When it runs this build but its service isn't running, for example after you closed an unfinished setup, **Finish install** comes first instead: it runs an upgrade, which writes a missing service and starts it. An App that a later setup replaced shows a **Replaced** badge and **Stop and remove from server…** instead. An App whose status can't be read also offers **Stop and remove from server…**. See [Set up again](#set-up-again).
 
 ## What lands on the server
 
@@ -78,7 +78,13 @@ Slice puts everything under your home folder. `<app>` is the App's name on GitHu
 
 One server can run several Apps, for example one for your user and one for an organization. Each App has its own folder, state folder and service. All of them use the same program. When an upgrade changes the program, every App whose service is running restarts. A stopped App stays stopped.
 
-To move an App to another server, copy its state folder along with its folder. The state folder holds when the App first saw each pull request's head (`heads.json`). Without it, the App counts every open pull request's head as first seen at its next poll, so bot comments already posted on those pull requests stop counting until the bot posts again, which bots usually do on the next push. Reviews, check runs and statuses on the head keep counting. See [Bot scores need a check suite on the head](#bot-scores-need-a-check-suite-on-the-head).
+To move an App to another server:
+
+1. Copy the App's folder and its state folder to the same places on the new server. `config.json` names the key and the state folder by their full paths: when your home folder's path differs there, correct `key_path` and `state_dir`.
+2. Copy a `slice-merge` build for the new server's platform there (see [Build slice-merge](#build-slice-merge)) and run `./slice-merge --app <app> upgrade`. It installs itself as `~/.local/share/slice/merge/slice-merge`, then writes and starts the App's service, as in [Upgrade the App](#upgrade-the-app). On Linux, turn on linger there too (see below).
+3. On the old server, run `~/.local/share/slice/merge/slice-merge --app <app> uninstall`. It stops and disables the App's service, deletes its service file, and moves the App's folder aside to `~/.config/slice-merge/removed/`. Nothing is deleted.
+
+The state folder holds when the App first saw each pull request's head (`heads.json`). Without it, the App counts every open pull request's head as first seen at its next poll, so bot comments already posted on those pull requests stop counting until the bot posts again, which bots usually do on the next push. Reviews, check runs and statuses on the head keep counting. See [Bot scores need a check suite on the head](#bot-scores-need-a-check-suite-on-the-head).
 
 The App refuses to start when `app.pem` or the webhook secret can be read by other users. Fix that with `chmod 600 <file>`.
 
@@ -289,7 +295,7 @@ Each rule has these fields:
 | Field | Meaning |
 | --- | --- |
 | `name` | Unique in the file. Reasons and the log name the rule by it. |
-| `mode` | `automatic`: the App merges when the rule is Ready. `ask`: Slice shows **Merge** and you click it. When a pull request matches both kinds, automatic wins. |
+| `mode` | `automatic`: the App merges when the rule is Ready. `ask`: Slice shows **Merge** and you click it. When a pull request matches several rules, the verdict closest to merging counts: Ready, then Waiting, then Blocked. Between two Ready rules, the automatic one wins; any other tie goes to the rule listed first. |
 | `merge_method` | `squash` (the default), `merge` or `rebase`, limited to what the repository allows. |
 | `approvals` | Approvals needed. Zero is allowed. Automatic rules count only approvals of the head commit. `ask` rules follow GitHub's review decision. |
 | `when` | Conditions. All of them must hold. Without `when`, the rule applies to every pull request. A `when` with nothing under it (`when:` or `when: {}`) is an error: "when needs conditions; leave it out to apply to every pull request". |
@@ -371,14 +377,15 @@ A chunk is a changed range widened to the block between blank lines around it, a
 - a changed file that Jev can't read, such as a binary, naming the file;
 - a chunk longer than 24,000 characters, naming the chunk;
 - a statement with nothing to read: "Jev has nothing to read for “…”";
-- more changed files than GitHub lists: "Too many changed files to read". Jev isn't asked.
+- more changed files than GitHub lists: "Too many changed files to read". Jev isn't asked;
+- on the App, more scores for one head than its Jev cache keeps (20,000, statements times chunks): "Jev can't read this much changed code at once (2100 chunks for 12 statements): leave it out with jev.skip in .github/slice-review.yml". Jev isn't asked, since each poll would buy the scores the last one pushed out.
 
 Every Jev call asks the model `jev-1.16.0`, TypeSafe's long-term support release: the App, Slice's personal rules, and guided review. Scores are cached by statement, chunk text and model, so a new model asks again.
 
 Who asks Jev depends on the rule:
 
 - **Shared rules:** the App asks, with its own Typesafe key from `jev_key_path`. Without a key, every Jev condition waits with "Jev isn't set up on the server". Slice shows the App's result from its `Slice merge` check run for the current head. Until that report arrives, or when it is for another head or from an App Slice doesn't trust, the statement waits with "Checked by the merge App". Slice trusts the merge App it set up for the owner, or any GitHub App except GitHub Actions when it set up none.
-- **Personal rules:** Slice asks, with the key connected in **Settings → Guided review → Connect Jev**. It asks only for pull requests where that personal rule is one of your steps, each time one gets a new head. Scores are cached on this device in `jev-scores.json` in Slice's config folder (mode 0600), so reopening a pull request or restarting Slice asks nothing again. The step shows each statement with the chunk that decides it and its score. A statement a shared rule that applies to the pull request also names is the App's to score; its line is marked "Scored by the merge App". **Re-run** shows when Slice scores at least one of the step's statements, and asks again for the current head without the cache. Without a key, the step waits with a link to Settings. A refused key says so. A rate limit or another error waits until **Re-run** or a new head. If GitHub won't give the pull request's merge base, the step says Slice couldn't read where the pull request branches from, and tries again on the next refresh or **Re-run**.
+- **Personal rules:** Slice asks, with the key connected in **Settings → Guided review → Connect Jev**. It asks only for pull requests where that personal rule is one of your steps, each time one gets a new head, and reads every head's files again when the review settings change which files Jev skips. Scores are cached on this device in `jev-scores.json` in Slice's config folder (mode 0600), so reopening a pull request or restarting Slice asks nothing again. The step shows each statement with the chunk that decides it and its score. A statement a shared rule that applies to the pull request also names is the App's to score; its line is marked "Scored by the merge App". **Re-run** shows when Slice scores at least one of the step's statements, and asks again for the current head without the cache. Without a key, the step waits with a link to Settings. A refused key says so. A rate limit or another error waits until **Re-run** or a new head. If GitHub won't give the pull request's merge base, the step says Slice couldn't read where the pull request branches from, and tries again on the next refresh or **Re-run**.
 
 ### When the rules file is broken
 

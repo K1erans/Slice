@@ -623,6 +623,9 @@ Sets up, lists, pauses and removes the self-hosted merge App
   branches" for such a pause: the only place the row states the pause. Small
   buttons: **Upgrade to build 413** (Neutral, first, only when the versions
   differ; "Upgrading…" while it runs; off while any upgrade or a setup runs),
+  or in its place **Finish install** when the versions match but the read
+  service isn't running, such as after closing an unfinished setup (it
+  upgrades in place; "Finishing…" while it runs),
   **Pause everything** / **Resume everything** ("Pausing…" / "Resuming…"
   while sent) with the **Keep updating branches** switch beside it while
   nothing is paused (one switch per App), then on a line of their own, from

@@ -757,7 +757,9 @@ impl Judging<'_> {
             log("cancelled", why, vec![]);
             return false;
         }
-        match read::recheck(&p.github, self.token, repo, number, head, base_sha) {
+        match read::recheck(
+            &p.github, self.token, repo, number, head, &snap.base, base_sha,
+        ) {
             Ok(None) => {}
             Ok(Some(why)) => {
                 eprintln!("slice-merge: didn't merge {repo}#{number}: {why}");

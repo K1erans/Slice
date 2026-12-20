@@ -282,8 +282,8 @@ pub fn install(bundle: &Bundle, code: &str, tools: &Tools) -> Result<Status, Str
 
 /// Installs this program as the server's `slice-merge` when its bytes differ (keeping the one it replaces as
 /// `slice-merge.prev`), deletes the staging folders, and then restarts services: the App's own in any case (writing
-/// its service first when an install stopped before that), and every other running App's when the binary changed,
-/// as one binary serves them all. `app` is the App asked for, or `None` to name it from `config` (`--config`).
+/// its service first when an install stopped before that, and then asking for linger on Linux as an install does),
+/// and every other running App's when the binary changed, as one binary serves them all. `app` is the App asked for, or `None` to name it from `config` (`--config`).
 /// `config` is that App's config, or why it can't be read: that error comes after everything else has been done.
 /// Returns the App's status.
 ///
@@ -317,10 +317,8 @@ pub fn upgrade(
     for app in &apps {
         let asked = this.as_ref() == Some(app);
         let restarted = if asked && config.is_ok() && !service::installed(app) {
-            // An install that stopped before its service: this finishes it, linger included.
-            service::start(app, tools).inspect(|()| {
-                service::enable_linger(tools);
-            })
+            // An install that stopped before its service: this finishes it.
+            service::start(app, tools)
         } else if asked {
             service::restart(app, tools)
         } else if changed {
@@ -331,7 +329,13 @@ pub fn upgrade(
         match restarted {
             Err(e) if asked => failed = Some(e),
             Err(e) => eprintln!("slice-merge: {e}"),
-            Ok(()) if asked && !watched.contains(app) => watched.push(app.clone()),
+            Ok(()) if asked => {
+                // An install that stopped before asking for linger, with or without its service, is finished here.
+                service::enable_linger(tools);
+                if !watched.contains(app) {
+                    watched.push(app.clone());
+                }
+            }
             Ok(()) => {}
         }
     }

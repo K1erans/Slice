@@ -181,15 +181,16 @@ impl Reader {
 
 /// Reads pull request `n` of `repo` once more, right before the App merges it, since the verdict came from facts read
 /// at the start of the poll: why it mustn't merge now, or `None` while it is still open, not a draft, not labelled
-/// do-not-merge (trimmed and in any case, as the floor reads labels) and still at `head` on `base_sha`. The pinned
-/// head makes GitHub refuse a push; what is left is a label or draft change in the moments between this read and
-/// GitHub handling the merge.
+/// do-not-merge (trimmed and in any case, as the floor reads labels) and still at `head` on `base_sha` of `base`, the
+/// branch it targets (a `base_branch` rule judged that name). The pinned head makes GitHub refuse a push; what is
+/// left is a label or draft change in the moments between this read and GitHub handling the merge.
 pub fn recheck(
     gh: &Github,
     token: &Token,
     repo: &str,
     n: u64,
     head: &str,
+    base: &str,
     base_sha: &str,
 ) -> Result<Option<String>, Error> {
     let pull = gh
@@ -207,6 +208,7 @@ pub fn recheck(
             "it was labelled do-not-merge"
         }
         PrState::Open if rest::text(&pull["head"]["sha"]) != head => "its head moved",
+        PrState::Open if rest::text(&pull["base"]["ref"]) != base => "its base branch changed",
         PrState::Open if rest::text(&pull["base"]["sha"]).trim() != base_sha => "its base moved",
         PrState::Open => return Ok(None),
     };

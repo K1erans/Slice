@@ -635,7 +635,7 @@ fn a_pause_after_the_verdict_cancels_the_merge_and_resume_lets_it_through() {
 #[test]
 fn a_pull_request_that_changed_since_the_verdict_isnt_merged() {
     type Change = fn(Pr) -> Pr;
-    let changes: [(&str, Change); 6] = [
+    let changes: [(&str, Change); 7] = [
         ("labelled do-not-merge", |p| p.with_label(" Do-Not-Merge")),
         ("a draft", Pr::draft),
         ("closed", |mut p| {
@@ -650,6 +650,11 @@ fn a_pull_request_that_changed_since_the_verdict_isnt_merged() {
         ("pushed to", |p| p.with_head("h1b")),
         ("retargeted", |mut p| {
             p.pull["base"]["sha"] = json!("b1");
+            p
+        }),
+        // A `base_branch` rule judged the old branch's name.
+        ("retargeted to a branch at the same commit", |mut p| {
+            p.pull["base"]["ref"] = json!("release");
             p
         }),
     ];

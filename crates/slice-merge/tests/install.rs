@@ -1014,6 +1014,32 @@ fn an_install_that_fails_after_the_exchange_reports_the_app_and_an_upgrade_finis
     assert_eq!(s.exchanges(), 1, "no code is exchanged");
 }
 
+/// The usual way an install fails: its service is written and won't restart. The upgrade that recovers it
+/// restarts that service and asks for linger too, so the App keeps running after the user logs out.
+#[test]
+fn an_upgrade_after_an_install_whose_service_wouldnt_restart_turns_on_linger() {
+    let s = Server::new(false);
+    std::fs::write(s.tools().join("restart-fails"), "").unwrap();
+    let (e, _) = s.failed(&["install"], &s.grant("app-a", 7));
+    assert!(e.contains("Job failed"), "{e}");
+    assert!(s.unit("app-a").exists());
+    assert!(!s.tools().join("lingering").exists());
+
+    std::fs::remove_file(s.tools().join("restart-fails")).unwrap();
+    s.clear_calls();
+    let status = s.ok(&["--app", "app-a", "upgrade"], "");
+    assert_eq!(status["service"], json!({"state": "running"}));
+    let calls = s.calls();
+    for call in [
+        "systemctl --user restart slice-merge-app-a.service",
+        "loginctl enable-linger",
+    ] {
+        assert!(calls.iter().any(|c| c == call), "{call} in {calls:?}");
+    }
+    assert_eq!(status["linger"], true);
+    assert_eq!(s.exchanges(), 1, "no code is exchanged");
+}
+
 #[test]
 fn installs_and_upgrades_leave_a_stopped_app_stopped() {
     let s = Server::new(false);

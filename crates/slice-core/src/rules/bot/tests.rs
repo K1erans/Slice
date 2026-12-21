@@ -299,6 +299,135 @@ fn comments_dont_count_when_the_push_time_is_unknown() {
     assert_eq!(check(&score("Confidence score: {n}/5", 4.0), &s), waiting());
 }
 
+/// Three commits as GitHub writes them: the head `B`, and two others.
+const A: &str = "0123456789abcdef0123456789abcdef01234567";
+const B: &str = "89abcdef0123456789abcdef0123456789abcdef";
+const C: &str = "fedcba9876543210fedcba9876543210fedcba98";
+
+/// Head `B`, which arrived at `SINCE`, with one bot comment holding `body`, last edited at `edited`.
+fn at_b(body: &str, edited: i64) -> Snapshot {
+    Snapshot {
+        head: B.into(),
+        comments: vec![comment(BOT, body, SINCE - 100, edited)],
+        ..snap()
+    }
+}
+
+/// Greptile's summary comment, which it edits in place on each review and which links the commit it reviewed.
+fn greptile(sha: &str) -> String {
+    format!(
+        "<h3>Greptile Summary</h3>\n\n<h3>Confidence score: 5/5</h3>\n\n<sub>Last reviewed commit: [Fix the \
+         thing](https://github.com/o/r/commit/{sha})</sub>\n\n<!-- greptile_comment -->"
+    )
+}
+
+/// A CodeRabbit-style comment, which links both ends of the range it reviewed.
+fn coderabbit(from: &str, to: &str) -> String {
+    format!(
+        "Confidence score: 5/5\n\nReviewing files that changed from the base of the PR and between <a \
+         href=\"https://github.com/o/r/commit/{from}\">{}</a> and <a \
+         href=\"https://github.com/o/r/commit/{to}\">{}</a>.",
+        &from[..7],
+        &to[..7]
+    )
+}
+
+/// A bot that started on `A` can post its score after `B` is pushed: edited after `B` arrived, it still isn't `B`'s.
+#[test]
+fn a_comment_counts_only_for_the_commit_it_links() {
+    let rule = score(CONFIDENCE, 4.0);
+    assert_eq!(check(&rule, &at_b(&greptile(A), SINCE + 5)), waiting());
+    assert_eq!(
+        check(&rule, &at_b(&greptile(B), SINCE + 5)),
+        holds("5", "4")
+    );
+}
+
+#[test]
+fn a_comment_about_another_commit_is_skipped_for_an_older_one_about_the_head() {
+    let s = Snapshot {
+        head: B.into(),
+        comments: vec![
+            comment(BOT, "Confidence score: 2/5", SINCE + 1, SINCE + 5),
+            comment(BOT, &greptile(A), SINCE + 2, SINCE + 10),
+        ],
+        ..snap()
+    };
+    assert_eq!(check(&score(CONFIDENCE, 4.0), &s), blocked("2", "4"));
+}
+
+#[test]
+fn a_comment_linking_a_range_counts_for_either_end() {
+    let rule = score(CONFIDENCE, 4.0);
+    assert_eq!(check(&rule, &at_b(&coderabbit(C, A), SINCE + 5)), waiting());
+    assert_eq!(
+        check(&rule, &at_b(&coderabbit(A, B), SINCE + 5)),
+        holds("5", "4")
+    );
+}
+
+/// A link names a commit with 7 to 40 hex digits, which the head's SHA starts with, ignoring case.
+#[test]
+fn a_short_commit_link_names_the_head_it_starts() {
+    let rule = score(CONFIDENCE, 4.0);
+    let linked = |url: String| format!("Confidence score: 5/5 for [this push]({url})");
+    for url in [
+        format!("https://github.com/o/r/commit/{}", &B[..7]),
+        format!(
+            "https://github.com/o/r/pull/7/commits/{}#diff",
+            B[..12].to_uppercase()
+        ),
+    ] {
+        assert_eq!(
+            check(&rule, &at_b(&linked(url.clone()), SINCE + 5)),
+            holds("5", "4"),
+            "{url}"
+        );
+    }
+    let a = format!("https://github.com/o/r/commit/{}", &A[..7]);
+    assert_eq!(check(&rule, &at_b(&linked(a), SINCE + 5)), waiting());
+    // Six digits, or digits running into a branch name, name nothing: the comment counts by its edit time.
+    for url in [
+        format!("https://github.com/o/r/commit/{}", &A[..6]),
+        format!("https://github.com/o/r/commits/{}-fix", &A[..7]),
+    ] {
+        assert_eq!(
+            check(&rule, &at_b(&linked(url.clone()), SINCE + 5)),
+            holds("5", "4"),
+            "{url}"
+        );
+    }
+}
+
+/// In prose, only 40 hex digits standing alone name a commit: shorter hex words (`deadbeef`) are often words.
+#[test]
+fn only_a_full_sha_standing_alone_names_a_commit_in_prose() {
+    let rule = score(CONFIDENCE, 4.0);
+    let full = |sha: &str| format!("Reviewed {sha}. Confidence score: 5/5");
+    assert_eq!(check(&rule, &at_b(&full(A), SINCE + 5)), waiting());
+    assert_eq!(check(&rule, &at_b(&full(B), SINCE + 5)), holds("5", "4"));
+    let prose = format!(
+        "Fixed deadbeef, cafe123 and {}; digest {A}{A}, id x{A}. Confidence score: 5/5",
+        &A[..7]
+    );
+    assert_eq!(check(&rule, &at_b(&prose, SINCE + 5)), holds("5", "4"));
+    assert_eq!(check(&rule, &at_b(&prose, SINCE - 5)), waiting());
+}
+
+/// Naming the head doesn't excuse a comment from the time rule. A comment naming a range names its older end too:
+/// after a force push that drops the newer commits, an old score for them would otherwise count for that end.
+#[test]
+fn a_comment_naming_the_head_still_needs_an_edit_after_the_head_arrived() {
+    let rule = score(CONFIDENCE, 4.0);
+    assert_eq!(check(&rule, &at_b(&greptile(B), SINCE - 5)), waiting());
+    assert_eq!(check(&rule, &at_b(&coderabbit(B, C), SINCE - 5)), waiting());
+    let unknown = Snapshot {
+        head_since: None,
+        ..at_b(&greptile(B), SINCE + 5)
+    };
+    assert_eq!(check(&rule, &unknown), waiting());
+}
+
 #[test]
 fn a_review_on_the_head_counts_even_when_the_push_time_is_unknown() {
     let s = Snapshot {

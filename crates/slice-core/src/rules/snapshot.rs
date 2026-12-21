@@ -22,7 +22,8 @@ pub struct Snapshot {
     /// commit's earliest check suite, the newest force push onto it) and, where known, when the merge App first saw
     /// this head on this pull request (a fast-forward to a commit pushed earlier elsewhere sets no GitHub time).
     /// Slice takes the App's time from its [`super::app_report`]. Never the author-controlled commit date. A plain
-    /// comment speaks for the head only if it was last edited later. `None`: not known.
+    /// comment speaks for the head only if it was last edited later, and, when it names commits, names the head.
+    /// `None`: not known.
     pub head_since: Option<i64>,
     /// Open, draft, merged or closed.
     pub state: PrState,

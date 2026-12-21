@@ -24,7 +24,8 @@ const SLOT: char = '\u{E000}';
 /// at or above `score.at_least`. No template for the bot: Blocked, with the login as evidence.
 ///
 /// Current posts: review bodies on the head, check run titles and summaries and commit status descriptions on the
-/// head, and issue comments last edited after `head_since`. Newest first across all of them, by the time GitHub set:
+/// head, and issue comments last edited after `head_since` that name the head or no commit at all
+/// ([`names_head_or_none`]). Newest first across all of them, by the time GitHub set:
 /// a review's `submitted_at`, a check's or status's `updated_at`, a comment's `updated_at`. On a tie, reviews before
 /// checks and statuses before comments, then the later in its list first, a check run's title before its summary.
 /// Posts with no score are skipped. None: Waiting, "<bot> hasn't scored the latest push
@@ -904,13 +905,57 @@ fn posts<'a>(bot: &str, snap: &'a Snapshot) -> Vec<&'a str> {
     }
     if let Some(since) = snap.head_since {
         for (at, c) in snap.comments.iter().enumerate() {
-            if same_login(&c.author, bot) && c.updated_at > since {
+            if same_login(&c.author, bot)
+                && c.updated_at > since
+                && names_head_or_none(&c.body, &snap.head)
+            {
                 found.push(((Reverse(c.updated_at), 2, Reverse(at), 0), &c.body));
             }
         }
     }
     found.sort_by_key(|(key, _)| *key);
     found.into_iter().map(|(_, post)| post).collect()
+}
+
+/// Whether a comment's raw `body` names no commit ([`commits`]), or names `head`: `head` starts with one of the
+/// commits it names, ignoring case. A bot that started on an older commit can post after a new push, so a comment
+/// naming only other commits isn't about the head, whenever it was edited.
+fn names_head_or_none(body: &str, head: &str) -> bool {
+    let named = commits(body);
+    named.is_empty()
+        || named.iter().any(|sha| {
+            head.get(..sha.len())
+                .is_some_and(|h| h.eq_ignore_ascii_case(sha))
+        })
+}
+
+/// The commits `body` names, as written: 7 to 40 hex digits right after `/commit/` or `/commits/` in a link
+/// (`https://github.com/o/r/commit/0123abc`, `…/pull/7/commits/0123abc`), and 40 hex digits standing alone. Both
+/// need no letter, digit, `_` or `-` touching them. Read from the raw text, so link targets and HTML attributes
+/// count. A shorter hex word in prose (`deadbeef`) names nothing: too many words are hex.
+fn commits(body: &str) -> Vec<&str> {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
+    let bytes = body.as_bytes();
+    let mut named = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_hexdigit) {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        // Hex digits are ASCII, so `start` and `i` are character boundaries.
+        let (before, sha, after) = (&body[..start], &body[start..i], &body[i..]);
+        let linked = before.ends_with("/commit/") || before.ends_with("/commits/");
+        let alone = !word(before.chars().next_back()) && !word(after.chars().next());
+        if alone && (sha.len() == 40 || (linked && (7..=40).contains(&sha.len()))) {
+            named.push(sha);
+        }
+    }
+    named
 }
 
 #[cfg(test)]

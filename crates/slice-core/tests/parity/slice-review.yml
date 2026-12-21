@@ -1,0 +1,6 @@
+risk:
+  sensitive: ["billing/**"]
+jev:
+  skip: ["vendor/**"]
+bots:
+  "greptile-apps[bot]": { find: "Confidence score: {n}/5" }

@@ -1,0 +1,8 @@
+version: 1
+rules:
+  - name: Careful
+    mode: ask
+    approvals: 0
+    when:
+      jev:
+        - { statement: "makes no network calls", at_least: 0.9 }

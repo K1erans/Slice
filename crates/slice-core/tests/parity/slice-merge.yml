@@ -1,0 +1,14 @@
+version: 1
+rules:
+  - name: Small changes
+    mode: automatic
+    approvals: 0
+    when:
+      risk_tier: [trivial, lite]
+      bot_score: { from: "greptile-apps[bot]", at_least: 4 }
+  - name: Billing
+    mode: ask
+    approvals: 1
+    when:
+      touches: ["billing/**"]
+      bot_score: { from: "greptile-apps[bot]", at_least: 4 }

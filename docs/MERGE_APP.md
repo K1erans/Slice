@@ -8,7 +8,7 @@ What the App does on each poll, every 30 seconds by default:
 
 - It reads the rules file and the review settings file from the default branch of every repository it is installed on.
 - It posts a `Slice merge` check run on each pull request's head commit with the verdict and its reasons.
-- It merges a Ready pull request under an automatic rule, with the head commit pinned, then comments on the pull request with what the rule checked. Right before the merge it reads the pull request once more and doesn't merge when it was closed, became a draft, got the `do-not-merge` label, or its head or base commit moved; the next poll judges it again. Only a label or draft change in the moments between that read and GitHub handling the merge can slip through. When GitHub refuses the merge, the App sends it again after 10 minutes, or as soon as the head, the pull request or the base commit changes.
+- It merges a Ready pull request under an automatic rule, with the head commit pinned, then comments on the pull request with what the rule checked. Right before the merge it reads the pull request again and judges it again. It merges only when the same rule is still Ready on the same head and base. Otherwise it logs the merge as cancelled, and the next poll judges the pull request again. What remains is the moment between that last read and GitHub handling the merge. In that moment the pinned head covers a push, and GitHub's branch protection covers required checks and required reviews. Another change in that moment, such as a new label, isn't seen. When GitHub refuses the merge, the App sends it again after 10 minutes, or as soon as the head, the pull request or the base commit changes.
 - It asks GitHub to update a branch that is behind its base, but only under an automatic rule that needs zero approvals, and only when being behind is the one thing the verdict waits for.
 - It scores the Jev statements of shared rules with its own Typesafe key.
 - It writes every verdict change, merge and pause to its decision log.
@@ -78,11 +78,13 @@ Slice puts everything under your home folder. `<app>` is the App's name on GitHu
 
 One server can run several Apps, for example one for your user and one for an organization. Each App has its own folder, state folder and service. All of them use the same program. When an upgrade changes the program, every App whose service is running restarts. A stopped App stays stopped.
 
-To move an App to another server:
+To move an App to another server, stop it on the old server before you copy anything, so that the two servers never run it at once:
 
-1. Copy the App's folder and its state folder to the same places on the new server. `config.json` names the key and the state folder by their full paths: when your home folder's path differs there, correct `key_path` and `state_dir`.
-2. Copy a `slice-merge` build for the new server's platform there (see [Build slice-merge](#build-slice-merge)) and run `./slice-merge --app <app> upgrade`. It installs itself as `~/.local/share/slice/merge/slice-merge`, then writes and starts the App's service, as in [Upgrade the App](#upgrade-the-app). On Linux, turn on linger there too (see below).
-3. On the old server, run `~/.local/share/slice/merge/slice-merge --app <app> uninstall`. It stops and disables the App's service, deletes its service file, and moves the App's folder aside to `~/.config/slice-merge/removed/`. Nothing is deleted.
+1. On the old server, run `~/.local/share/slice/merge/slice-merge --app <app> uninstall`. It stops and disables the App's service, deletes its service file, and moves the App's folder to `~/.config/slice-merge/removed/<app>-<time>/`, where `<time>` is the Unix time. It prints that path. It also says to delete the App on GitHub. Don't, because you are moving the App. The state folder stays where it is. Nothing is deleted.
+2. Copy the moved folder to `~/.config/slice-merge/apps/<app>/` on the new server, and the state folder to `~/.local/state/slice-merge/apps/<app>/`. Keep each file's mode, as `rsync -a` does. `config.json` names the key and the state folder by their full paths. When your home folder's path differs on the new server, correct `key_path` and `state_dir`. Correct any path you added yourself too, such as `jev_key_path`, and copy the file it names.
+3. Copy a `slice-merge` build for the new server's platform there (see [Build slice-merge](#build-slice-merge)) and run `./slice-merge --app <app> upgrade`. It installs itself as `~/.local/share/slice/merge/slice-merge`, then writes and starts the App's service, as in [Upgrade the App](#upgrade-the-app). On Linux it also asks for linger. When the server doesn't allow that, turn linger on yourself (see below).
+
+The App merges nothing between steps 1 and 3. A pause carries over, because you copy the state folder after the old App stopped.
 
 The state folder holds when the App first saw each pull request's head (`heads.json`). Without it, the App counts every open pull request's head as first seen at its next poll, so bot comments already posted on those pull requests stop counting until the bot posts again, which bots usually do on the next push. Reviews, check runs and statuses on the head keep counting. See [Bot scores need a check suite on the head](#bot-scores-need-a-check-suite-on-the-head).
 

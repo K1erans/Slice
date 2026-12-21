@@ -21,7 +21,7 @@ This spec replaces section 3 of the [implementation checklist](IMPLEMENTATION_CH
 | 11 | The App polls GitHub. Optional webhooks wake the poller early. |
 | 12 | Shared rules are the minimum. Personal rules on your device add AI jobs and can only make merging stricter. |
 | 13 | Slice sets up the App end to end: GitHub's manifest flow, then deploying to the server over SSH. A `slice-merge setup` command does the same from a terminal. |
-| 14 | Jev checks plain-language criteria. The App scores shared rules on its server with its own Typesafe key. Slice scores your personal rules on your device with the key you connected for guided review. Every caller asks the same model, `jev-1.16.0`. Shared Jev conditions are allowed only in **Ask me** rules until the Jev spike passes. |
+| 14 | Jev checks plain-language criteria. The App scores shared rules on its server with its own Typesafe key. Slice scores your personal rules on your device with the key you connected for guided review. Every caller asks the same model, `jev-1.16.0`. Since the Jev spike (AM-01) passed, Jev conditions work in automatic rules as well as **Ask me** rules. |
 | 15 | A Slice status counts only if a trusted person posted it. A rules file that can't be read means no merges. Every PR gets a `Slice merge` check run with the reasons. |
 | 16 | Merge rules state only what a merge needs, and they read the results reviewers report. How a reviewer looks at code lives in `.github/slice-review.yml` on the default branch: the sensitive paths, the files Jev skips, and how each bot's score is read. When that file exists, it wins in the queue, the App, Automations and AI review. |
 | 17 | After each automatic merge, the App posts one comment on the PR with the rule, the merge method, the head and every condition the rule met. |
@@ -190,6 +190,41 @@ Each ticket lists what changes, when it's done, and what it depends on. IDs are 
 Run about 20 statements with known answers through Jev against real changes from this repository. Include statements asked both ways ("makes network calls" with `at_most`, "makes no network calls" with `at_least`), and code sent as the new version alone and as before and after.
 - Done when: a short table in this file shows each statement's score and expected answer, and states which phrasing and code format to use.
 - Lifts the **Ask me** only limit on Jev if at least 18 of 20 are right.
+- Result: 20 of 20 right in every combination, so the limit is lifted. Write statements the positive way and send the new version alone, as the App and Slice already do. That combination kept the widest margin from its threshold.
+
+Each statement was asked of one chunk that `slice_core::rules::jev::chunks` cut from a real commit, with the request body from `jev::request` and `jev-1.16.0`. A statement that should be true is right at 0.7 or more, and one that should be false at 0.3 or less, the thresholds the [rules file](#rules-file) suggests. Splitting at 0.5 gives the same counts. The product has no before and after format, so the spike sent the same region from the parent commit above the chunk, each under a `// Before this change:` or `// After this change:` line.
+
+| Combination | Right | Smallest distance from its threshold |
+| --- | --- | --- |
+| Positive, new version alone (the product today) | 20 / 20 | 0.22 |
+| Positive, before and after | 20 / 20 | 0.16 |
+| Negative, new version alone | 20 / 20 | 0.13 |
+| Negative, before and after | 20 / 20 | 0.11 |
+
+| Statement (positive form) | Change | Should be | Positive, new | Positive, before/after | Negative, new | Negative, before/after |
+| --- | --- | --- | --- | --- | --- | --- |
+| makes network calls | `0239362` `crates/slice-merge/src/read.rs:182-214` | true | 0.99 | 0.98 | 0.01 | 0.01 |
+| changes a pull request on GitHub | `0239362` `crates/slice-merge/src/read.rs:182-214` | false | 0.02 | 0.03 | 0.99 | 0.98 |
+| makes network calls | `3128e5f` `src/views/review/whiteboard.rs:205-223` | false | 0.01 | 0.01 | 0.99 | 0.99 |
+| makes network calls | `0239362` `crates/slice-merge/src/jev.rs:292-305` | false | 0.01 | 0.01 | 0.99 | 0.99 |
+| retries a failed request | `5a88b04` `src/jev.rs:159-191` | true | 0.94 | 0.95 | 0.02 | 0.02 |
+| reads environment variables | `1e00d67` `src/connectors/run.rs:30-51` | true | 0.99 | 0.99 | 0.01 | 0.01 |
+| spawns a process | `5a88b04` `src/jev.rs:193-252` | true | 0.99 | 0.98 | 0.01 | 0.02 |
+| puts a secret on a process's command line | `5a88b04` `src/jev.rs:193-252` | false | 0.04 | 0.07 | 0.94 | 0.94 |
+| spawns a process | `1e00d67` `src/connectors/run.rs:103-130` | false | 0.06 | 0.14 | 0.94 | 0.81 |
+| uses unsafe code | `8b12e36` `crates/slice-core/src/job/session.rs:438-494` | true | 1.00 | 1.00 | 0.00 | 0.00 |
+| uses unsafe code | `6684d09` `crates/slice-core/src/rules/bot.rs:702-720` | false | 0.03 | 0.03 | 0.98 | 0.97 |
+| holds a lock while it waits for a child process to exit | `8b12e36` `crates/slice-core/src/job/session.rs:95-117` | true | 0.97 | 0.97 | 0.04 | 0.04 |
+| holds a lock while it makes a network call | `0239362` `crates/slice-merge/src/jev.rs:343-411` | false | 0.08 | 0.08 | 0.96 | 0.92 |
+| writes files to disk | `aea3409` `src/updates/feed.rs:133-173` | true | 0.98 | 0.98 | 0.01 | 0.02 |
+| writes files to disk | `8a0e5f8` `crates/slice-core/src/job.rs:284-308` | false | 0.00 | 0.01 | 0.99 | 0.99 |
+| writes files to disk | `ee4224a` `crates/slice-core/src/read.rs:328-368` | false | 0.02 | 0.03 | 0.90 | 0.84 |
+| checks its input before passing it to a command | `ee4224a` `crates/slice-core/src/read.rs:328-368` | true | 0.97 | 0.98 | 0.17 | 0.15 |
+| starts a thread | `fd16a34` `src/ai/ask.rs:69-91` | true | 0.99 | 0.99 | 0.01 | 0.01 |
+| waits for the thread it starts to finish | `fd16a34` `src/ai/ask.rs:69-91` | false | 0.02 | 0.03 | 0.99 | 0.98 |
+| sleeps in a loop while it waits | `8b12e36` `crates/slice-core/src/job/session.rs:348-413` | true | 0.95 | 0.96 | 0.04 | 0.04 |
+
+The negative forms were "makes no network calls", "never retries a failed request", "returns without waiting for the thread it starts" and so on. They were right as often, but nearer the thresholds. Before and after added nothing and moved the hardest false case, building a terminal's arguments without running it, from 0.06 to 0.14. Asking the six closest calls again moved each score by 0.02 at most. Twenty cases from one repository can't rule out a miss rate of up to about 14%, so keep a margin: 0.3 and 0.7 are the starting thresholds.
 
 **AM-02 · Evaluation in slice-core**
 Move condition evaluation from `src/automations/eval.rs` and `src/automations/risk.rs` into `crates/slice-core`, so the App can build without the desktop UI.
@@ -249,7 +284,7 @@ Add `jev [{ statement, at_least | at_most }]`. Each statement takes exactly one 
 - `at_most` passes only if every chunk scores at or below the number. The reason names the highest chunk: "“makes network calls”: src/net.rs:5-7 scored 0.92, must be at most 0.3".
 - Write statements the positive way and use `at_most` for what must not be true, as the [rules file](#rules-file) example does.
 - Every caller asks `jev-1.16.0`, TypeSafe's long-term support release, through one constant (`slice_core::rules::jev::MODEL`). Results are cached by statement, chunk text and model, so a new model asks again.
-- Done when: tests run against a local stand-in Jev. Until AM-01 passes, using this condition in an automatic shared rule is a parse error.
+- Done when: tests run against a local stand-in Jev.
 - Depends on AM-01 and AM-04.
 
 **AM-13 · Combining rules**
@@ -341,7 +376,7 @@ Append every verdict change and merge attempt to a log in the state folder. `sli
 - Depends on AM-25.
 
 **AM-29 · Jev on the server**
-Read the App's Typesafe key from a file only the service user can read, and run AM-12 on the server for shared rules. Cache results across restarts. The App reads a PR's changed files up to 3,000; past that, Jev isn't asked and the condition is Blocked. In Slice, a shared **Ask me** rule's Jev statement is met once the App's `Slice merge` check run reports scores for the current head. Until then, or when the report is for another head or from an App Slice doesn't trust, it waits with "Checked by the merge App". Slice trusts the merge App it set up for the owner, or any App but GitHub Actions when it set up none.
+Read the App's Typesafe key from a file only the service user can read, and run AM-12 on the server for shared rules. Cache results across restarts. The App reads a PR's changed files up to 3,000; past that, Jev isn't asked and the condition is Blocked. In Slice, a shared rule's Jev statement is met once the App's `Slice merge` check run reports scores for the current head. Until then, or when the report is for another head or from an App Slice doesn't trust, it waits with "Checked by the merge App". Slice trusts the merge App it set up for the owner, or any App but GitHub Actions when it set up none.
 - Done when: the server stand-in test passes, and a missing key turns every Jev condition Waiting with "Jev isn't set up on the server".
 - Depends on AM-12 and AM-22.
 

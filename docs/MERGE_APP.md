@@ -340,7 +340,7 @@ The App reads up to 3,000 changed files per pull request, as many as GitHub list
 | `doors: two_way_only` | Slice's door assessment says every change is a two-way door. |
 | `declared_door_matches: true` | The door the author declared matches Slice's assessment. |
 | `bot_score` | A bot's newest score for the head is at least `at_least`. `from` is the bot's login. The bot's template is in the [review settings](#review-settings). Without one, the condition is Blocked. A pull request comment that names commits, with a commit link or a full SHA, counts only for a head it names. When a post holds the template more than once, its last match counts. Across posts, the newest post wins. |
-| `jev` | Every chunk of the changed code is within the bound of each statement: `{ statement, at_least }` or `{ statement, at_most }`, from 0 to 1. See [Jev statements](#jev-statements). In shared rules, allowed only in `ask` rules for now. |
+| `jev` | Every chunk of the changed code is within the bound of each statement: `{ statement, at_least }` or `{ statement, at_most }`, from 0 to 1. See [Jev statements](#jev-statements). |
 
 Door conditions count a `Slice / door` status only from a maintainer or someone in `trusted`. Renamed files count under both paths.
 

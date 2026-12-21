@@ -688,6 +688,80 @@ fn a_pull_request_that_changed_since_the_verdict_isnt_merged() {
     assert_eq!(f.fake.requests_to("GET", "/repos/o/r/pulls/1").len(), 2);
 }
 
+/// Merges docs changes on its own once `test` passed, unless labelled `hold`.
+const HELD_DOCS: &str = "version: 1\nrules:\n  - name: Docs\n    mode: automatic\n    merge_method: squash\n    approvals: 0\n    when:\n      only_touches: [\"docs/**\"]\n      label_absent: [hold]\n      checks_passed: [test]\n";
+
+/// The check runs on pr(1)'s head: `test`, completed as `conclusion`.
+fn tested(conclusion: &str) -> Value {
+    json!({"total_count": 1, "check_runs": [{
+        "id": 7, "name": "test", "head_sha": "h1", "status": "completed", "conclusion": conclusion,
+        "completed_at": "2026-12-19T00:01:00Z", "app": {"id": 2, "slug": "ci"}, "check_suite": {"id": 1},
+        "output": {"title": "", "summary": ""},
+    }]})
+}
+
+/// Any fact a rule reads can change between the poll's read and the merge: the pull request is read and judged again
+/// right before the merge, and a verdict no longer Ready cancels it with the new verdict's reason.
+#[test]
+fn a_change_the_rules_see_after_the_read_cancels_the_merge() {
+    let change_request = json!([{"id": 1, "user": {"login": "bob"}, "state": "CHANGES_REQUESTED", "body": "",
+        "commit_id": "h1", "submitted_at": "2026-12-19T00:02:00Z"}]);
+    let changes = [
+        (
+            "/repos/o/r/pulls/1",
+            pr(1).pull,
+            pr(1).with_label("hold").pull,
+            "Has label hold",
+        ),
+        (
+            "/repos/o/r/pulls/1/reviews",
+            json!([]),
+            change_request,
+            "bob requested changes",
+        ),
+        (
+            "/repos/o/r/commits/h1/check-runs",
+            tested("success"),
+            tested("failure"),
+            "test failed",
+        ),
+    ];
+    for (path, before, after, why) in changes {
+        let mut p = pr(1);
+        p.runs = tested("success");
+        let mut f = fixture(Some(HELD_DOCS), &[p]);
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        // The poll's own read sees it as it was; every later one, as it is now.
+        f.fake.route_with("GET", path, move |_| {
+            match reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Response::json(200, before.clone()),
+                _ => Response::json(200, after.clone()),
+            }
+        });
+        assert_eq!(f.poll().merges, 0, "{why}");
+        assert!(f.merges(1).is_empty(), "{why}: the merge wasn't sent");
+        let log = f.log_kind("merge");
+        assert_eq!(log.len(), 1, "{why}");
+        assert_eq!(log[0]["outcome"], "cancelled", "{why}");
+        assert_eq!(
+            log[0]["message"],
+            format!("{why} since the verdict"),
+            "{why}"
+        );
+        // The next poll judges it as it is now.
+        f.poll();
+        assert!(f.merges(1).is_empty(), "{why}");
+        assert_eq!(f.log_kind("merge").len(), 1, "{why}");
+    }
+    // Unchanged, the same rule merges it once.
+    let mut p = pr(1);
+    p.runs = tested("success");
+    let mut f = fixture(Some(HELD_DOCS), &[p]);
+    assert_eq!(f.poll().merges, 1);
+    assert_eq!(f.poll().merges, 0);
+    assert_eq!(f.log_kind("merge")[0]["outcome"], "merged");
+}
+
 #[test]
 fn the_log_holds_one_verdict_per_change() {
     let mut f = fixture(Some(AUTO_APPROVED), &[pr(1)]);
@@ -2001,6 +2075,35 @@ fn every_check_run_carries_the_report_with_each_statements_lowest_and_highest_ch
         "{:?}",
         f.reports()
     );
+}
+
+/// Merges on its own anything labelled `ship`; asks Jev for the Ask me rule.
+const SHIP_OR_JEV: &str = "version: 1\nrules:\n  - name: Ship\n    mode: automatic\n    merge_method: squash\n    approvals: 0\n    when:\n      label: [ship]\n  - name: Careful\n    mode: ask\n    merge_method: squash\n    approvals: 0\n    when:\n      jev:\n        - { statement: \"makes no network calls\", at_least: 0.9 }\n";
+
+/// Judging the pull request again before the merge reads Jev's scores for the head from memory: neither Jev nor the
+/// file text is asked for again.
+#[test]
+fn judging_again_before_the_merge_asks_jev_nothing_more() {
+    let mut f = scored_fixture(SHIP_OR_JEV);
+    poll_until_scored(&mut f);
+    assert!(f.merges(1).is_empty());
+    let asked = |f: &Fixture| {
+        (
+            f.fake.requests_to("POST", "/v1/systemone").len(),
+            f.fake
+                .requests_to("GET", "/repos/o/r/contents/docs/a.md")
+                .len(),
+        )
+    };
+    let before = asked(&f);
+    f.fake.route(
+        "GET",
+        "/repos/o/r/pulls/1",
+        200,
+        pr(1).with_label("ship").pull,
+    );
+    assert_eq!(f.poll().merges, 1);
+    assert_eq!(asked(&f), before);
 }
 
 #[test]

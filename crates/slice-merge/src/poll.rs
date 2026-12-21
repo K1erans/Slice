@@ -6,9 +6,9 @@
 //! cost nothing but 304s.
 //!
 //! Judging a pull request: [`decide`] -> post or update the `Slice merge` check run -> log the verdict when it changed
-//! -> when an automatic rule makes it Ready, read the pause file and the pull request ([`read::recheck`]) once more
-//! and merge with the head pinned; when it's behind and an automatic zero-approval rule waits on that, update the
-//! branch once per head. Once GitHub confirms a merge, one comment on the pull request says which rule merged it and
+//! -> when an automatic rule makes it Ready, read the pause file again, read the pull request again ([`read::recheck`])
+//! and judge it again, and merge with the head pinned only while the same rule makes it Ready at the same head and
+//! base; when it's behind and an automatic zero-approval rule waits on that, update the branch once per head. Once GitHub confirms a merge, one comment on the pull request says which rule merged it and
 //! every condition it met. A refused merge is shown on the check run and sent again after 10 minutes, or sooner once
 //! the key (the base commit included) changes; the log records it once while GitHub's message stays the same. Every
 //! check run carries the App's report for Slice (Jev's results and when the App first saw the head, kept in the
@@ -34,7 +34,7 @@ use crate::status::{self, PollRecord};
 use crate::webhook::{self, Listener};
 use slice_core::rules::app_report::AppReport;
 use slice_core::rules::{
-    Applies, Condition, Decision, Id, JevResult, JevState, Mergeable, Method, Mode, RulesFile,
+    Applies, Condition, Decision, Id, JevResult, JevState, Mergeable, Mode, RuleRef, RulesFile,
     SettingsFile, Snapshot, Verdict, decide, evaluate,
 };
 use std::collections::{BTreeSet, HashMap};
@@ -639,13 +639,7 @@ impl Judging<'_> {
             Some(rule)
                 if merging && rule.mode == Mode::Automatic && outcome.verdict == Verdict::Ready =>
             {
-                self.merge(
-                    snap,
-                    &key.base_sha,
-                    &decision,
-                    &rule.name,
-                    rule.merge_method,
-                )
+                self.merge(key, rule)
             }
             // Only when being behind is all that stands in the way: never for a pull request someone has to act on.
             _ if snap.mergeable == Mergeable::Behind
@@ -719,26 +713,15 @@ impl Judging<'_> {
         }
     }
 
-    /// Merges with the head pinned, unless the repository was paused since the verdict or the pull request changed in
-    /// a way the verdict didn't see ([`read::recheck`], one more read of it), and once GitHub confirms the merge
-    /// comments on the pull request why. False when cancelled or failed, so the next pass judges it again.
-    fn merge(
-        &mut self,
-        snap: &Snapshot,
-        base_sha: &str,
-        decision: &Decision,
-        rule: &str,
-        method: Method,
-    ) -> bool {
+    /// Merges under `rule` with the head pinned, unless the repository was paused since the verdict, or the pull
+    /// request, read and judged again with `key`'s rules and settings ([`read::recheck`]), moved or isn't Ready under
+    /// `rule` any more. Once GitHub confirms the merge, comments on the pull request why. False when cancelled or
+    /// failed, so the next pass judges it again.
+    fn merge(&mut self, key: &Key, rule: &RuleRef) -> bool {
         let p = self.poller;
-        let (repo, number, head) = (self.repo, self.number, snap.head.as_str());
+        let (repo, number, head) = (self.repo, self.number, key.snapshot.head.as_str());
+        let method = rule.merge_method;
         let method_name = method_name(method);
-        let met: Vec<String> = decision
-            .shared
-            .iter()
-            .flat_map(|o| &o.met)
-            .map(|m| m.text.clone())
-            .collect();
         let log = |outcome: &str, message: String, met: Vec<String>| {
             p.log(
                 repo,
@@ -752,20 +735,26 @@ impl Judging<'_> {
                 },
             )
         };
-        if let Some(why) = p.paused_now(repo, false) {
+        let cancel = |why: String| {
             eprintln!("slice-merge: didn't merge {repo}#{number}: {why}");
             log("cancelled", why, vec![]);
-            return false;
+            false
+        };
+        if let Some(why) = p.paused_now(repo, false) {
+            return cancel(why);
         }
-        match read::recheck(
-            &p.github, self.token, repo, number, head, &snap.base, base_sha,
-        ) {
-            Ok(None) => {}
-            Ok(Some(why)) => {
-                eprintln!("slice-merge: didn't merge {repo}#{number}: {why}");
-                log("cancelled", why, vec![]);
-                return false;
-            }
+        let again = read::recheck(
+            &p.github,
+            self.token,
+            repo,
+            &p.bot_login,
+            number,
+            &key.snapshot,
+            &key.base_sha,
+        );
+        let decision = match again {
+            Ok(Ok(pr)) => self.judge_again(key, pr),
+            Ok(Err(why)) => return cancel(why),
             Err(e) => {
                 let message = format!("Can't read {repo}#{number} again before merging it: {e}");
                 if self.action_failed(head, message) {
@@ -773,7 +762,16 @@ impl Judging<'_> {
                 }
                 return false;
             }
+        };
+        if let Some(why) = not_ready(&decision, rule) {
+            return cancel(why);
         }
+        let met: Vec<String> = decision
+            .shared
+            .iter()
+            .flat_map(|o| &o.met)
+            .map(|m| m.text.clone())
+            .collect();
         self.stats.merges += 1;
         let merged = act::merge(&p.github, self.token, repo, number, head, method);
         if merged.is_ok() {
@@ -785,7 +783,7 @@ impl Judging<'_> {
         match merged {
             Ok(Merge::Merged) => {
                 eprintln!("slice-merge: merged {repo}#{number} at {head} ({method_name})");
-                let body = act::merge_comment(rule, method, head, &met);
+                let body = act::merge_comment(&rule.name, method, head, &met);
                 log("merged", String::new(), met);
                 // Once: the key is kept even when GitHub won't take the comment, and a merged pull request leaves the
                 // open list, so it is never judged again.
@@ -810,7 +808,7 @@ impl Judging<'_> {
                     self.seen.refused = Some(refused);
                 }
                 let situation = Situation {
-                    decision,
+                    decision: &decision,
                     missing_rules: false,
                     paused: None,
                     refused: Some(&message),
@@ -829,6 +827,25 @@ impl Judging<'_> {
                 false
             }
         }
+    }
+
+    /// The verdict on `pr`, read again right before the merge, judged as the poll judged its first read: with `key`'s
+    /// rules and settings, the App's first sight of the head, and Jev's results, which come from memory for the same
+    /// head and statements.
+    fn judge_again(&self, key: &Key, pr: PrRead) -> Decision {
+        let PrRead {
+            mut snapshot,
+            patches,
+            merge_base,
+            ..
+        } = pr;
+        snapshot.head_since = snapshot.head_since.max(self.report.head_seen);
+        let job = (patches.as_slice(), merge_base.as_str());
+        let (rules, settings) = (&key.rules, &key.settings);
+        snapshot.jev = self
+            .poller
+            .jev_results(self.repo, self.token, rules, settings, &snapshot, job);
+        decide(rules, settings, &[], &snapshot)
     }
 
     /// Asks GitHub to bring the branch up to date, once per head, unless the repository was paused since the verdict.
@@ -923,6 +940,33 @@ fn record(
         );
         *last = Some(message);
     }
+}
+
+/// Why `decision`, judged right before the merge, doesn't merge under `rule` any more: the line that makes `rule` not
+/// apply, else the new verdict's reasons, else the rule that decides now. `None` while `rule` makes it Ready.
+fn not_ready(decision: &Decision, rule: &RuleRef) -> Option<String> {
+    let shared = decision.shared.as_ref();
+    if shared.is_some_and(|o| o.verdict == Verdict::Ready && o.rule.as_ref() == Some(rule)) {
+        return None;
+    }
+    let why = if let Some(skip) = decision.skipped.iter().find(|s| s.rule == rule.name) {
+        skip.text.clone()
+    } else if let Some(o) = shared.filter(|o| o.verdict != Verdict::Ready) {
+        let reasons: Vec<&str> = o
+            .verdict
+            .reasons()
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect();
+        reasons.join("; ")
+    } else {
+        let other = shared.and_then(|o| o.rule.as_ref());
+        format!(
+            "{} decides it now",
+            other.map_or("another rule", |r| r.name.as_str())
+        )
+    };
+    Some(format!("{why} since the verdict"))
 }
 
 /// Where a failure to write the heads file is remembered, so it's logged once per change.

@@ -13,9 +13,9 @@
 //! (each with its own times), reviews (each names the commit it reviewed) and the review decision and threads, which
 //! GitHub resets or keeps across pushes by branch protection's own rules.
 
-use crate::github::{Auth, Error, Github, Token};
+use crate::github::{Auth, Error, Github, Reply, Token};
 use serde_json::Value;
-use slice_core::rules::{PrState, RulesFile, SETTINGS_PATH, SettingsFile, Snapshot};
+use slice_core::rules::{RulesFile, SETTINGS_PATH, SettingsFile, Snapshot};
 use std::collections::HashMap;
 
 mod graphql;
@@ -179,40 +179,39 @@ impl Reader {
     }
 }
 
-/// Reads pull request `n` of `repo` once more, right before the App merges it, since the verdict came from facts read
-/// at the start of the poll: why it mustn't merge now, or `None` while it is still open, not a draft, not labelled
-/// do-not-merge (trimmed and in any case, as the floor reads labels) and still at `head` on `base_sha` of `base`, the
-/// branch it targets (a `base_branch` rule judged that name). The pinned head makes GitHub refuse a push; what is
-/// left is a label or draft change in the moments between this read and GitHub handling the merge.
+/// Reads pull request `n` of `repo` again right before the App merges it, as [`Reader::repo`] does but with GraphQL
+/// read afresh, since the verdict came from facts read earlier in the poll. `Ok(Err(why))` when it no longer stands
+/// at `was`'s head on `base_sha` of `was`'s base branch (a `base_branch` rule judged that name); the rest is the
+/// rules' to judge again.
 pub fn recheck(
     gh: &Github,
     token: &Token,
     repo: &str,
+    bot_login: &str,
     n: u64,
-    head: &str,
-    base: &str,
+    was: &Snapshot,
     base_sha: &str,
-) -> Result<Option<String>, Error> {
-    let pull = gh
-        .get(Auth::Token(token), &format!("/repos/{repo}/pulls/{n}"))?
-        .body;
-    let why = match rest::state(&pull) {
-        PrState::Merged => "it was merged",
-        PrState::Closed => "it was closed",
-        PrState::Draft => "it became a draft",
-        PrState::Open
-            if rest::labels(&pull)
-                .iter()
-                .any(|l| l.trim().to_lowercase() == "do-not-merge") =>
-        {
-            "it was labelled do-not-merge"
-        }
-        PrState::Open if rest::text(&pull["head"]["sha"]) != head => "its head moved",
-        PrState::Open if rest::text(&pull["base"]["ref"]) != base => "its base branch changed",
-        PrState::Open if rest::text(&pull["base"]["sha"]).trim() != base_sha => "its base moved",
-        PrState::Open => return Ok(None),
+) -> Result<Result<PrRead, String>, Error> {
+    let mut read = PrReader {
+        gh,
+        auth: Auth::Token(token),
+        repo,
+        bot_login,
+        now: crate::now(),
+        access: HashMap::new(),
     };
-    Ok(Some(format!("{why} since the verdict")))
+    let pull = gh.get(read.auth, &format!("/repos/{repo}/pulls/{n}"))?;
+    let p = &pull.body;
+    let why = if rest::text(&p["head"]["sha"]) != was.head {
+        "its head moved"
+    } else if rest::text(&p["base"]["ref"]) != was.base {
+        "its base branch changed"
+    } else if rest::text(&p["base"]["sha"]).trim() != base_sha {
+        "its base moved"
+    } else {
+        return read.pr_from(&mut HashMap::new(), n, pull).map(Ok);
+    };
+    Ok(Err(format!("{why} since the verdict")))
 }
 
 /// One poll of one repository's pull requests.
@@ -241,8 +240,20 @@ impl PrReader<'_> {
         cache: &mut HashMap<(String, u64), (i64, graphql::Extras)>,
         n: u64,
     ) -> Result<PrRead, Error> {
+        let pull = self
+            .gh
+            .get(self.auth, &format!("/repos/{}/pulls/{n}", self.repo))?;
+        self.pr_from(cache, n, pull)
+    }
+
+    /// The rest of [`PrReader::pr`], from `pull`, the `/pulls/{n}` reply.
+    fn pr_from(
+        &mut self,
+        cache: &mut HashMap<(String, u64), (i64, graphql::Extras)>,
+        n: u64,
+        pull: Reply,
+    ) -> Result<PrRead, Error> {
         let base = format!("/repos/{}", self.repo);
-        let pull = self.gh.get(self.auth, &format!("{base}/pulls/{n}"))?;
         let head = rest::text(&pull.body["head"]["sha"]).to_string();
         if head.is_empty() {
             return Err(Error::Decode(format!(

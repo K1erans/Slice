@@ -1,0 +1,18 @@
+[package]
+name = "slice-merge"
+version = "0.1.0"
+edition = "2024"
+description = "Merges pull requests that meet a repository's shared Slice merge rules, as a self-hosted GitHub App"
+license = "MIT"
+
+[dependencies]
+slice-core = { path = "../slice-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.23"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+
+[dev-dependencies]
+tempfile = "3"

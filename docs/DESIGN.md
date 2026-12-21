@@ -108,9 +108,10 @@ badge. People can find planned controls and see what works today.
 
 **More tools** includes AutoWiki and API Bot. Each local checkout has its own
 AutoWiki pages and drafts for this session. Closing Slice clears them. API Bot
-remains a placeholder. **Auto-merge** previews rules against sample pull
-requests while a local repository is open. Updating the preview never merges
-a PR. **Demo PR** switches to the demo workspace to open a sample review.
+remains a placeholder. **Auto-merge** shows the live merge queue while a
+GitHub inbox is connected. With a local repository open it previews rules
+against sample pull requests, and updating the preview never merges a PR.
+**Demo PR** switches to the demo workspace to open a sample review.
 The mock interactions below describe the demo workspace.
 
 ## Window layout (1440×900 reference, min 960×600)
@@ -334,12 +335,88 @@ the diff gets nearly the whole window.
   reviewed marks when new commits arrive.
 - **Give repository-wide automation a dedicated overview with visible blockers.**
   People need to see what is waiting and why, even when their inbox is filtered.
-  **Collaboration → Auto-merge** lists every open PR and draft in the demo,
-  independent of inbox search or filters. Local checkouts show a labelled preview.
+  **Collaboration → Auto-merge** lists every open PR and draft, independent of
+  inbox search or filters. A connected repository gets the live queue (below);
+  the demo and local checkouts show a labelled preview.
   <!-- 2026-12-13: "I want a dedicated Auto-merge tab where I can see every PR and what’s blocking it." -->
   Filter by Ready, Blocked or Drafts. Each blocked PR lists its unmet
   requirements. Expand a row for the full checks or use Open PR to review it.
-  With auto-merge off the queue previews the rules without merging anything.
+  In the demo, with auto-merge off, the queue previews the rules without merging anything.
+- **The live queue** reads `.github/slice-merge.yml` and
+  `.github/slice-review.yml` and judges each PR with
+  the shared rules: Ready, Waiting, Blocked or No rule, with a tab for each
+  (No rule only when a PR has none). Your personal rules add steps you see
+  before you merge; they never change the status.
+  A row shows its first reason and the rule; expanded, every reason in order.
+  **Merge** shows for Ask me rules, disabled with its reason until Ready, and
+  while another merge runs. It checks the PR again, then merges (Checking…,
+  Merging…, Merged, or why not). Automatic rules say the merge App merges them.
+  A "Not merged: …" note clears once the row's head or verdict changes.
+  A missing, broken or unreadable rules file says so above the list. A broken
+  or unreadable review settings file blocks every shared verdict with its line.
+  When Slice can't read every review, comment, label or check on the head,
+  the row waits with "Slice couldn't read every …" and **Merge** stays off.
+  A shared Ask me rule's Jev statement waits with "Checked by the merge App"
+  until the App's `Slice merge` run reports scores for the current head.
+- **A personal Jev step** (`auto_merge/live.rs` `jev_step`, keys
+  `queue/jev/<n>/<rule>/…`) lists each statement under the step, indented 24
+  pt: a spinner and "“…”: Slice is asking Jev" while it runs; a green check
+  with the deciding chunk ("lowest chunk src/lib.rs:1-40 scored 0.82, needs
+  0.7" or "highest chunk … must be at most 0.3"); a coral cross with the
+  reason when it fails; a gold history icon with why it waits. Under them a
+  small **Re-run** (REFRESH_CW, off while a job runs) asks again for the
+  latest head without the cache. Without a Jev key the line reads "Connect Jev
+  in Settings to score this" and an underlined link **Connect Jev in
+  Settings** opens Settings → Guided review in place of Re-run; a refused key
+  shows **Connect Jev again in Settings** beside Re-run. Scenes:
+  `auto-merge-live-jev-*` (running, scored, no-key, refused).
+- **The merge App line** sits under the queue's description
+  (`views/pull_requests/auto_merge/app.rs`, keys `queue/app/…`). An icon and
+  `Status::sentence` in muted text: green check when `Status::healthy`
+  ("Merge App: running on devbox, last poll 12 s ago."), gold alert when it
+  isn't running, its last poll failed or is stale, or it stops at logout, coral
+  alert with the read's error. The sentence never mentions a pause: the banner
+  below states it. While the first read runs: "Merge App on devbox: reading its
+  status". The sentence has its own line, with **History** (Neutral while its
+  panel is open) at its right end. Under it, lined up with the sentence, a row
+  of two groups that wrap as wholes on a narrow window or beside the History
+  panel (key `queue/app/controls`): first `merge_app::version_line` in META
+  ("App build 413, same as Slice"), gold when `merge_app::outdated`, then a
+  Ghost **Upgrade** (tooltip names the build Slice carries and the host), or
+  "Upgrading the App" in muted META while it runs; then a **Keep updating
+  branches** label and small switch (off at start, one per App and shared with
+  that App's row in Settings; the label toggles it too) whenever a pause button
+  shows, and Ghost **Pause this repository** and
+  **Pause everything** (hidden while their pause holds; disabled with "A pause
+  or resume is on its way." while one is sent, with a muted "Pausing
+  everything" note; disabled with "Connect GitHub first: the merge App records
+  who paused or resumed it." without a GitHub login, as is the banner's
+  **Resume**). A failed upgrade or send shows in coral under the line. With no App for the repository's
+  owner the line reads "No merge App runs for acme, so automatic rules don't
+  merge yet." with a Ghost **Set up merge App** that opens Settings → Merge
+  App. The line refreshes with every inbox refresh.
+- **The paused banner** is a warning Callout above the queue's other callouts:
+  "Auto-merge is paused for acme/slice" or "… for every repository", then
+  "kk paused it 5 min ago." on the server's clock, then "The merge App doesn't
+  merge or update branches until someone resumes it." or, for a pause that
+  keeps updating branches, "… doesn't merge until someone resumes it, but it
+  still brings branches up to date.", with **Resume** or **Resume
+  everything**. A pause of everything hides the repository's own banner and
+  gives the title, who and **Resume everything**; the branch-update sentence
+  follows the pause the App obeys here (`Pause::for_repo`), so a repository
+  paused without branch updates under a pause of everything with them says it
+  doesn't update branches.
+- **History** opens a 340 pt panel right of the queue (pane fill, left border,
+  52 pt header with a close button). It reads the App's decision log for the
+  repository over SSH and lists at most 200 entries, newest first: an icon,
+  one sentence ("Merged #1490 (squash).", "kk paused this repository.",
+  "GitHub refused to merge #1471: …"), then a meta line with the age, rule and
+  short head. A merge lists the conditions its rule met between the two, one
+  META line each after a small green check (keys `queue/log/<i>/met/<j>`), the
+  same lines as the App's comment on the PR. Loading, failed (coral) and empty
+  states are static text. Filter tabs keep the panel open. Scenes:
+  `auto-merge-live-app-*` (running, stopped, paused, paused-updating, none,
+  log, upgrade, upgrading).
 - **Set up auto-merge** in the queue and **Merge rules** in the inbox open
   the same editor for all current and future PRs. Enabling the policy
   simulates merging eligible PRs immediately. Drafts wait until ready for
@@ -442,19 +519,165 @@ lives in `src/automations/`. Keys are `automations/…`.
 - The page lists the rules, each with an on / off switch, a one-line summary,
   Edit and Delete… (confirm). **New automation** opens the editor; with no
   rules an empty state says what an automation does. The run log follows,
-  then **Sensitive paths**, the globs that make a change Full risk (Save paths,
-  Reset to defaults).
+  then **Sensitive paths on this device**, the globs that make a change Full
+  risk (Save paths, Reset to defaults). They apply to your personal rules,
+  Automations and AI review while the repository has no
+  `.github/slice-review.yml`; shared rules use Slice's built-in list, as the
+  merge App does. With the file, the hint says "Not in use" and names the
+  file. With a broken file, it says everything uses the built-in list until
+  the file is fixed.
 - The editor is a dialog: a live preview on the left runs the draft's
   conditions against every open PR in the inbox and shows what matched, why one
   doesn't, or what it waits for (a guide's doors, changed files). The rule sits
   on the right: name, When, If (one row per condition, Add condition menu),
   Then (actions with their own engine or connector, move up, down or remove,
   Add action).
-  A rule that can't be saved keeps the dialog open with the reason.
+  A rule that can't be saved keeps the dialog open with the reason. A
+  condition the rule's kind can't hold says so under the rule for as long as
+  it stays.
 - The run log shows each action a rule started, newest first: when, the rule,
   the PR and commit, the conditions it matched and how it ended (Queued,
   Running, Done, Failed, Cancelled, Skipped).
-- Scenes: `automations`, `automations-editor`, `automations-empty`.
+- **Merge rules** sit above the automations: the shared file's rules, then
+  your personal ones (this device, Ask me only, steps before your own Merge
+  click). The same editor holds a merge rule: mode, method, approvals, the
+  locked floor and the If conditions, with merge-only kinds (bot score, Jev,
+  doors, checks, files reviewed). A door condition with no automation posting
+  door statuses shows a gold callout. Saving a shared rule opens a dialog with
+  the whole file's diff, then commits it or opens a PR on a protected branch.
+- The Jev row holds the statement, then a choice of **should be true** or
+  **should be false**, then the number beside it. A new statement starts at
+  0.7 when it should be true and 0.3 when it should be false (`at_least` and
+  `at_most` in the file).
+- When the file changed on GitHub since the editor opened, the save dialog
+  shows a warning callout "The file changed since you started editing" with
+  **Reload** (key `automations/merge/save/conflict[/reload]`), and Confirm is
+  off. Nothing is written. Reload in a merge rule keeps the rule's edits on
+  the newest file, and the next save shows the new diff. Reload in the review
+  settings editor drops the edits and shows the newest file. **Create file…**
+  is refused when the file now exists.
+- The bot score row holds **From** and **At least** only. When the settings in
+  force have no template for that bot, a gold line under the row says "No
+  template for <login> in .github/slice-review.yml. This rule stays Blocked
+  until one is added."; the same words are a gold callout in the save dialog
+  and end the personal save toast. A broken settings file says "Slice can’t
+  read .github/slice-review.yml, so this rule stays Blocked until the file is
+  fixed." instead; before the file is read the row says nothing.
+- **Share this rule** (Neutral, small, GIT_MERGE icon, key
+  `automations/merge/share`) sits on the Saved line of a saved personal merge
+  rule's editor, with a muted note under it. Disabled, the note and the
+  tooltip give the reason: unsaved changes, personal-only conditions, shared
+  rules loading, unread or broken, or a shared rule of the same name. It
+  opens the shared save dialog titled "Share “X” with the repository". A
+  commit removes the personal rule. A PR marks it: the list row and the
+  editor say "Sharing in pull request #n" with a Ghost **Open #n** (keys
+  `automations/merge/personal/<i>/sharing[/open]`), until the default branch's
+  file holds the rule or the PR closes unmerged. While marked, the editor's
+  **Save merge rule** is off and the footer says "Being shared in pull
+  request #n. Change it there, or here once it merges." (key
+  `automations/editor/locked`); Delete stays and clears the mark.
+- **Review settings** sits between Merge rules and the automations
+  (`automations/review.rs`, keys `automations/review/…`). A card shows the
+  file as read: **Sensitive paths** and **Jev skips** as mono globs, **Review
+  bots** as login over its mono template, with **Edit** (Neutral). Without the
+  file: a notice row "This repository has no review settings file yet" saying
+  shared rules and the merge App use Slice's built-in sensitive paths while
+  your personal rules, Automations and AI review use this device's, with
+  **Create the file**, which starts from the device's list. A broken file: a danger callout with the line
+  and **Open the file on GitHub**, and no editing; it says Automations and the
+  review tools meanwhile use Slice's built-in sensitive paths. A failed read: a warning
+  callout. While reading: a muted row.
+- The review settings editor replaces the card in place: two glob text areas
+  (one glob per line) and a row per bot (login, **Find**, remove) with the
+  live template test on recent posts under it, **Add bot**, then a footer with
+  the error or a muted note, Ghost **Cancel** and **Save…** (**Create file…**
+  for a new file). Input is tidied first: lines trimmed, blanks dropped,
+  duplicates once. A blank login, a missing template, a template that
+  slice-core's settings parser refuses, or a bot listed twice keeps the editor
+  open with the reason ("The template won't work: <why>."). The live template
+  test shows, per PR, the score from the newest post the template matches,
+  and "no match" only when no post matches. Saving uses the merge rules' save dialog on
+  `.github/slice-review.yml`; a PR shows "Your change is in pull request #n"
+  with **Open #n**.
+- Scenes: `automations`, `automations-editor`, `automations-empty`,
+  `automations-merge-*` (list, editor, warning, save, conflict, bot-template,
+  bot-template-broken, share, share-personal-only, share-broken, share-taken,
+  share-save, sharing, sharing-editor),
+  `automations-review-*` (and `automations-review` itself: missing, broken,
+  editor, save, conflict), `automations-conditions-*` (all, review, bot-score), and the
+  queue's `auto-merge-live-*` (mix, no-rules, broken). Snap the review editor
+  scenes at 1440×1500: they sit below the fold at 900.
+
+### Settings → Merge App (SettingsTab::MergeApp)
+
+Sets up, lists, pauses and removes the self-hosted merge App
+([MERGE_APP.md](MERGE_APP.md)). Code: `views/settings/merge_app.rs`; it draws
+`State.merge_apps` and calls its methods, SSH stays in the model. Keys are
+`settings/merge-app/…`.
+- Two groups. **Your merge Apps**: one row per App this Slice set up, with its
+  name, then "owner · on host" in meta, then `Status::sentence` (muted; gold
+  unless `Status::healthy`; coral for a failed read; "Reading its status on
+  devbox…" while the first read runs). The meta row ends with
+  `merge_app::version_line`, gold when `merge_app::outdated`. A gold line
+  "Everything is paused by kk · 5 min ago" when it is, plus " · still updating
+  branches" for such a pause: the only place the row states the pause. Small
+  buttons: **Upgrade to build 413** (Neutral, first, only when the versions
+  differ; "Upgrading…" while it runs; off while any upgrade or a setup runs),
+  or in its place **Finish install** when the versions match but the read
+  service isn't running, such as after closing an unfinished setup (it
+  upgrades in place; "Finishing…" while it runs),
+  **Pause everything** / **Resume everything** ("Pausing…" / "Resuming…"
+  while sent) with the **Keep updating branches** switch beside it while
+  nothing is paused (one switch per App), then on a line of their own, from
+  the left like the buttons above them on every row, **Install on
+  repositories** and **Set up again** (key `…/actions` for both lines). Set up again
+  and **Create on GitHub** are off while an upgrade runs, with a tooltip. A failed
+  upgrade shows its error as a coral line. A live row whose status read
+  failed also gets the Danger **Stop and remove from server…** below, with the
+  same confirmation, and a failed removal shows its error as a coral line.
+  Without a GitHub login a
+  muted line under the list says "Connect GitHub to pause or resume from here:
+  the App records who did it." and the pause buttons are off. No Apps: "No
+  merge App yet. Set one up below." When `merge-apps.json` can't be read, one
+  gold line under the list says so and where Slice keeps it.
+- **A replaced App** (Set up again made a new App for its owner) keeps its
+  row: a gold **Replaced** badge, its status, and a gold line "Replaced by X,
+  but it still runs on devbox and can merge. Stop it there, then delete it on
+  GitHub." Its only button is a Danger **Stop and remove from server…**
+  ("Removing…" while it runs), behind a confirmation "Stop and remove X?"
+  that says Slice pauses it, stops its service and moves its folder aside,
+  key included. Afterwards a gold note "X is stopped on devbox and its folder
+  there is kept aside. Delete it on GitHub too: Developer settings → GitHub
+  Apps → X → Advanced." with a Ghost **Dismiss**.
+- **Set up merge App**: **Owner** (GitHub account, filled from the connected
+  repository or the GitHub account) and **Server** (mono, filled from the
+  open remote repository or the first known one; up to 6 known hosts as small
+  **Your servers** buttons). Invalid values show the field's error; an empty
+  field shows none. An owner that already has an App says "acme already has
+  X on devbox. Setting up again creates a new App; the old one stays listed
+  until you stop and remove it." **Create on GitHub** is primary only when both fields are
+  valid, next to a muted line saying the server collects the App's key from
+  GitHub and the key never reaches this computer.
+- A running setup replaces the form with one step block: Preparing ("Getting
+  devbox ready": Slice checks the server and copies the App there before
+  GitHub's page opens; static text), Creating (**Open
+  GitHub again**, **Cancel**), Deploying ("Installing the App on devbox":
+  the App's name is known once the server answers; static text, no buttons, no
+  spinner), Done ("<app> is set up", the sentence, primary **Install on
+  repositories**, **Close**), Unfinished ("<app> isn't running yet": GitHub
+  created it and the server has its key, so Slice keeps it; the error in
+  coral, primary **Finish install**, which upgrades it, and **Close**; when the
+  key never reached the server: "<app> can't run", the error in coral, a muted
+  line to forget it and delete it on GitHub, primary **Forget it**
+  ("Forgetting…" while it runs) and **Close**), Failed
+  ("Setup stopped", the error in coral, **Try again**, **Close**). When GitHub
+  already created the App but the server didn't use its code, Failed adds a
+  muted line: Try again installs that App without opening GitHub, for up to
+  an hour.
+- Opening the page re-reads each App's status unless a read is fresh (30 s) or
+  running. Scenes: `settings-merge-app-*` (empty, list, preparing, creating,
+  deploying, done, unfinished, unfinished-lost, failed, failed-kept, current, upgrade,
+  upgrading, upgrade-failed, replaced, replaced-confirm, removed).
 
 ### Review tools prototype
 

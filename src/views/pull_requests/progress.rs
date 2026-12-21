@@ -372,6 +372,13 @@ pub(super) fn pending_index(repo: &Repo, prs: &[PullRequest]) -> std::collection
         .collect()
 }
 
+/// The viewer's viewed marks (path to fingerprint) and number of queued, unpublished review comments on connected
+/// pull request `n`, from its record on disk. `None` when the record can't be read.
+pub(crate) fn viewer_marks(repo: &Repo, n: u32) -> Option<(BTreeMap<String, String>, usize)> {
+    let record = read(&path_for(&config_dir()?, repo, n)).ok()?;
+    Some((record.viewed, record.notes.len()))
+}
+
 pub(super) fn read(path: &Path) -> io::Result<Record> {
     match fs::read(path) {
         Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),

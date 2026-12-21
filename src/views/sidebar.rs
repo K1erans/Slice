@@ -37,7 +37,12 @@ const REPO_PICKER: &str = "sidebar/repo-picker";
 pub struct SidebarUi {
     pub repo_picker: ComboboxState,
     more_open: bool,
+    /// The collaboration row's width as last laid out: its eyebrow shows only where every tab fits beside it.
+    collaboration_w: f32,
 }
+
+/// The connected row (six tabs) fits its Collaboration eyebrow from this width up.
+const EYEBROW_FITS: f32 = 1100.0;
 
 /// One set of destinations keeps keyboard behaviour and badges consistent across layouts.
 fn destination(s: &State, route: Route, icons_only: bool, tabs: bool) -> El {
@@ -82,6 +87,7 @@ fn destination(s: &State, route: Route, icons_only: bool, tabs: bool) -> El {
         Route::PullRequests(f) => {
             (s.route != Route::Review || (s.settings.review_layout != ReviewLayout::Shortcut && !s.is_local()))
                 && s.route != Route::Automations
+                && s.route != Route::AutoMerge
                 && pull_requests::current_filter(s) == Some(f)
         }
         _ => std::mem::discriminant(&route) == std::mem::discriminant(&s.route),
@@ -143,8 +149,8 @@ fn destination(s: &State, route: Route, icons_only: bool, tabs: bool) -> El {
     item.on_press(move |s: &mut State, tx: &mut Tx| match route {
         Route::Branch(_) => crate::views::branch::show_branches(s, tx),
         Route::PullRequests(f) => {
-            // The connected inbox keeps its filter on the way back from Automations.
-            if s.route == Route::Automations {
+            // The connected inbox keeps its filter on the way back from Automations or the merge queue.
+            if s.route == Route::Automations || (s.route == Route::AutoMerge && s.github.live.is_some()) {
                 s.navigate(Route::PullRequests(f));
             }
             pull_requests::filter(s, f, tx)
@@ -162,15 +168,17 @@ fn collaboration(s: &State) -> impl Iterator<Item = Route> {
     PrFilter::TABS
         .into_iter()
         .map(Route::PullRequests)
-        .chain(s.github.live.is_none().then_some(Route::AutoMerge))
+        .chain(Some(Route::AutoMerge))
         .chain(s.github.live.is_some().then_some(Route::Automations))
 }
 
 /// The live workspace and hidden sidebar still expose every collaboration tab.
 pub(super) fn collaboration_tabs(s: &State) -> El {
     let m = colors();
+    let eyebrow = s.github.live.is_none() || s.sidebar_ui.collaboration_w >= EYEBROW_FITS;
     row()
         .key("prs/collaboration")
+        .on_layout(|s: &mut State, rect: [f32; 4]| s.sidebar_ui.collaboration_w = rect[2])
         .w_full()
         .h(46.0)
         .center_y()
@@ -178,7 +186,7 @@ pub(super) fn collaboration_tabs(s: &State) -> El {
         .px(12.0)
         .fill(m.pane)
         .border_sides([0.0, 0.0, 1.0, 0.0], m.border)
-        .child(ui::eyebrow("Collaboration").mr(10.0))
+        .children(eyebrow.then(|| ui::eyebrow("Collaboration").mr(10.0)))
         .children(collaboration(s).map(|route| destination(s, route, false, true)))
 }
 

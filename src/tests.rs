@@ -482,6 +482,12 @@ mod connectors;
 
 mod guided_button;
 mod auto_merge;
+mod auto_merge_live;
+mod merge_app_settings;
+mod merge_app_queue;
+mod automations_merge;
+mod review_settings_ui;
+mod automations_share;
 mod scenes;
 pub(crate) mod guide_engine;
 mod guide_frame;
@@ -489,6 +495,7 @@ mod ai_tools;
 mod ai_rereview;
 pub(crate) mod ai_ui;
 mod history_ui;
+mod automations_conditions;
 
 #[test]
 fn history_rows_open_a_diff_focused_commit_that_steps_and_returns() {

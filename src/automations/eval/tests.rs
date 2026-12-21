@@ -413,3 +413,18 @@ fn a_merged_or_closed_pull_request_is_neither_draft_nor_ready() {
         assert_eq!(k.check(vec![Condition::Draft(true)]), miss(word));
     }
 }
+
+#[test]
+fn file_conditions_wait_for_files_not_a_guide() {
+    for condition in [
+        Condition::OnlyTouches(vec!["docs/**".into()]),
+        Condition::NeverTouches(vec!["src/auth/**".into()]),
+        Condition::FilesAtMost(3),
+    ] {
+        assert_eq!(
+            Known::new().check(vec![condition.clone(), Condition::AnyOneWay]),
+            Verdict::Waiting(Need::Files),
+            "{condition:?}"
+        );
+    }
+}

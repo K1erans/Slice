@@ -23,7 +23,7 @@ pub use controls::{ask_push, connect_button, connect_for_create};
 pub use threads::{scene_live_threads, scene_live_threads_unresolved};
 pub use workspace::{Workspace, filter};
 pub use pending::{scene_live_outdated_note, scene_live_suggestion};
-pub(crate) use progress::flush;
+pub(crate) use progress::{flush, viewer_marks};
 pub use tools::history::{scene_real_commits, scene_real_stack};
 #[cfg(test)]
 pub(crate) use tools::history;
@@ -56,7 +56,16 @@ fn host_place(host: &crate::remote::Host, path: &std::path::Path) -> String {
 }
 
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    workspace::poll(s, now, tx) | workspace::tick(s, now, tx) | tools::poll(s, now, tx) | tools::history::poll(s, now, tx) | auto_merge::poll(s, tx) | progress::poll(s, now, tx)
+    workspace::poll(s, now, tx) | workspace::tick(s, now, tx) | tools::poll(s, now, tx) | tools::history::poll(s, now, tx) | auto_merge::poll(s, tx) | progress::poll(s, now, tx) | merge_queue(s, now, tx)
+}
+
+/// The merge queue's reads and merges, polled until they land.
+fn merge_queue(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let changed = crate::merge_queue::poll(s);
+    if crate::merge_queue::queue(s).is_some_and(crate::merge_queue::MergeQueue::busy) {
+        tx.wake_at(now + 0.05);
+    }
+    changed
 }
 
 /// Detail tab.

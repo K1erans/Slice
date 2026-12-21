@@ -133,11 +133,19 @@ fn a_sensitive_path_makes_even_a_tiny_change_full() {
 }
 
 #[test]
-fn noise_files_count_for_nothing() {
+fn only_lock_files_count_for_nothing() {
     let sensitive = defaults();
-    let mut files = vec![file("src/main.rs", 3, 0), file("Cargo.lock", 500, 400)];
-    files.extend((0..60).map(|i| file(&format!("web/auth/b{i}.min.js"), 10, 0)));
+    let files = vec![file("src/main.rs", 3, 0), file("Cargo.lock", 500, 400)];
     assert_eq!(tier(&files, &sensitive), Tier::Trivial);
+    let mut bundles = files.clone();
+    bundles.extend((0..60).map(|i| file(&format!("web/b{i}.min.js"), 10, 0)));
+    assert_eq!(
+        tier(&bundles, &sensitive),
+        Tier::Full,
+        "minified files count"
+    );
+    let map = vec![file("src/main.rs", 3, 0), file("out/main.js.map", 20, 0)];
+    assert_eq!(tier(&map, &sensitive), Tier::Lite, "source maps count");
 }
 
 #[test]

@@ -779,7 +779,7 @@ pub(crate) fn read_for_tools(
         .map(|l| l.backend())
         .ok_or("Open a repository to use the review tools.")?;
     let store = store_at(s, target);
-    let sensitive = crate::automations::engine::rules(s).sensitive.clone();
+    let sensitive = crate::merge_queue::review_settings(s).sensitive;
     Ok(thread::spawn(move || {
         let g = reading
             .join()

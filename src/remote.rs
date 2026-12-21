@@ -3,6 +3,7 @@
 //! (`slice_core::protocol`), which Slice installs there itself.
 mod connection;
 mod conversation;
+pub mod merge_app;
 mod reply;
 mod script;
 mod servers;

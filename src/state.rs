@@ -54,6 +54,7 @@ pub enum SettingsTab {
     Git,
     GuidedReview,
     Connectors,
+    MergeApp,
     Appearance,
     Shortcuts,
     #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -521,6 +522,8 @@ pub struct State {
     pub autowiki: Vec<AutoWikiPage>,
     /// Set while a merge has stopped on conflicts.
     pub merge: Option<MergeInProgress>,
+    /// The merge Apps this Slice set up, their status, logs and Set up merge App.
+    pub merge_apps: crate::merge_app::MergeApps,
     pub settings: Settings,
     /// The reviewer's connectors, their send log, and a send in progress.
     pub connectors: crate::connectors::Connectors,
@@ -577,6 +580,7 @@ impl State {
             tags: crate::mock::tags(),
             autowiki: crate::mock_autowiki::pages(),
             merge: None,
+            merge_apps: crate::merge_app::MergeApps::load(),
             settings: {
                 // Themes are real settings: the ones made in Settings → Appearance, from disk.
                 let mut st = crate::mock::settings();
@@ -765,6 +769,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= s.toasts.len() != before;
     changed |= views::pull_requests::poll(s, now, tx);
     changed |= crate::automations::engine::poll(s, now, tx);
+    changed |= views::pull_requests::automations::poll(s, now, tx);
     changed |= views::review::poll(s, now, tx);
     changed |= views::tags::poll(s, now, tx);
     changed |= views::review::dialogs::poll(s, now, tx);
@@ -772,6 +777,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= crate::accounts::poll(s, now, tx);
     changed |= views::add_repo::poll(s, now, tx);
     changed |= views::settings::poll(s, now, tx);
+    changed |= crate::merge_app::poll(s);
     if let Some((op, due)) = s.op.clone() {
         if now >= due {
             s.op = None;

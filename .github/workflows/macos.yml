@@ -15,10 +15,13 @@ concurrency:
 
 jobs:
   server:
-    name: Build the Slice server for Linux hosts
+    name: Build the Slice server and merge App for Linux hosts
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
+      # slice-merge reports the build it came from, so Slice can offer Upgrade between releases.
+      SLICE_BUILD_NUMBER: ${{ github.run_number }}
+      SLICE_BUILD_SHA: ${{ github.sha }}
       CARGO_PROFILE_RELEASE_STRIP: symbols
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,11 +43,24 @@ jobs:
             cargo zigbuild --locked --release -p slice-server --target "$arch-unknown-linux-musl"
             install -D -m 755 "target/$arch-unknown-linux-musl/release/slice-server" "target/server/linux-$arch/slice-server"
           done
+      - name: Build static merge Apps
+        run: |
+          for arch in x86_64 aarch64; do
+            cargo zigbuild --locked --release -p slice-merge --target "$arch-unknown-linux-musl"
+            install -D -m 755 "target/$arch-unknown-linux-musl/release/slice-merge" "target/merge-app/linux-$arch/slice-merge"
+          done
       - name: Upload Slice servers
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: slice-server-linux
           path: target/server/
+          if-no-files-found: error
+          overwrite: true
+      - name: Upload merge Apps
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: slice-merge-linux
+          path: target/merge-app/
           if-no-files-found: error
           overwrite: true
 
@@ -80,22 +96,34 @@ jobs:
         with:
           name: slice-server-linux
           path: target/server
+      - name: Download merge Apps
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: slice-merge-linux
+          path: target/merge-app
       # Native on this Apple silicon runner: the server for macOS repository hosts.
       - name: Build the Slice server for macOS hosts
         run: |
           cargo build --release --locked -p slice-server
           mkdir -p target/server/macos-aarch64
           install -m 755 target/release/slice-server target/server/macos-aarch64/slice-server
-      # embedded-server builds the Linux and macOS servers into `slice` itself, so the
-      # bundle keeps the four files the updater accepts (src/updates/install.rs).
+      # Native too: the merge App for macOS servers.
+      - name: Build the merge App for macOS hosts
+        run: |
+          cargo build --release --locked -p slice-merge
+          mkdir -p target/merge-app/macos-aarch64
+          install -m 755 target/release/slice-merge target/merge-app/macos-aarch64/slice-merge
+      # embedded-server and embedded-merge-app build the Slice servers and merge Apps into
+      # `slice` itself, so the bundle keeps the four files the updater accepts
+      # (src/updates/install.rs).
       - name: Build Slice
-        run: cargo build --release --locked --features embedded-server
+        run: cargo build --release --locked --features embedded-server,embedded-merge-app
       - name: Package and sign
         run: bash scripts/macos/package.sh
       - name: Exercise the updater on disposable app bundles
         env:
           SLICE_TEST_PACKAGE: ${{ github.workspace }}/target/mac-package
-        run: "cargo test --locked --release --features embedded-server updates::"
+        run: "cargo test --locked --release --features embedded-server,embedded-merge-app updates::"
       - name: Upload Slice
         id: artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

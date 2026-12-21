@@ -219,6 +219,23 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
         views::review::scene_idle(s);
     }),
     ("settings-shortcuts", views::settings::scene_shortcuts),
+    ("settings-merge-app-empty", views::settings::merge_app::scene_empty),
+    ("settings-merge-app-list", views::settings::merge_app::scene_list),
+    ("settings-merge-app-creating", views::settings::merge_app::scene_creating),
+    ("settings-merge-app-deploying", views::settings::merge_app::scene_deploying),
+    ("settings-merge-app-done", views::settings::merge_app::scene_done),
+    ("settings-merge-app-failed", views::settings::merge_app::scene_failed),
+    ("settings-merge-app-current", views::settings::merge_app::scene_current),
+    ("settings-merge-app-upgrade", views::settings::merge_app::scene_upgrade),
+    ("settings-merge-app-upgrading", views::settings::merge_app::scene_upgrading),
+    ("settings-merge-app-upgrade-failed", views::settings::merge_app::scene_upgrade_failed),
+    ("settings-merge-app-preparing", views::settings::merge_app::scene_preparing),
+    ("settings-merge-app-unfinished", views::settings::merge_app::scene_unfinished),
+    ("settings-merge-app-unfinished-lost", views::settings::merge_app::scene_unfinished_lost),
+    ("settings-merge-app-failed-kept", views::settings::merge_app::scene_failed_kept),
+    ("settings-merge-app-replaced", views::settings::merge_app::scene_replaced),
+    ("settings-merge-app-replaced-confirm", views::settings::merge_app::scene_replaced_confirm),
+    ("settings-merge-app-removed", views::settings::merge_app::scene_removed),
     ("welcome-providers", views::welcome::scene_providers),
     ("welcome-device-code", views::welcome::scene_device_code),
     ("welcome-waiting", views::welcome::scene_waiting),
@@ -248,6 +265,47 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("automations", views::pull_requests::automations::scene_list),
     ("automations-editor", views::pull_requests::automations::scene_editor),
     ("automations-empty", views::pull_requests::automations::scene_empty),
+    ("automations-conditions-all", views::pull_requests::automations::condition_scenes::scene_conditions),
+    ("automations-conditions-review", views::pull_requests::automations::condition_scenes::scene_conditions_review),
+    ("automations-conditions-bot-score", views::pull_requests::automations::condition_scenes::scene_bot_score),
+    ("automations-conditions-jev", views::pull_requests::automations::condition_scenes::scene_conditions_jev),
+    // --- live merge queue (views/pull_requests/auto_merge/live.rs) ---
+    ("auto-merge-live-mix", views::pull_requests::auto_merge::live_scenes::mix),
+    ("auto-merge-live-no-rules", views::pull_requests::auto_merge::live_scenes::no_rules),
+    ("auto-merge-live-broken", views::pull_requests::auto_merge::live_scenes::broken),
+    ("auto-merge-live-app-running", views::pull_requests::auto_merge::live_scenes::app_running),
+    ("auto-merge-live-app-stopped", views::pull_requests::auto_merge::live_scenes::app_stopped),
+    ("auto-merge-live-app-paused", views::pull_requests::auto_merge::live_scenes::app_paused),
+    ("auto-merge-live-app-paused-updating", views::pull_requests::auto_merge::live_scenes::app_paused_updating),
+    ("auto-merge-live-app-none", views::pull_requests::auto_merge::live_scenes::app_none),
+    ("auto-merge-live-app-upgrade", views::pull_requests::auto_merge::live_scenes::app_upgrade),
+    ("auto-merge-live-app-upgrading", views::pull_requests::auto_merge::live_scenes::app_upgrading),
+    ("auto-merge-live-app-log", views::pull_requests::auto_merge::live_scenes::app_log),
+    ("auto-merge-live-jev-scored", views::pull_requests::auto_merge::live_scenes::jev_scored),
+    ("auto-merge-live-jev-no-key", views::pull_requests::auto_merge::live_scenes::jev_no_key),
+    ("auto-merge-live-jev-refused", views::pull_requests::auto_merge::live_scenes::jev_refused),
+    ("auto-merge-live-jev-running", views::pull_requests::auto_merge::live_scenes::jev_running),
+    ("auto-merge-live-jev-app", views::pull_requests::auto_merge::live_scenes::jev_app),
+    ("automations-merge-list", views::pull_requests::automations::scene_merge_list),
+    ("automations-merge-editor", views::pull_requests::automations::scene_merge_editor),
+    ("automations-merge-warning", views::pull_requests::automations::scene_merge_warning),
+    ("automations-merge-save", views::pull_requests::automations::scene_merge_save),
+    ("automations-review", views::pull_requests::automations::scene_review),
+    ("automations-review-missing", views::pull_requests::automations::scene_review_missing),
+    ("automations-review-broken", views::pull_requests::automations::scene_review_broken),
+    ("automations-review-editor", views::pull_requests::automations::scene_review_editor),
+    ("automations-review-save", views::pull_requests::automations::scene_review_save),
+    ("automations-review-conflict", views::pull_requests::automations::scene_review_conflict),
+    ("automations-merge-conflict", views::pull_requests::automations::scene_merge_conflict),
+    ("automations-merge-bot-template", views::pull_requests::automations::scene_merge_bot_template),
+    ("automations-merge-bot-template-broken", views::pull_requests::automations::scene_merge_bot_template_broken),
+    ("automations-merge-share", views::pull_requests::automations::scene_merge_share),
+    ("automations-merge-share-personal-only", views::pull_requests::automations::scene_merge_share_personal_only),
+    ("automations-merge-share-broken", views::pull_requests::automations::scene_merge_share_broken),
+    ("automations-merge-share-taken", views::pull_requests::automations::scene_merge_share_taken),
+    ("automations-merge-share-save", views::pull_requests::automations::scene_merge_share_save),
+    ("automations-merge-sharing", views::pull_requests::automations::scene_merge_sharing),
+    ("automations-merge-sharing-editor", views::pull_requests::automations::scene_merge_sharing_editor),
 ];
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -268,6 +326,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             views::review::view(s, &k, &mut layer)
         } else if s.route == Route::Automations {
             views::pull_requests::automations::view(s, &k, &mut layer)
+        } else if s.route == Route::AutoMerge {
+            views::pull_requests::auto_merge::live::view(s, &k, &mut layer)
+        } else if matches!(s.route, Route::Settings(_)) {
+            // Settings opens over the inbox too (Ctrl+, and the queue's Set up merge App); Done returns to it.
+            views::settings::view(s, &k, &mut layer)
         } else {
             views::pull_requests::view(s, live.filter, &k, &mut layer)
         };

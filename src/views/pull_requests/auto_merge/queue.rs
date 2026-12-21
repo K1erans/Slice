@@ -1,4 +1,5 @@
-//! Read-only overview. Only the separate rules dialog can enable the demo policy.
+//! The demo and local checkouts' read-only queue. Only the separate rules dialog can enable the demo policy; a
+//! connected repository shows `live` instead.
 use super::*;
 use crate::state::{PrFilter, Route};
 use rune_kit::{Badge, BadgeVariant};
@@ -21,7 +22,7 @@ enum Filter {
 
 pub(crate) fn show(s: &mut State) {
     if s.github.live.is_some() {
-        return;
+        return super::live::show(s);
     }
     if s.route == Route::Review {
         prs::guided::back(s);

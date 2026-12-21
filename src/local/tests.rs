@@ -45,8 +45,14 @@ pub(crate) fn click(rt: &mut Runtime<State>, key: &str) {
     assert_eq!(rt.state.local.error, None, "{key}");
 }
 pub(crate) fn open_local(r: &Repo) -> Runtime<State> {
+    open_local_after(r, |_| {})
+}
+
+/// [`open_local`], with `before` run on the demo's state first.
+fn open_local_after(r: &Repo, before: impl FnOnce(&mut State)) -> Runtime<State> {
     let mut rt = App::new(crate::spec()).headless_runtime((1360., 820.), Env::new(true, 1.0));
     settle(&mut rt);
+    before(&mut rt.state);
     rt.state.changes_ui.summary = rune::TextEdit::new("Demo draft");
     click(&mut rt, "sidebar/repo");
     click(&mut rt, "add-repo/from-picker");
@@ -128,6 +134,31 @@ fn changes_clicks_share_the_index_preserve_partial_edits_and_restore_demo_drafts
     select(&mut rt.state, index, &mut Tx::default());
     settle(&mut rt);
     assert_eq!(rt.state.changes_ui.summary.text, "Local draft");
+}
+
+/// The merge Apps' state belongs to this Slice, not a repository: opening one and going back to the demo keeps it,
+/// with a setup, upgrade or removal in progress and its kept code.
+#[test]
+fn switching_repositories_keeps_the_merge_apps_state() {
+    let repo = Repo::new();
+    let mut rt = open_local_after(&repo, |s| {
+        s.merge_apps.send_error = Some("kept".into());
+    });
+    assert_eq!(rt.state.merge_apps.send_error.as_deref(), Some("kept"));
+    rt.state.merge_apps.remove_error = Some((
+        slice_core::merge_app::AppName::parse("slice-merge-o").unwrap(),
+        "also kept".into(),
+    ));
+    let index = rt.state.active_repo;
+    select(&mut rt.state, 0, &mut Tx::default());
+    assert!(!rt.state.is_local());
+    assert_eq!(rt.state.merge_apps.send_error.as_deref(), Some("kept"));
+    assert!(rt.state.merge_apps.remove_error.is_some());
+    select(&mut rt.state, index, &mut Tx::default());
+    settle(&mut rt);
+    assert!(rt.state.is_local());
+    assert_eq!(rt.state.merge_apps.send_error.as_deref(), Some("kept"));
+    assert!(rt.state.merge_apps.remove_error.is_some());
 }
 
 fn action(r: &Repo, action: Action) -> Result<()> {

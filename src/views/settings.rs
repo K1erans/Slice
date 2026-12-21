@@ -11,6 +11,7 @@ mod account;
 mod connectors;
 mod git;
 mod guide;
+pub(crate) mod merge_app;
 mod theme;
 
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, row, text};
@@ -52,6 +53,8 @@ pub struct SettingsUi {
     pub guide: guide::GuideUi,
     /// Connectors: the one being edited and its fields.
     pub connectors: connectors::ConnectorsUi,
+    /// Merge App: the Set up form's owner and server fields.
+    pub merge_app: merge_app::MergeAppUi,
     /// The theme colour selected for the picker (a `theme::ROLES` key), and its colour.
     pub color: Option<(&'static str, rune_kit::Hsv)>,
     /// The colour group tab shown (index into `theme::RoleGroup::ALL`).
@@ -65,6 +68,7 @@ const TABS: &[(SettingsTab, &str, &Icon)] = &[
     (SettingsTab::Git, "Git", &icons::GIT_BRANCH),
     (SettingsTab::GuidedReview, "Guided review", &icons::SPARKLES),
     (SettingsTab::Connectors, "Connectors", &icons::SEND),
+    (SettingsTab::MergeApp, "Merge App", &icons::GIT_MERGE),
     (SettingsTab::Appearance, "Appearance", &icons::PALETTE),
     (SettingsTab::Shortcuts, "Shortcuts", &icons::KEYBOARD),
     #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -77,6 +81,7 @@ fn tab_slug(t: SettingsTab) -> &'static str {
         SettingsTab::Git => "git",
         SettingsTab::GuidedReview => "guide",
         SettingsTab::Connectors => "connectors",
+        SettingsTab::MergeApp => "merge-app",
         SettingsTab::Appearance => "appearance",
         SettingsTab::Shortcuts => "shortcuts",
         #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -157,6 +162,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         SettingsTab::Git => git::view(s, k, layer),
         SettingsTab::GuidedReview => guide::view(s, k, layer),
         SettingsTab::Connectors => connectors::view(s, k),
+        SettingsTab::MergeApp => merge_app::view(s, k, layer),
         SettingsTab::Appearance => appearance(s, k),
         SettingsTab::Shortcuts => shortcuts(s,k),
         #[cfg(any(target_os = "macos", all(test, unix)))]

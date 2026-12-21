@@ -17,7 +17,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 pub const BASE: &str = "https://api.typesafe.ai";
-const MODEL: &str = "jev-1.13.0";
+use slice_core::rules::jev::MODEL;
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// The most code sent for one side of a grade (Jev's chunks are functions, ~10-300 lines).
 const MAX_CODE: usize = 24_000;
@@ -126,6 +126,34 @@ enum Failure {
     /// Worth one more attempt.
     Transient(String),
     Final(String),
+    /// 401 or 403: the key was turned down.
+    Refused,
+}
+
+/// What Slice says when Jev turns the key down.
+pub const REFUSED: &str = "Jev refused the key. Connect Jev again with a current key.";
+
+/// Why [`score`] gave no score.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScoreError {
+    /// Jev turned the key down (401 or 403): asking again with it is pointless.
+    Refused,
+    /// Anything else, in words for the person: a rate limit, an overload, no connection, a bad reply.
+    Failed(String),
+}
+
+/// Jev's probability that the `code` does what `statement` says, asked exactly as the merge App asks it (the
+/// statement as "The `code` …", [`MODEL`], the code alone as the state). One more try after a timeout, a dropped
+/// connection or a 5xx. Merge rules' statements use it: the caller cuts the code into chunks first.
+pub fn score(key: &str, statement: &str, code: &str, base: &str) -> Result<f64, ScoreError> {
+    let key = key.trim();
+    if !valid_key(key) {
+        return Err(ScoreError::Refused);
+    }
+    asked(key, code, statement, base, TIMEOUT).map_err(|e| match e {
+        Failure::Refused => ScoreError::Refused,
+        Failure::Transient(e) | Failure::Final(e) => ScoreError::Failed(e),
+    })
 }
 
 fn probability(
@@ -135,6 +163,20 @@ fn probability(
     base: &str,
     limit: Duration,
 ) -> Result<f64, String> {
+    asked(key, code, statement, base, limit).map_err(|e| match e {
+        Failure::Refused => REFUSED.to_owned(),
+        Failure::Transient(e) | Failure::Final(e) => e,
+    })
+}
+
+/// One `noul` question about `code`, retried once after a transient failure.
+fn asked(
+    key: &str,
+    code: &str,
+    statement: &str,
+    base: &str,
+    limit: Duration,
+) -> Result<f64, Failure> {
     let code: String = code.chars().take(MAX_CODE).collect();
     let body = serde_json::json!({
         "model": MODEL,
@@ -146,7 +188,6 @@ fn probability(
         Err(Failure::Transient(_)) => post(key, &body, base, limit),
         first => first,
     }
-    .map_err(|(Failure::Transient(e) | Failure::Final(e))| e)
 }
 
 fn post(key: &str, body: &str, base: &str, limit: Duration) -> Result<f64, Failure> {
@@ -202,9 +243,7 @@ fn post(key: &str, body: &str, base: &str, limit: Duration) -> Result<f64, Failu
         200..=299 => {
             answer(reply).ok_or_else(|| Failure::Final("Slice could not read Jev's reply.".into()))
         }
-        401 | 403 => Err(Failure::Final(
-            "Jev refused the key. Connect Jev again with a current key.".into(),
-        )),
+        401 | 403 => Err(Failure::Refused),
         s @ 500.. => Err(Failure::Transient(format!(
             "Jev answered HTTP {s}. Try again later."
         ))),
@@ -409,4 +448,4 @@ mod keychain {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -51,6 +51,8 @@ pub struct Live {
     demo: PullRequestsUi,
     saved_pending: BTreeSet<u32>,
     pub(super) thread_filter: super::threads::Filter,
+    /// The merge queue: rules file, verdicts, the Merge button (AM-14, AM-15, AM-20).
+    pub merge: crate::merge_queue::MergeQueue,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -274,14 +276,14 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             if s.github.live.is_none() {
                 s.github.search.clear();
             }
-            let (demo, filter, selected) = match s.github.live.take() {
-                Some(l) => (l.demo, l.filter, l.selected),
+            let (demo, filter, selected, merge) = match s.github.live.take() {
+                Some(l) => (l.demo, l.filter, l.selected, l.merge),
                 None => {
                     let filter = match s.route {
                         crate::state::Route::PullRequests(filter) if s.is_local() => filter,
                         _ => PrFilter::All,
                     };
-                    (std::mem::take(&mut s.prs_ui), filter, None)
+                    (std::mem::take(&mut s.prs_ui), filter, None, Default::default())
                 }
             };
             let thread_filter = super::threads::Filter::load(&repo);
@@ -294,8 +296,10 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 sha: None,
                 demo,
                 saved_pending,
+                merge,
             });
             crate::automations::engine::refreshed(s, tx);
+            crate::merge_queue::refreshed(s);
             let list = super::listed(s, filter);
             let n = list
                 .iter()
@@ -388,7 +392,7 @@ impl Workspace {
 /// worker thread, without the busy state. A tick that finds a job running skips; a read
 /// overtaken by a user's job is dropped.
 pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let on_page = matches!(s.route, crate::state::Route::PullRequests(_));
+    let on_page = matches!(s.route, crate::state::Route::PullRequests(_) | crate::state::Route::AutoMerge);
     let showing = on_page || crate::automations::engine::active(s);
     let g = &mut s.github;
     if !showing || g.live.is_none() {
@@ -409,10 +413,12 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Ok((prs, None)) if !on_page => {
                 keep_detail(s, prs, now);
                 crate::automations::engine::refreshed(s, tx);
+                crate::merge_queue::refreshed(s);
             }
             Ok((prs, detail)) => {
                 merge(s, prs, detail, now);
                 crate::automations::engine::refreshed(s, tx);
+                crate::merge_queue::refreshed(s);
             }
             Err(_) => s.github.stale = Some(format!("Last updated {}", crate::views::review::dialogs::posted::ago(now - s.github.loaded_at))),
         }
@@ -633,6 +639,7 @@ pub fn scene_live(s: &mut State, prs: Vec<PullRequest>, selected: u32) {
             demo,
             saved_pending: BTreeSet::new(),
             thread_filter: Default::default(),
+            merge: Default::default(),
         }),
         ..Default::default()
     };

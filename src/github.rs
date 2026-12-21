@@ -10,6 +10,10 @@ use serde_json::{Value, json};
 
 mod commits;
 mod graphql;
+mod merge;
+pub(crate) mod merge_app;
+
+pub use merge::{BotPost, Fetched, FilePatch, HeadFiles, PrRead, RULES_PATH, RulesRead, SaveHow, Saved};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -30,6 +34,17 @@ pub enum Method {
     Merge,
     Squash,
     Rebase,
+}
+
+/// A merge rule's method as GitHub's merge API spells it.
+impl From<slice_core::rules::Method> for Method {
+    fn from(m: slice_core::rules::Method) -> Self {
+        match m {
+            slice_core::rules::Method::Squash => Self::Squash,
+            slice_core::rules::Method::Merge => Self::Merge,
+            slice_core::rules::Method::Rebase => Self::Rebase,
+        }
+    }
 }
 
 impl Method {

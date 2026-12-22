@@ -1,6 +1,6 @@
 //! AM-29: Jev on the server. Scores each Jev statement a rule asks about against every function-sized chunk of the
-//! head's changed code ([`slice_core::rules::jev::chunks`]), with the App's own Typesafe key. A file whose change
-//! only removes lines is judged by what it removed, read where the diff starts
+//! head's changed code ([`slice_core::rules::jev::chunks`]), with the App's own Typesafe key. Lines a change only
+//! removes, with no code in their place, are judged by what was removed, read where the diff starts
 //! ([`slice_core::rules::jev::removed_chunks`]). Lock files are the only files left out by name.
 //!
 //! [`JevServer::results`] never waits on Jev: scores already in the cache come back at once, the rest go to a worker

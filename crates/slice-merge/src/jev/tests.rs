@@ -578,6 +578,40 @@ fn a_change_that_only_removes_lines_is_judged_by_what_it_removed() {
 }
 
 #[test]
+fn a_check_deleted_in_a_file_that_also_adds_code_is_judged_by_what_it_removed() {
+    let rig = Rig::new();
+    serve_at(&rig.gh, "src/guard.rs", BASE, GUARD_RS);
+    serve_file(
+        &rig.gh,
+        "src/guard.rs",
+        "fn serve(req: Req) {\n    low(req)\n}\n\nfn other() {}\n\nfn added() {}\n",
+    );
+    let (server, rx) = rig.start(Some(KEY));
+    let stmts = statements(&["keeps every auth check"]);
+    let patches = [patch(
+        "src/guard.rs",
+        Some(
+            "@@ -1,6 +1,7 @@\n fn serve(req: Req) {\n-    check_auth(&req)?;\n     low(req)\n }\n \n fn other() {}\n\
+             +\n+fn added() {}\n",
+        ),
+    )];
+    assert_eq!(
+        states(&settled(&server, &rx, &stmts, &patches)),
+        vec![scored(&[
+            ("src/guard.rs:7-7", 0.9),
+            ("src/guard.rs:1-4 (removed)", 0.2)
+        ])]
+    );
+    let sent = rig.gh.requests_to("POST", "/v1/systemone");
+    assert!(
+        sent.iter().any(|r| r.json()["state"]["code"]
+            .as_str()
+            .is_some_and(|c| c.contains("check_auth"))),
+        "Jev reads the deleted check"
+    );
+}
+
+#[test]
 fn a_deleted_or_renamed_file_is_read_at_its_old_path() {
     let rig = Rig::new();
     serve_at(&rig.gh, "src/old_guard.rs", BASE, GUARD_RS);

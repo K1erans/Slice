@@ -466,21 +466,19 @@ fn personal_only_conditions_are_refused_in_the_shared_file() {
 }
 
 #[test]
-fn a_jev_condition_in_an_automatic_rule_errs_unless_allowed() {
-    let yaml = "version: 1\nrules:\n  - name: A\n    mode: automatic\n    approvals: 0\n    when:\n      jev:\n        - { statement: s, at_least: 0.5 }\n";
-    let e = err(yaml);
-    assert_eq!(e.line, 8);
-    assert_eq!(
-        e.message,
-        "Jev conditions are allowed only in Ask me rules until the Jev check is proven"
-    );
-    let allowed = ParseOptions {
-        jev_automatic_allowed: true,
-    };
-    let rules = parse(yaml, allowed).unwrap();
+fn a_jev_condition_parses_in_an_automatic_rule_unless_the_caller_refuses_it() {
+    let yaml = "version: 1\nrules:\n  - name: A\n    mode: automatic\n    approvals: 0\n    when:\n      jev:\n        - { statement: s, at_most: 0.3 }\n";
+    let rules = ok(yaml);
+    assert_eq!(rules.rules[0].mode, Mode::Automatic);
     assert!(matches!(rules.rules[0].conditions[0], Condition::Jev(_)));
+    let refused = ParseOptions {
+        jev_automatic_allowed: false,
+    };
+    let e = parse(yaml, refused).unwrap_err();
+    assert_eq!(e.line, 8);
+    assert_eq!(e.message, "Jev conditions are allowed only in Ask me rules");
     // Ask me rules take Jev either way.
-    assert!(parse(&yaml.replace("automatic", "ask"), ParseOptions::default()).is_ok());
+    assert!(parse(&yaml.replace("automatic", "ask"), refused).is_ok());
 }
 
 #[test]

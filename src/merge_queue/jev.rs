@@ -1,9 +1,9 @@
 //! Personal rules' Jev statements, scored by Slice itself. The merge App never sees a viewer's personal rules, so
 //! Slice asks Jev for them through the desktop client ([`crate::jev`]) with the key connected in Settings → Guided
 //! review. It asks exactly as the App does, with the App's own code in slice-core: the same files
-//! ([`slice_core::rules::jev::judged_files`]), the same chunks ([`slice_core::rules::jev::read_chunks`], removed lines
-//! read at the merge base), the same request and [`MODEL`]; a chunk longer than [`slice_core::rules::jev::MAX_CODE`]
-//! is Unreadable, never cut.
+//! ([`slice_core::rules::jev::judged_files`]), the same chunks ([`slice_core::rules::jev::read_chunks`], lines a change
+//! only removes read at the merge base), the same request and [`MODEL`]; a chunk longer than
+//! [`slice_core::rules::jev::MAX_CODE`] is Unreadable, never cut.
 //!
 //! Only statements a personal rule names and no shared rule that applies to the pull request names, and only on
 //! pull requests where that rule is one of the viewer's steps, are ever sent. Scores are cached on this device by [`cache_key`] in `jev-scores.json` (mode 0600, in Slice's

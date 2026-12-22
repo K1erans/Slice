@@ -50,9 +50,9 @@ impl Chunk {
     }
 }
 
-/// The chunks to score for a file whose change only removes lines: each removed line range (1-based, inclusive, in
-/// the OLD file) widened as [`chunks`] widens added ranges, cut from `old_text`, and marked [`Chunk::removed`]. Jev
-/// then reads what was taken out with its context, so a change that deletes a check is still judged.
+/// The chunks to score for lines a change only removes: each removed line range (1-based, inclusive, in the OLD file)
+/// widened as [`chunks`] widens added ranges, cut from `old_text`, and marked [`Chunk::removed`]. Jev then reads what
+/// was taken out with its context, so a change that deletes a check is still judged.
 pub fn removed_chunks(path: &str, old_text: &str, removed: &[(usize, usize)]) -> Vec<Chunk> {
     chunks(path, old_text, removed)
         .into_iter()
@@ -168,7 +168,8 @@ pub struct Judged {
     pub old_path: String,
     /// The new-file line ranges the patch adds.
     pub added: Ranges,
-    /// The old-file line ranges it removes.
+    /// The old-file line ranges it only removes, with nothing but blank lines added in their place
+    /// ([`changed_ranges`]). A line it changes is judged by its new version alone.
     pub removed: Ranges,
 }
 
@@ -189,9 +190,9 @@ pub fn listed_patch(
     }
 }
 
-/// The files Jev judges and the lines each adds and removes: not lock files, not skipped by the review `settings`,
-/// with a line changed. Err with the path of the first one that would be judged but has no patch (a binary) or one
-/// that can't be read.
+/// The files Jev judges and the lines each adds and only removes ([`changed_ranges`]): not lock files, not skipped
+/// by the review `settings`, with a line changed. Err with the path of the first one that would be judged but has no
+/// patch (a binary) or one that can't be read.
 pub fn judged_files<'a>(
     files: impl IntoIterator<Item = FileDiff<'a>>,
     settings: &ReviewSettings,
@@ -216,8 +217,10 @@ pub fn judged_files<'a>(
     Ok(judged)
 }
 
-/// The new-file line ranges of a unified diff's `+` lines and the old-file ranges of its `-` lines; text before the
-/// first hunk is skipped. `None` when a hunk header doesn't parse, since its lines can't be placed.
+/// The new-file line ranges of a unified diff's `+` lines, and the old-file ranges of the `-` lines it only removes:
+/// those of each change (the `-` and `+` lines between two context lines) that adds nothing but blank lines. A
+/// change that adds code is judged by its new version, so its `-` lines are left out. Text before the first hunk is
+/// skipped. `None` when a hunk header doesn't parse, since its lines can't be placed.
 pub fn changed_ranges(patch: &str) -> Option<(Ranges, Ranges)> {
     let mut added: Ranges = Vec::new();
     let mut removed: Ranges = Vec::new();
@@ -227,7 +230,17 @@ pub fn changed_ranges(patch: &str) -> Option<(Ranges, Ranges)> {
         Some(last) if last.1 + 1 == n => last.1 = n,
         _ => ranges.push((n, n)),
     };
+    // The change being read: the old-file lines it removes, and whether it adds a line that isn't blank.
+    let mut taken: Option<(usize, usize)> = None;
+    let mut adds_code = false;
     for line in patch.lines() {
+        let first = line.as_bytes().first();
+        if !matches!(first, Some(b'+' | b'-' | b'\\')) {
+            // A context line or a hunk header ends the change.
+            if let (Some(lines), false) = (taken.take(), std::mem::take(&mut adds_code)) {
+                removed.push(lines);
+            }
+        }
         if line.starts_with("@@") {
             next = Some(hunk_start(line)?);
             continue;
@@ -235,13 +248,14 @@ pub fn changed_ranges(patch: &str) -> Option<(Ranges, Ranges)> {
         let Some((old, new)) = next.as_mut() else {
             continue;
         };
-        match line.as_bytes().first() {
+        match first {
             Some(b'+') => {
                 push(&mut added, *new);
+                adds_code |= !line[1..].trim().is_empty();
                 *new += 1;
             }
             Some(b'-') => {
-                push(&mut removed, *old);
+                taken = Some((taken.map_or(*old, |(from, _)| from), *old));
                 *old += 1;
             }
             Some(b'\\') => {}
@@ -251,6 +265,9 @@ pub fn changed_ranges(patch: &str) -> Option<(Ranges, Ranges)> {
                 *new += 1;
             }
         }
+    }
+    if let (Some(lines), false) = (taken, adds_code) {
+        removed.push(lines);
     }
     Some((added, removed))
 }
@@ -266,8 +283,8 @@ fn hunk_start(header: &str) -> Option<(usize, usize)> {
     ))
 }
 
-/// The chunks of every judged file: around its added lines at `head`, or, when those give none, around its removed
-/// lines at `base`, the commit the diff starts from (the merge base). `text(path, commit)` reads a file: `Ok(None)`
+/// The chunks of every judged file, file by file: around its added lines at `head`, then around the lines it only
+/// removes at `base`, the commit the diff starts from (the merge base). `text(path, commit)` reads a file: `Ok(None)`
 /// when there is no text for it there. `Ok(Err(label))` names a file with no text, or a chunk longer than
 /// [`MAX_CODE`] characters; `Err` is the first failed read.
 pub fn read_chunks<E>(
@@ -285,11 +302,11 @@ pub fn read_chunks<E>(
             };
             got = chunks(&file.path, &text, &file.added);
         }
-        if got.is_empty() && !file.removed.is_empty() {
+        if !file.removed.is_empty() {
             let Some(text) = text(&file.old_path, base)? else {
                 return Ok(Err(file.old_path.clone()));
             };
-            got = removed_chunks(&file.old_path, &text, &file.removed);
+            got.extend(removed_chunks(&file.old_path, &text, &file.removed));
         }
         if let Some(long) = got.iter().find(|c| c.text.chars().count() > MAX_CODE) {
             return Ok(Err(long.label()));

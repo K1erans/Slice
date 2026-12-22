@@ -6,6 +6,9 @@ use crate::rules::condition::{Bound, Check, Id, JevStatement, Score};
 use crate::rules::settings::parse_settings;
 use crate::rules::snapshot::{ChunkScore, JevResult, JevState, Snapshot};
 use crate::rules::verdict::{Reason, Severity};
+use crate::rules::{
+    Applies, Changed, Mergeable, ParseOptions, PrState, ReviewSettings, Verdict, evaluate, parse,
+};
 
 /// A stand-in for Jev on "makes no network calls": low for code that reaches for an HTTP client.
 fn stand_in_jev(chunk: &Chunk) -> f64 {
@@ -812,7 +815,7 @@ fn changed_ranges_place_added_lines_in_the_new_file_and_removed_ones_in_the_old(
     let a_patch = "@@ -1,3 +1,3 @@\n fn one() {\n-    0\n+    1\n }\n@@ -4,3 +4,3 @@\n \n fn two() {\n+    low()\n }";
     assert_eq!(
         changed_ranges(a_patch),
-        Some((vec![(2, 2), (6, 6)], vec![(2, 2)]))
+        Some((vec![(2, 2), (6, 6)], vec![]))
     );
     assert_eq!(
         changed_ranges(
@@ -823,12 +826,12 @@ fn changed_ranges_place_added_lines_in_the_new_file_and_removed_ones_in_the_old(
     );
     assert_eq!(
         changed_ranges("@@ -10,4 +20,3 @@\n ctx\n-a\n-b\n+c\n ctx\n-d"),
-        Some((vec![(21, 21)], vec![(11, 12), (14, 14)]))
+        Some((vec![(21, 21)], vec![(14, 14)]))
     );
     // A hunk with no count; CRLF lines; text before the first hunk is ignored.
     assert_eq!(
         changed_ranges("+++ b/x\n@@ -1 +1 @@\r\n-a\r\n+b\r\n"),
-        Some((vec![(1, 1)], vec![(1, 1)]))
+        Some((vec![(1, 1)], vec![]))
     );
     assert_eq!(
         changed_ranges("@@ -1,2 +0,0 @@\n-a\n-b"),
@@ -845,6 +848,107 @@ fn changed_ranges_place_added_lines_in_the_new_file_and_removed_ones_in_the_old(
         None
     );
     assert_eq!(changed_ranges(""), Some((vec![], vec![])));
+}
+
+/// The old version of a file whose change rewords `greet`, adds `farewell` and deletes the check in
+/// `delete_account`.
+const AUTH_OLD: &str = "use crate::user::User;\n\nfn greet(user: &User) -> String {\n    format!(\"Hi {}\", user.name)\n}\n\nfn delete_account(user: &User) {\n    if !user.has_permission(\"admin\") {\n        return;\n    }\n    erase(user);\n}\n";
+const AUTH_NEW: &str = "use crate::user::User;\n\nfn greet(user: &User) -> String {\n    format!(\"Hello {}\", user.name)\n}\n\nfn farewell(user: &User) -> String {\n    format!(\"Bye {}\", user.name)\n}\n\nfn delete_account(user: &User) {\n    erase(user);\n}\n";
+/// `git diff` from [`AUTH_OLD`] to [`AUTH_NEW`].
+const AUTH_PATCH: &str = "@@ -1,12 +1,13 @@\n use crate::user::User;\n \n fn greet(user: &User) -> String {\n-    format!(\"Hi {}\", user.name)\n+    format!(\"Hello {}\", user.name)\n+}\n+\n+fn farewell(user: &User) -> String {\n+    format!(\"Bye {}\", user.name)\n }\n \n fn delete_account(user: &User) {\n-    if !user.has_permission(\"admin\") {\n-        return;\n-    }\n     erase(user);\n }";
+
+#[test]
+fn removed_lines_count_only_where_their_change_adds_no_code() {
+    // `greet`'s line is replaced, so only its new version counts; the check is removed with nothing in its place.
+    assert_eq!(
+        changed_ranges(AUTH_PATCH),
+        Some((vec![(4, 8)], vec![(8, 10)]))
+    );
+    // Added lines before the removed ones, or a `\` line between them, make one change all the same.
+    assert_eq!(
+        changed_ranges("@@ -1,2 +1 @@\n+x\n-a\n-b"),
+        Some((vec![(1, 1)], vec![]))
+    );
+    assert_eq!(
+        changed_ranges("@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a"),
+        Some((vec![(1, 1)], vec![]))
+    );
+    // A line replaced by a blank one is only removed: a blank line holds no code to judge.
+    assert_eq!(
+        changed_ranges("@@ -1,3 +1,3 @@\r\n a\r\n-check();\r\n+  \r\n c\r\n"),
+        Some((vec![(2, 2)], vec![(2, 2)]))
+    );
+}
+
+/// The chunks of [`AUTH_PATCH`] read at `head1` and `merge0`, and every read in order.
+fn auth_chunks() -> (Vec<Chunk>, Vec<String>) {
+    let files = judged_files(
+        [diff("src/auth.rs", Some(AUTH_PATCH))],
+        &ReviewSettings::default(),
+    )
+    .unwrap();
+    let mut asked = Vec::new();
+    let read: Result<_, String> = read_chunks(&files, "head1", "merge0", |path, at| {
+        asked.push(format!("{path}@{at}"));
+        let text = if at == "head1" { AUTH_NEW } else { AUTH_OLD };
+        Ok(Some(text.to_owned()))
+    });
+    (read.unwrap().unwrap(), asked)
+}
+
+#[test]
+fn a_check_deleted_beside_new_code_is_judged_by_its_old_version() {
+    let (found, asked) = auth_chunks();
+    let labels: Vec<String> = found.iter().map(Chunk::label).collect();
+    // The new code first, then the deleted check; `greet`'s old version isn't sent.
+    assert_eq!(labels, ["src/auth.rs:3-9", "src/auth.rs:7-12 (removed)"]);
+    assert!(found[1].text.contains("has_permission"));
+    assert_eq!(asked, ["src/auth.rs@head1", "src/auth.rs@merge0"]);
+}
+
+#[test]
+fn an_automatic_rule_holds_back_a_pull_request_that_deletes_a_check_beside_new_code() {
+    let touches = "touches permission checks";
+    let yaml = format!(
+        "version: 1\nrules:\n  - name: Away from permissions\n    mode: automatic\n    approvals: 0\n    when:\n      \
+         jev:\n        - {{ statement: {touches}, at_most: 0.3 }}\n"
+    );
+    let rules = parse(&yaml, ParseOptions::default()).unwrap();
+    // A stand-in Jev: high for code that checks a permission.
+    let scores = auth_chunks()
+        .0
+        .iter()
+        .map(|c| ChunkScore {
+            chunk: c.label(),
+            score: if c.text.contains("has_permission") {
+                0.9
+            } else {
+                0.05
+            },
+        })
+        .collect();
+    let snap = Snapshot {
+        author: "carol".into(),
+        base: "main".into(),
+        head_ref: "feature".into(),
+        head: "head1".into(),
+        state: PrState::Open,
+        mergeable: Mergeable::Clean,
+        files: Some(vec![Changed {
+            path: "src/auth.rs".into(),
+            added: 5,
+            removed: 4,
+        }]),
+        ..snap(vec![result(touches, JevState::Scored(scores))])
+    };
+    assert_eq!(
+        evaluate(&rules.rules[0], &snap, &[], &ReviewSettings::NONE),
+        Applies::Yes(Verdict::Blocked(vec![Reason::blocked(
+            Id::Jev,
+            "src/auth.rs:7-12 (removed)",
+            "“touches permission checks”: src/auth.rs:7-12 (removed) scored 0.9, must be at most 0.3"
+        )]))
+    );
 }
 
 #[test]
@@ -948,7 +1052,7 @@ fn chunks_come_from_the_head_or_from_what_was_removed_at_the_merge_base() {
     let files = [
         judged("net.rs", "net.rs", &[(2, 2)], &[]),
         judged("new.rs", "old.rs", &[], &[(1, 1)]),
-        // Added lines that are all blank give no chunk: the removed ones are read instead.
+        // A line replaced by a blank one: the blank line gives no chunk, the removed one is read.
         judged("blank.rs", "blank.rs", &[(2, 2)], &[(1, 1)]),
     ];
     let mut asked = Vec::new();

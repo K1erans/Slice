@@ -371,10 +371,12 @@ A `jev` condition asks Jev whether a statement is true of each chunk of the chan
 
 TypeSafe's guidance for Jev is to ask the positive form and treat a low score as a pass, because negative wording such as "makes no network calls" reads less reliably. A statement takes exactly one of `at_least` or `at_most`. Neither or both is an error that names the line. Start at 0.7 for a statement that should be true and at 0.3 for one that should be false, as TypeSafe suggests. The rule editor offers **should be true** or **should be false** next to the statement, with the number beside it, and starts at those values.
 
+Jev conditions work in automatic rules as well as in **Ask me** rules. Before you save an automatic rule with a Jev condition, update Slice, then upgrade the merge App with **Upgrade** or `slice-merge --app <name> upgrade` (see [Upgrade the App](#upgrade-the-app)). An older App or Slice refuses the whole rules file. Until both are updated, every pull request is Blocked with the rules file's error, "Jev conditions are allowed only in Ask me rules until the Jev check is proven", naming the line.
+
 - `at_least` holds when every chunk scores at or above the number. The reason names the lowest chunk.
 - `at_most` holds when every chunk scores at or below the number. The reason names the highest chunk: "“makes network calls”: src/net.rs:5-7 scored 0.92, must be at most 0.3".
 
-A chunk is a changed range widened to the block between blank lines around it, at most 120 lines. Lock files and files that match `jev.skip` in the review settings are left out. Minified files, bundles and source maps are read. A file that only removes lines is judged by its removed lines and their context, read at the merge base. These make the condition Blocked:
+A chunk is a changed range widened to the block between blank lines around it, at most 120 lines. Lock files and files that match `jev.skip` in the review settings are left out. Minified files, bundles and source maps are read. Changed lines are judged by their new version. A block of lines that a change only removes, with nothing but blank lines in its place, is judged by the removed lines and their context, read at the merge base. That holds in a file that adds code elsewhere too, so a deleted check is judged even when the same file gains new code. These make the condition Blocked:
 
 - a changed file that Jev can't read, such as a binary, naming the file;
 - a chunk longer than 24,000 characters, naming the chunk;

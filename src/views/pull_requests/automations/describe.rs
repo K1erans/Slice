@@ -33,8 +33,7 @@ pub(super) fn target(editor: &super::editor::Editor) -> Target {
 
 /// Whether a `target` may hold `condition`. Automations hold their own conditions and the merge conditions they can
 /// read (labels and changed files: they have no reviews, checks, statuses or bot posts). Merge rules hold what the
-/// rules file can spell; Jev only in Ask me rules (AM-12), and the viewer's own review state only in personal Ask me
-/// rules (AM-16).
+/// rules file can spell, and the viewer's own review state only in personal Ask me rules (AM-16).
 pub(super) fn allowed(condition: &Condition, target: Target) -> bool {
     let merge = matches!(target, Target::Merge { .. });
     match condition {
@@ -59,8 +58,8 @@ pub(super) fn allowed(condition: &Condition, target: Target) -> bool {
         | Condition::ChecksPassed(_)
         | Condition::TwoWayDoorsOnly
         | Condition::DeclaredDoorMatches
-        | Condition::BotScore(_) => merge,
-        Condition::Jev(_) => matches!(target, Target::Merge { mode: Mode::Ask, .. }),
+        | Condition::BotScore(_)
+        | Condition::Jev(_) => merge,
         Condition::AllFilesReviewed | Condition::NoUnpublishedComments => {
             target
                 == Target::Merge {
@@ -80,7 +79,6 @@ pub(super) fn not_allowed(condition: &Condition, target: Target) -> Option<Strin
         Condition::AllFilesReviewed | Condition::NoUnpublishedComments => {
             "only works in a personal Ask me rule"
         }
-        Condition::Jev(_) => "only works in an Ask me rule",
         Condition::Author(_) => "in a merge rule needs a list of logins",
         _ if target == Target::Automation => "only works in a merge rule",
         _ => "only works in an automation",

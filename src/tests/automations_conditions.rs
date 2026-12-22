@@ -304,13 +304,18 @@ fn the_menu_offers_only_what_the_rule_can_hold() {
     }
 
     let automatic = offered(&mut editor(Draft::Shared(Mode::Automatic), Vec::new()));
-    for slug in ["jev", "reviewed", "unpublished"] {
+    for slug in ["reviewed", "unpublished"] {
         assert!(
             !automatic.iter().any(|s| s == slug),
             "automatic rules don't offer {slug}"
         );
     }
-    assert!(automatic.iter().any(|s| s == "bot-score"));
+    for slug in ["bot-score", "jev"] {
+        assert!(
+            automatic.iter().any(|s| s == slug),
+            "automatic rules offer {slug}"
+        );
+    }
 
     let automation = offered(&mut editor(Draft::Automation, Vec::new()));
     for slug in ["label-absent", "only-touches", "never-touches", "files"] {
@@ -361,14 +366,6 @@ fn a_draft_holding_a_condition_its_rule_cant_hold_is_not_saved() {
             Draft::Shared(Mode::Automatic),
             Condition::NoUnpublishedComments,
             "Comments posted only works in a personal Ask me rule.",
-        ),
-        (
-            Draft::Shared(Mode::Automatic),
-            Condition::Jev(vec![JevStatement {
-                statement: "Makes no network calls".into(),
-                bound: Bound::AtLeast(Score(0.8)),
-            }]),
-            "Jev only works in an Ask me rule.",
         ),
         (
             Draft::Automation,

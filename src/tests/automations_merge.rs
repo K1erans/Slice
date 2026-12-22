@@ -5,7 +5,7 @@ use super::*;
 use crate::automations::engine;
 use crate::github::Saved;
 use crate::views::pull_requests::automations as page;
-use slice_core::rules::{Condition, Method, Mode};
+use slice_core::rules::{Bound, Condition, JevStatement, Method, Mode, Score};
 
 fn open(scene: fn(&mut State)) -> Runtime<State> {
     let mut rt = app();
@@ -359,6 +359,28 @@ fn personal_only_conditions_cant_be_saved_in_a_shared_rule() {
     );
     click(&mut rt, "automations/editor/confirm");
     assert!(personal(&rt).iter().any(|r| r.name == "Draft rule v2"));
+}
+
+#[test]
+fn an_automatic_shared_rule_saves_with_a_jev_statement() {
+    let jev = Condition::Jev(vec![JevStatement {
+        statement: "makes network calls".into(),
+        bound: Bound::AtMost(Score(0.3)),
+    }]);
+    let mut rt = app();
+    rt.set_viewport((1440., 900.), 1.);
+    rt.update(move |s, _| page::scene_merge_draft(s, false, vec![jev]));
+    run(&mut rt, 0.3);
+    click(&mut rt, "automations/merge/mode/segment1");
+    assert!(shows(&rt, "the merge App merges it on its own"));
+    assert!(rt.find("automations/editor/error").is_none());
+    click(&mut rt, "automations/editor/confirm");
+    assert!(
+        rt.find("automations/merge/save/diff").is_some(),
+        "the save dialog opens"
+    );
+    assert!(shows(&rt, "makes network calls"));
+    assert!(shows(&rt, "at_most: 0.3"));
 }
 
 /// Save rewrites no condition the user left alone: a check named `build, deploy` stays one check when only the

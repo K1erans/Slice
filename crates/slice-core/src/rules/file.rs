@@ -55,10 +55,19 @@ pub enum Method {
 }
 
 /// What the caller allows beyond the file itself.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParseOptions {
-    /// Jev conditions may appear in automatic rules. Off until the Jev spike (AM-01) passes.
+    /// Jev conditions may appear in automatic rules. On by default since the Jev spike (AM-01) passed; off, they are
+    /// an error that names the line.
     pub jev_automatic_allowed: bool,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        ParseOptions {
+            jev_automatic_allowed: true,
+        }
+    }
 }
 
 /// Why a rules file or review settings file can't be used. Every error names its line.
@@ -498,8 +507,7 @@ fn conditions(
         if mode == Mode::Automatic && !options.jev_automatic_allowed {
             return Err(at(
                 &jev,
-                "Jev conditions are allowed only in Ask me rules until the Jev check is proven"
-                    .into(),
+                "Jev conditions are allowed only in Ask me rules".into(),
             ));
         }
         let mut statements = Vec::with_capacity(jev.value.len());

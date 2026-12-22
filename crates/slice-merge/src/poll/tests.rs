@@ -2077,6 +2077,34 @@ fn every_check_run_carries_the_report_with_each_statements_lowest_and_highest_ch
     );
 }
 
+/// An automatic rule may ask Jev (AM-01): it merges once every chunk is within the statement's bound, and only then.
+#[test]
+fn an_automatic_rule_with_a_jev_statement_merges_once_every_chunk_is_within_its_bound() {
+    let rules = |bound: &str| {
+        format!(
+            "version: 1\nrules:\n  - name: Quiet\n    mode: automatic\n    merge_method: squash\n    approvals: 0\n    when:\n      jev:\n        - {{ statement: \"makes network calls\", {bound} }}\n"
+        )
+    };
+    let mut f = scored_fixture(&rules("at_most: 0.3"));
+    poll_until_scored(&mut f);
+    f.poll();
+    assert!(f.merges(1).is_empty(), "docs/a.md:1-1 scored 0.95");
+    assert!(
+        f.checks()
+            .last()
+            .unwrap()
+            .2
+            .contains("docs/a.md:1-1 scored 0.95, must be at most 0.3"),
+        "{:?}",
+        f.checks().last()
+    );
+
+    let mut f = scored_fixture(&rules("at_most: 0.96"));
+    poll_until_scored(&mut f);
+    f.poll();
+    assert_eq!(f.merges(1).len(), 1);
+}
+
 /// Merges on its own anything labelled `ship`; asks Jev for the Ask me rule.
 const SHIP_OR_JEV: &str = "version: 1\nrules:\n  - name: Ship\n    mode: automatic\n    merge_method: squash\n    approvals: 0\n    when:\n      label: [ship]\n  - name: Careful\n    mode: ask\n    merge_method: squash\n    approvals: 0\n    when:\n      jev:\n        - { statement: \"makes no network calls\", at_least: 0.9 }\n";
 

@@ -7,8 +7,10 @@ use std::sync::Arc;
 
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Kit};
+use slice_core::wiki::{Page, age};
 
 use super::{back_to_page, restore};
+use crate::autowiki::now;
 use crate::icons;
 use crate::state::*;
 use crate::theme::{colors, size, ty};
@@ -118,7 +120,7 @@ pub fn file_name(title: &str) -> String {
 }
 
 /// Revision `i` of `page` against the one before it (nothing, for the first).
-pub fn revision_diff(page: &AutoWikiPage, i: usize) -> FileDiff {
+pub fn revision_diff(page: &Page, i: usize) -> FileDiff {
     let r = &page.revisions[i];
     let old = if i == 0 { "" } else { page.revisions[i - 1].body.as_str() };
     let mut f = FileDiff::new(&file_name(&r.title), &unified(old, &r.body));
@@ -138,12 +140,12 @@ pub fn revision_diff(page: &AutoWikiPage, i: usize) -> FileDiff {
 // View
 
 /// Index in `page.revisions` of the picked revision (the newest by default).
-pub fn picked(s: &State, page: &AutoWikiPage) -> usize {
+pub fn picked(s: &State, page: &Page) -> usize {
     let sel = s.autowiki_ui.revision;
     page.revisions.iter().position(|r| Some(r.id) == sel).unwrap_or(page.revisions.len() - 1)
 }
 
-pub fn view(s: &State, page: &AutoWikiPage, k: &Kit) -> El {
+pub fn view(s: &State, page: &Page, k: &Kit) -> El {
     let m = colors();
     let at = picked(s, page);
     let n = page.revisions.len();
@@ -207,11 +209,12 @@ pub fn view(s: &State, page: &AutoWikiPage, k: &Kit) -> El {
 
 /// One revision: avatar, summary (or "No summary"), "author · age · Revision n", +/−,
 /// "Current" on the newest.
-fn revision_row(page: &AutoWikiPage, i: usize, selected: bool, k: &Kit) -> El {
+fn revision_row(page: &Page, i: usize, selected: bool, k: &Kit) -> El {
     let m = colors();
     let r = &page.revisions[i];
     let current = i + 1 == page.revisions.len();
     let f = revision_diff(page, i);
+    let when = age(r.at, now());
     let summary = if r.summary.is_empty() {
         text("No summary").font(ty::LABEL).color(m.fg_faint).truncate()
     } else {
@@ -225,12 +228,12 @@ fn revision_row(page: &AutoWikiPage, i: usize, selected: bool, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .items_center()
-        .child(text(format!("{} · {} · Revision {}", r.author, r.age, i + 1)).font(ty::META).color(m.fg_muted).truncate().grow(1.0).shrink().min_w(0.0))
+        .child(text(format!("{} · {when} · Revision {}", r.author, i + 1)).font(ty::META).color(m.fg_muted).truncate().grow(1.0).shrink().min_w(0.0))
         .child(diff::stats(f.additions(), f.deletions()));
     let id = r.id;
     let e = row()
         .key(format!("autowiki/rev/{id}"))
-        .label(format!("Revision {} by {}, {}", i + 1, r.author, r.age))
+        .label(format!("Revision {} by {}, {when}", i + 1, r.author))
         .w_full()
         .px(10.0)
         .py(8.0)
@@ -243,7 +246,7 @@ fn revision_row(page: &AutoWikiPage, i: usize, selected: bool, k: &Kit) -> El {
 }
 
 /// The picked revision's changes: a heading with Restore, a rename note, the diff.
-fn changes(s: &State, page: &AutoWikiPage, i: usize, k: &Kit) -> El {
+fn changes(s: &State, page: &Page, i: usize, k: &Kit) -> El {
     let m = colors();
     let r = &page.revisions[i];
     let current = i + 1 == page.revisions.len();
@@ -252,12 +255,12 @@ fn changes(s: &State, page: &AutoWikiPage, i: usize, k: &Kit) -> El {
     if current {
         head = head.child(text("This is the page as it is now").font(ty::META).color(m.fg_muted));
     } else {
-        let id = r.id;
+        let (id, rev) = (page.id, r.id);
         head = head.child(
             Button::new("Restore this revision")
                 .icon(&icons::ROTATE_CCW)
                 .help("Save this revision's text as a new revision")
-                .on_press(move |s: &mut State, tx: &mut Tx| restore(s, id, tx))
+                .on_press(move |s: &mut State, tx: &mut Tx| restore(s, id, rev, tx))
                 .build(k)
                 .key("autowiki/restore"),
         );
@@ -282,7 +285,7 @@ fn changes(s: &State, page: &AutoWikiPage, i: usize, k: &Kit) -> El {
             .radius(size::RADIUS_LG)
             .border(1.0, m.border)
             .clip_rounded(size::RADIUS_LG)
-            .child(diff::file_diff(s, &format!("autowiki/diff/{}", r.id), &f, s.diff_mode, k)),
+            .child(diff::file_diff(s, &format!("autowiki/diff/{}/{}", page.id, r.id), &f, s.diff_mode, k)),
     )
 }
 
@@ -314,7 +317,7 @@ mod tests {
 
     #[test]
     fn every_mock_revision_diff_is_consistent() {
-        for page in crate::mock_autowiki::pages() {
+        for page in crate::mock_autowiki::pages(now()) {
             for i in 0..page.revisions.len() {
                 let f = revision_diff(&page, i);
                 let p = parsed(&f);

@@ -106,9 +106,9 @@ placeholder and show unavailable settings disabled with a **Coming later**
 badge. People can find planned controls and see what works today.
 <!-- 2026-12-13: "Add these back please" about the API Bot page and inactive settings. -->
 
-**More tools** includes AutoWiki and API Bot. Each local checkout has its own
-AutoWiki pages and drafts for this session. Closing Slice clears them. API Bot
-remains a placeholder. **Auto-merge** shows the live merge queue while a
+**More tools** includes AutoWiki and API Bot. Each repository has its own
+AutoWiki pages and drafts, saved on this device. They come back when Slice
+reopens. API Bot remains a placeholder. **Auto-merge** shows the live merge queue while a
 GitHub inbox is connected. With a local repository open it previews rules
 against sample pull requests, and updating the preview never merges a PR.
 **Demo PR** switches to the demo workspace to open a sample review.
@@ -699,14 +699,18 @@ sample data. The connected inbox has no prototype controls.
 
 ### AutoWiki (Route::AutoWiki)
 The repository's wiki, GitHub-wiki style. Pages are Markdown with `[[Page]]`
-links; every save is a revision (`State::autowiki`, mock data in
-`src/mock_autowiki.rs`). Code: `views/autowiki.rs` (+ `markup`, `editor`,
-`history` submodules). Keys are `autowiki/…`.
+links; every save is a revision. The model is `slice_core::wiki`. `State::autowiki`
+(`src/autowiki.rs`) holds the pages and saves a real repository's to the config
+folder; the demo workspace keeps its sample pages (`src/mock_autowiki.rs`) in
+memory. Code: `views/autowiki.rs` (+ `markup`, `editor`, `drafts`, `history`
+submodules). Keys are `autowiki/…`.
 - Middle list: "Find a page" filter (/; titles first, then body matches with the
   matching line under the title) and a neutral "New page" button. Pages are
   grouped by section (Start here, Engineering, Process, Operations; new pages
   land in "Other pages"); the open page is highlighted. No match → "Create
-  “query”".
+  “query”". Muted notes above the pages say what isn't among them: pages made by
+  a newer Slice, a damaged file that was set aside, a folder that can't be read,
+  or "Session only" when Slice has no config folder.
 - Read: section eyebrow, title, "Last edited by X · age · N revisions",
   Edit (E) / History (H) / Delete… (confirm). The body renders headings,
   lists, **bold**, *italic*, `code`, quotes, tables and fenced code
@@ -719,6 +723,14 @@ links; every save is a revision (`State::autowiki`, mock data in
   before discarding changes) and Save page / Create page (Ctrl+S).
   Use the accent only when there is something to save. Single-letter keys are
   ignored while typing.
+- What is typed is kept as a draft about a second later. After a restart the
+  editor is open on it again, without taking the keyboard. "New page" over an
+  open edit keeps that draft for when its page is edited next; it asks before
+  discarding where nothing is saved, and stays put when the draft can't be
+  written.
+- A save that fails, or a page that another window changed or deleted, never
+  closes the editor. A row above the bottom bar says why, with the danger icon.
+  Save stays off while the page has moved on, so newer text is never replaced.
 - History: revisions newest first (avatar, summary, author · age · revision n,
   +/−). The picked revision's change shows in the shared `diff::file_diff`
   (Split | Unified in the toolbar). "Restore this revision" saves the old text
@@ -726,7 +738,7 @@ links; every save is a revision (`State::autowiki`, mock data in
 - Empty wiki: "This AutoWiki is empty" with "Create the first page".
 - Scenes: `autowiki`, `autowiki-edit`, `autowiki-preview`, `autowiki-history`,
   `autowiki-new`, `autowiki-empty`, `autowiki-search-empty`,
-  `autowiki-missing-link`.
+  `autowiki-missing-link`, `autowiki-overtaken`.
 
 ### API Bot (Route::ApiBot)
 

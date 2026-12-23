@@ -6,13 +6,7 @@
 //! Two links point at pages nobody has written yet ([[Local ledger sandbox]] and
 //! [[Deploy checklist]]), so the AutoWiki shows its missing-page links.
 
-use crate::state::{AutoWikiPage, AutoWikiRevision};
-
-/// Groups of the page list, in order. A page in any other group lists after them.
-pub const SECTIONS: &[&str] = &["Start here", "Engineering", "Process", "Operations"];
-
-/// The group new pages go into.
-pub const NEW_SECTION: &str = "Other pages";
+use slice_core::wiki::{Origin, Page, PageId, Revision};
 
 /// One revision: `(author, age, summary, title, body)`.
 type Rev = (&'static str, &'static str, &'static str, &'static str, String);
@@ -26,30 +20,50 @@ fn initials(author: &str) -> &'static str {
     }
 }
 
-/// The AutoWiki, ids from 1. Revision ids are unique across it, oldest first.
-pub fn pages() -> Vec<AutoWikiPage> {
-    let mut next_rev = 1;
-    let mut out = Vec::new();
-    for (i, (section, order, revs)) in raw().into_iter().enumerate() {
-        let revisions = revs
-            .into_iter()
-            .map(|(author, age, summary, title, body)| {
-                let r = AutoWikiRevision {
-                    id: next_rev,
-                    title: title.into(),
-                    body,
-                    author: author.into(),
-                    author_initials: initials(author).into(),
-                    age: age.into(),
-                    summary: summary.into(),
-                };
-                next_rev += 1;
-                r
-            })
-            .collect();
-        out.push(AutoWikiPage { id: i as u32 + 1, section: section.into(), order, revisions });
+/// How long ago an age in the data below was, in seconds.
+fn seconds(age: &str) -> u64 {
+    const DAY: u64 = 24 * 60 * 60;
+    if age == "yesterday" {
+        return DAY;
     }
-    out
+    let (n, unit) = age.split_once(' ').expect("a number and a unit");
+    let n: u64 = n.parse().expect("a number");
+    n * match unit.trim_end_matches(" ago").trim_end_matches('s') {
+        "min" => 60,
+        "hour" => 60 * 60,
+        "day" => DAY,
+        "week" => 7 * DAY,
+        other => panic!("mock AutoWiki age in {other:?}"),
+    }
+}
+
+/// The AutoWiki at `now` (Unix seconds), ids from 1. A revision written "2 days ago" is always two days old.
+pub fn pages(now: u64) -> Vec<Page> {
+    let page = |(i, (group, order, revs)): (usize, (&str, u32, Vec<Rev>))| Page {
+        id: PageId(i as u64 + 1),
+        group: group.into(),
+        order,
+        revisions: (1..)
+            .zip(revs)
+            .map(|(id, (author, age, summary, title, body))| Revision {
+                id,
+                title: title.into(),
+                body,
+                author: author.into(),
+                author_initials: initials(author).into(),
+                at: now - seconds(age),
+                summary: summary.into(),
+                origin: Origin::Person,
+            })
+            .collect(),
+        handed_back: None,
+        questions: Vec::new(),
+        baseline: None,
+        sources: Default::default(),
+        proposal: None,
+        rejected: Vec::new(),
+    };
+    raw().into_iter().enumerate().map(page).collect()
 }
 
 /// `s` with `from` replaced, checked: a mock edit that no longer matches its page is a bug.
@@ -448,18 +462,19 @@ fn runbook() -> Vec<Rev> {
 mod tests {
     #[test]
     fn every_revision_changes_its_page() {
-        let pages = super::pages();
+        const NOW: u64 = 1_800_000_000;
+        let pages = super::pages(NOW);
         assert!((6..=8).contains(&pages.len()));
-        let mut ids = std::collections::HashSet::new();
-        for p in &pages {
+        for (p, (_, _, raw)) in pages.iter().zip(super::raw()) {
+            assert_eq!(p.check(), Ok(()));
             assert!((2..=4).contains(&p.revisions.len()), "{} has 2–4 revisions", p.title());
             for w in p.revisions.windows(2) {
                 assert_ne!(w[0].body, w[1].body, "{}: revision {} changes something", p.title(), w[1].id);
             }
-            for r in &p.revisions {
-                assert!(ids.insert(r.id), "revision ids are unique");
+            for (r, (_, age, ..)) in p.revisions.iter().zip(raw) {
+                assert_eq!(slice_core::wiki::age(r.at, NOW), age, "ages read as written");
             }
-            assert!(super::SECTIONS.contains(&p.section.as_str()));
+            assert!(slice_core::wiki::GROUPS.contains(&p.group.as_str()));
         }
     }
 }

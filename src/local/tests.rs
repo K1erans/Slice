@@ -49,7 +49,7 @@ pub(crate) fn open_local(r: &Repo) -> Runtime<State> {
 }
 
 /// [`open_local`], with `before` run on the demo's state first.
-fn open_local_after(r: &Repo, before: impl FnOnce(&mut State)) -> Runtime<State> {
+pub(crate) fn open_local_after(r: &Repo, before: impl FnOnce(&mut State)) -> Runtime<State> {
     let mut rt = App::new(crate::spec()).headless_runtime((1360., 820.), Env::new(true, 1.0));
     settle(&mut rt);
     before(&mut rt.state);
@@ -525,7 +525,7 @@ fn local_navigation_restores_wiki_bot_and_the_review_shortcut() {
     click(&mut rt, "sidebar/api-bot");
     assert!(rt.find("api-bot/empty").is_some());
     click(&mut rt, "sidebar/autowiki");
-    assert!(rt.state.autowiki.is_empty());
+    assert!(rt.state.autowiki.pages.is_empty());
     click(&mut rt, "autowiki/empty-create");
     assert!(rt.find("autowiki/editor/body").is_some());
     click(&mut rt, "autowiki/editor/body");
@@ -535,7 +535,7 @@ fn local_navigation_restores_wiki_bot_and_the_review_shortcut() {
     });
     settle(&mut rt);
     click(&mut rt, "autowiki/editor/save");
-    assert_eq!(rt.state.autowiki[0].body(), "Fixture notes\n");
+    assert_eq!(rt.state.autowiki.pages[0].body(), "Fixture notes\n");
     rt.update(|s, _| s.settings.review_layout = ReviewLayout::Shortcut);
     settle(&mut rt);
     click(&mut rt, "sidebar/review");
@@ -554,10 +554,10 @@ fn local_navigation_restores_wiki_bot_and_the_review_shortcut() {
     }
     let index = rt.state.active_repo;
     select(&mut rt.state, 0, &mut Tx::default());
-    assert_ne!(rt.state.autowiki.len(), 1);
+    assert_ne!(rt.state.autowiki.pages.len(), 1);
     select(&mut rt.state, index, &mut Tx::default());
     settle(&mut rt);
-    assert_eq!(rt.state.autowiki[0].body(), "Fixture notes\n");
+    assert_eq!(rt.state.autowiki.pages[0].body(), "Fixture notes\n");
     assert_eq!(repo.git(&["status", "--porcelain"]), "");
 }
 

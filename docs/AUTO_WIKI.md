@@ -1,6 +1,6 @@
 # AutoWiki spec
 
-**Status: accepted on 23 December 2026, not built yet.** Only the AutoWiki screen exists, and it runs on sample data. The three [open decisions](#open-decisions) go with their recommendations until someone changes them.
+**Status: accepted on 23 December 2026, partly built.** Pages are saved (WK-03, WK-04, WK-06) and the spikes are done (WK-01, WK-02). Nothing writes pages yet. The three [open decisions](#open-decisions) go with their recommendations until someone changes them.
 
 AutoWiki writes a wiki for a repository and keeps it right as pull requests merge. Every page exists to answer questions. Slice supplies the default questions, you add your own, and each merge is a chance to check whether an answer has changed.
 
@@ -81,7 +81,7 @@ The IDs match the ones we discussed. Tickets use `WK-`.
 2. **Plan.** One AI job looks at the repository and the setup, and returns an outline.
 3. **Confirm.** You see the outline and can remove pages, rename them or change their questions. Nothing is written until you press **Generate wiki**.
 4. **Write.** One AI job per page, at most two at once (the limit Automations uses today). Finished pages appear straight away.
-5. **Check and save.** Each page goes through the [checks](#checks-before-saving) and is saved by itself. If you stop halfway, you keep the finished pages and can resume.
+5. **Check and save.** Each page goes through the [checks](#checks-before-saving), including a second, short AI job that looks for reasons without a source, and is saved by itself. If you stop halfway, you keep the finished pages and can resume.
 
 ### Updating after a merge
 
@@ -94,7 +94,7 @@ The IDs match the ones we discussed. Tickets use `WK-`.
 | 5. Find pages | Slice lists each page that the changes could affect ([how](#finding-affected-pages)). | No |
 | 6. Judge | One job gives every listed page a page check and a reason. It sees all page titles and questions, so it can add a page that step 5 missed. | Yes |
 | 7. Edit | One job per changed page returns small replacements, not a rewritten page. | Yes |
-| 8. Check | Slice checks sources, links and edits. | No |
+| 8. Check | Slice checks sources, links and edits. One [reason check](#the-reason-check) per changed page looks for reasons without a source. | Yes |
 | 9. Save | Each page is saved as a revision or a proposal, and its baseline moves forward. | No |
 
 The baseline moves forward for pages judged **No change** too, and for pages that were never listed, because nothing they cite changed. A page that fails keeps its old baseline, so the next update covers what it missed.
@@ -141,13 +141,25 @@ PR #1524 raises the default ledger timeout from 5 to 8 seconds. Its description 
 | Check | If it fails |
 | --- | --- |
 | Every cited file and line range exists at the target commit | That citation is dropped. A statement left with no source is removed. |
-| A stated reason cites a PR, commit, document, code comment or project note | The reason is removed. |
+| A stated reason cites a PR, commit, document, code comment or project note, and the cited lines state it | If the words are nearby or elsewhere in that file, the citation is corrected. If nothing states it, the reason is removed. |
 | Each replacement matches the current text exactly once | The page is retried once, then marked failed. |
 | `[[Page links]]` resolve | New dead links are removed. Links you wrote stay amber, as today. |
 | Commands in code blocks appear in the repository or in a project note | The command is marked **Not checked**. |
 | The title and group are unchanged | The old ones are kept. |
 
-These checks prove that a source exists. They don't prove that the page describes it correctly, so the reader always shows the source. Code can only check the reasons the AI declares as reasons. WK-02 measures how often it states one without declaring it.
+These checks prove that a source exists. They don't prove that the page describes it correctly, so the reader always shows the source. Code can only check the reasons the AI declares as reasons, and in WK-02 almost every bad reason was one it hadn't declared. That is what the reason check is for.
+
+#### The reason check
+
+After a page is written, created or edited, and before it's saved, a second AI job reads it as numbered sentences. For each reason it returns the source's exact words, or says that nothing states it. Slice looks for those words itself.
+
+- The job also gets a few lines on each side of every cited range, because a citation often stops just short of the comment it rests on. When the words are there, Slice widens the citation.
+- Slice searches everything a source holds, HTML comments included. If the job says a sentence is stated but Slice can't find the quoted words, it asks once more before removing anything.
+- When a sentence goes, the text around it must still read properly, and its source marker stays if another sentence relies on it.
+- Removed sentences are listed with the run, so a person can put one back.
+- If the job fails, the page isn't saved as finished. It's retried once, then marked failed.
+
+It checks reasons, not facts. Showing the source of every statement is still how a reader catches a wrong fact.
 
 A "statement" here is a paragraph, list item or table row. One that never had a source is kept, and the Sources list says how many there are.
 
@@ -183,6 +195,8 @@ One folder per repository in Slice's config folder, written the way AI job resul
 | `setup.yml` | The [setup](#setup-file) |
 | `wiki.json` | Default branch, last commit processed, paused or not |
 | `pages/<id>.json` | Title, group, questions, baseline, sources, revisions, pending proposal, rejected changes |
+| `drafts/<id>.json` | An edit a person hasn't saved yet, with a `.lock` beside it while a window holds it |
+| `lock` | Held while a page is written, so two windows can't overwrite each other |
 | `updates/<n>.json` | PRs covered, a page check and reason for each page, failures, time taken and usage |
 
 Each revision gains an **origin**: a person, AutoWiki (with the PRs, commit, coding tool and model), an accepted proposal, or a restore. This is what decides whether a page is yours.
@@ -234,7 +248,7 @@ The numbers are starting points to adjust after WK-02 and WK-24.
 
 ```
 AutoWiki · payments-api
-11 pages · about 11 AI jobs · Claude Code on this computer
+11 pages · about 22 AI jobs · Claude Code on this computer
 
   Start here     [x] Overview             What does this project do? Who is it for?
                  [x] Getting started      How do I install, configure and run it?
@@ -248,7 +262,7 @@ AutoWiki · payments-api
                                               Cancel   [ Generate wiki ]
 ```
 
-Slice shows the number of pages and jobs. It can't show a price, because it doesn't record usage today and most people sign in with a subscription. WK-01 finds out what each tool reports.
+Slice shows the number of pages and jobs: two for each page, one to write it and one to check its reasons. Once it has run some, it also shows a range of minutes taken from them. It doesn't show a price or a share of a usage limit, because WK-01 found that neither can be told beforehand.
 
 ### Changes to the AutoWiki screens
 
@@ -490,8 +504,8 @@ One job that returns pages, groups and questions.
 - Depends on WK-06, WK-07.
 
 **WK-09 · Write and check a page**
-One job per page, plus every check in this spec.
-- Done when: a test covers each failed check, using a stand-in coding tool.
+One job per page, its [reason check](#the-reason-check), and every other check in this spec.
+- Done when: a test covers each failed check, using a stand-in coding tool, and each rule of the reason check.
 - Depends on WK-08.
 
 **WK-10 · Setup screen and progress**
@@ -517,7 +531,7 @@ Slice reads only open PRs today, and a PR that leaves the inbox produces no even
 - Depends on WK-12, WK-13.
 
 **WK-15 · Edit and save**
-- Done when: an update that fails on one page of three saves the other two, and the next update covers the third.
+- Done when: an update that fails on one page of three saves the other two, and the next update covers the third. An edited page goes through the reason check first.
 - Depends on WK-14.
 
 **WK-16 · Proposals**

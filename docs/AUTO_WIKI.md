@@ -24,7 +24,7 @@ It has three parts:
 | 6 | Jobs read a clean copy of the default branch, never your working checkout. Your current branch, uncommitted work and untracked files such as `.env` stay out of it. |
 | 7 | AutoWiki never overwrites a page a person has edited. It offers a diff instead. |
 | 8 | Each page records its own commit and sources. If one page fails, only that page falls behind. |
-| 9 | A reason ("why") needs a source that states it: a PR, a commit message, a document in the repository or a note from you. Without one, the page leaves the reason out. |
+| 9 | A reason ("why") needs a source that states it: a PR, a commit message, a document in the repository, a comment in the code or a note from you. Without one, the page leaves the reason out. A reason taken from a code comment is checked again whenever the code around that comment changes. |
 | 10 | Generation runs in Slice, through your own Claude Code or Codex sign-in. Merges made while Slice is closed are caught up when it reopens. |
 | 11 | Pages are saved on your device first. Sharing them with a team comes [later](#later). |
 | 12 | Page titles and groups don't change during an update. New pages, renames and archiving are always proposals. |
@@ -109,6 +109,9 @@ A page is listed when any of these is true:
 - the lines it cites are no longer the same (lines that only moved within the file are re-pointed without AI)
 - it mentions a `code term` that existed at its baseline and is now gone from the repository
 - it links to a page being archived
+- it takes a reason from a code comment, and the code around that comment changed, even if the comment itself didn't
+
+"The code around it" is the function, type or setting that the comment describes, or the nearest lines when there isn't a clear one. The judge then reads the new code and says whether the comment still holds. If it doesn't, the reason is corrected from another source or removed. The usual rules apply, so a page a person edited gets a proposal. AutoWiki updates its page, never the comment in your code.
 
 A changed file that no page cites goes to step 6 as "not covered by any page", which is how a new subsystem gets noticed.
 
@@ -138,7 +141,7 @@ PR #1524 raises the default ledger timeout from 5 to 8 seconds. Its description 
 | Check | If it fails |
 | --- | --- |
 | Every cited file and line range exists at the target commit | That citation is dropped. A statement left with no source is removed. |
-| A stated reason cites a PR, commit, document or project note | The reason is removed. |
+| A stated reason cites a PR, commit, document, code comment or project note | The reason is removed. |
 | Each replacement matches the current text exactly once | The page is retried once, then marked failed. |
 | `[[Page links]]` resolve | New dead links are removed. Links you wrote stay amber, as today. |
 | Commands in code blocks appear in the repository or in a project note | The command is marked **Not checked**. |
@@ -411,11 +414,11 @@ Slice reads only open PRs today, and a PR that leaves the inbox produces no even
 - Done when: merge, squash and rebase merges, direct pushes, and merges by the merge App or on github.com are all found once.
 
 **WK-13 · Find affected pages**
-- Done when: tests cover a changed source, a rename, a deletion, lines that moved, and a removed name.
+- Done when: tests cover a changed source, a rename, a deletion, lines that moved, a removed name, and code that changed around a comment that didn't.
 - Depends on WK-09.
 
 **WK-14 · Judge**
-- Done when: every listed page gets a page check and a reason, and a reply that leaves one out is retried.
+- Done when: every listed page gets a page check and a reason, a reply that leaves one out is retried, and a reason whose code comment no longer holds is corrected or removed.
 - Depends on WK-12, WK-13.
 
 **WK-15 · Edit and save**

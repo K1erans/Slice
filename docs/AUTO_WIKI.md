@@ -359,10 +359,105 @@ IDs are stable. Don't renumber them.
 **WK-01 · Usage spike**
 Find out what Claude Code and Codex report about tokens and limits for one job.
 - Done when: a table here shows what each tool reports, and whether Slice can show an estimate before a run.
+- Result: both tools report tokens for every job. Slice can show an estimate in pages, tokens and minutes before a run. It can't say what share of a usage limit the run will take.
+
+Measured on 23 December 2026 with claude 2.1.337 and codex-cli 0.177.3, using the calls and read-only flags Slice uses today, on subscription sign-ins. Slice already receives everything in this table except the answer to `account/rateLimits/read`, which it never asks for. It drops the rest.
+
+| | Claude Code | Codex |
+| --- | --- | --- |
+| Tokens | On the `result` event: `usage` has `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` and `output_tokens`. `modelUsage` splits them by model. | `thread/tokenUsage/updated`, after each model reply: `tokenUsage.total` has `inputTokens`, `cachedInputTokens`, `outputTokens` and `reasoningOutputTokens`. `inputTokens` includes the cached ones. |
+| Cost | `total_cost_usd` on `result`, at list price. A subscription isn't charged it. | Not reported |
+| Limit | `rate_limit_event`, once a job is running, sometimes only at its end: `status`, and `utilization` from 0 to 1 for each window | `account/rateLimits/updated` during a job: `usedPercent` and `windowDurationMins` |
+| Reset time | `resetsAt` in the same event | `resetsAt` in the same message |
+| Limit before a job starts | No | Yes. `account/rateLimits/read` answers without using AI. |
+| Default model | `claude-opus-5-5` | `gpt-6.3-astra` |
+
+One job of each kind, the same prompt sent to both tools, at medium effort:
+
+| Job | Claude Code: new input / cached / output | Cost at list price | Time | Codex: new input / cached / output | Time |
+| --- | --- | --- | --- | --- | --- |
+| Outline (`honojs/node-server`) | 19,329 / 17,334 / 2,580 | $0.21 | 22 s | 19,644 / 32,407 / 1,637 | 39 s |
+| Page (its Overview) | 22,858 / 94,048 / 3,852 | $0.28 | 37 s | 18,089 / 40,331 / 1,622 | 40 s |
+| Judge (`topgrade` #2568) | 10,139 / 6,713 / 467 | $0.09 | 7 s | 13,795 / 0 / 119 | 6 s |
+| Edit (the same PR) | 19,120 / 16,499 / 1,618 | $0.19 | 16 s | 15,094 / 13,485 / 518 | 15 s |
+
+Jobs of one kind vary a lot, so an estimate should be a range, taken from the jobs Slice has already run. On Claude Code, with the final prompts:
+
+| Job | Jobs run | Middle case: new input / cached / output | Time: middle, and range | Cost at list price: middle, and range |
+| --- | --- | --- | --- | --- |
+| Write a page | 57 | 29,064 / 164,301 / 5,917 | 52 s, 28 to 113 s | $0.38, $0.15 to $1.05 |
+| Read a page for reasons without a source (WK-02) | 32 | 11,554 / 8,626 / 1,441 | 13 s, 6 to 29 s | $0.13, $0.05 to $0.21 |
+
+So reading each page adds about a third to the list price of writing it, and about a quarter to the time. All 185 Claude Code jobs in this spike came to $54.82 at list price. The weekly figure Claude Code reported stayed between 0.56 and 0.58 while they ran, which is too coarse to predict one run from.
 
 **WK-02 · Quality spike**
 Run the outline, judge and edit prompts by hand on 20 merged PRs from at least two repositories. Decide the right page checks beforehand.
 - Done when: a table here shows the results. Go ahead if at least 18 of 20 updates pick the right pages and no page contains an invented reason.
+- Result: **go, as long as a second AI job reads every page before it's saved.** The right pages were picked in 18 of 20 updates, which just meets that half. The spike's own stricter check was missed by one: 10 of the 12 held-back PRs, where the plan wanted 11. Without the reader job, the other half failed twice: pages contained invented reasons, also after the page prompt was revised. With it, two scorers for each page found none on 32 pages it wasn't tuned on. The margin is narrow: a later check leaned towards counting one sentence, whose source is two lines past the lines it cites (see "What the numbers can't show"). The spike used 189 of its 200 AI calls.
+
+Run on 23 December 2026 on Claude Code's default model, `claude-opus-5-5`, at medium effort. The 20 merged PRs came from [topgrade](https://github.com/topgrade-rs/topgrade) (Rust), [llm](https://github.com/simonw/llm) (Python), [node-server](https://github.com/honojs/node-server) (TypeScript) and Slice. Each repository got a wiki of 6 or 7 pages, true at the PR's parent commit. The expected page checks were written and hashed before the first judge ran, by agents that didn't score. An update is right only when exactly the expected pages are marked and nothing else is.
+
+| Measure | Bar | Result |
+| --- | --- | --- |
+| Updates right, with candidate pages found by code first | 18 of 20 | 18 of 20 |
+| Updates right, with every page's text and no candidates | None set | 18 of 20 |
+| Invented reasons, first prompts: 27 pages, 16 edits, 2 created pages | 0 | 4: nothing states 3 of them, and 1 cites the wrong lines |
+| Invented reasons, revised page prompt: the same 29 pages written again | 0 | 3: nothing states 2 of them, and 1 cites the wrong lines |
+| Invented reasons, revised page prompt and reader job: 32 other pages | 0 | 0 |
+| Good reasons the reader job deleted by mistake, on those 32 pages | At most 5% | 3, or just under 2% |
+
+The judge prompt was never revised, and the updates weren't run again with the reader job. The judge was right on all 8 tuning cases and 10 of the 12 held back.
+
+| PR | Expected to change | Candidates first | No candidates |
+| --- | --- | --- | --- |
+| topgrade #2556, replace a date library | Nothing | Right | Right |
+| topgrade #2568, skip self-update under WinGet | Self-update | Right | Right |
+| topgrade #2590, remove old flags and settings | Configuration, Getting started, Self-update, Steps | Right | Right |
+| topgrade #2594, raise the minimum Rust version | Nothing | Right | Right |
+| topgrade #2595, remove dependency pins | Nothing | Right | Right |
+| topgrade #2634, add a step | Nothing | Right | Right |
+| llm #1754, show usage in chat | Nothing | Right | Right |
+| llm #1838, commands for OpenAI-compatible endpoints | Configuration | Right | Right |
+| llm #1832, fix setup instructions for agents | Nothing | Right | Right |
+| llm #1892, load a library later | Nothing | Right | Right |
+| llm #1893, read files as UTF-8 | Nothing | Right | Right |
+| llm #1895, document an upgrade problem | Getting started | Right | Right |
+| node-server #367, move from Bun to pnpm | Contributing, Getting started, Release, Testing | Right | Right |
+| node-server #377, a new test helper | Testing | Right | Right |
+| node-server #378, Early Hints middleware | Overview, Release | Wrong: also proposed a new page | Wrong: the same |
+| node-server #379, replace a test library | Testing | Right | Right |
+| node-server #380, a faster path for PATCH | Nothing | Right | Right |
+| node-server #394, update a benchmark in the README | Nothing | Right | Right |
+| Slice #4, the auto-merge documents | Nothing | Right | Right |
+| Slice #5, the merge rules engine | Architecture, Project map, and a new page | Wrong: missed Architecture | Wrong: missed Project map |
+
+Code listed 73 of the 138 pages it looked at, though only 17 had to change. It missed one of those 17, which the judge added. With wikis this small, listing candidates cut the judge's list price by 12% and made no difference to how often it was right.
+
+What went wrong with reasons before the reader job:
+
+- The AI declared 179 reasons with a quote. All are stated in the repository, 178 of them in the lines cited. The other 6 of the 7 bad reasons were never declared. The planned check looks only at declared reasons, and only at the kind of source, so it would have caught none of the 7. Looking for the quote in the cited lines would have caught one.
+- Most are small and sound right, such as "You also need `hono` itself, because your app is a Hono app". One also got the fact wrong. It said the adapter reads ahead "so it can set `content-length` for small bodies", but size has nothing to do with it.
+- The revised prompt asks for the reasons first and then for a list of the page's own unsourced sentences. It fixed the 4 pages it was tuned on. The other 25 went from 0 bad reasons to 3, so the revision didn't lower the rate.
+- Deleting undeclared sentences that contain words such as "because" didn't help. Of the 16 sentences deleted this way or because the AI listed them, 6 were good reasons, 7 weren't reasons and 3 were unsupported.
+- None of the 16 edits added an invented reason. Every edit applied on the first try.
+
+**The reader job.** It gets one finished page as numbered sentences and can open the files. For each sentence that gives a reason, it returns the words in the cited lines that state it, or says there are none. Slice then looks for those words itself. It deletes a sentence when there are none or it can't find them, and adds a citation when they're outside the cited lines. Before the reader runs, code does the same check on the reasons the page job declared. The bar was written down before its first call. A reason can come from a code comment, a document, a commit message or a PR. What the code does isn't a reason.
+
+- **Tuned on 7 pages**, each with a known bad reason. The reader's answers led to 5 of the 7 sentences being deleted and 1 getting a citation that states it. The code check had already fixed the seventh. The job lost none of the 47 good reasons there, but deleted 2 other sentences.
+- **Scored on 32 pages** after the prompt was frozen: 28 newly written, 3 edited and 1 created. The last 4 had been scored before, in earlier rounds. Two fresh agents scored each page as Slice would save it, without knowing what had been deleted. Neither found a bad reason on any page. They counted 160 and 175 good ones.
+- **10 sentences were deleted there, and none was a made-up reason.** The scoring counted 3 as good reasons, 6 as true statements that weren't reasons, and 1 as false. Of the 3 good ones, 2 follow from the code but no text states them. The third was the only advice on what to do when a host key has changed. 3 of the 10 deletions left text that reads badly.
+- **3 of the 10 were deleted by a fault in the trial's own code.** The reader had found their source, but the code that looks for the quoted words skips HTML comments, and one quote was shortened with "...". The real check must search HTML comments. When the reader says a sentence is stated but its quote can't be found, it should ask again before deleting.
+- **6 sentences without a citation of their own got one**, and all 6 hold. 2 of them give a reason.
+
+**What the numbers can't show**
+
+- **How often the reader catches an invented reason.** It dealt with all 6 that reached it on the pages it was tuned on. The 32 scored pages gave it no new one to catch, so they may have been clean without it.
+- **That invented reasons are gone.** Zero on 28 new pages can't rule out up to about 1 page in 10 (95% confidence).
+- **Where a reason starts.** Two sentences were counted as descriptions of what the code does, and a stricter reading would count them as reasons. "`output_checked*` cannot return real output, so it returns a `DryRun` error" is stated by no text. "Override `prepare()` or `prepare_async()` to run setup" is stated two lines past the lines it cites. A later check agreed on the first and leaned towards calling the second a wrong citation. If either counts, the bar is missed.
+- **Whether other facts are right.** The reader checks only reasons. The scorers came across at least 3 false facts without looking for them, such as a page saying Nala runs `update` first, which the code skips.
+- **How it works at full size.** The wikis had 6 or 7 pages when the updates were judged, not 15. Twenty cases with 2 misses can't rule out a true miss rate of up to about 28% (95% confidence).
+- **An independent view.** The expected answers, the scorers and the jobs used the same written rules and the same family of models.
+- **Hostile text.** The three PRs with text addressed to an AI contained nothing hostile.
 
 ### Phase 1: a wiki that lasts
 

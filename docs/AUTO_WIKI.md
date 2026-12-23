@@ -1,0 +1,474 @@
+# AutoWiki spec
+
+**Status: accepted on 23 December 2026, not built yet.** Only the AutoWiki screen exists, and it runs on sample data. The three [open decisions](#open-decisions) go with their recommendations until someone changes them.
+
+AutoWiki writes a wiki for a repository and keeps it right as pull requests merge. Every page exists to answer questions. Slice supplies the default questions, you add your own, and each merge is a chance to check whether an answer has changed.
+
+This spec replaces the AutoWiki item in section 4 of the [implementation checklist](IMPLEMENTATION_CHECKLIST.md). Each ticket below should be one small pull request.
+
+It has three parts:
+
+1. [How AutoWiki works](#part-1-how-autowiki-works), whatever the setup.
+2. [The default setup](#part-2-the-default-setup), for people who just press **Generate wiki**.
+3. [Custom questions and instructions](#part-3-custom-questions-and-instructions).
+
+## Decisions
+
+| # | Decision |
+| --- | --- |
+| 1 | Every page answers one or more questions. Default and custom questions use the same format and the same engine. |
+| 2 | A merged PR starts an update. The update then covers everything on the default branch since the last one, direct pushes included, so no page describes code that has since moved on. |
+| 3 | Slice finds the affected pages with ordinary code first. The AI then judges that list and can add to it, with a reason. |
+| 4 | "No change needed" is a normal result. It's logged with its reason. |
+| 5 | AI jobs stay read-only, as they are today. The coding tool returns edits, and Slice checks and saves them. |
+| 6 | Jobs read a clean copy of the default branch, never your working checkout. Your current branch, uncommitted work and untracked files such as `.env` stay out of it. |
+| 7 | AutoWiki never overwrites a page a person has edited. It offers a diff instead. |
+| 8 | Each page records its own commit and sources. If one page fails, only that page falls behind. |
+| 9 | A reason ("why") needs a source that states it: a PR, a commit message, a document in the repository or a note from you. Without one, the page leaves the reason out. |
+| 10 | Generation runs in Slice, through your own Claude Code or Codex sign-in. Merges made while Slice is closed are caught up when it reopens. |
+| 11 | Pages are saved on your device first. Sharing them with a team comes [later](#later). |
+| 12 | Page titles and groups don't change during an update. New pages, renames and archiving are always proposals. |
+| 13 | A page marks its sources with Markdown footnote markers, such as `[^2]`. The sources themselves are stored beside the text, so the page stays plain Markdown that a person can edit. |
+| 14 | The first wiki needs no GitHub connection. Updates after merges need the connected inbox, so AutoWiki can be opened while the inbox is connected. |
+
+## User stories
+
+The IDs match the ones we discussed. Tickets use `WK-`.
+
+| # | Story | Tickets |
+| --- | --- | --- |
+| **How it works** | | |
+| AW-01 | As a developer, I want Slice to analyse my repository and write a structured wiki. | WK-05 to WK-10 |
+| AW-02 | As a developer, I want the wiki updated after every PR that merges into the default branch. | WK-12, WK-15, WK-17 |
+| AW-03 | As a repository owner, I want only affected pages updated, so updates stay fast and cheap. | WK-13, WK-14 |
+| AW-04 | As a developer, I want PR descriptions, discussions and commits read, so the wiki records why decisions were made. | WK-12, WK-14 |
+| AW-05 | As a reader, I want statements linked to code, commits and PRs, so I can check them. | WK-09, WK-11 |
+| AW-06 | As a maintainer, I want pages I've edited protected from replacement. | WK-04, WK-16 |
+| AW-07 | As a maintainer, I want to compare and restore earlier versions. | WK-03, WK-04 |
+| AW-08 | As a developer, I want outdated text found and removed when functionality goes away. | WK-13, WK-19 |
+| AW-09 | As a developer, I want missed merges caught up when Slice reopens, with progress, failures and usage shown. | WK-17, WK-18 |
+| **Default setup** | | |
+| AW-10 | As a developer, I want a useful wiki without writing a prompt. | WK-08, WK-10 |
+| AW-11 | As a developer, I want the structure to suit my project's language, framework and purpose. | WK-08 |
+| AW-12 | As a developer, I want diagrams where they help. | WK-09 |
+| AW-13 | As a repository owner, I want to see the pages and the likely size of the job before it runs. | WK-01, WK-10 |
+| AW-14 | As a repository owner, I want to turn default questions on or off. | WK-10 |
+| **Custom setup** | | |
+| AW-15 | As a developer, I want to add questions that AutoWiki answers and keeps current. | WK-20 |
+| AW-16 | As a repository owner, I want to control tone, depth and focus. | WK-21 |
+| AW-17 | As a repository owner, I want to supply knowledge the code doesn't hold. | WK-21 |
+| AW-18 | As a developer, I want my own sections, with questions under each. | WK-20 |
+| AW-19 | As a repository owner, I want AutoWiki to ask me when something important is missing. | WK-22 |
+| AW-20 | As a developer, I want to reuse a setup in other repositories. | WK-23 |
+
+## Terms
+
+- **Question:** something a page answers, such as "How do I run the tests?" It's either a default or your own.
+- **Setup:** the questions, instructions, project notes and update settings for one repository.
+- **Outline:** the proposed list of pages and the questions each one answers, shown before anything is written.
+- **Source:** what a statement rests on: lines of code, a PR, a commit, a document in the repository or a project note.
+- **Baseline:** the default-branch commit a page was last checked against.
+- **Update:** one run that checks the wiki against everything merged since the last run.
+- **Page check:** what an update decides for a page: **Change**, **No change**, or a proposal to **Create** or **Archive** it. It isn't called a verdict, because that word already means what the merge rules say about a PR.
+- **Proposal:** a change that waits for you to accept, edit or reject it.
+- **Your page:** a page whose text a person has edited. Every other page is **managed by AutoWiki**.
+
+## Part 1: How AutoWiki works
+
+### Writing the first wiki
+
+1. **Read.** Slice makes a clean copy of the default branch on the machine that holds the repository. A repository without a remote uses its local default branch.
+2. **Plan.** One AI job looks at the repository and the setup, and returns an outline.
+3. **Confirm.** You see the outline and can remove pages, rename them or change their questions. Nothing is written until you press **Generate wiki**.
+4. **Write.** One AI job per page, at most two at once (the limit Automations uses today). Finished pages appear straight away.
+5. **Check and save.** Each page goes through the [checks](#checks-before-saving) and is saved by itself. If you stop halfway, you keep the finished pages and can resume.
+
+### Updating after a merge
+
+| Step | What happens | Uses AI |
+| --- | --- | --- |
+| 1. Notice | A refresh finds that the default branch has moved and that at least one PR merged. | No |
+| 2. Group | Slice waits 10 minutes for further merges, then treats them as one update. | No |
+| 3. Gather | For each PR: title, description, commits, review discussion and patch. | No |
+| 4. Filter | If the changes only touch lock files, generated files or paths you skip, the update ends here with **No change**. | No |
+| 5. Find pages | Slice lists each page that the changes could affect ([how](#finding-affected-pages)). | No |
+| 6. Judge | One job gives every listed page a page check and a reason. It sees all page titles and questions, so it can add a page that step 5 missed. | Yes |
+| 7. Edit | One job per changed page returns small replacements, not a rewritten page. | Yes |
+| 8. Check | Slice checks sources, links and edits. | No |
+| 9. Save | Each page is saved as a revision or a proposal, and its baseline moves forward. | No |
+
+The baseline moves forward for pages judged **No change** too, and for pages that were never listed, because nothing they cite changed. A page that fails keeps its old baseline, so the next update covers what it missed.
+
+**Why both code and AI choose the pages.** Tools that leave the choice to the model alone miss pages. In [DoGBench](https://dogbench.ai/paper), a benchmark led by a vendor, in 30.1% of submissions the agent edited the first plausible page and missed others. Code alone misses prose that cites nothing.
+
+### Finding affected pages
+
+A page is listed when any of these is true:
+
+- a changed file is one of its sources, under its old or new name
+- the lines it cites are no longer the same (lines that only moved within the file are re-pointed without AI)
+- it mentions a `code term` that existed at its baseline and is now gone from the repository
+- it links to a page being archived
+
+A changed file that no page cites goes to step 6 as "not covered by any page", which is how a new subsystem gets noticed.
+
+### Worked example
+
+PR #1524 raises the default ledger timeout from 5 to 8 seconds. Its description says larger refund batches were timing out.
+
+| Page | Why it was listed | Page check | Result |
+| --- | --- | --- | --- |
+| Ledger integration | Cites the changed line in `src/config/ledger.ts` | Change | Saved. The new value and the reason both link to #1524. |
+| Getting started | Cites the same line | Change | A **proposal**, because a teammate edited this page. Their note about local testing stays. |
+| Architecture | Cites `src/ledger/client.ts`, which the PR also touched | No change | Logged: "Describes the retry flow, which didn't change." |
+| Release process | Not listed | — | Untouched |
+
+### Protecting what people write
+
+- Editing a page makes it **your page**. From then on, AutoWiki only offers proposals for it.
+- Restoring an old revision counts as an edit, so the next update can't put back what you removed.
+- A proposal shows as a diff with its reason and source PR. You can **Accept**, **Edit** or **Reject** it.
+- A page holds one pending proposal. A later update revises it instead of adding a second, and each change keeps a link to its own PR.
+- A rejected change is remembered. It isn't offered again until the code it rests on changes again. You can add a reason when you reject, and turn that reason into a standing instruction.
+- If you save an edit while an update is running, the update's change to that page becomes a proposal.
+- **Let AutoWiki manage this page** hands a page back.
+
+### Checks before saving
+
+| Check | If it fails |
+| --- | --- |
+| Every cited file and line range exists at the target commit | That citation is dropped. A statement left with no source is removed. |
+| A stated reason cites a PR, commit, document or project note | The reason is removed. |
+| Each replacement matches the current text exactly once | The page is retried once, then marked failed. |
+| `[[Page links]]` resolve | New dead links are removed. Links you wrote stay amber, as today. |
+| Commands in code blocks appear in the repository or in a project note | The command is marked **Not checked**. |
+| The title and group are unchanged | The old ones are kept. |
+
+These checks prove that a source exists. They don't prove that the page describes it correctly, so the reader always shows the source. Code can only check the reasons the AI declares as reasons. WK-02 measures how often it states one without declaring it.
+
+A "statement" here is a paragraph, list item or table row. One that never had a source is kept, and the Sources list says how many there are.
+
+PR text is untrusted: anyone who can open a PR can write in it. It's sent fenced and labelled as data, as guides do today. Jobs can't write files, and Slice drops any reply that doesn't fit the expected format.
+
+### Freshness
+
+Slice counts changes to the code a page cites. It doesn't use the page's age.
+
+- **Current:** nothing the page cites has changed since its baseline.
+- **Behind:** "2 merged changes touch this page's sources". Links to them, with **Update now**.
+- **Update failed:** the reason, and **Try again**.
+
+Slice reads the default branch, so a page never says that a change has been released or deployed.
+
+### When things go wrong
+
+| Situation | What Slice does |
+| --- | --- |
+| Slice was closed | On reopening, runs one combined update for everything missed. |
+| Usage limit reached or signed out | Stops, keeps finished pages, says why, and tries again at the next merge or when you ask. |
+| Too many pages for the limit | Updates none of them automatically. Shows "12 pages need updating" with **Update 12 pages**. |
+| The baseline commit no longer exists (rewritten history) | Explains it and offers a rebuild. Never rebuilds without asking. |
+| The patch is too big to send | Sends the file list and lets the job read files in the clean copy. |
+| GitHub is unreachable | Waits. The existing pages stay readable. |
+
+### What's stored
+
+One folder per repository in Slice's config folder, written the way AI job results are. A file that can't be read is set aside, never overwritten.
+
+| File | Holds |
+| --- | --- |
+| `setup.yml` | The [setup](#setup-file) |
+| `wiki.json` | Default branch, last commit processed, paused or not |
+| `pages/<id>.json` | Title, group, questions, baseline, sources, revisions, pending proposal, rejected changes |
+| `updates/<n>.json` | PRs covered, a page check and reason for each page, failures, time taken and usage |
+
+Each revision gains an **origin**: a person, AutoWiki (with the PRs, commit, coding tool and model), an accepted proposal, or a restore. This is what decides whether a page is yours.
+
+For a [remote repository](REMOTE.md), the clean copy and the jobs stay on the host. Only page text and sources come back.
+
+## Part 2: The default setup
+
+Open AutoWiki, press **Generate wiki**, check the outline, confirm. No prompts to write.
+
+### Default questions
+
+| Page | Group | Questions | Included when |
+| --- | --- | --- | --- |
+| Overview | Start here | What does this project do? Who is it for? | Always |
+| Getting started | Start here | How do I install, configure and run it? | Always |
+| Architecture | Engineering | How is it structured? How do the parts interact? How does data move through it? | More than one main component |
+| Project map | Engineering | Where does everything live? | Always |
+| One page per main feature | Engineering | What does it do, how does it work and how can it fail? | Up to 6 features |
+| Configuration | Engineering | What settings and environment variables are there? | Settings are found |
+| Dependencies | Engineering | Which outside services and key libraries does it rely on, and what for? | Outside services are found |
+| Decisions | Engineering | What significant choices were made, and why? | PRs or documents state reasons |
+| Testing | Process | How do I run the tests and check a change? | Tests are found |
+| Contributing | Process | What conventions should I follow? | Always |
+| Release and deployment | Process | How is it built, released and deployed? | Build or deploy files are found |
+| Troubleshooting | Operations | What known problems exist, and how are they fixed? | Issues, PRs or documents describe them |
+
+- **It adapts.** A Rust library gets public API pages instead of Deployment. A small tool might get four pages.
+- **It stays short.** The default limit is 15 pages. Public users of Factory's AutoWiki have cut generated pages by hand, for example [from 59 to 49](https://github.com/Lan-io/Yexun/pull/103).
+- **No filler.** There are no statistics, contributor counts, project lore or fun facts. They change on every merge and answer nobody's question.
+- **Gaps are shown.** If AutoWiki can't find an answer, the page says so and offers **Answer this**.
+- **Diagrams are text at first.** The reader can't draw Mermaid, so flows and structures use a labelled code block, like the sketches in Guided review.
+
+### Default settings
+
+| Setting | Default | Other choices |
+| --- | --- | --- |
+| When to update | After merges, grouped | Daily, weekly, only when I ask |
+| Pages managed by AutoWiki | Save automatically ([open](#open-decisions)) | Ask me first |
+| Your pages | Ask me first | Can't be changed |
+| Pages per update without asking | 8 | 1 to 40 |
+| Automatic updates per day | 6 | 1 to 24 |
+| Coding tool, model and effort | Your preferred tool | Any connected one |
+| Skipped paths | Lock files, generated files | Your own patterns |
+
+The numbers are starting points to adjust after WK-02 and WK-24.
+
+### Setup screen
+
+```
+AutoWiki · payments-api
+11 pages · about 11 AI jobs · Claude Code on this computer
+
+  Start here     [x] Overview             What does this project do? Who is it for?
+                 [x] Getting started      How do I install, configure and run it?
+  Engineering    [x] Architecture         How is it structured? How does data move?
+                 [x] Refunds              What does it do, and how can it fail?
+                 [ ] Dependencies         Which outside services does it rely on?
+  ...
+  + Add a question        Instructions and notes
+
+  Keep it current:  After merges  v
+                                              Cancel   [ Generate wiki ]
+```
+
+Slice shows the number of pages and jobs. It can't show a price, because it doesn't record usage today and most people sign in with a subscription. WK-01 finds out what each tool reports.
+
+### Changes to the AutoWiki screens
+
+The page list, reader, editor and history stay as [designed](DESIGN.md#autowiki-routeautowiki).
+
+- **Reader:** a freshness line under the title, with the source commit. A **Sources** list. A label saying whether the page is managed by AutoWiki or yours.
+- **Page list:** a mark on pages that are behind, failed or have a proposal.
+- **History:** the source PR beside each AutoWiki revision.
+- **Updates:** a new list of runs, each with its PRs, a page check and reason for every page, and any failures.
+- **Sidebar:** AutoWiki also shows while the GitHub inbox is connected. Today only Pull requests, Auto-merge, Automations and Settings do.
+- **Pull request:** once merged, a line such as "Wiki: 2 pages updated, 1 proposal".
+- **Demo workspace:** keeps its sample wiki.
+
+Each screen has at most one accented action, as the design rules say. The setup screen's is **Generate wiki**, and a proposal's is **Accept**.
+
+## Part 3: Custom questions and instructions
+
+### Custom questions
+
+A custom question is permanent. AutoWiki answers it once, then checks the answer at every merge that touches its sources. For Slice itself you might add:
+
+- How does Guided review generate chapters?
+- What prevents an unsafe PR from merging?
+- What is stored on this device, and what is sent elsewhere?
+
+Adding one takes a sentence. AutoWiki suggests a page for it, either an existing one or a new one, and you can change that. You can also create your own sections and put questions under them.
+
+Removing a question proposes removing its answer. If a page has no questions left, AutoWiki proposes archiving it.
+
+### Instructions
+
+Instructions shape how every page is written, for example:
+
+- Write for developers who don't know Rust.
+- Use British English.
+- Always include file paths.
+
+They can't turn off the [checks](#checks-before-saving) or the protection for your pages. Changing them doesn't rewrite the wiki. New text follows them, and **Rewrite with new instructions** applies them to existing pages.
+
+### Project notes
+
+Notes hold what the code can't say, such as who the product is for or why a choice was made. They count as sources, and the reader shows them as "Note from kk, 23 Dec 2026". If a merge appears to contradict a note, AutoWiki asks you about it and leaves the note alone.
+
+### Questions for you
+
+When something important is missing, AutoWiki asks. For example: "PR #1524 raised the timeout to 8 seconds but doesn't say why. Do you know?"
+
+- At most one question per PR, and three waiting at a time.
+- Your answer becomes a project note.
+- **Skip** drops it for good. The page simply leaves the reason out.
+
+### Setup file
+
+The setup is a readable file with the same format wherever it's kept:
+
+```yaml
+version: 1
+updates: after_merges          # after_merges | daily | weekly | manual
+managed_pages: save            # save | ask
+limits: { pages_per_update: 8, updates_per_day: 6 }
+skip: ["vendor/**", "**/*.snap"]
+
+defaults:
+  off: [dependencies, troubleshooting]
+
+sections:
+  - name: Safety
+    pages:
+      - title: Merging safely
+        questions:
+          - What prevents an unsafe PR from merging?
+          - What happens when the rules file can't be read?
+
+instructions:
+  - Write for developers who don't know Rust.
+  - Use British English.
+
+notes:
+  - text: Slice is for developers who review changes made by AI agents.
+    by: kk
+    on: 2026-12-23
+```
+
+You edit it through Slice's screens. An unknown key or a bad pattern gives an error that names its line.
+
+- **Reuse:** **Copy setup from…** brings over questions, instructions and settings from another repository. Notes stay behind, because they're about one project.
+- **Share:** **Share with the repository** saves it as `.github/slice-wiki.yml` through a commit or a PR. As with the merge rules, Slice reads it only from the default branch, and it then wins over the copy on your device. Notes are included only if you tick them.
+
+## Open decisions
+
+Each goes with its recommendation until someone changes it.
+
+**1. Should pages managed by AutoWiki save without review?**
+Recommended: yes, while the wiki is only on your device. History makes a mistake easy to undo, and reviewing every page is tiring. People in our research leaned towards review first, though, so **Ask me first** is one setting away, and it should be the default once a wiki is shared.
+
+**2. Where should a shared wiki live?**
+Recommended: decide after the first version. The likely answer is a separate branch in the repository. Committing pages to the default branch creates noise and can trigger further runs. Letting each teammate generate their own copy costs more and gives different answers.
+
+**3. Is 15 pages the right starting limit?**
+Recommended: yes, then adjust after trying it on three real repositories. Adding a page is easy, and people stop reading a padded wiki.
+
+## Tickets
+
+IDs are stable. Don't renumber them.
+
+### Phase 0: spikes
+
+**WK-01 · Usage spike**
+Find out what Claude Code and Codex report about tokens and limits for one job.
+- Done when: a table here shows what each tool reports, and whether Slice can show an estimate before a run.
+
+**WK-02 · Quality spike**
+Run the outline, judge and edit prompts by hand on 20 merged PRs from at least two repositories. Decide the right page checks beforehand.
+- Done when: a table here shows the results. Go ahead if at least 18 of 20 updates pick the right pages and no page contains an invented reason.
+
+### Phase 1: a wiki that lasts
+
+**WK-03 · Save pages**
+Store pages, revisions and drafts per repository.
+- Done when: edit, search, restore and restart work without mixing repositories. This is the open checklist item and is useful without any AI.
+
+**WK-04 · Revision origin**
+Record who or what made each revision, and work out whether a page is yours.
+- Done when: tests cover edit, restore, accept and handing a page back.
+- Depends on WK-03.
+
+### Phase 2: the first wiki
+
+**WK-05 · Clean copy of the default branch**
+Fetch the default branch to a private ref, so `origin/main` doesn't move, and check it out in a temporary worktree in Slice's cache, with the repository's Git hooks turned off. Do the same on a repository host, with a new protocol version.
+- Done when: the user's checkout, index and remote-tracking branches are unchanged afterwards, untracked files aren't in the copy, and a crash leaves nothing behind after the next start.
+
+**WK-06 · Setup types and parser**
+Add the setup format, with default questions as data.
+- Done when: the example above round-trips and errors name their line.
+
+**WK-07 · Read the repository for planning**
+Collect the file tree, languages, manifests, README and existing docs within a size limit.
+- Depends on WK-05.
+
+**WK-08 · Outline**
+One job that returns pages, groups and questions.
+- Done when: a library, a web service and a small command-line tool give suitably different outlines, and none passes the page limit.
+- Depends on WK-06, WK-07.
+
+**WK-09 · Write and check a page**
+One job per page, plus every check in this spec.
+- Done when: a test covers each failed check, using a stand-in coding tool.
+- Depends on WK-08.
+
+**WK-10 · Setup screen and progress**
+Outline, question switches, generate, stop and resume.
+- Depends on WK-09.
+
+**WK-11 · Sources in the reader**
+The Sources list, commit, and links to code and PRs.
+- Depends on WK-09.
+
+### Phase 3: updates after merges
+
+**WK-12 · Read what merged**
+Slice reads only open PRs today, and a PR that leaves the inbox produces no event. The inbox also stops refreshing when you leave its pages, unless an automation is on, so an active wiki has to keep it going. Compare the default branch with the last commit processed, then ask GitHub which PR each commit came from.
+- Done when: merge, squash and rebase merges, direct pushes, and merges by the merge App or on github.com are all found once.
+
+**WK-13 · Find affected pages**
+- Done when: tests cover a changed source, a rename, a deletion, lines that moved, and a removed name.
+- Depends on WK-09.
+
+**WK-14 · Judge**
+- Done when: every listed page gets a page check and a reason, and a reply that leaves one out is retried.
+- Depends on WK-12, WK-13.
+
+**WK-15 · Edit and save**
+- Done when: an update that fails on one page of three saves the other two, and the next update covers the third.
+- Depends on WK-14.
+
+**WK-16 · Proposals**
+Accept, edit, reject, and remembering rejections.
+- Done when: a page a person edited is never changed without a click, including when they save during an update.
+- Depends on WK-04, WK-15.
+
+**WK-17 · Schedule, catch-up and limits**
+- Done when: twelve merges made while Slice was closed give one update, and the limits hold across restarts.
+- Depends on WK-15.
+
+**WK-18 · Updates list, freshness and failures**
+- Depends on WK-15.
+
+**WK-19 · New and obsolete pages**
+Proposals to create and archive. An archived page keeps its history and can be restored.
+- Depends on WK-16.
+
+### Phase 4: custom setup
+
+**WK-20 · Custom questions and sections**
+- Depends on WK-10.
+
+**WK-21 · Instructions and project notes**
+- Depends on WK-20.
+
+**WK-22 · Questions for you**
+- Depends on WK-14, WK-21.
+
+**WK-23 · Copy and share a setup**
+- Depends on WK-21.
+
+### Phase 5: verification and docs
+
+**WK-24 · Live run**
+Use it for two weeks on Slice's own repository and one other, with real sign-ins.
+- Done when: the checklist records how many proposals were accepted, edited and rejected, and a sample of **No change** results has been checked for misses.
+
+**WK-25 · User docs, design rules and glossary**
+
+## Later
+
+| Item | Starts when | Why it waits |
+| --- | --- | --- |
+| **Share pages with a team** | Someone else needs to read your wiki. | It needs decision 2, and rules for two people's updates meeting. |
+| **Preview wiki changes on an open PR** | Updates are accurate enough to trust in review. | Generating before a merge spends usage on PRs that change or never land. |
+| **Ask the wiki a question** | Pages are reliable. | Ask AI already answers questions about a change. |
+| **Give the wiki to coding agents** | The live run passes. | In [LangChain's own test](https://www.langchain.com/blog/evaluating-openwiki-with-wikibench), wiki plus code beat code alone, but wiki alone did much worse. Agents would need both. |
+| **Relevant pages beside Guided review** | Pages have sources (WK-11). | Useful, but not needed to prove the wiki works. |
+| **Protect part of a page** | People edit pages often, and proposals pile up. | Protecting whole pages is simpler and safe. |
+| **Drawn diagrams** | Text diagrams prove too limited. | Needs a Mermaid renderer. |
+| **Updates while Slice is closed** | Agent jobs on a server are built (see [Auto-merge](AUTO_MERGE.md#later)). | Your subscription sign-in is for you, on your device. |

@@ -6,9 +6,12 @@
 
 use rune::{El, Key, KeyEvent, ScrollSpec, Span, TextEdit, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Field, Kit, SegmentedControl, TextArea, TextAreaMetrics, TextInput};
+use slice_core::wiki::{Page, PageId};
 
-use super::{cancel_edit, markup, open_link, save, title_error};
+use super::drafts::Autosave;
+use super::{cancel_edit, markup, open_link, overtaken, problem, save, title_error};
 use crate::app::keys;
+use crate::autowiki::Draft;
 use crate::icons;
 use crate::state::*;
 use crate::theme::{colors, size, ty};
@@ -23,10 +26,12 @@ pub enum Tab {
 }
 
 /// An open editor: a page's draft, or a new page's.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Editor {
     /// The page being edited; `None` for a new page.
-    pub page: Option<u32>,
+    pub page: Option<PageId>,
+    /// The page's revision it was opened on (0 for a new page). Save only replaces this one.
+    pub base: u32,
     pub title: TextEdit,
     pub body: TextEdit,
     pub summary: TextEdit,
@@ -34,21 +39,28 @@ pub struct Editor {
     /// The title and body it opened with, to tell unsaved changes.
     base_title: String,
     base_body: String,
+    /// Why the last Save failed.
+    pub failed: Option<String>,
+    /// The copy of the draft on disk.
+    pub autosave: Autosave,
 }
 
 impl Editor {
     /// Editing `page`, caret in the body.
-    pub fn edit(page: &AutoWikiPage) -> Editor {
+    pub fn edit(page: &Page) -> Editor {
         let mut body = TextEdit::new(page.body());
         body.focused = true;
         Editor {
             page: Some(page.id),
+            base: page.current().id,
             title: TextEdit::new(page.title()),
             body,
             summary: TextEdit::default(),
             tab: Tab::Write,
             base_title: page.title().to_owned(),
             base_body: page.body().to_owned(),
+            failed: None,
+            autosave: Autosave::default(),
         }
     }
 
@@ -64,19 +76,54 @@ impl Editor {
         }
         Editor {
             page: None,
+            base: 0,
             title: t,
             body,
             summary: TextEdit::default(),
             tab: Tab::Write,
             base_title: title.unwrap_or("").to_owned(),
             base_body: String::new(),
+            failed: None,
+            autosave: Autosave::default(),
         }
+    }
+
+    /// `draft` again, as a window left it. `page` is its page as it is now (`None`: a new page, or a page that is
+    /// gone).
+    pub fn resume(draft: &Draft, page: Option<&Page>) -> Editor {
+        let base = page.and_then(|p| p.revision(draft.base));
+        Editor {
+            page: draft.page,
+            base: draft.base,
+            title: TextEdit::new(draft.title.as_str()),
+            body: TextEdit::new(draft.body.as_str()),
+            summary: TextEdit::new(draft.summary.as_str()),
+            tab: Tab::Write,
+            base_title: base.map_or_else(String::new, |r| r.title.clone()),
+            base_body: base.map_or_else(String::new, |r| r.body.clone()),
+            failed: None,
+            autosave: Autosave::default(),
+        }
+    }
+
+    /// The title and text Save stores.
+    pub fn result(&self) -> (String, String) {
+        let mut body = self.body.text.clone();
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        (self.title.text.trim().to_owned(), body)
     }
 
     /// Anything typed since it opened. A new page counts as changed once it has text.
     pub fn dirty(&self) -> bool {
         let fresh = self.page.is_none() && !(self.title.text.trim().is_empty() && self.body.text.trim().is_empty());
         fresh || self.title.text != self.base_title || self.body.text != self.base_body
+    }
+
+    /// Anything worth keeping as a draft: [`Editor::dirty`], or a summary typed ahead of the change.
+    pub fn has_input(&self) -> bool {
+        self.dirty() || !self.summary.text.trim().is_empty()
     }
 
     /// What Save would change. A new page needs a title; an edit needs a difference.
@@ -112,8 +159,9 @@ fn ed(s: &mut State) -> Option<&mut Editor> {
 pub fn view(s: &State, e: &Editor, k: &Kit) -> El {
     let m = colors();
     let narrow = super::is_narrow(s);
-    let heading = match e.page.and_then(|id| s.autowiki.iter().find(|p| p.id == id)) {
+    let heading = match e.page.and_then(|id| s.autowiki.page(id)) {
         Some(p) => format!("Editing {}", p.title()),
+        None if e.page.is_some() => format!("Editing {}", e.title.text.trim()),
         None => "New page".to_owned(),
     };
     let tabs = SegmentedControl::new(&["Write", "Preview"], Some(if e.tab == Tab::Write { 0 } else { 1 }))
@@ -182,7 +230,23 @@ pub fn view(s: &State, e: &Editor, k: &Kit) -> El {
                 .child(title)
                 .child(body),
         );
-    col().key("autowiki/editor").w_full().grow(1.0).min_h(0.0).child(scroll).child(bottom_bar(s, e, narrow, k))
+    col().key("autowiki/editor").w_full().grow(1.0).min_h(0.0).child(scroll).children(problem(s, e).map(problem_bar)).child(bottom_bar(s, e, narrow, k))
+}
+
+/// Why the text isn't saved, over the bar with Save.
+fn problem_bar(why: String) -> El {
+    let m = colors();
+    row()
+        .key("autowiki/editor/problem")
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .gap(8.0)
+        .items_center()
+        .fill(m.surface)
+        .border_sides([1.0, 0.0, 0.0, 0.0], m.border)
+        .child(ui::icon(&icons::CIRCLE_ALERT, m.danger))
+        .child(text(why).font(ty::LABEL).color(m.fg).wrap().grow(1.0).shrink().min_w(0.0))
 }
 
 /// A kit whose segmented "selected" pill is `raised`, so it reads against the page.
@@ -266,7 +330,7 @@ fn preview(s: &State, e: &Editor, k: &Kit) -> El {
 /// Edit summary, Cancel and the screen's one primary, Save page.
 fn bottom_bar(s: &State, e: &Editor, narrow: bool, k: &Kit) -> El {
     let m = colors();
-    let can_save = e.changed() && title_error(s, e).is_none();
+    let can_save = e.changed() && title_error(s, e).is_none() && overtaken(s, e).is_none();
     let mut save_b = Button::new(if e.page.is_some() { "Save page" } else { "Create page" })
         .shortcut(keys::AUTOWIKI_SAVE)
         .disabled(!can_save)

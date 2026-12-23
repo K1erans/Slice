@@ -106,3 +106,42 @@ _Avoid_: Integration, destination
 
 **Plan comparison**:
 Writing a **guide** against the reviewer's own words from their latest coding session on the branch, so it can point out where the code departs from what they asked for.
+
+**AutoWiki**:
+Slice's wiki for a repository: pages that each answer **wiki questions**, written by the **harness** or by people, and kept right as pull requests merge.
+_Avoid_: Docs, knowledge base
+
+**Wiki question**:
+Something a wiki page answers, such as "How do I run the tests?" It is one of Slice's defaults or the user's own.
+_Avoid_: Prompt, topic
+
+**Wiki setup**:
+The **wiki questions**, instructions, **project notes** and update settings for one repository.
+_Avoid_: Wiki config
+
+**Source**:
+What a statement on a wiki page rests on: lines of code, a pull request, a commit, a document in the repository or a **project note**.
+_Avoid_: Reference, citation
+
+**Baseline**:
+The default-branch commit a wiki page was last checked against.
+
+**Page check**:
+What an update decides for one wiki page: change it, leave it, or propose to create or archive it.
+_Avoid_: Verdict (that is what the rules say about a pull request)
+
+**Proposal**:
+A change to the wiki that waits for the user to accept, edit or reject it.
+_Avoid_: Suggestion, draft (a draft is the user's own unsaved edit)
+
+**Your page**:
+A wiki page whose text a person has edited or restored since it was last handed back. **AutoWiki** only offers **proposals** for it.
+_Avoid_: Locked page, manual page
+
+**Managed page**:
+Every other wiki page. **AutoWiki** may save changes to it.
+_Avoid_: Automatic page, generated page
+
+**Project note**:
+Something the code can't say, in a person's words, such as why a choice was made. It counts as a **source**.
+_Avoid_: Comment, memory

@@ -6,25 +6,32 @@
 //! drawn by [`markup`], a contents rail when there is room), its History
 //! ([`history`]), or the editor ([`editor`]).
 //!
-//! All mock: Save adds an `AutoWikiRevision`, Restore saves an old revision's text as a
-//! new one, Delete (after a confirmation) removes the page. `[[Page name]]` links open
-//! pages; a link to a page nobody wrote yet offers to create it.
+//! Save adds a revision, Restore saves an old revision's text as a new one, Delete (after
+//! a confirmation) removes the page. `[[Page name]]` links open pages; a link to a page
+//! nobody wrote yet offers to create it.
+//!
+//! The pages are a [`crate::autowiki::Wiki`]: a real repository's are saved to disk, the
+//! demo's stay in memory. What is typed in the editor is kept as a draft ([`drafts`]).
+//! A change that can't be saved, or that another window got ahead of, is refused: the
+//! editor stays open with its text and [`problem`] says why.
 //!
 //! Keys (`app::on_key` routes here): E edit, H history, / find a page, Ctrl+S save,
 //! Esc cancel / back. Single letters never fire while a text field has focus.
 
+pub mod drafts;
 mod editor;
 pub(crate) mod history;
 pub mod markup;
 
 use rune::{El, Key, KeyEvent, ScrollSpec, Span, TextEdit, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, TextInput};
+use slice_core::wiki::{GROUPS, NEW_GROUP, Origin, Page, PageId, Signed, Text, age, breaks_links, link_name};
 
 pub use editor::{Editor, Tab};
 
 use crate::app::keys;
+use crate::autowiki::{Draft, Refusal, new_id, now};
 use crate::icons;
-use crate::mock_autowiki::{NEW_SECTION, SECTIONS};
 use crate::state::*;
 use crate::theme::{colors, size, ty};
 use crate::ui;
@@ -50,7 +57,7 @@ pub enum Confirm {
     /// Close the editor and lose its changes.
     Discard,
     /// Delete the page with this id.
-    Delete(u32),
+    Delete(PageId),
     /// A link named a page that doesn't exist: create it?
     Create(String),
 }
@@ -59,11 +66,11 @@ pub enum Confirm {
 #[derive(Default)]
 pub struct AutoWikiUi {
     /// Id of the page on show; `None` (or a deleted page) shows the first one.
-    pub current: Option<u32>,
+    pub current: Option<PageId>,
     /// Filter over titles and text.
     pub search: TextEdit,
     pub mode: Mode,
-    /// Revision picked in History; `None` picks the newest.
+    /// Revision of the page picked in History; `None` picks the newest.
     pub revision: Option<u32>,
     /// The open editor, over whatever the detail showed.
     pub editor: Option<Editor>,
@@ -81,41 +88,34 @@ impl AutoWikiUi {
 // ---------------------------------------------------------------------------
 // Pages
 
-/// A page name as links match it: case, spaces, `-` and `_` don't matter.
-pub fn normalize(name: &str) -> String {
-    name.split(|c: char| c.is_whitespace() || c == '-' || c == '_').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ").to_lowercase()
-}
-
 /// The page a link named `name` opens.
-pub fn find<'a>(s: &'a State, name: &str) -> Option<&'a AutoWikiPage> {
-    let n = normalize(name);
-    s.autowiki.iter().find(|p| normalize(p.title()) == n)
+pub fn find<'a>(s: &'a State, name: &str) -> Option<&'a Page> {
+    s.autowiki.find(name)
 }
 
-fn section_rank(section: &str) -> usize {
-    SECTIONS.iter().position(|x| *x == section).unwrap_or(SECTIONS.len())
+fn group_rank(group: &str) -> usize {
+    GROUPS.iter().position(|x| *x == group).unwrap_or(GROUPS.len())
 }
 
 /// Every page in list order: by group, then position, then title.
-pub fn ordered(s: &State) -> Vec<&AutoWikiPage> {
-    let mut v: Vec<&AutoWikiPage> = s.autowiki.iter().collect();
+pub fn ordered(s: &State) -> Vec<&Page> {
+    let mut v: Vec<&Page> = s.autowiki.pages.iter().collect();
     v.sort_by(|a, b| {
-        (section_rank(&a.section), &a.section, a.order, a.title().to_lowercase()).cmp(&(section_rank(&b.section), &b.section, b.order, b.title().to_lowercase()))
+        (group_rank(&a.group), &a.group, a.order, a.title().to_lowercase()).cmp(&(group_rank(&b.group), &b.group, b.order, b.title().to_lowercase()))
     });
     v
 }
 
 /// The page on show.
-pub fn current(s: &State) -> Option<&AutoWikiPage> {
-    let id = s.autowiki_ui.current;
-    s.autowiki.iter().find(|p| Some(p.id) == id).or_else(|| ordered(s).into_iter().next())
+pub fn current(s: &State) -> Option<&Page> {
+    s.autowiki_ui.current.and_then(|id| s.autowiki.page(id)).or_else(|| ordered(s).into_iter().next())
 }
 
 /// Pages passing the filter: title matches first, then text matches, each in list order.
-pub fn visible(s: &State) -> Vec<&AutoWikiPage> {
+pub fn visible(s: &State) -> Vec<&Page> {
     let q = s.autowiki_ui.query();
-    let in_title = |p: &AutoWikiPage| p.title().to_lowercase().contains(&q);
-    let mut v: Vec<&AutoWikiPage> = ordered(s).into_iter().filter(|p| q.is_empty() || in_title(p) || p.body().to_lowercase().contains(&q)).collect();
+    let in_title = |p: &Page| p.title().to_lowercase().contains(&q);
+    let mut v: Vec<&Page> = ordered(s).into_iter().filter(|p| q.is_empty() || in_title(p) || p.body().to_lowercase().contains(&q)).collect();
     v.sort_by_key(|p| !in_title(p));
     v
 }
@@ -125,14 +125,6 @@ fn snippet(body: &str, q: &str) -> Option<String> {
     let line = body.lines().find(|l| l.to_lowercase().contains(q))?;
     let t = line.trim().trim_start_matches(['#', '>', '-', '*', '|', ' ']);
     Some(markup::inline(t).text)
-}
-
-fn page_mut(s: &mut State, id: u32) -> Option<&mut AutoWikiPage> {
-    s.autowiki.iter_mut().find(|p| p.id == id)
-}
-
-fn next_revision_id(s: &State) -> u32 {
-    s.autowiki.iter().flat_map(|p| p.revisions.iter().map(|r| r.id)).max().unwrap_or(0) + 1
 }
 
 /// Whether the detail pane is narrow (the editor's bar gets compact).
@@ -156,20 +148,20 @@ pub fn title_error(s: &State, e: &Editor) -> Option<String> {
     if t.is_empty() {
         return e.page.map(|_| "A page needs a title".to_owned());
     }
-    if t.contains("[[") || t.contains("]]") || t.contains('|') {
+    if breaks_links(t) {
         return Some("Titles can't contain [[, ]] or |".into());
     }
     match find(s, t) {
-        Some(p) if Some(p.id) != e.page => Some(format!("A page named “{}” already exists", p.title())),
+        Some(p) if Some(p.id) != e.page => Some(title_taken(p.title())),
         _ => None,
     }
 }
 
 // ---------------------------------------------------------------------------
-// Actions (mock)
+// Actions
 
 /// Show a page (reading it).
-pub fn open_page(s: &mut State, id: u32) {
+pub fn open_page(s: &mut State, id: PageId) {
     let ui = &mut s.autowiki_ui;
     ui.current = Some(id);
     ui.mode = Mode::Read;
@@ -189,21 +181,45 @@ pub fn open_link(s: &mut State, id: &str, tx: &mut Tx) {
     }
 }
 
-/// Edit the page on show (E), caret in the text.
+/// Edit the page on show (E), caret in the text. It opens as it is on disk now, or with the
+/// edit a window left behind.
 pub fn start_edit(s: &mut State, tx: &mut Tx) {
     if s.autowiki_ui.editor.is_some() {
         return;
     }
-    let Some(e) = current(s).map(Editor::edit) else { return };
-    s.autowiki_ui.editor = Some(e);
+    let Some(id) = current(s).map(|p| p.id) else { return };
+    s.autowiki.reload();
+    let Some(page) = s.autowiki.page(id) else {
+        s.toast(gone(s, id), true, tx);
+        return;
+    };
+    let fresh = Editor::edit(page);
+    s.autowiki_ui.editor = Some(drafts::left_behind(s, |d| d.page == Some(id)).unwrap_or(fresh));
     tx.focus(BODY_KEY, false);
 }
 
 /// Open the editor on a new page, titled when a link named it (caret in the text),
-/// else caret in the title.
+/// else caret in the title. A new page a window left unfinished opens again.
+///
+/// An edit that is open stays on disk as a draft, and comes back when its page is edited. When
+/// it can't be kept there, it stays open instead, and a wiki in memory asks before it goes.
 pub fn start_new(s: &mut State, title: Option<&str>, tx: &mut Tx) {
     s.autowiki_ui.confirm = None;
-    s.autowiki_ui.editor = Some(Editor::new_page(title));
+    drafts::flush(s);
+    if let Some(e) = s.autowiki_ui.editor.as_ref().filter(|e| e.has_input()) {
+        if let Some(why) = e.autosave.error() {
+            let why = format!("Slice can't keep a draft of this edit: {why}. Save or cancel it before you start a new page.");
+            s.toast(why, true, tx);
+            return;
+        }
+        if s.autowiki.store().is_none() {
+            s.autowiki_ui.confirm = Some(Confirm::Discard);
+            return;
+        }
+    }
+    s.autowiki.reload();
+    let same = |d: &Draft| d.page.is_none() && title.is_none_or(|t| link_name(t) == link_name(&d.title));
+    s.autowiki_ui.editor = Some(drafts::left_behind(s, same).unwrap_or_else(|| Editor::new_page(title)));
     tx.focus(if title.is_some() { BODY_KEY } else { TITLE_KEY }, false);
 }
 
@@ -214,19 +230,35 @@ const BODY_KEY: &str = "autowiki/editor/body";
 /// Cancel / Esc in the editor: close it, asking first when there are unsaved changes.
 pub fn cancel_edit(s: &mut State, _tx: &mut Tx) {
     match &s.autowiki_ui.editor {
-        Some(e) if e.dirty() => s.autowiki_ui.confirm = Some(Confirm::Discard),
-        Some(_) => s.autowiki_ui.editor = None,
+        Some(e) if e.has_input() => s.autowiki_ui.confirm = Some(Confirm::Discard),
+        Some(_) => close_editor(s),
         None => {}
     }
 }
 
 /// Close the editor without saving.
 fn discard(s: &mut State) {
-    s.autowiki_ui.editor = None;
+    close_editor(s);
     s.autowiki_ui.confirm = None;
 }
 
-/// Save the editor: a new revision of its page, or a new page. No-op while it can't.
+/// Close the editor for good: its draft goes too.
+fn close_editor(s: &mut State) {
+    if let Some(e) = s.autowiki_ui.editor.take() {
+        e.autosave.finish();
+    }
+}
+
+/// Who signs a change made in this window now.
+fn signed(s: &State) -> Signed {
+    // A checkout without a Git name shows a request for one in its place. That isn't an author to keep.
+    let unnamed = s.is_local() && s.settings.git_name.is_empty();
+    let (name, initials) = if unnamed { ("Unknown", "?") } else { (s.account.login.as_str(), s.account.initials.as_str()) };
+    Signed { name: name.to_owned(), initials: initials.to_owned(), at: now() }
+}
+
+/// Save the editor: a new revision of its page, or a new page. No-op while it can't. When it is refused the editor
+/// stays open with everything in it, and [`problem`] says why.
 pub fn save(s: &mut State, tx: &mut Tx) {
     let Some(e) = s.autowiki_ui.editor.as_ref() else { return };
     if !e.changed() {
@@ -235,83 +267,127 @@ pub fn save(s: &mut State, tx: &mut Tx) {
         }
         return;
     }
-    if let Some(err) = title_error(s, e) {
+    // Another window may have freed the title, or changed the page.
+    s.autowiki.reload();
+    let Some(e) = s.autowiki_ui.editor.as_ref() else { return };
+    if let Some(err) = title_error(s, e).or_else(|| overtaken(s, e)) {
         s.toast(err, true, tx);
         return;
     }
-    let title = e.title.text.trim().to_owned();
-    let mut body = e.body.text.clone();
-    if !body.is_empty() && !body.ends_with('\n') {
-        body.push('\n');
-    }
+    let (title, body) = e.result();
     let typed = e.summary.text.trim().to_owned();
-    let editing = e.page;
-    let rev = AutoWikiRevision {
-        id: next_revision_id(s),
-        title: title.clone(),
-        body,
-        author: s.account.login.clone(),
-        author_initials: s.account.initials.clone(),
-        age: "just now".into(),
-        summary: String::new(),
-    };
-    let id = match editing {
+    let (page, base, by) = (e.page, e.base, signed(s));
+    let (saved, id, done) = match page {
         Some(id) => {
-            let Some(p) = page_mut(s, id) else { return };
-            let renamed = p.title() != title;
-            let summary = if !typed.is_empty() {
-                typed
-            } else if renamed {
-                format!("Rename to {title}")
-            } else {
-                format!("Update {title}")
+            let renamed = s.autowiki.page(id).is_some_and(|p| p.title() != title);
+            let summary = match typed {
+                typed if !typed.is_empty() => typed,
+                _ if renamed => format!("Rename to {title}"),
+                _ => format!("Update {title}"),
             };
-            p.revisions.push(AutoWikiRevision { summary, ..rev });
-            s.toast(format!("Saved {title}"), false, tx);
-            id
+            let done = format!("Saved {title}");
+            (s.autowiki.change(id, base, |p| p.edit(Text { title, body, summary }, by)), id, done)
         }
         None => {
-            let id = s.autowiki.iter().map(|p| p.id).max().unwrap_or(0) + 1;
-            let order = s.autowiki.iter().filter(|p| p.section == NEW_SECTION).map(|p| p.order + 1).max().unwrap_or(0);
+            let id = new_id();
+            let order = s.autowiki.pages.iter().filter(|p| p.group == NEW_GROUP).map(|p| p.order + 1).max().unwrap_or(0);
             let summary = if typed.is_empty() { format!("Create {title}") } else { typed };
-            s.autowiki.push(AutoWikiPage { id, section: NEW_SECTION.into(), order, revisions: vec![AutoWikiRevision { summary, ..rev }] });
-            s.toast(format!("Created {title}"), false, tx);
-            id
+            let done = format!("Created {title}");
+            (s.autowiki.create(Page::new(id, NEW_GROUP, order, Text { title, body, summary }, by, Origin::Person)), id, done)
         }
     };
-    s.autowiki_ui.editor = None;
-    s.autowiki_ui.confirm = None;
+    if let Err(refusal) = saved {
+        let why = refused(s, page, &refusal);
+        if let Some(e) = s.autowiki_ui.editor.as_mut() {
+            // The rest shows for as long as it is so: in the title's error, or from the pages just read again.
+            e.failed = matches!(refusal, Refusal::Failed(_)).then(|| why.clone());
+        }
+        s.toast(why, true, tx);
+        return;
+    }
+    s.toast(done, false, tx);
+    discard(s);
     open_page(s, id);
 }
 
-/// Save revision `rev`'s text as the page's newest revision.
-pub fn restore(s: &mut State, rev: u32, tx: &mut Tx) {
-    let next = next_revision_id(s);
-    let (login, initials) = (s.account.login.clone(), s.account.initials.clone());
-    let Some(p) = s.autowiki.iter_mut().find(|p| p.revisions.iter().any(|r| r.id == rev)) else { return };
-    let Some(n) = p.revisions.iter().position(|r| r.id == rev) else { return };
-    if n + 1 == p.revisions.len() {
+fn title_taken(title: &str) -> String {
+    format!("A page named “{title}” already exists")
+}
+
+/// Why the page with this id isn't among the pages just read.
+fn gone(s: &State, id: PageId) -> &'static str {
+    let trouble = s.autowiki.trouble();
+    if trouble.newer.contains(&id) {
+        "This page was saved by a newer Slice. Update Slice to edit it."
+    } else if trouble.damaged(id) {
+        "This page's file was damaged, so Slice set it aside."
+    } else {
+        "This page was deleted."
+    }
+}
+
+/// What a refused change says. The pages have been read again by now.
+fn refused(s: &State, page: Option<PageId>, refusal: &Refusal) -> String {
+    match (refusal, page) {
+        (Refusal::Changed, _) => "This page was changed in another Slice window.".to_owned(),
+        (Refusal::Deleted | Refusal::Newer, Some(id)) => gone(s, id).to_owned(),
+        (Refusal::Deleted | Refusal::Newer, None) => "This page can't be saved.".to_owned(),
+        (Refusal::TitleTaken(title), _) => title_taken(title),
+        (Refusal::Failed(why), _) => format!("Slice couldn't save this: {why}."),
+    }
+}
+
+/// Why the editor's page has moved on without it (`None`: it hasn't, or Slice can't look now, which Save will say).
+/// Saving would lose the newer text, so it can't.
+pub fn overtaken(s: &State, e: &Editor) -> Option<String> {
+    let id = e.page?;
+    let what = match s.autowiki.page(id) {
+        Some(p) if p.current().id == e.base => return None,
+        Some(_) => "This page has changed since you started this edit.",
+        None if s.autowiki.trouble().hides(id) => return None,
+        None => gone(s, id),
+    };
+    let next = if s.autowiki.page(id).is_some() { "cancel to see the newer page and add it there" } else { "put it in a new page" };
+    Some(format!("{what} Your text is still here: copy it, then {next}."))
+}
+
+/// What the editor has to say about saving: it can't, it just failed, or the draft isn't safe.
+pub fn problem(s: &State, e: &Editor) -> Option<String> {
+    overtaken(s, e).or_else(|| e.failed.clone()).or_else(|| {
+        let why = e.autosave.error()?;
+        Some(format!("Slice can't keep a draft of this: {why}. Save the page before you close Slice."))
+    })
+}
+
+/// Save revision `rev`'s text as page `id`'s newest revision.
+pub fn restore(s: &mut State, id: PageId, rev: u32, tx: &mut Tx) {
+    let Some(page) = s.autowiki.page(id) else { return };
+    let (base, by) = (page.current().id, signed(s));
+    let Some(n) = page.revisions.iter().position(|r| r.id == rev) else { return };
+    if rev == base {
         return;
     }
-    let old = p.revisions[n].clone();
-    p.revisions.push(AutoWikiRevision {
-        id: next,
-        summary: format!("Restore revision {} ({}, {})", n + 1, old.author, old.age),
-        author: login,
-        author_initials: initials,
-        age: "just now".into(),
-        ..old
-    });
-    let title = p.title().to_owned();
-    s.autowiki_ui.revision = Some(next);
+    if let Err(refusal) = s.autowiki.change(id, base, |p| {
+        p.restore(rev, by);
+    }) {
+        s.toast(refused(s, Some(id), &refusal), true, tx);
+        return;
+    }
+    let Some(page) = s.autowiki.page(id) else { return };
+    let (newest, title) = (page.current().id, page.title().to_owned());
+    s.autowiki_ui.revision = Some(newest);
     s.toast(format!("Restored revision {} of {title}", n + 1), false, tx);
 }
 
 /// Confirmed Delete: remove the page; the list's next page shows.
 fn delete(s: &mut State, tx: &mut Tx) {
     let Some(Confirm::Delete(id)) = s.autowiki_ui.confirm.take() else { return };
-    let Some(i) = s.autowiki.iter().position(|p| p.id == id) else { return };
-    let title = s.autowiki.remove(i).title().to_owned();
+    let Some(page) = s.autowiki.page(id) else { return };
+    let (base, title) = (page.current().id, page.title().to_owned());
+    if let Err(refusal) = s.autowiki.delete(id, base) {
+        s.toast(refused(s, Some(id), &refusal), true, tx);
+        return;
+    }
     let ui = &mut s.autowiki_ui;
     ui.current = None;
     ui.mode = Mode::Read;
@@ -454,20 +530,40 @@ fn list_pane(s: &State, k: &Kit) -> El {
         .fill(m.pane)
         .border_sides([0.0, 1.0, 0.0, 0.0], m.border)
         .child(header)
-        .children(s.is_local().then(|| {
-            text("Session only · Pages are cleared when Slice closes.")
-                .key("autowiki/session")
-                .px(14.0)
-                .py(10.0)
-                .font(ty::META)
-                .color(m.fg_muted)
-                .wrap()
+        .children(notes(s).into_iter().enumerate().map(|(i, note)| {
+            text(note).key(format!("autowiki/note/{i}")).px(14.0).py(10.0).font(ty::META).color(m.fg_muted).wrap()
         }))
         .child(page_list(s, k))
 }
 
+/// What the page list says above the pages: that they won't last, and what isn't among them.
+fn notes(s: &State) -> Vec<String> {
+    let mut out = Vec::new();
+    if s.is_local() && s.autowiki.store().is_none() {
+        out.push("Session only · Pages are cleared when Slice closes.".to_owned());
+    }
+    let trouble = s.autowiki.trouble();
+    match trouble.newer.len() {
+        0 => {}
+        1 => out.push("1 page was made by a newer Slice. Update Slice to open it.".to_owned()),
+        n => out.push(format!("{n} pages were made by a newer Slice. Update Slice to open them.")),
+    }
+    if trouble.newer_drafts > 0 {
+        out.push("An unfinished edit was made by a newer Slice. Update Slice to open it.".to_owned());
+    }
+    match trouble.set_aside.as_slice() {
+        [] => {}
+        [name] => out.push(format!("A damaged wiki file was set aside. Slice kept it as {name}.")),
+        [first, ..] => out.push(format!("{} damaged wiki files were set aside. Slice kept them, the first as {first}.", trouble.set_aside.len())),
+    }
+    if let Some(why) = trouble.unread.first() {
+        out.push(format!("Slice can't read all of this wiki: {why}."));
+    }
+    out
+}
+
 fn page_list(s: &State, k: &Kit) -> El {
-    if s.autowiki.is_empty() {
+    if s.autowiki.pages.is_empty() {
         // The detail pane carries the empty state and its call to action.
         return col().key("autowiki/list-empty").grow(1.0);
     }
@@ -498,17 +594,17 @@ fn page_list(s: &State, k: &Kit) -> El {
     if q.is_empty() {
         let mut last: Option<&str> = None;
         for p in vis {
-            if last != Some(p.section.as_str()) {
+            if last != Some(p.group.as_str()) {
                 list = list.child(
                     row()
-                        .key(format!("autowiki/group/{}", p.section))
+                        .key(format!("autowiki/group/{}", p.group))
                         .w_full()
                         .px(8.0)
                         .pt(if last.is_none() { 4.0 } else { 14.0 })
                         .pb(4.0)
-                        .child(ui::eyebrow(&p.section)),
+                        .child(ui::eyebrow(&p.group)),
                 );
-                last = Some(p.section.as_str());
+                last = Some(p.group.as_str());
             }
             list = list.child(page_row(p, Some(p.id) == open, None, k));
         }
@@ -522,7 +618,7 @@ fn page_list(s: &State, k: &Kit) -> El {
 }
 
 /// A page row: icon, title, age; while filtering, the line that matched below.
-fn page_row(p: &AutoWikiPage, selected: bool, snippet: Option<(String, String)>, k: &Kit) -> El {
+fn page_row(p: &Page, selected: bool, snippet: Option<(String, String)>, k: &Kit) -> El {
     let m = colors();
     let id = p.id;
     let top = row()
@@ -531,7 +627,7 @@ fn page_row(p: &AutoWikiPage, selected: bool, snippet: Option<(String, String)>,
         .items_center()
         .child(rune::icon(&icons::FILE_TEXT, 14.0).color(if selected { m.fg } else { m.fg_muted }))
         .child(text(p.title().to_owned()).font(if selected { ty::LABEL_MEDIUM } else { ty::LABEL }).color(m.fg).truncate().grow(1.0).shrink().min_w(0.0))
-        .child(text(p.current().age.clone()).font(ty::META).color(m.fg_faint).nowrap());
+        .child(text(age(p.current().at, now())).font(ty::META).color(m.fg_faint).nowrap());
     let mut e = col().key(format!("autowiki/page/{id}")).label(p.title().to_owned()).w_full().px(8.0).py(6.0).gap(2.0).child(top);
     if let Some((line, q)) = snippet {
         let mut t = text(line.clone()).font(ty::META).color(m.fg_muted).truncate();
@@ -549,7 +645,7 @@ fn page_row(p: &AutoWikiPage, selected: bool, snippet: Option<(String, String)>,
 
 // ----- Reading a page
 
-fn read(s: &State, p: &AutoWikiPage, k: &Kit) -> El {
+fn read(s: &State, p: &Page, k: &Kit) -> El {
     let m = colors();
     let exists = |name: &str| find(s, name).is_some();
     let rev = p.current();
@@ -565,7 +661,7 @@ fn read(s: &State, p: &AutoWikiPage, k: &Kit) -> El {
         .child(ui::avatar(&rev.author_initials, 20.0, true))
         .child(text(format!("Last edited by {}", rev.author)).font(ty::LABEL_MEDIUM).color(m.fg))
         .child(ui::meta_dot())
-        .child(text(rev.age.clone()).font(ty::LABEL).color(m.fg_muted))
+        .child(text(age(rev.at, now())).font(ty::LABEL).color(m.fg_muted))
         .child(ui::meta_dot())
         .child({
             let label = format!("{n} revision{}", if n == 1 { "" } else { "s" });
@@ -606,7 +702,7 @@ fn read(s: &State, p: &AutoWikiPage, k: &Kit) -> El {
             col()
                 .w_full()
                 .gap(8.0)
-                .child(ui::eyebrow(&p.section))
+                .child(ui::eyebrow(&p.group))
                 .child(text(p.title().to_owned()).font(ty::H1).color(m.fg).wrap().selectable(true).role("heading"))
                 .child(meta),
         )
@@ -693,7 +789,7 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
     match &s.autowiki_ui.confirm {
         None => {}
         Some(Confirm::Discard) => {
-            let what = match s.autowiki_ui.editor.as_ref().and_then(|e| e.page).and_then(|id| s.autowiki.iter().find(|p| p.id == id)) {
+            let what = match s.autowiki_ui.editor.as_ref().and_then(|e| e.page).and_then(|id| s.autowiki.page(id)) {
                 Some(p) => format!("Your edits to {} haven't been saved.", p.title()),
                 None => "This new page hasn't been saved.".to_owned(),
             };
@@ -703,9 +799,9 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .build(close, k, layer);
         }
         Some(Confirm::Delete(id)) => {
-            let Some(p) = s.autowiki.iter().find(|p| p.id == *id) else { return };
+            let Some(p) = s.autowiki.page(*id) else { return };
             let n = p.revisions.len();
-            let linking = s.autowiki.iter().filter(|o| o.id != p.id && markup::page_links(o.body()).iter().any(|l| normalize(l) == normalize(p.title()))).count();
+            let linking = s.autowiki.pages.iter().filter(|o| o.id != p.id && markup::page_links(o.body()).iter().any(|l| link_name(l) == link_name(p.title()))).count();
             let mut d = format!("The page and its {n} revision{} leave the AutoWiki.", if n == 1 { "" } else { "s" });
             if linking > 0 {
                 d.push_str(&format!(" Links to it on {linking} other page{} will show as missing.", if linking == 1 { "" } else { "s" }));
@@ -728,7 +824,7 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
 // ---------------------------------------------------------------------------
 // Headless scenes (registered in `app::SCENES`)
 
-fn scene_page(s: &mut State, title: &str) -> u32 {
+fn scene_page(s: &mut State, title: &str) -> PageId {
     s.route = Route::AutoWiki;
     let id = find(s, title).map(|p| p.id).expect("mock page");
     open_page(s, id);
@@ -749,6 +845,16 @@ pub fn scene_edit(s: &mut State) {
     }
 }
 
+/// The same edit, after another window saved the page.
+pub fn scene_overtaken(s: &mut State) {
+    scene_edit(s);
+    let id = s.autowiki_ui.current;
+    if let Some(p) = s.autowiki.pages.iter_mut().find(|p| Some(p.id) == id) {
+        let r = p.current().clone();
+        p.edit(Text { title: r.title, body: r.body + "\nReviewed for 2.4.\n", summary: "Review for 2.4".into() }, Signed { name: r.author, initials: r.author_initials, at: r.at });
+    }
+}
+
 /// The same edit, on the Preview tab.
 pub fn scene_preview(s: &mut State) {
     scene_edit(s);
@@ -762,7 +868,7 @@ pub fn scene_preview(s: &mut State) {
 pub fn scene_history(s: &mut State) {
     let id = scene_page(s, "Runbook: Refund failures");
     s.autowiki_ui.mode = Mode::History;
-    s.autowiki_ui.revision = s.autowiki.iter().find(|p| p.id == id).map(|p| p.revisions[1].id);
+    s.autowiki_ui.revision = s.autowiki.page(id).map(|p| p.revisions[1].id);
 }
 
 /// New page, from the "New page" button.
@@ -774,7 +880,7 @@ pub fn scene_new(s: &mut State) {
 /// No pages at all.
 pub fn scene_empty(s: &mut State) {
     s.route = Route::AutoWiki;
-    s.autowiki.clear();
+    s.autowiki.pages.clear();
 }
 
 /// A filter that matches nothing.

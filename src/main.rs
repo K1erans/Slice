@@ -7,6 +7,7 @@
 mod accounts;
 mod ai;
 mod automations;
+mod autowiki;
 mod app;
 mod connectors;
 mod github;
@@ -110,5 +111,6 @@ fn main() {
         // The guide's memory first: a pull request's lives in its inbox record, which the inbox flush writes.
         views::review::job::remember::flush(s);
         views::pull_requests::flush(s);
+        views::autowiki::drafts::flush(s);
     }).run();
 }

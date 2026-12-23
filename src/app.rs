@@ -256,6 +256,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("autowiki-empty", views::autowiki::scene_empty),
     ("autowiki-search-empty", views::autowiki::scene_search_empty),
     ("autowiki-missing-link", views::autowiki::scene_missing_link),
+    ("autowiki-overtaken", views::autowiki::scene_overtaken),
     ("api-bot", views::api_bot::scene),
     ("layout-sidebar", |s| s.settings.layout = Layout::Sidebar),
     ("layout-rail", |s| s.settings.layout = Layout::Rail),

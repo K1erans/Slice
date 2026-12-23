@@ -92,6 +92,12 @@ pub use decide::{
     decide_with_personal_settings, evaluate,
 };
 pub use doors::DoorKind;
+/// Reading a hand-written YAML file with errors that name their line, for the other files Slice shares.
+pub(crate) mod yaml {
+    pub(crate) use super::file::{
+        Given, at, blank, checked_glob, given, library, needs, options_for_rules,
+    };
+}
 pub use file::{MergeRule, MergeRules, Method, ParseError, ParseOptions, VERSION, parse, to_yaml};
 pub use risk::Tier;
 pub use settings::{

@@ -15,6 +15,7 @@ pub mod protocol;
 pub mod read;
 pub mod rules;
 mod types;
+pub mod wiki;
 pub mod worktree;
 
 pub use command::{git, run};

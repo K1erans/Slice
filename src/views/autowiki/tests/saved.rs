@@ -11,7 +11,7 @@ use slice_core::fixture::Repo;
 use slice_core::wiki::Owner;
 
 /// A window of Slice with `repo` open on its wiki.
-fn window(repo: &Repo, config: &Path) -> Runtime<State> {
+pub(super) fn window(repo: &Repo, config: &Path) -> Runtime<State> {
     let config = config.to_owned();
     let mut rt = open_local_after(repo, |s| s.local.config = Some(config));
     rt.update(|s, _| s.navigate(Route::AutoWiki));
@@ -20,7 +20,7 @@ fn window(repo: &Repo, config: &Path) -> Runtime<State> {
 }
 
 /// Makes a page through the screen.
-fn create(rt: &mut Runtime<State>, title: &str, body: &str) {
+pub(super) fn create(rt: &mut Runtime<State>, title: &str, body: &str) {
     rt.click("autowiki/new");
     run(rt, 0.1);
     type_text(rt, title);
@@ -37,24 +37,24 @@ fn create(rt: &mut Runtime<State>, title: &str, body: &str) {
 }
 
 /// Opens the shown page's editor and types at its end.
-fn type_into_page(rt: &mut Runtime<State>, text: &str) {
+pub(super) fn type_into_page(rt: &mut Runtime<State>, text: &str) {
     rt.click("autowiki/edit");
     run(rt, 0.1);
     type_text(rt, text);
 }
 
-fn editor(rt: &Runtime<State>) -> Option<&Editor> {
+pub(super) fn editor(rt: &Runtime<State>) -> Option<&Editor> {
     rt.state.autowiki_ui.editor.as_ref()
 }
 
-fn says(rt: &Runtime<State>, words: &str) -> bool {
+pub(super) fn says(rt: &Runtime<State>, words: &str) -> bool {
     rt.elements()
         .iter()
         .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(words)))
 }
 
 /// Every file under `dir` whose name ends with `end`.
-fn files(dir: &Path, end: &str) -> Vec<std::path::PathBuf> {
+pub(super) fn files(dir: &Path, end: &str) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -68,7 +68,7 @@ fn files(dir: &Path, end: &str) -> Vec<std::path::PathBuf> {
 }
 
 /// How many files the drafts take, locks included.
-fn draft_files(config: &Path) -> usize {
+pub(super) fn draft_files(config: &Path) -> usize {
     files(config, "")
         .iter()
         .filter(|f| f.to_string_lossy().contains("/drafts/"))

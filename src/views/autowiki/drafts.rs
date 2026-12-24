@@ -1,28 +1,33 @@
 //! Half-written edits, kept on disk so closing Slice, or a crash, doesn't lose them.
 //!
 //! While the editor has unsaved changes, what is in it is written about a second after it changes, and at once when
-//! the repository is switched or Slice quits. The copy goes when the page is saved or the changes are thrown away.
+//! the repository is switched or Slice quits. The wiki's thread writes it, so typing never waits for the disk; only
+//! [`flush`] does. The copy goes when the page is saved or the changes are thrown away.
 //! Opening the repository again opens the editor on the newest copy no other window holds; an older one comes back
 //! when its page is edited, or at the next start.
 
 use rune::Tx;
 
-use super::{AutoWikiUi, Editor};
-use crate::autowiki::{Draft, DraftFile, Store, Wiki, now, reason};
+use super::{AutoWikiUi, Editor, open_next, saving};
+use crate::autowiki::{Draft, Slot, Wiki, now};
 use crate::state::State;
 
 /// What is typed is on disk this long after it changed, also while typing goes on.
 const SAVE_AFTER: f64 = 1.0;
 /// A write failed: tried again this long after.
 const RETRY_AFTER: f64 = 5.0;
+/// While something is on its way to disk, look this often whether it landed.
+const LOOK_AGAIN: f64 = 0.02;
 
 /// The open editor's copy on disk.
 #[derive(Debug, Default)]
 pub struct Autosave {
-    /// Its file, held against other windows. `None` until there is something to keep.
-    file: Option<DraftFile>,
+    /// Its file, held against other windows. Empty until there is something to keep.
+    slot: Slot,
     /// What the file holds.
     kept: Option<Draft>,
+    /// What is on its way there.
+    writing: Option<Draft>,
     /// When the editor has to be written, once it differs from `kept`.
     due: Option<f64>,
     error: Option<String>,
@@ -34,10 +39,16 @@ impl Autosave {
         self.error.as_deref()
     }
 
-    /// The edit was saved or thrown away: so is its copy.
-    pub fn finish(self) {
-        if let Some(file) = self.file {
-            file.remove();
+    pub fn slot(&self) -> Slot {
+        self.slot.clone()
+    }
+
+    /// The write on its way is done, or failed for this reason.
+    pub fn landed(&mut self, result: Result<(), String>) {
+        let Some(draft) = self.writing.take() else { return };
+        match result {
+            Ok(()) => (self.kept, self.error) = (Some(draft), None),
+            Err(why) => self.error = Some(why),
         }
     }
 }
@@ -57,58 +68,84 @@ fn up_to_date(e: &Editor) -> bool {
 
 /// The open repository's wiki, and those of the repositories switched away from: an edit there that couldn't be
 /// written yet is only in memory.
-fn wikis(s: &mut State) -> impl Iterator<Item = (&Wiki, &mut AutoWikiUi)> {
-    std::iter::once((&s.autowiki, &mut s.autowiki_ui)).chain(s.local.parked_wikis())
+fn wikis(s: &mut State) -> impl Iterator<Item = (&mut Wiki, &mut AutoWikiUi)> {
+    std::iter::once((&mut s.autowiki, &mut s.autowiki_ui)).chain(s.local.parked_wikis())
 }
 
-/// `AppSpec::poll`: write the editors that are due. True when what one says about its draft changed.
+/// `AppSpec::poll`: take in what the wikis have done, write the editors that are due, and open the editor that waited
+/// for the disk. True when something on screen changed.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    wikis(s).fold(false, |changed, (wiki, ui)| {
-        changed | tick(wiki, ui, now, tx)
-    })
+    let mut said = Vec::new();
+    let mut changed = false;
+    for (wiki, ui) in wikis(s) {
+        changed |= saving::land(wiki, ui, false);
+        changed |= wiki.work.tick(now);
+        changed |= tick(wiki, ui, now, tx);
+        said.append(&mut wiki.work.said);
+    }
+    changed |= !said.is_empty();
+    for (words, is_error) in said {
+        s.toast(words, is_error, tx);
+    }
+    changed |= open_next(s, tx);
+    if wikis(s).any(|(wiki, _)| wiki.busy()) {
+        tx.wake_at(now + LOOK_AGAIN);
+    }
+    changed
 }
 
-fn tick(wiki: &Wiki, ui: &mut AutoWikiUi, now: f64, tx: &mut Tx) -> bool {
-    let (Some(store), Some(e)) = (wiki.store(), ui.editor.as_mut()) else {
+fn tick(wiki: &mut Wiki, ui: &mut AutoWikiUi, now: f64, tx: &mut Tx) -> bool {
+    let Some(e) = ui.editor.as_mut() else { return false };
+    if !can_write(wiki, e) {
         return false;
-    };
+    }
     if up_to_date(e) {
         e.autosave.due = None;
         return e.autosave.error.take().is_some();
     }
-    let due = *e.autosave.due.get_or_insert(now + SAVE_AFTER);
+    let after = if e.autosave.error.is_some() { RETRY_AFTER } else { SAVE_AFTER };
+    let due = *e.autosave.due.get_or_insert(now + after);
     if now < due {
         tx.wake_at(due);
         return false;
     }
-    let before = e.autosave.error.clone();
-    write(store, e);
-    if e.autosave.error.is_some() {
-        e.autosave.due = Some(now + RETRY_AFTER);
-        tx.wake_at(now + RETRY_AFTER);
-    }
-    e.autosave.error != before
+    write(wiki, e);
+    false
 }
 
-/// Write every editor now: Slice quits, or the window is about to leave this one.
+/// Write every editor and wait until everything asked for is on disk: Slice quits, or the window is about to leave
+/// this repository.
 pub fn flush(s: &mut State) {
     for (wiki, ui) in wikis(s) {
-        if let (Some(store), Some(e)) = (wiki.store(), ui.editor.as_mut()) {
-            write(store, e);
+        wiki.work.next = None;
+        // First what is on its way: what was typed after Save belongs to the revision that makes.
+        saving::land(wiki, ui, true);
+        if let Some(e) = ui.editor.as_mut() {
+            write(wiki, e);
+            saving::land(wiki, ui, true);
         }
     }
 }
 
-/// Bring `e`'s copy on disk up to date.
-fn write(store: &Store, e: &mut Editor) {
+/// Whether `e`'s copy may be written now. Not while the last write is on its way, nor while the page is being saved:
+/// the copy goes with the save, and a later one would outlive it.
+fn can_write(wiki: &Wiki, e: &Editor) -> bool {
+    wiki.store().is_some() && e.autosave.writing.is_none() && !wiki.work.saving()
+}
+
+/// Has `e`'s copy on disk brought up to date. True when there was something to do and it has begun.
+pub fn write(wiki: &mut Wiki, e: &mut Editor) -> bool {
+    if !can_write(wiki, e) {
+        return false;
+    }
     e.autosave.due = None;
     if up_to_date(e) {
-        return;
+        return false;
     }
     if !e.has_input() {
         // Everything typed was taken back.
-        std::mem::take(&mut e.autosave).finish();
-        return;
+        wiki.drop_draft(std::mem::take(&mut e.autosave).slot);
+        return true;
     }
     let draft = Draft {
         page: e.page,
@@ -118,16 +155,9 @@ fn write(store: &Store, e: &mut Editor) {
         summary: e.summary.text.clone(),
         at: now(),
     };
-    let auto = &mut e.autosave;
-    let written = match auto.file.take() {
-        Some(file) => Ok(file),
-        None => store.new_draft(),
-    }
-    .and_then(|file| auto.file.insert(file).write(&draft));
-    match written {
-        Ok(()) => (auto.kept, auto.error) = (Some(draft), None),
-        Err(e) => auto.error = Some(reason(&e)),
-    }
+    wiki.write_draft(e.autosave.slot(), draft.clone());
+    e.autosave.writing = Some(draft);
+    true
 }
 
 /// Opens the editor on the newest draft left behind, unless it is open already.
@@ -160,7 +190,7 @@ pub fn left_behind(s: &mut State, wanted: impl Fn(&Draft) -> bool) -> Option<Edi
             continue;
         }
         e.autosave = Autosave {
-            file: Some(file),
+            slot: Slot::holding(file),
             kept: Some(draft),
             ..Autosave::default()
         };

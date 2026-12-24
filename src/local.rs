@@ -44,6 +44,8 @@ pub struct Workspace {
     /// Slice's config folder, where each repository's wiki is saved. `None` (no home folder, and app tests that
     /// don't pass one) keeps wikis in memory.
     pub config: Option<PathBuf>,
+    /// The places for AI jobs Slice starts by itself.
+    pub slots: crate::slots::Slots,
     /// Per-commit file stats for History cards, by SHA, for the checkout at `stats_root`.
     /// A commit's files never change, so refreshes keep them and read only new commits.
     stats: HashMap<String, Vec<FileStat>>,
@@ -86,8 +88,8 @@ impl Workspace {
     }
 
     /// The wikis of the repositories switched away from, with their open editors.
-    pub fn parked_wikis(&mut self) -> impl Iterator<Item = (&Wiki, &mut views::autowiki::AutoWikiUi)> {
-        self.drafts.values_mut().map(|d| (&d.wiki, &mut d.wiki_ui))
+    pub fn parked_wikis(&mut self) -> impl Iterator<Item = (&mut Wiki, &mut views::autowiki::AutoWikiUi)> {
+        self.drafts.values_mut().map(|d| (&mut d.wiki, &mut d.wiki_ui))
     }
 
     pub fn location(&self) -> Option<&Location> {

@@ -6,7 +6,18 @@
 //! Two links point at pages nobody has written yet ([[Local ledger sandbox]] and
 //! [[Deploy checklist]]), so the AutoWiki shows its missing-page links.
 
-use slice_core::wiki::{Origin, Page, PageId, Revision};
+use slice_core::harness::Harness;
+use slice_core::job::Usage;
+use slice_core::wiki::copy::CleanCopy;
+use slice_core::wiki::files::Excerpt;
+use slice_core::wiki::plan::{JobKind, JobUse, Planned, Runner};
+use slice_core::wiki::setup::Note;
+use slice_core::wiki::write::{Removed, RemovedWhy};
+use slice_core::wiki::{Lines, Origin, Page, PageId, Revision, Signed, Source, Text, Written};
+use std::collections::BTreeMap;
+
+use crate::autowiki::first::{Proposed, Row};
+use crate::autowiki::record::{PageRun, PageState, Record};
 
 /// One revision: `(author, age, summary, title, body)`.
 type Rev = (&'static str, &'static str, &'static str, &'static str, String);
@@ -59,9 +70,9 @@ pub fn pages(now: u64) -> Vec<Page> {
         handed_back: None,
         questions: Vec::new(),
         baseline: None,
+        sources: Default::default(),
         reasons: Vec::new(),
         gaps: Vec::new(),
-        sources: Default::default(),
         proposal: None,
         rejected: Vec::new(),
     };
@@ -458,6 +469,263 @@ fn runbook() -> Vec<Rev> {
         ("sam", "6 hours ago", "Warn about manual retries", "Runbook: Refund failures", v3),
         ("kk", "1 hour ago", "Spell out the double-refund escalation", "Runbook: Refund failures", v4),
     ]
+}
+
+// ---------------------------------------------------------------------------
+// A generated wiki, for scenes: the demo never shows one
+
+/// The commit the generated pages describe.
+pub const COMMIT: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+
+fn runner() -> Runner {
+    Runner {
+        harness: Harness::Claude,
+        model: None,
+        effort: None,
+    }
+}
+
+/// The outline of payments-api: every page the limit allows, and two the outline left out.
+pub fn proposed() -> Proposed {
+    let row = |group: &str, title: &str, questions: &[&str], left_out: Option<&str>| Row {
+        on: left_out.is_none(),
+        plan: Planned {
+            default: None,
+            title: title.into(),
+            group: group.into(),
+            questions: questions.iter().map(|q| (*q).to_owned()).collect(),
+            start_from: Vec::new(),
+        },
+        left_out: left_out.map(str::to_owned),
+    };
+    let feature = "What does it do, how does it work and how can it fail?";
+    let rows = vec![
+        row("Start here", "Overview", &["What does this project do?", "Who is it for?"], None),
+        row("Start here", "Getting started", &["How do I install, configure and run it?"], None),
+        row(
+            "Engineering",
+            "Architecture",
+            &["How is it structured?", "How do the parts interact?", "How does data move through it?"],
+            None,
+        ),
+        row("Engineering", "Project map", &["Where does everything live?"], None),
+        row("Engineering", "Refunds", &[feature], None),
+        row("Engineering", "Idempotency keys", &[feature], None),
+        row("Engineering", "Ledger postings", &[feature], None),
+        row("Engineering", "Webhooks", &[feature], None),
+        row("Engineering", "Configuration", &["What settings and environment variables are there?"], None),
+        row(
+            "Engineering",
+            "Dependencies",
+            &["Which outside services and key libraries does it rely on, and what for?"],
+            None,
+        ),
+        row("Engineering", "Decisions", &["What significant choices were made, and why?"], None),
+        row("Process", "Testing", &["How do I run the tests and check a change?"], None),
+        row("Process", "Contributing", &["What conventions should I follow?"], None),
+        row(
+            "Process",
+            "Release and deployment",
+            &["How is it built, released and deployed?"],
+            Some("The repository has no build or deploy files."),
+        ),
+        row(
+            "Operations",
+            "Troubleshooting",
+            &["What known problems exist, and how are they fixed?"],
+            Some("No document or commit describes one."),
+        ),
+    ];
+    Proposed {
+        copy: CleanCopy {
+            repo: "/home/kk/Code/payments-api".into(),
+            root: "/home/kk/.cache/slice/wiki/payments-api".into(),
+            branch: "main".into(),
+            commit: COMMIT.into(),
+        },
+        runner: runner(),
+        place: crate::views::review::job::HERE.into(),
+        project_kind: "TypeScript web service".into(),
+        rows,
+        jobs: Vec::new(),
+        minutes: Some((12, 20)),
+    }
+}
+
+/// The run that writes [`proposed`]'s pages, `done` of them written. The ids are [`written`]'s.
+pub fn record(now: u64, done: usize) -> Record {
+    let removed = |sentence: &str, instead: &str, why| Removed {
+        sentence: sentence.into(),
+        instead: instead.into(),
+        why,
+    };
+    let pages: Vec<PageRun> = proposed()
+        .rows
+        .into_iter()
+        .filter(|r| r.on)
+        .enumerate()
+        .map(|(i, r)| PageRun {
+            id: PageId(101 + i as u64),
+            order: i as u32,
+            state: if i >= done {
+                PageState::Waiting
+            } else {
+                PageState::Done {
+                    removed: match i {
+                        1 => vec![removed(
+                            "The sandbox key is shared by the whole team, so ask before you rotate it.[^4]",
+                            "",
+                            RemovedWhy::QuoteNotFound,
+                        )],
+                        4 => vec![
+                            removed(
+                                "The worker retries five times because the ledger is usually back within a minute.[^2]",
+                                "The worker retries five times.[^2]",
+                                RemovedWhy::ReasonNotStated,
+                            ),
+                            removed(
+                                "Refunds over €10,000 wait for a second approval in the `finance` queue.[^7]",
+                                "",
+                                RemovedWhy::SourceGone,
+                            ),
+                        ],
+                        _ => Vec::new(),
+                    },
+                }
+            },
+            plan: r.plan,
+        })
+        .collect();
+    let job = |kind, input, cached, output, secs| JobUse {
+        kind,
+        usage: Some(Usage { input, cached, output }),
+        secs,
+        ok: true,
+    };
+    let mut jobs = vec![job(JobKind::Outline, 41_200, 310_000, 3_900, 96)];
+    for i in 0..done as u64 {
+        jobs.push(job(JobKind::Page, 38_000 + 900 * i, 420_000 + 7_000 * i, 5_200 + 130 * i, 118 + 4 * i));
+        jobs.push(job(JobKind::ReasonCheck, 9_400 + 200 * i, 22_000, 1_100, 31));
+    }
+    let all = pages.len();
+    Record {
+        started: now - 21 * 60,
+        finished: (done == all).then(|| now - 4 * 60),
+        runner: runner(),
+        branch: "main".into(),
+        commit: COMMIT.into(),
+        pages,
+        jobs,
+        stopped: None,
+    }
+}
+
+/// The first `n` pages [`record`] wrote.
+pub fn written(now: u64, n: usize) -> Vec<Page> {
+    let run = record(now, n);
+    let origin = || {
+        Origin::AutoWiki(Written {
+            prs: Vec::new(),
+            commit: COMMIT.into(),
+            tool: Harness::Claude,
+            model: None,
+        })
+    };
+    let page = |p: PageRun| {
+        let refunds = p.plan.title == "Refunds";
+        let body = if refunds { REFUNDS.to_owned() } else { format!("{}\n", p.plan.questions.join(" ")) };
+        let text = Text {
+            title: p.plan.title.clone(),
+            body,
+            summary: format!("Write {}", p.plan.title),
+        };
+        let by = Signed {
+            name: "AutoWiki".into(),
+            initials: "AW".into(),
+            at: now - 6 * 60,
+        };
+        let mut page = Page::new(p.id, &p.plan.group, p.order, text, by, origin());
+        page.baseline = Some(COMMIT.into());
+        if refunds {
+            page.sources = refund_sources();
+            page.gaps = vec!["How long does a customer wait for a refund?".into()];
+        }
+        page
+    };
+    run.pages.into_iter().take(n).map(page).collect()
+}
+
+const REFUNDS: &str = r##"A refund returns all or part of a captured payment. The API records it, and a worker moves the money through the [[Ledger postings|ledger]].[^1]
+
+## How a refund runs
+
+1. `POST /refunds` checks the amount against what is left of the payment and stores the refund as `pending`.[^1]
+2. The worker picks it up and posts it to the ledger with the refund's id as the [[Idempotency keys|idempotency key]], so a retry can't pay twice.[^2][^3]
+3. When the ledger confirms, the refund turns `succeeded` and a webhook goes out.[^2]
+
+## What can go wrong
+
+| Failure | What happens |
+|---|---|
+| The ledger times out | The worker retries five times, then marks the refund `failed`.[^2] |
+| The amount is too high | The request is refused with `422`.[^1] |
+| A refund stays `pending` | The runbook says how to release it by hand.[^5] |
+
+Partial refunds came later, once merchants asked for them.[^4] Finance closes the books on the first working day, so refunds made that morning land in the old month.[^6]
+
+Support can see a refund's state in the dashboard.
+"##;
+
+fn refund_sources() -> BTreeMap<String, Source> {
+    let lines = |path: &str, start, end| Lines {
+        path: path.into(),
+        start,
+        end,
+        hash: String::new(),
+        commit: COMMIT.into(),
+    };
+    [
+        ("1", Source::Code(lines("src/refunds/create.ts", 14, 41))),
+        ("2", Source::Code(lines("src/refunds/worker.ts", 22, 30))),
+        ("3", Source::Commit { id: "4be07d5519c2aa".into() }),
+        ("4", Source::PullRequest { number: 1391 }),
+        ("5", Source::Document(lines("docs/runbooks/refund-failures.md", 8, 19))),
+        (
+            "6",
+            Source::Note(Note {
+                text: "Finance closes the books on the first working day of the month.".into(),
+                by: "kk".into(),
+                on: "2026-12-23".into(),
+            }),
+        ),
+    ]
+    .into_iter()
+    .map(|(id, source)| (id.to_owned(), source))
+    .collect()
+}
+
+/// The lines behind source 2 of [`written`]'s Refunds.
+pub fn excerpt() -> Excerpt {
+    Excerpt {
+        first: 19,
+        lines: r##"const MAX_ATTEMPTS = 5;
+
+/** Posts one pending refund to the ledger. */
+export async function settle(refund: Refund, ledger: Ledger) {
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const reply = await ledger.post(refund, { idempotencyKey: refund.id });
+    if (reply.ok) return mark(refund, "succeeded");
+    await sleep(backoff(attempt));
+  }
+  // Someone has to look at it: see the refund failures runbook.
+  return mark(refund, "failed");
+}
+
+export function backoff(attempt: number): number {"##
+            .lines()
+            .map(str::to_owned)
+            .collect(),
+    }
 }
 
 #[cfg(test)]

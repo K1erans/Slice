@@ -9,6 +9,7 @@ use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Kit};
 use slice_core::wiki::{Page, age};
 
+use super::sources::{author_mark, made_with};
 use super::{back_to_page, restore};
 use crate::autowiki::now;
 use crate::icons;
@@ -228,7 +229,7 @@ fn revision_row(page: &Page, i: usize, selected: bool, k: &Kit) -> El {
         .w_full()
         .gap(8.0)
         .items_center()
-        .child(text(format!("{} · {when} · Revision {}", r.author, i + 1)).font(ty::META).color(m.fg_muted).truncate().grow(1.0).shrink().min_w(0.0))
+        .child(text(format!("{}{} · {when} · Revision {}", r.author, made_with(r), i + 1)).font(ty::META).color(m.fg_muted).truncate().grow(1.0).shrink().min_w(0.0))
         .child(diff::stats(f.additions(), f.deletions()));
     let id = r.id;
     let e = row()
@@ -239,7 +240,7 @@ fn revision_row(page: &Page, i: usize, selected: bool, k: &Kit) -> El {
         .py(8.0)
         .gap(10.0)
         .items_center()
-        .child(ui::avatar(&r.author_initials, 24.0, true))
+        .child(author_mark(r, 24.0))
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(top).child(meta))
         .on_press(move |s: &mut State| s.autowiki_ui.revision = Some(id));
     ui::pages_list_option(e, k, selected).press_on_return()

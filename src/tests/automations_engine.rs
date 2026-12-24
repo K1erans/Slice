@@ -2,13 +2,14 @@
 //! run queue and its cap, cancel on new commits, door waits, the files cache and the off-page refresh. Actions run on
 //! a fake worker (`Runtime.worker`), so no harness starts.
 use super::*;
-use crate::automations::engine::{self, MAX_RUNNING};
+use crate::automations::engine;
 use crate::automations::eval::Verdict;
 use crate::automations::store::{Outcome, Rules};
 use crate::automations::work::Target;
 use crate::automations::{Action, Condition, Event, Job, Rule};
 use crate::guide::DoorKind;
 use crate::jobs::Trigger;
+use crate::slots::MAX_RUNNING;
 use crate::state::Route;
 use crate::views::pull_requests::REFRESH_SECS;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1230,5 +1231,31 @@ fn merged_while_waiting(opened: Opened) {
     run(&mut rt, 0.3);
     assert!(fake.calls().is_empty(), "{:?}", fake.heads());
     assert_eq!(done(&rt.state), 0);
+    fs::remove_file("changed").unwrap();
+}
+
+one!(a_queued_run_goes_before_a_wiki_page, before_wiki);
+
+/// Both places are taken by wiki pages: the run queues, and gets the next free place before a page that waited longer.
+fn before_wiki(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = Fake::held(&mut rt);
+    connect(&mut rt);
+    save(&mut rt, vec![rule("push", Event::Pushed, vec![])]);
+    let slots = rt.state.local.slots.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (one, two) = (slots.wait(&cancel).unwrap(), slots.wait(&cancel).unwrap());
+    let (send, page) = std::sync::mpsc::channel();
+    let flag = cancel.clone();
+    std::thread::spawn(move || send.send(slots.wait(&flag)));
+    push(&mut rt);
+    assert_eq!(count(&rt.state, &Outcome::Queued), 1);
+    drop(one);
+    wait(&mut rt, "the run", |s| count(s, &Outcome::Running) == 1);
+    assert!(page.try_recv().is_err(), "the page still waits");
+    drop(two);
+    assert!(page.recv_timeout(Duration::from_secs(10)).unwrap().is_some());
+    fake.release();
+    wait(&mut rt, "the run to finish", |s| done(s) == 1);
     fs::remove_file("changed").unwrap();
 }

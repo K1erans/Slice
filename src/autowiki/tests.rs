@@ -5,6 +5,35 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+/// Changes that wait until they landed.
+impl Wiki {
+    pub(crate) fn create(&mut self, page: Page) -> Result<(), Refusal> {
+        self.now(Ask::Create(Box::new(page)))
+    }
+
+    pub(crate) fn change(
+        &mut self,
+        id: PageId,
+        base: u32,
+        change: impl FnOnce(&mut Page) + Send + 'static,
+    ) -> Result<(), Refusal> {
+        let change = Box::new(change);
+        self.now(Ask::Edit { id, base, change })
+    }
+
+    pub(crate) fn delete(&mut self, id: PageId, base: u32) -> Result<(), Refusal> {
+        self.now(Ask::Delete { id, base })
+    }
+
+    fn now(&mut self, ask: Ask) -> Result<(), Refusal> {
+        self.start(ask, Slot::default());
+        match self.landed(true) {
+            Some(Landed::Change(result)) => result,
+            _ => panic!("a change lands as a change"),
+        }
+    }
+}
+
 fn text(title: &str, body: &str) -> Text {
     Text {
         title: title.into(),
@@ -457,4 +486,44 @@ fn a_page_that_cant_be_read_for_now_stays_as_last_seen() {
     allow(file.parent().unwrap(), 0o700);
     wiki.reload();
     assert_eq!(wiki.trouble(), &Trouble::default());
+}
+
+#[test]
+fn a_damaged_page_waits_for_another_windows_save_but_not_for_long() {
+    let config = tempfile::tempdir().unwrap();
+    let mut wiki = open(config.path());
+    let home = page("Home");
+    let id = home.id;
+    wiki.create(home).unwrap();
+    fs::write(page_file(config.path(), id), "{").unwrap();
+    let lock = fs::File::options()
+        .write(true)
+        .open(folder(config.path()).join("lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let start = std::time::Instant::now();
+    wiki.reload();
+    assert!(start.elapsed().as_millis() < 1000);
+    assert!(wiki.trouble().hides(id) && wiki.trouble().set_aside.is_empty());
+    assert_eq!(titles(&wiki), ["Home"], "as last seen");
+    drop(lock);
+    wiki.reload();
+    assert_eq!(wiki.trouble().set_aside, [format!("{id}.json.bad")]);
+    assert!(wiki.pages.is_empty());
+}
+
+#[test]
+fn a_save_that_breaks_the_writer_is_told_and_the_next_one_works() {
+    let config = tempfile::tempdir().unwrap();
+    let mut wiki = open(config.path());
+    let home = page("Home");
+    let id = home.id;
+    wiki.create(home).unwrap();
+    let change = Box::new(|_: &mut Page| panic!("on purpose"));
+    wiki.start(Ask::Edit { id, base: 1, change }, Slot::default());
+    assert!(matches!(wiki.landed(true), Some(Landed::Stopped)));
+    assert!(!wiki.busy());
+    wiki.change(id, 1, |p| p.edit(text("Home", "second\n"), by("kk")))
+        .unwrap();
+    assert_eq!(wiki.page(id).unwrap().body(), "second\n");
 }

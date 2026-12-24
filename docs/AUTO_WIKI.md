@@ -21,10 +21,10 @@ It has three parts:
 | 3 | Slice finds the affected pages with ordinary code first. The AI then judges that list and can add to it, with a reason. |
 | 4 | "No change needed" is a normal result. It's logged with its reason. |
 | 5 | AI jobs stay read-only, as they are today. The coding tool returns edits, and Slice checks and saves them. |
-| 6 | Jobs read a clean copy of the default branch, never your working checkout. Your current branch, uncommitted work and untracked files such as `.env` stay out of it. |
+| 6 | Jobs read a clean copy of the default branch, never your working checkout. Your current branch, uncommitted work and untracked files such as `.env` stay out of it. Claude Code can read files in that copy and nowhere else. Codex can't be held to it: it reads whatever its read-only sandbox can read, which is most of the disk. |
 | 7 | AutoWiki never overwrites a page a person has edited. It offers a diff instead. |
 | 8 | Each page records its own commit and sources. If one page fails, only that page falls behind. |
-| 9 | A reason ("why") needs a source that states it: a PR, a commit message, a document in the repository, a comment in the code or a note from you. Without one, the page leaves the reason out. A reason taken from a code comment is checked again whenever the code around that comment changes. |
+| 9 | A reason ("why") needs a source that states it: a PR, a commit message, a document in the repository, a comment in the code, a YAML file under `.github` or a note from you. Without one, the page leaves the reason out. A reason taken from a code comment is checked again whenever the code around that comment changes. |
 | 10 | Generation runs in Slice, through your own Claude Code or Codex sign-in. Merges made while Slice is closed are caught up when it reopens. |
 | 11 | Pages are saved on your device first. Sharing them with a team comes [later](#later). |
 | 12 | Page titles and groups don't change during an update. New pages, renames and archiving are always proposals. |
@@ -81,7 +81,7 @@ The IDs match the ones we discussed. Tickets use `WK-`.
 2. **Plan.** One AI job looks at the repository and the setup, and returns an outline.
 3. **Confirm.** You see the outline and can remove pages, rename them or change their questions. Nothing is written until you press **Generate wiki**.
 4. **Write.** One AI job per page, at most two at once (the limit Automations uses today). Finished pages appear straight away.
-5. **Check and save.** Each page goes through the [checks](#checks-before-saving), including a second, short AI job that looks for reasons without a source, and is saved by itself. If you stop halfway, you keep the finished pages and can resume.
+5. **Check and save.** Each page goes through the [checks](#checks-before-saving), including a second, short AI job that looks for reasons without a source, and is saved by itself. If you stop halfway, you keep the finished pages and can resume. Until you resume or dismiss it, **Generate wiki** in any window shows that wiki, so no page is paid for twice.
 
 ### Updating after a merge
 
@@ -140,8 +140,8 @@ PR #1524 raises the default ledger timeout from 5 to 8 seconds. Its description 
 
 | Check | If it fails |
 | --- | --- |
-| Every cited file and line range exists at the target commit | That citation is dropped. A statement left with no source is removed. |
-| A stated reason cites a PR, commit, document, code comment or project note, and the cited lines state it | If the words are nearby or elsewhere in that file, the citation is corrected. If nothing states it, the reason is removed. |
+| Every cited file and line range exists at the target commit | A range that runs past the end of the file is shortened to it, because jobs are often one line off there. Any other citation like that is dropped. A statement left with no source is removed, but a line that introduces a list, table or code block only loses its marker. |
+| A stated reason cites a PR, commit, document, code comment, project note or YAML file under `.github` (issue forms, workflow messages), and the cited lines state it. Text anywhere else in code or settings, such as an error message, doesn't count. | If the words are nearby or elsewhere in that file, the citation is corrected. If nothing states it, the reason is removed. |
 | Each replacement matches the current text exactly once | The page is retried once, then marked failed. |
 | `[[Page links]]` resolve | New dead links are removed. Links you wrote stay amber, as today. |
 | Commands in code blocks appear in the repository or in a project note | The command is marked **Not checked**. |
@@ -155,7 +155,9 @@ After a page is written, created or edited, and before it's saved, a second AI j
 
 - The job also gets a few lines on each side of every cited range, because a citation often stops just short of the comment it rests on. When the words are there, Slice widens the citation.
 - Slice searches everything a source holds, HTML comments included. If the job says a sentence is stated but Slice can't find the quoted words, it asks once more before removing anything.
+- The second answer only settles the words Slice couldn't find, one answer for each quote. With fewer answers than quotes, the sentence still loses its reasons, and keeps what the second answer says may stay. A reason that the first answer called unstated still goes.
 - When a sentence goes, the text around it must still read properly, and its source marker stays if another sentence relies on it.
+- When a line that introduces a list, table or code block goes, what it introduces goes too, with the paragraphs and tables inside a list's items. Without "Never do these:", the list would say the opposite.
 - Removed sentences are listed with the run, so a person can put one back.
 - If the job fails, the page isn't saved as finished. It's retried once, then marked failed.
 
@@ -193,11 +195,11 @@ One folder per repository in Slice's config folder, written the way AI job resul
 | File | Holds |
 | --- | --- |
 | `setup.yml` | The [setup](#setup-file) |
-| `wiki.json` | Default branch, last commit processed, paused or not |
-| `pages/<id>.json` | Title, group, questions, baseline, sources, revisions, pending proposal, rejected changes |
+| `wiki.json` | Default branch and last commit processed. Paused or not comes with updates after merges |
+| `pages/<id>.json` | Title, group, questions, baseline, sources, reasons (each with its source's words and the lines of the comment it comes from), questions the repository doesn't answer, revisions, pending proposal, rejected changes |
 | `drafts/<id>.json` | An edit a person hasn't saved yet, with a `.lock` beside it while a window holds it |
 | `lock` | Held while a page is written, so two windows can't overwrite each other |
-| `updates/<n>.json` | PRs covered, a page check and reason for each page, failures, time taken and usage |
+| `updates/<n>.json` | The first wiki: its planned pages, how each one went, what the checks removed, and each AI job's time and usage. An update adds the PRs covered, and a page check and reason for each page. |
 
 Each revision gains an **origin**: a person, AutoWiki (with the PRs, commit, coding tool and model), an accepted proposal, or a restore. This is what decides whether a page is yours.
 
@@ -240,7 +242,7 @@ Open AutoWiki, press **Generate wiki**, check the outline, confirm. No prompts t
 | Pages per update without asking | 8 | 1 to 40 |
 | Automatic updates per day | 6 | 1 to 24 |
 | Coding tool, model and effort | Your preferred tool | Any connected one |
-| Skipped paths | Lock files, generated files | Your own patterns |
+| Skipped paths | Lock files, generated files | Your own patterns. Jobs are told to leave those files alone, and no page can cite them |
 
 The numbers are starting points to adjust after WK-02 and WK-24.
 

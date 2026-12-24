@@ -702,8 +702,9 @@ The repository's wiki, GitHub-wiki style. Pages are Markdown with `[[Page]]`
 links; every save is a revision. The model is `slice_core::wiki`. `State::autowiki`
 (`src/autowiki.rs`) holds the pages and saves a real repository's to the config
 folder; the demo workspace keeps its sample pages (`src/mock_autowiki.rs`) in
-memory. Code: `views/autowiki.rs` (+ `markup`, `editor`, `drafts`, `history`
-submodules). Keys are `autowiki/…`.
+memory. A coding tool can write the first pages (`src/autowiki/first.rs`).
+Code: `views/autowiki.rs` (+ `markup`, `sources`, `setup`, `progress`, `editor`,
+`drafts`, `history` submodules). Keys are `autowiki/…`.
 - Middle list: "Find a page" filter (/; titles first, then body matches with the
   matching line under the title) and a neutral "New page" button. Pages are
   grouped by section (Start here, Engineering, Process, Operations; new pages
@@ -718,6 +719,26 @@ submodules). Keys are `autowiki/…`.
   exist are underlined fg. Links to missing pages are amber; clicking one asks
   "Create “X”?" and opens the editor with that title. An "On this page" rail
   of headings shows when the detail is 860px wide or more.
+- Sources: a `[^id]` marker in a page's text draws as a small raised number,
+  numbered in the order they first appear, in lists and tables too. It is
+  `fg_muted`, and the lines keep their height. Pressing it scrolls to its row
+  under the page and marks the row briefly. A marker without a source stays as
+  typed. The rail, search and its lines treat markers the same way: gone with a
+  source, as typed without one. `[[links]]` never show one, and the editor's
+  Preview draws them as the page does. A page with more than 500 numbers, or a
+  word with more than 24 links and styles, is plain from there: drawing it must
+  not hold up the app.
+- The Sources list ends the page, under a rule: number, kind icon, then the mono
+  path and lines with the short commit, "#123", a commit's short id, or "Note
+  from kk, 23 Dec 2026" with what it says. A file row opens its lines in place,
+  highlighted, with the cited ones marked, Copy path and Open on GitHub. Pull
+  requests and commits open on GitHub. "3 statements have no source" sits right
+  of the heading, muted. What the repository couldn't answer is one muted line
+  above the list.
+- A page AutoWiki wrote says "Managed by AutoWiki · From main at a1b2c3d" under
+  its byline; after a person's edit it says "Your page". AutoWiki's mark is the
+  wiki icon in an outlined square, never initials in a circle, so it doesn't look
+  like a person in the byline or in History.
 - Editor (edit and new page): title field, Write | Preview tabs, a mono
   Markdown textarea, and a bottom bar with the edit summary, Cancel (Esc; asks
   before discarding changes) and Save page / Create page (Ctrl+S).
@@ -735,10 +756,38 @@ submodules). Keys are `autowiki/…`.
   +/−). The picked revision's change shows in the shared `diff::file_diff`
   (Split | Unified in the toolbar). "Restore this revision" saves the old text
   as a new revision. Esc goes back to the page.
-- Empty wiki: "This AutoWiki is empty" with "Create the first page".
+- Empty wiki: "This AutoWiki is empty". A real repository offers Generate wiki
+  (the accent) beside "Create the first page", over three numbered steps that say
+  which tool runs, that it reads the default branch, and that it proposes before
+  it writes. Without a tool, a warning says what is missing, with Open Settings.
+  The demo workspace has only "Create the first page".
+- A wiki with pages and no run has a quiet row at the foot of the list, "Generate
+  a wiki…". After a run the row is "How this wiki was written", until no page
+  AutoWiki wrote is left.
+- Planning: the tool's latest steps in a mono card, with Cancel. A failure says
+  why, with Try again. The list pane is hidden while an empty wiki is planned.
+- Proposed pages: one size line (pages, AI jobs, tool, time), then rows by group:
+  checkbox, name, questions, pencil. A name of 34 characters fits where the row
+  has two columns. A page left out is unchecked and says why.
+  The pencil opens the name and questions in place. A problem shows in red under
+  its row and turns Generate wiki off. The header and the footer stay while the
+  rows scroll. Nothing else is asked here.
+- Writing: a strip above the list says "Writing 6 of 13" with a thin bar and
+  Stop, on any page. Pressing it opens the run: a row for each page, the
+  sentences the checks removed in full with why and Copy, and what the jobs used.
+  Pages open from the list as they finish.
+- Paused: the strip says "Paused at 5 of 13". The run says why, with Resume (the
+  accent) and Dismiss. Another window's run shows its pages without buttons.
+  Generate wiki shows a stopped wiki too, instead of proposing pages again.
 - Scenes: `autowiki`, `autowiki-edit`, `autowiki-preview`, `autowiki-history`,
   `autowiki-new`, `autowiki-empty`, `autowiki-search-empty`,
-  `autowiki-missing-link`, `autowiki-overtaken`.
+  `autowiki-missing-link`, `autowiki-overtaken`. Making a wiki: `autowiki-start`,
+  `autowiki-no-tool`, `autowiki-by-hand`, `autowiki-planning`,
+  `autowiki-no-plan`, `autowiki-setup`, `autowiki-setup-edit`,
+  `autowiki-setup-problem`, `autowiki-writing-first`, `autowiki-writing`,
+  `autowiki-writing-read`, `autowiki-paused`, `autowiki-elsewhere`,
+  `autowiki-finished`. Its pages: `autowiki-page`, `autowiki-sources`,
+  `autowiki-written-history`.
 
 ### API Bot (Route::ApiBot)
 

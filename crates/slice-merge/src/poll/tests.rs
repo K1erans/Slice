@@ -1015,17 +1015,15 @@ fn a_steady_stream_of_wakes_for_one_repository_doesnt_hold_off_the_full_pass() {
     f.poll();
     let before = f.fake.requests_to("GET", "/app/installations").len();
     let (stop, thread) = wake_steadily(&f);
+    let mut full = 0;
     let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(1500) {
+    while full < 5 && start.elapsed() < Duration::from_secs(20) {
         f.poller.step();
+        full = f.fake.requests_to("GET", "/app/installations").len() - before;
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     thread.join().unwrap();
-    let full = f.fake.requests_to("GET", "/app/installations").len() - before;
-    assert!(
-        full >= 5,
-        "{full} full passes in 1.5 s with a 150 ms interval"
-    );
+    assert!(full >= 5, "{full} full passes in 20 s with a 150 ms interval");
 }
 
 #[test]

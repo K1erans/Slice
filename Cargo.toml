@@ -34,6 +34,10 @@ tempfile = "3"
 slice-core = { path = "crates/slice-core", features = ["fixture"] }
 tempfile = "3"
 
+# Rune lays out and paints text in the test suites. Unoptimized, one layout test burned 18 CPU minutes, now 83 seconds.
+[profile.dev.package."*"]
+opt-level = 2
+
 # Rune is pre-release and pinned to one `dev` rev. Cargo does not inherit
 # [patch.crates-io] from a git dependency, so these mirror Rune's root
 # Cargo.toml at the SAME url + rev. Bump all of them together.

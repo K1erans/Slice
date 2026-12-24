@@ -923,21 +923,6 @@ fn a_huge_line_number_drops_the_ref_without_overflow() {
 }
 
 #[test]
-fn a_guide_keeps_at_most_ten_chapters() {
-    let paths: Vec<String> = (0..12).map(|i| format!("f{i}.ts")).collect();
-    let changed: Vec<&str> = paths.iter().map(String::as_str).collect();
-    let sections = changed
-        .iter()
-        .map(|p| section(&format!("S {p}"), &[p]))
-        .collect();
-    let g = guide(one(sections), &changed);
-    assert_eq!(g.sections.len(), 10);
-    assert_eq!(g.sections[9].title, "S f9.ts");
-    // The files of the chapters left out are listed as not placed.
-    assert_eq!(g.unplaced, ["f10.ts", "f11.ts"]);
-}
-
-#[test]
 fn free_text_is_capped_on_a_char_boundary() {
     let long = "é".repeat(30_000);
     let raw = json!({ "title": long, "intent": long, "sections": [

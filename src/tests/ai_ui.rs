@@ -161,7 +161,7 @@ pub(crate) fn wait(rt: &mut Runtime<State>, what: &str, done: impl Fn(&Runtime<S
     let start = Instant::now();
     while !done(rt) {
         assert!(
-            start.elapsed() < Duration::from_secs(20),
+            start.elapsed() < Duration::from_secs(60),
             "timed out waiting for {what}"
         );
         std::thread::sleep(Duration::from_millis(10));

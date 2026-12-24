@@ -8,6 +8,8 @@ use std::path::Path;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod wiki;
+
 /// A `serve` running on pipes, with the client's ends.
 struct Session {
     input: Option<PipeWriter>,

@@ -6,9 +6,12 @@
 //! | `drafts/<id>.json` | An edit someone hasn't saved yet. Each open editor has its own, so windows never share one |
 //! | `drafts/<id>.lock` | Locked by the window that has the draft open; the system unlocks it if Slice dies |
 //! | `lock` | Locked while a page is read, compared and written, so two windows can't both win |
+//! | `setup.yml`, `updates/<n>.json`, `wiki.json` | The setup, and the runs that write pages ([`runs`]) |
 //!
 //! Files are private and replaced whole. Each says its `version`. One from a newer Slice is left alone; one that
 //! doesn't parse is renamed to a free `.bad` name, never overwritten; one that can't be read stays where it is.
+
+mod runs;
 
 use crate::local::Location;
 use serde::de::DeserializeOwned;
@@ -21,9 +24,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{changed, title_free};
+pub use runs::{Processed, RunFile};
 
 /// How long a save waits for another window's. Theirs takes milliseconds, unless that Slice hangs.
-const WAIT: Duration = Duration::from_secs(2);
+/// Longer in tests, where drawing a few frames meanwhile can take a second on a busy machine.
+const WAIT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 2 });
+/// The same for setting a damaged file aside, which also happens on the interface thread. The next read tries again.
+const SHORT_WAIT: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -165,21 +172,25 @@ impl Store {
         };
         let mut pages = Vec::new();
         for (id, path) in files {
-            match read_page(&path, id) {
+            let found = match read_page(&path, id) {
+                Found::Damaged => match self.set_aside(&path, |path| read_page(path, id)) {
+                    Ok(found) => found,
+                    Err(kept) => {
+                        trouble.set_aside.push(kept);
+                        continue;
+                    }
+                },
+                found => found,
+            };
+            match found {
                 Found::Good(page) => pages.push(page),
                 Found::Newer => trouble.newer.push(id),
-                Found::Nothing => {}
+                Found::Nothing | Found::Damaged => {}
                 Found::Unread(e) => {
                     trouble.add_files(Vec::new(), vec![reason(&e)]);
                     trouble.hidden.push(id);
                     pages.extend(known.iter().find(|p| p.id == id).cloned());
                 }
-                Found::Damaged => match self.set_aside(&path, |path| read_page(path, id)) {
-                    // Another window replaced it meanwhile.
-                    Ok(Found::Good(page)) => pages.push(page),
-                    Ok(_) => {}
-                    Err(kept) => trouble.set_aside.push(kept),
-                },
             }
         }
         (pages, trouble)
@@ -189,6 +200,12 @@ impl Store {
         let _lock = self.lock()?;
         title_free(&self.readable_pages(), page)?;
         self.write_page(page)
+    }
+
+    /// The title of another page that keeps page `id` from being called `title`.
+    pub fn title_taken(&self, id: PageId, title: &str) -> Option<String> {
+        let pages = self.readable_pages();
+        super::title_holder(&pages, id, title).map(|p| p.title().to_owned())
     }
 
     /// The page as saved, with `change` made to what is on disk now.
@@ -314,15 +331,21 @@ impl Store {
         Ok(())
     }
 
-    /// Renames the damaged file at `path`, unless `again` finds that another window replaced it. `Err` is the name
-    /// it was kept under.
+    /// Renames the damaged file at `path`, unless `again` finds that another window replaced it, or one is saving
+    /// right now. `Err` is the name it was kept under.
     fn set_aside<T>(
         &self,
         path: &Path,
         again: impl Fn(&Path) -> Found<T>,
     ) -> Result<Found<T>, String> {
-        let Ok(_lock) = self.lock() else {
-            return Err(file_name(path));
+        let _lock = match self.lock_within(SHORT_WAIT) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                return Ok(Found::Unread(io::Error::other(
+                    "another Slice window is saving",
+                )));
+            }
+            Err(_) => return Err(file_name(path)),
         };
         match again(path) {
             Found::Damaged => Err(keep_aside(path)),
@@ -332,22 +355,25 @@ impl Store {
 
     /// Keeps other windows from changing pages until it is dropped.
     fn lock(&self) -> Result<Lock, Refusal> {
+        self.lock_within(WAIT)?.ok_or_else(|| {
+            Refusal::Failed("another Slice window is busy saving; try again".into())
+        })
+    }
+
+    /// `None` when another window still has the lock after `wait`.
+    fn lock_within(&self, wait: Duration) -> Result<Option<Lock>, Refusal> {
         fs::create_dir_all(&self.dir).map_err(|e| failed(&e))?;
         let lock = Lock::open(&self.dir.join("lock")).map_err(|e| failed(&e))?;
         let start = Instant::now();
         loop {
             match lock.0.try_lock() {
-                Ok(()) => return Ok(lock),
-                Err(TryLockError::WouldBlock) if start.elapsed() < WAIT => {
+                Ok(()) => return Ok(Some(lock)),
+                Err(TryLockError::WouldBlock) if start.elapsed() < wait => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(TryLockError::WouldBlock) => {
-                    return Err(Refusal::Failed(
-                        "another Slice window is busy saving; try again".into(),
-                    ));
-                }
+                Err(TryLockError::WouldBlock) => return Ok(None),
                 // A file system without locks: comparing revisions still catches all but a tie within milliseconds.
-                Err(TryLockError::Error(_)) => return Ok(lock),
+                Err(TryLockError::Error(_)) => return Ok(Some(lock)),
             }
         }
     }

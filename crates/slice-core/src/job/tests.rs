@@ -5,6 +5,9 @@ use crate::harness::tests::Scripts;
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Instant};
 
+mod clean_copy;
+mod usage;
+
 const WAIT: Duration = Duration::from_secs(10);
 
 fn request(harness: Harness, cwd: &Path) -> JobRequest {
@@ -231,7 +234,8 @@ fn claude_streams_progress_then_the_structured_result() {
         results(&got),
         [&JobOutput {
             structured: Some(json!({"title": "T"})),
-            text: r#"{"title":"T"}"#.into()
+            text: r#"{"title":"T"}"#.into(),
+            usage: None,
         }]
     );
     job.close();
@@ -814,7 +818,8 @@ fn codex_streams_progress_then_the_structured_result() {
         results(&got),
         [&JobOutput {
             structured: Some(json!({"title": "T"})),
-            text: r#"{"title":"T"}"#.into()
+            text: r#"{"title":"T"}"#.into(),
+            usage: None,
         }]
     );
     job.close();
@@ -866,7 +871,8 @@ fn codex_text_only_and_near_json_answers() {
         out,
         JobOutput {
             structured: None,
-            text: "```json\n{\"title\": \"T\",}\n```".into()
+            text: "```json\n{\"title\": \"T\",}\n```".into(),
+            usage: None,
         }
     );
 
@@ -1174,7 +1180,8 @@ fn claude_denies_credential_folders_where_the_environment_moves_them() {
             env.iter()
                 .find(|(k, _)| *k == var)
                 .map(|(_, v)| v.to_string())
-        });
+        })
+        .unwrap();
         let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
         args[at + 1]
             .split(',')
@@ -1324,7 +1331,7 @@ fn rule_matches(rule: &str, tool: &str, input: &str) -> bool {
 fn policy_rules(policy: Policy, flag: &str) -> Vec<String> {
     let mut r = request(Harness::Claude, Path::new("/repo"));
     r.policy = policy;
-    let args = claude::args(&r, |_| None);
+    let args = claude::args(&r, |_| None).unwrap();
     let at = args.iter().position(|a| a == flag).unwrap();
     args[at + 1].split(',').map(String::from).collect()
 }
@@ -1336,7 +1343,7 @@ fn refused(policy: Policy, tool: &str, input: &str) -> bool {
 }
 
 fn allowed(policy: Policy, tool: &str, input: &str) -> bool {
-    policy_rules(policy, "--allowedTools")
+    policy_rules(policy.clone(), "--allowedTools")
         .iter()
         .any(|rule| rule == tool || rule_matches(rule, tool, input))
         && !refused(policy, tool, input)
@@ -1412,7 +1419,8 @@ fn claude_denies_slices_settings_where_the_environment_moves_them() {
         "SLICE_CONFIG_DIR" => Some("/srv/slice".into()),
         "XDG_CONFIG_HOME" => Some("/home/u/cfg/".into()),
         _ => None,
-    });
+    })
+    .unwrap();
     let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
     let denied: Vec<&str> = args[at + 1].split(',').collect();
     for rule in ["Read(//srv/slice/**)", "Read(//home/u/cfg/slice/**)"] {

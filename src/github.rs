@@ -191,7 +191,7 @@ fn files(endpoint: &str) -> Result<Vec<FileDiff>> {
         .collect()
 }
 
-fn slug(url: &str) -> Result<String> {
+pub(crate) fn slug(url: &str) -> Result<String> {
     let error = "Choose a Git checkout with a github.com origin (HTTPS or SSH).";
     let rest = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
         .into_iter()

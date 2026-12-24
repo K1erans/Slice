@@ -8,8 +8,13 @@ use slice_core::context::RepoContext;
 use slice_core::exec::{CommandOutput, OUTPUT_CAP};
 use slice_core::harness::HarnessStatus;
 use slice_core::inbox::Checkout;
-use slice_core::job::JobError;
+use slice_core::job::{JobError, JobOutput, Usage};
 use slice_core::protocol::{Request, Response};
+use slice_core::wiki::copy::CleanCopy;
+use slice_core::wiki::files::Excerpt;
+use slice_core::wiki::plan::{Outline, PAGE_LIMIT, Worked};
+use slice_core::wiki::write::WrittenPage;
+use slice_core::wiki::{Lines, Source};
 use std::collections::HashMap;
 
 /// The largest hunk start allowed when the file's text isn't in the reply: well inside
@@ -41,19 +46,15 @@ pub fn check(request: &Request, response: Response) -> Option<Response> {
         (Q::SignIn { .. }, A::SignIn(r)) => A::SignIn(valid(r, |_| true)?),
         (Q::Cancel { .. }, A::Cancelled) => A::Cancelled,
         // Shown as a line under the running guide: one plain line that can't read differently.
-        (Q::Job { .. }, A::JobProgress(line)) if progress(&line) => A::JobProgress(line),
-        (Q::Job { .. }, A::Job(r)) => A::Job(r.map_err(|e| JobError {
-            message: bounded(e.message),
-            ..e
-        })),
+        (
+            Q::Job { .. } | Q::Conversation { .. } | Q::WikiPlan { .. } | Q::WikiPage { .. },
+            A::JobProgress(line),
+        ) if progress(&line) => A::JobProgress(line),
+        (Q::Job { .. }, A::Job(r)) => A::Job(answered(r, output)?),
         (Q::Context { paths, .. }, A::Context(r)) => A::Context(valid(r, |c| context(c, paths))?),
         (Q::WorktreePatch { .. }, A::WorktreePatch(r)) => A::WorktreePatch(valid(r, |f| diffs(f))?),
-        (Q::Conversation { .. }, A::JobProgress(line)) if progress(&line) => A::JobProgress(line),
-        (Q::Conversation { .. }, A::Answer(output)) => A::Answer(output),
-        (Q::Conversation { .. }, A::Conversation(r)) => A::Conversation(r.map_err(|e| JobError {
-            message: bounded(e.message),
-            ..e
-        })),
+        (Q::Conversation { .. }, A::Answer(o)) if output(&o) => A::Answer(o),
+        (Q::Conversation { .. }, A::Conversation(r)) => A::Conversation(answered(r, |_| true)?),
         (Q::Turn { .. }, A::Turn(r)) => A::Turn(valid(r, |_| true)?),
         (Q::Close { .. }, A::Closed) => A::Closed,
         (Q::RunCommand { .. }, A::RunCommand(r)) => A::RunCommand(valid(r, command)?),
@@ -62,6 +63,13 @@ pub fn check(request: &Request, response: Response) -> Option<Response> {
             id.as_deref().is_none_or(slice_core::context::session_id)
         })?),
         (Q::Commits { .. }, A::Commits(r)) => A::Commits(valid(r, |c| commits(c))?),
+        (Q::WikiCopy { .. }, A::WikiCopy(r)) => A::WikiCopy(valid(r, clean_copy)?),
+        (Q::WikiRemove { .. }, A::WikiRemove(r)) => A::WikiRemove(valid(r, |_| true)?),
+        (Q::WikiPlan { .. }, A::WikiPlan(w)) => A::WikiPlan(worked(w, outline)?),
+        (Q::WikiPage { .. }, A::WikiPage(w)) => A::WikiPage(worked(w, page)?),
+        (Q::WikiLines { lines, .. }, A::WikiLines(r)) => {
+            A::WikiLines(valid(r, |e| excerpt(e, lines))?.map(shown))
+        }
         _ => return None,
     })
 }
@@ -70,6 +78,20 @@ fn valid<T>(result: Result<T>, ok: impl Fn(&T) -> bool) -> Option<Result<T>> {
     match result {
         Ok(value) => ok(&value).then_some(Ok(value)),
         Err(e) => Some(Err(bounded(e))),
+    }
+}
+
+/// [`valid`] for a job, whose error has a kind.
+fn answered<T>(
+    result: std::result::Result<T, JobError>,
+    ok: impl Fn(&T) -> bool,
+) -> Option<std::result::Result<T, JobError>> {
+    match result {
+        Ok(value) => ok(&value).then_some(Ok(value)),
+        Err(e) => Some(Err(JobError {
+            message: bounded(e.message),
+            ..e
+        })),
     }
 }
 
@@ -142,6 +164,138 @@ fn commits(commits: &[Commit]) -> bool {
         && commits
             .iter()
             .all(|c| sha(&c.sha) && c.files.is_empty() && c.stats.is_none())
+}
+
+/// A number Slice adds up over many jobs without overflowing: tokens, or seconds.
+fn addable(n: u64) -> bool {
+    n <= 1 << 40
+}
+
+fn usage(usage: &Option<Usage>) -> bool {
+    usage
+        .is_none_or(|u| [u.input, u.cached, u.output].into_iter().all(addable))
+}
+
+fn output(output: &JobOutput) -> bool {
+    usage(&output.usage)
+}
+
+/// A wiki request's jobs, and its result when there is one. The most jobs one request runs is far below 100.
+fn worked<T>(w: Worked<T>, ok: impl Fn(&T) -> bool) -> Option<Worked<T>> {
+    let jobs = w.jobs.len() <= 100 && w.jobs.iter().all(|j| addable(j.secs) && usage(&j.usage));
+    Some(Worked {
+        result: answered(w.result, ok)?,
+        jobs: jobs.then_some(w.jobs)?,
+    })
+}
+
+fn clean_copy(c: &CleanCopy) -> bool {
+    c.repo.is_absolute()
+        && c.root.is_absolute()
+        && sha(&c.commit)
+        && !c.branch.is_empty()
+        && plain(&c.branch, 255)
+}
+
+/// The most entries in any list of a wiki reply, well above what a page of any length needs.
+const ENTRIES: usize = 1000;
+/// The longest page body, in characters.
+const BODY: usize = 200_000;
+/// The longest sentence or quote, in characters.
+const SENTENCE: usize = 20_000;
+
+/// One line that names something: a title, a group, a question.
+fn name(s: &str) -> bool {
+    !s.trim().is_empty() && plain(s, 1000)
+}
+
+/// Markdown or a quote from a file: bounded, and no control characters but tabs and line ends.
+fn prose(s: &str, max: usize) -> bool {
+    s.chars().count() <= max
+        && !s
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+}
+
+/// A path from the repository's root that stays below it and reads as what it is.
+fn inside(path: &str) -> bool {
+    !path.is_empty()
+        && plain(path, 4096)
+        && !path.chars().any(slice_core::job::invisible)
+        && !path.starts_with('/')
+        && path.split('/').all(|part| part != "..")
+}
+
+fn outline(o: &Outline) -> bool {
+    plain(&o.project_kind, 1000)
+        && o.pages.len() <= PAGE_LIMIT
+        && o.pages.iter().all(|p| {
+            name(&p.title)
+                && name(&p.group)
+                && p.questions.len() <= 100
+                && p.questions.iter().all(|q| name(q))
+                && p.start_from.len() <= ENTRIES
+                && p.start_from.iter().all(|path| inside(path))
+        })
+        && o.left_out.len() <= 100
+        && o.left_out.iter().all(|l| plain(&l.reason, 1000))
+}
+
+fn page(p: &WrittenPage) -> bool {
+    prose(&p.body, BODY)
+        && [p.sources.len(), p.reasons.len(), p.gaps.len(), p.removed.len()]
+            .iter()
+            .all(|n| *n <= ENTRIES)
+        && p.sources
+            .iter()
+            .all(|(id, s)| !id.is_empty() && plain(id, 100) && source(s))
+        && p.reasons.iter().all(|r| {
+            prose(&r.text, SENTENCE)
+                && prose(&r.quote, SENTENCE)
+                && plain(&r.source, 100)
+                && r.comment.as_ref().is_none_or(cited)
+        })
+        && p.gaps.iter().all(|gap| prose(gap, SENTENCE))
+        && p.removed
+            .iter()
+            .all(|r| prose(&r.sentence, SENTENCE) && prose(&r.instead, SENTENCE))
+}
+
+fn source(s: &Source) -> bool {
+    match s {
+        Source::Code(lines) | Source::Document(lines) => cited(lines),
+        Source::PullRequest { .. } => true,
+        Source::Commit { id } => sha(id),
+        Source::Note(note) => {
+            prose(&note.text, SENTENCE) && plain(&note.by, 1000) && plain(&note.on, 100)
+        }
+    }
+}
+
+fn cited(l: &Lines) -> bool {
+    inside(&l.path)
+        && l.start >= 1
+        && l.start <= l.end
+        && u64::from(l.end) <= LINES
+        && plain(&l.hash, 128)
+        && sha(&l.commit)
+}
+
+/// Within what `slice_core::wiki::files::excerpt` gives for `asked`.
+fn excerpt(e: &Excerpt, asked: &Lines) -> bool {
+    e.first >= 1
+        && e.first <= asked.start.max(1)
+        && e.lines.len() <= 400
+        && e.lines.iter().all(|line| line.chars().count() <= 2000)
+}
+
+/// A file may hold any control character. Each but a tab shows as a mark, so none can change how the rest reads.
+fn shown(e: Excerpt) -> Excerpt {
+    let mark = |c: char| if c.is_control() && c != '\t' { '\u{fffd}' } else { c };
+    Excerpt {
+        lines: e.lines.iter().map(|l| l.chars().map(mark).collect()).collect(),
+        ..e
+    }
 }
 
 fn checkout(c: &Checkout) -> bool {

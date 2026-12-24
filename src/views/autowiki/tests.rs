@@ -4,6 +4,7 @@
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
 
 use super::*;
+use slice_core::wiki::{NEW_GROUP, Origin};
 
 fn app() -> Runtime<State> {
     let mut rt = App::new(crate::spec()).headless_runtime((1440.0, 900.0), Env::new(true, 1.0));
@@ -11,7 +12,19 @@ fn app() -> Runtime<State> {
     rt
 }
 
+/// Time passes, and what was asked of the disk by then lands.
 fn run(rt: &mut Runtime<State>, secs: f64) {
+    frames(rt, secs);
+    let start = std::time::Instant::now();
+    while rt.state.autowiki.busy() {
+        assert!(start.elapsed().as_secs() < 15, "the wiki's thread is stuck");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        frames(rt, 0.02);
+    }
+}
+
+/// Time passes, whatever the disk does.
+fn frames(rt: &mut Runtime<State>, secs: f64) {
     for _ in 0..(secs * 60.0).ceil() as usize {
         rt.frame(1.0 / 60.0);
     }
@@ -288,3 +301,12 @@ fn letter_keys_do_nothing_while_typing() {
 
 #[path = "tests/saved.rs"]
 mod saved;
+
+#[path = "tests/slow.rs"]
+mod slow;
+
+#[path = "tests/setup.rs"]
+mod setup_screens;
+
+#[path = "tests/sources.rs"]
+mod sources_below;

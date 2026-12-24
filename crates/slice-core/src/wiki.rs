@@ -13,7 +13,13 @@
 //! an older Slice would misread, or drop when it saves (a new [`Origin`], [`Source`], [`DefaultId`] or [`Harness`], a
 //! field that matters), needs a new [`VERSION`], which makes older Slices leave the file alone.
 
+mod ask;
+pub mod copy;
+pub mod files;
+pub mod plan;
 pub mod setup;
+pub mod text;
+pub mod write;
 
 use crate::harness::Harness;
 use serde::{Deserialize, Serialize};
@@ -85,6 +91,13 @@ pub struct Page {
     /// By the id in the text's `[^id]` markers. Holds every source any revision cites; ids are never reused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, Source>,
+    /// The reasons AutoWiki's newest text states, each with the words it rests on. A person's later edit doesn't
+    /// touch them, so a sentence may be gone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<Reason>,
+    /// Questions of this page that the repository didn't answer when it was last written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<String>,
     /// The one change waiting to be accepted, edited or rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposal: Option<Proposal>,
@@ -157,16 +170,13 @@ pub enum Source {
     Commit {
         id: String,
     },
-    /// A document in the repository, as it was at `commit`.
-    Document {
-        path: String,
-        commit: String,
-    },
+    /// Lines of a document in the repository (prose, not code).
+    Document(Lines),
     /// A project note, as it read when it was cited.
     Note(Note),
 }
 
-/// Lines of code at a commit.
+/// Lines of a file at a commit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lines {
     /// From the repository root.
@@ -177,6 +187,23 @@ pub struct Lines {
     /// Of the lines' text, so a later check can tell moved from changed.
     pub hash: String,
     pub commit: String,
+}
+
+/// Why something is the way it is, and the words that say so.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reason {
+    /// The sentence as it stands in the page, without its markers.
+    pub text: String,
+    /// The id in [`Page::sources`] of the source that states it.
+    pub source: String,
+    /// The words the reason check or the page job gave, which Slice found in the source. They may differ from it in
+    /// case, punctuation, comment signs, line breaks and Markdown marks, and leave some out at "…", so look them up as
+    /// [`write`] does or read [`Reason::comment`], and never compare them byte for byte.
+    pub quote: String,
+    /// The words are a comment in the code, on these lines. The reason is checked again whenever the code around
+    /// them changes, even when the comment doesn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<Lines>,
 }
 
 /// A change AutoWiki offers instead of making, because the page is someone's.
@@ -267,6 +294,8 @@ impl Page {
             questions: Vec::new(),
             baseline: None,
             sources: BTreeMap::new(),
+            reasons: Vec::new(),
+            gaps: Vec::new(),
             proposal: None,
             rejected: Vec::new(),
         };

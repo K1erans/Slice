@@ -2,14 +2,15 @@
 //! Markdown body, and a bottom bar with the edit summary, Cancel and Save page.
 //!
 //! Save adds a revision (or the page); Cancel, or Esc, with unsaved changes asks
-//! before throwing them away. Ctrl+S saves from any field.
+//! before throwing them away. Ctrl+S saves from any field. While a save is on its way the
+//! fields still take typing; Save and Cancel wait for it.
 
 use rune::{El, Key, KeyEvent, ScrollSpec, Span, TextEdit, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Field, Kit, SegmentedControl, TextArea, TextAreaMetrics, TextInput};
 use slice_core::wiki::{Page, PageId};
 
 use super::drafts::Autosave;
-use super::{cancel_edit, markup, open_link, overtaken, problem, save, title_error};
+use super::{cancel_edit, markup, overtaken, problem, save, title_error};
 use crate::app::keys;
 use crate::autowiki::Draft;
 use crate::icons;
@@ -106,6 +107,26 @@ impl Editor {
         }
     }
 
+    /// The page was saved with what was in the editor then (`sent`), and more was typed since: that is now an edit
+    /// of the revision just saved, with a draft of its own.
+    pub fn go_on(&mut self, page: &Page, sent: &[String; 3]) {
+        self.page = Some(page.id);
+        self.base = page.current().id;
+        self.base_title = page.title().to_owned();
+        self.base_body = page.body().to_owned();
+        // The summary was about what is saved.
+        if self.summary.text == sent[2] {
+            self.summary.clear();
+        }
+        self.failed = None;
+        self.autosave = Autosave::default();
+    }
+
+    /// The title, text and summary as they stand.
+    pub fn typed(&self) -> [String; 3] {
+        [&self.title, &self.body, &self.summary].map(|field| field.text.clone())
+    }
+
     /// The title and text Save stores.
     pub fn result(&self) -> (String, String) {
         let mut body = self.body.text.clone();
@@ -190,7 +211,7 @@ pub fn view(s: &State, e: &Editor, k: &Kit) -> El {
         )
         .child(tabs);
 
-    let err = title_error(s, e);
+    let err = title_error(&s.autowiki, e);
     let title = Field::new()
         .label("Title")
         .control(
@@ -230,7 +251,7 @@ pub fn view(s: &State, e: &Editor, k: &Kit) -> El {
                 .child(title)
                 .child(body),
         );
-    col().key("autowiki/editor").w_full().grow(1.0).min_h(0.0).child(scroll).children(problem(s, e).map(problem_bar)).child(bottom_bar(s, e, narrow, k))
+    col().key("autowiki/editor").w_full().grow(1.0).min_h(0.0).child(scroll).children(problem(&s.autowiki, e).map(problem_bar)).child(bottom_bar(s, e, narrow, k))
 }
 
 /// Why the text isn't saved, over the bar with Save.
@@ -324,14 +345,22 @@ fn preview(s: &State, e: &Editor, k: &Kit) -> El {
         return card.child(text("Nothing to preview yet.").font(ty::BODY).color(m.fg_faint));
     }
     let exists = |name: &str| super::find(s, name).is_some();
-    card.child(markup::render("autowiki/preview", &e.body.text, &exists, open_link, k))
+    let cites = super::sources::cites_in(&e.body.text, e.page.and_then(|id| s.autowiki.page(id)));
+    let links = markup::Links { exists: &exists, cites: &cites, on_link: super::sources::follow };
+    card.child(markup::render_cited("autowiki/preview", &e.body.text, links, k))
 }
 
 /// Edit summary, Cancel and the screen's one primary, Save page.
 fn bottom_bar(s: &State, e: &Editor, narrow: bool, k: &Kit) -> El {
     let m = colors();
-    let can_save = e.changed() && title_error(s, e).is_none() && overtaken(s, e).is_none();
-    let mut save_b = Button::new(if e.page.is_some() { "Save page" } else { "Create page" })
+    let work = &s.autowiki.work;
+    let can_save = !work.saving() && e.changed() && title_error(&s.autowiki, e).is_none() && overtaken(&s.autowiki, e).is_none();
+    let label = match e.page {
+        _ if work.saving() && work.slow() => "Saving…",
+        Some(_) => "Save page",
+        None => "Create page",
+    };
+    let mut save_b = Button::new(label)
         .shortcut(keys::AUTOWIKI_SAVE)
         .disabled(!can_save)
         .on_press(save);
@@ -358,6 +387,6 @@ fn bottom_bar(s: &State, e: &Editor, narrow: bool, k: &Kit) -> El {
         .fill(m.surface)
         .border_sides([1.0, 0.0, 0.0, 0.0], m.border)
         .child(summary.grow(1.0).shrink().min_w(0.0))
-        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).shortcut(keys::AUTOWIKI_CANCEL).on_press(cancel_edit).build(k).key("autowiki/editor/cancel"))
+        .child(Button::new("Cancel").variant(ButtonVariant::Ghost).shortcut(keys::AUTOWIKI_CANCEL).disabled(work.saving()).on_press(cancel_edit).build(k).key("autowiki/editor/cancel"))
         .child(ui::primary_when_actionable(save_b, can_save, k).key("autowiki/editor/save"))
 }

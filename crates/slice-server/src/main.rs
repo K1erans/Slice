@@ -10,12 +10,21 @@ fn main() -> ExitCode {
         eprintln!("usage: slice-server --stdio");
         return ExitCode::from(2);
     }
+    sweep();
     match serve_stdio(tools()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("slice-server: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Removes the clean copies an earlier server left, beside the first requests.
+fn sweep() {
+    // A test build only touches the cache folder its test names.
+    if cfg!(not(feature = "fixture")) || std::env::var_os("SLICE_CACHE_DIR").is_some() {
+        slice_core::wiki::copy::sweep_in_background();
     }
 }
 

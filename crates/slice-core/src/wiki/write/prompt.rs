@@ -1,0 +1,205 @@
+//! What the jobs are asked. Text from the repository, and what a job wrote about it, stands in code fences and is
+//! called data.
+
+use super::PageRequest;
+use super::sources::{Cited, Sources};
+use crate::job::clean;
+use crate::wiki::ask::{fenced, fill};
+use crate::wiki::text::sentences;
+
+const PAGE: &str = include_str!("../prompts/page.md");
+const PAGE_SCHEMA: &str = include_str!("../prompts/page.schema.json");
+const REASON_CHECK: &str = include_str!("../prompts/reason_check.md");
+const REASON_CHECK_SCHEMA: &str = include_str!("../prompts/reason_check.schema.json");
+
+/// Lines shown on each side of a cited range: a citation often stops just short of the comment it rests on.
+const AROUND: u32 = 8;
+/// The most lines and bytes of one source.
+const SOURCE_LINES: usize = 250;
+const SOURCE_BYTES: usize = 20_000;
+/// The most bytes of all of them. The job can read the files themselves.
+const SOURCES_BYTES: usize = 300_000;
+
+/// A prompt and the shape of its answer.
+pub struct Ask {
+    pub prompt: String,
+    pub schema: serde_json::Value,
+}
+
+/// The page job.
+pub fn page(request: &PageRequest) -> Ask {
+    let page = &request.page;
+    let list = |items: Vec<String>| match items.is_empty() {
+        true => "(none)".to_owned(),
+        false => items.join("\n"),
+    };
+    let questions = page.questions.iter().map(|q| format!("  - {}", line(q)));
+    let others = request.others.iter().map(|(title, questions)| {
+        let questions: Vec<String> = questions.iter().map(|q| line(q)).collect();
+        format!("- [[{}]]: {}", line(title), questions.join(" "))
+    });
+    let start_from: Vec<String> = page.start_from.iter().map(|p| code(p)).collect();
+    let start_from = match start_from.is_empty() {
+        true => "the README".to_owned(),
+        false => start_from.join(", "),
+    };
+    let skip: Vec<String> = request.skip.iter().map(|glob| code(glob)).collect();
+    let skip = match skip.is_empty() {
+        true => String::new(),
+        false => format!(
+            "\nThe person who set up this wiki left out the paths that match these patterns. Don't open them, and don't \
+             use or cite anything in them: {}\n",
+            skip.join(", ")
+        ),
+    };
+    Ask {
+        prompt: fill(
+            PAGE,
+            &[
+                ("title", &line(&page.title)),
+                ("group", &line(&page.group)),
+                ("questions", &list(questions.collect())),
+                ("others", &list(others.collect())),
+                ("start_from", &start_from),
+                ("skip", &skip),
+            ],
+        ),
+        schema: schema(PAGE_SCHEMA),
+    }
+}
+
+/// A sentence the reason check is asked about again.
+pub struct Again {
+    /// Its number, from 1.
+    pub number: usize,
+    /// The quotes that couldn't be found. Empty: the check said nothing about it.
+    pub quotes: Vec<String>,
+}
+
+/// The reason check of `body`: all of it, or only the sentences `again`.
+pub fn reason_check(title: &str, body: &str, sources: &Sources, again: &[Again]) -> Ask {
+    let mut numbered = String::with_capacity(body.len() * 2);
+    let mut from = 0;
+    for (i, sentence) in sentences(body).into_iter().enumerate() {
+        numbered.push_str(&body[from..sentence.start]);
+        numbered.push_str(&format!("({}) ", i + 1));
+        from = sentence.start;
+    }
+    numbered.push_str(&body[from..]);
+    Ask {
+        prompt: fill(
+            REASON_CHECK,
+            &[
+                ("title", &line(title)),
+                ("again", &ask_again(again)),
+                ("page", &fenced("markdown", &numbered, usize::MAX)),
+                ("sources", &cited(sources)),
+            ],
+        ),
+        schema: schema(REASON_CHECK_SCHEMA),
+    }
+}
+
+/// Its list of what can state a reason follows [`super::comments::stating`].
+fn ask_again(again: &[Again]) -> String {
+    if again.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "## This time\n\nThe page was checked once already. Return one entry for each quote listed here, also when \
+         two belong to one sentence, one for each sentence listed without a quote, and no other. Fill `instead` for \
+         each of them, whatever its verdict: Slice uses it when it can't find your quote.\n",
+    );
+    for Again { number, quotes } in again {
+        if quotes.is_empty() {
+            out.push_str(&format!(
+                "\n- Sentence {number} may state a reason, and the check had no entry for it.\n"
+            ));
+        }
+        for quote in quotes {
+            out.push_str(&format!(
+                "\n- Sentence {number} was called `stated`, but Slice can't find these words in a document, a code \
+                 comment, a YAML file under `.github` or a commit message:\n\n{}\n\n  Quote the exact words in one unbroken run and say where they \
+                 are, or answer `not_stated`.\n",
+                fenced("text", quote, usize::MAX)
+            ));
+        }
+    }
+    out + "\n"
+}
+
+/// Every source with its text.
+fn cited(sources: &Sources) -> String {
+    let mut out = Vec::new();
+    let mut left = SOURCES_BYTES;
+    for (id, source) in sources.iter() {
+        let (name, text) = match source {
+            Cited::Lines { path, start, end } => {
+                let first = start.saturating_sub(AROUND).max(1);
+                let text = sources.repository.text(path);
+                let lines = text.iter().flat_map(|t| t.lines.iter()).zip(1..);
+                let shown = lines
+                    .skip(first as usize - 1)
+                    .take_while(|(_, n)| *n <= end.saturating_add(AROUND))
+                    .map(|(line, n)| {
+                        let sign = if (*start..=*end).contains(&n) {
+                            ">"
+                        } else {
+                            " "
+                        };
+                        format!("{sign} {line}")
+                    });
+                (
+                    format!("{} lines {start}-{end}", code(path)),
+                    cut(shown, left),
+                )
+            }
+            Cited::Commit { id: commit } => {
+                let message = sources.repository.commit(commit);
+                let lines = message.iter().flat_map(|(_, text)| text.lines.iter());
+                (
+                    format!("commit {commit}"),
+                    cut(lines.map(|line| format!("> {line}")), left),
+                )
+            }
+        };
+        left = left.saturating_sub(text.len());
+        out.push(format!(
+            "[^{id}] {name}\n{}",
+            fenced("text", &text, usize::MAX)
+        ));
+    }
+    match out.is_empty() {
+        true => "(none)".to_owned(),
+        false => out.join("\n\n"),
+    }
+}
+
+/// The lines that fit.
+fn cut(lines: impl Iterator<Item = String>, left: usize) -> String {
+    let limit = SOURCE_BYTES.min(left);
+    let mut out = String::new();
+    for (i, line) in lines.enumerate() {
+        if i == SOURCE_LINES || out.len() + line.len() > limit {
+            out.push_str("(The rest is cut. Read it in the repository.)");
+            break;
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.trim_end_matches('\n').to_owned()
+}
+
+/// `text` on one line.
+fn line(text: &str) -> String {
+    clean(text, 500)
+}
+
+/// A path as inline code.
+fn code(path: &str) -> String {
+    format!("`{}`", line(path).replace('`', "'"))
+}
+
+fn schema(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).expect("the schemas in prompts/ are JSON")
+}

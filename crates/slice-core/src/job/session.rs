@@ -221,7 +221,8 @@ pub(super) fn start(tools: &Tools, request: JobRequest) -> Result<Job, JobError>
                         .then(|| std::env::var(var).ok())
                         .flatten()
                 })
-            }),
+            })
+            .map_err(failed)?,
             Box::new(claude::Claude::new(&request)),
         ),
         Harness::Codex => (
@@ -242,6 +243,12 @@ pub(super) fn start(tools: &Tools, request: JobRequest) -> Result<Job, JobError>
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("NO_COLOR", "1")
         .process_group(0);
+    if matches!(request.policy, super::Policy::CleanCopy { .. }) {
+        // A folder in the repository may itself be a bare repository, whose config names commands that Git would run
+        // there. The child has no other settings of this kind: its environment is made from scratch. This is the variable
+        // `git -c` sets; `GIT_CONFIG_KEY_0` has a name that Codex can take for a secret and leave out, and then Git fails.
+        cmd.env("GIT_CONFIG_PARAMETERS", "'safe.bareRepository=explicit'");
+    }
     let mut child = spawn(&mut cmd).map_err(|_| failed("It could not be started."))?;
     drop(cmd);
     let (Some(stdin), Some(stdout), Some(stderr)) =

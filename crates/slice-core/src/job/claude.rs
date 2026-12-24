@@ -2,11 +2,15 @@
 //! on stdin and writing one event per line on stdout. Proven against claude 2.1.337
 //! (RUN/research/protocol.md).
 use super::{
-    JobErrorKind, JobOutput, JobRequest, Policy, SHELL_GUIDANCE, classify, error, progress,
+    JobErrorKind, JobOutput, JobRequest, Policy, SHELL_GUIDANCE, Usage, classify, error, progress,
     session::{Protocol, Step},
 };
 use crate::harness::Harness;
 use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Reads and searches files, and Git that only reads. `Agent` runs subagents under the same lists.
 const ALLOWED: &[&str] = &[
@@ -51,6 +55,45 @@ const DENIED_PR: &[&str] = &[
     "Bash(gh pr diff * -R*)",
     "Bash(gh pr diff *--repo*)",
     "Bash(gh pr diff *://*)",
+];
+
+/// For a job in a clean copy: Git that lists or reaches stashes, reflogs and other branches, which the copy shares
+/// with the checkout it was made from. A branch given by its bare name still gets through.
+const DENIED_COPY: &[&str] = &[
+    "Bash(git stash:*)",
+    "Bash(git reflog:*)",
+    "Bash(git branch:*)",
+    "Bash(git *--all*)",
+    "Bash(git *--branches*)",
+    "Bash(git *--tags*)",
+    "Bash(git *--remotes*)",
+    "Bash(git *--glob*)",
+    "Bash(git *--reflog*)",
+    "Bash(git *--walk-reflogs*)",
+    "Bash(git * -g*)",
+    "Bash(git *--bisect*)",
+    "Bash(git *--alternate-refs*)",
+    // Lists objects no branch holds.
+    "Bash(git *--disambiguate*)",
+    "Bash(git *@{*)",
+    // `:/text` is the newest commit on any branch whose message has the text.
+    "Bash(git * :/*)",
+    // Given a path outside the copy, `git diff` compares plain files, and `git blame -S` and `--ignore-revs-file` print
+    // the lines of one. A shell spells a path in too many ways to deny them all. `git log -p`, `-L` and `git show` say
+    // the same and never leave the repository. Claude Code allows read-only Git on its own, so a missing allow rule
+    // isn't enough.
+    "Bash(git diff:*)",
+    "Bash(git blame:*)",
+];
+
+/// How a revision that names a ref outside the copy's own history starts: also denied after `..` and `^`.
+const DENIED_COPY_REFS: &[&str] = &[
+    "stash",
+    "refs/",
+    "heads/",
+    "remotes/",
+    "worktrees/",
+    "main-worktree/",
 ];
 
 /// Denied even where a broader allow rule or a user setting would match. Anything not allowed
@@ -112,8 +155,11 @@ const SETTINGS: &str = r#"{"disableAllHooks":true}"#;
 
 /// The argv for `request`. `env` is the child's environment: a credential folder moved by
 /// `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GH_CONFIG_DIR`, `SLICE_CONFIG_DIR` or `XDG_CONFIG_HOME` is
-/// denied where it is.
-pub(super) fn args(request: &JobRequest, env: impl Fn(&str) -> Option<String>) -> Vec<String> {
+/// denied where it is. An error says why the policy can't be kept, so the job must not start.
+pub(super) fn args(
+    request: &JobRequest,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<String>, &'static str> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -134,12 +180,31 @@ pub(super) fn args(request: &JobRequest, env: impl Fn(&str) -> Option<String>) -
         args.extend(["--effort".into(), effort.clone()]);
     }
     let mut allowed = ALLOWED.to_vec();
-    if request.policy == Policy::ReadOnlyPr {
-        allowed.extend(ALLOWED_PR);
-    }
+    let mut inside: Vec<String> = Vec::new();
     let mut denied: Vec<String> = DENIED.iter().map(|s| s.to_string()).collect();
-    if request.policy == Policy::ReadOnlyPr {
-        denied.extend(DENIED_PR.iter().map(|s| s.to_string()));
+    match &request.policy {
+        Policy::ReadOnly => {}
+        Policy::ReadOnlyPr => {
+            allowed.extend(ALLOWED_PR);
+            denied.extend(DENIED_PR.iter().map(|s| s.to_string()));
+        }
+        Policy::CleanCopy { checkout, skip } => {
+            // `Read(path)` rules cover Glob and Grep too, which take no rules with a path of their own.
+            allowed.retain(|rule| {
+                !matches!(*rule, "Read" | "Glob" | "Grep") && !DENIED_COPY.contains(rule)
+            });
+            let copies = copy_paths(&request.cwd)?;
+            inside = copies
+                .iter()
+                .map(|copy| format!("Read(/{copy}/**)"))
+                .collect();
+            denied.extend(skipped(&copies, skip));
+            denied.extend(DENIED_COPY.iter().map(|s| s.to_string()));
+            for name in DENIED_COPY_REFS {
+                denied.extend([" ", "..", "^"].map(|before| format!("Bash(git *{before}{name}*)")));
+            }
+            denied.extend(outside_copy(checkout, &request.cwd)?);
+        }
     }
     for (var, files) in [
         (
@@ -152,11 +217,9 @@ pub(super) fn args(request: &JobRequest, env: impl Fn(&str) -> Option<String>) -
         ("SLICE_CONFIG_DIR", &["**"]),
         ("XDG_CONFIG_HOME", &["slice/**"]),
     ] {
-        // `//` starts an absolute path in a permission rule. A path with a comma or
-        // parenthesis can't be written in one, and stays covered by the home rules only.
-        let Some(dir) = env(var)
-            .filter(|d| d.starts_with('/') && !d.contains([',', '(', ')', '\\', '*', ' ', '\n']))
-        else {
+        // `//` starts an absolute path in a permission rule. A path that can't be written in one
+        // stays covered by the home rules only.
+        let Some(dir) = env(var).filter(|d| in_rule(d) && !d.contains(' ')) else {
             continue;
         };
         let dir = dir.trim_end_matches('/');
@@ -170,7 +233,11 @@ pub(super) fn args(request: &JobRequest, env: impl Fn(&str) -> Option<String>) -
             "--tools",
             "Agent,Bash,Read,Glob,Grep",
             "--allowedTools",
-            &allowed.join(","),
+            &allowed
+                .into_iter()
+                .chain(inside.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(","),
             "--disallowedTools",
             &denied.join(","),
             "--setting-sources",
@@ -183,7 +250,108 @@ pub(super) fn args(request: &JobRequest, env: impl Fn(&str) -> Option<String>) -
         ]
         .map(String::from),
     );
-    args
+    Ok(args)
+}
+
+/// The path of the clean copy at `copy` as a rule names it: as it was given, and as it is without symbolic links.
+fn copy_paths(copy: &Path) -> Result<Vec<String>, &'static str> {
+    let mut copies = vec![copy.to_owned()];
+    copies.extend(fs::canonicalize(copy).ok().filter(|real| real != copy));
+    let named = |copy: &PathBuf| {
+        let path = copy.components().collect::<PathBuf>();
+        // A `?` stands for any sign, so the rule would let the job into another folder.
+        let path = path.to_str().filter(|p| in_rule(p) && !p.contains('?'));
+        path.map(str::to_owned)
+            .ok_or("The clean copy's folder name has a character that Slice can't use to keep the job in it.")
+    };
+    copies.iter().map(named).collect()
+}
+
+/// The rules that keep a job from the files that the globs `skip` match in the copy at any of `copies`. Globs mean the
+/// same in a rule and in a setup file. One with a character that would end the rule has none.
+fn skipped(copies: &[String], skip: &[String]) -> Vec<String> {
+    let sayable = |glob: &&str| {
+        !glob.is_empty()
+            && !glob.contains([',', '(', ')', '\\', '['])
+            && !glob.chars().any(char::is_control)
+    };
+    let globs = skip.iter().map(|glob| glob.trim()).filter(sayable);
+    globs
+        .flat_map(|glob| {
+            copies
+                .iter()
+                .map(move |copy| format!("Read(/{copy}/{glob})"))
+        })
+        .collect()
+}
+
+/// The rules that keep a job in the clean copy at `copy` out of `checkout`. When the copy lies inside the checkout
+/// (a home folder that is a repository), a deny rule for the checkout would hide the copy too, and no allow rule
+/// beats it: everything beside the way down to the copy is denied instead, as it is now.
+fn outside_copy(checkout: &Path, copy: &Path) -> Result<Vec<String>, &'static str> {
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let (real_checkout, copy) = (real(checkout), real(copy));
+    let hidden = match copy.strip_prefix(&real_checkout) {
+        Err(_) => vec![PathBuf::new()],
+        Ok(way) if way.as_os_str().is_empty() => {
+            return Err("The clean copy is the repository folder itself.");
+        }
+        Ok(way) => beside(&real_checkout, way)
+            .map_err(|_| "Slice could not read the repository folder around the clean copy.")?,
+    };
+    // A path through a symbolic link is denied as it was given and as it is.
+    let mut checkouts = vec![checkout];
+    if real_checkout != checkout {
+        checkouts.push(&real_checkout);
+    }
+    let mut rules = Vec::new();
+    for checkout in checkouts {
+        for path in &hidden {
+            // Joining an empty path would leave a slash at the end.
+            let path = checkout.components().chain(path.components());
+            let path = path.collect::<PathBuf>();
+            let path = path
+                .to_str()
+                .filter(|p| in_rule(p))
+                .ok_or("The repository folder's name has a character that Slice can't use to keep the job out of it.")?;
+            rules.extend([format!("Read(/{path})"), format!("Read(/{path}/**)")]);
+        }
+    }
+    Ok(rules)
+}
+
+/// Everything in `top` that isn't on `way`, the path from it down to a folder, as paths from `top`.
+fn beside(top: &Path, way: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let mut here = PathBuf::new();
+    for step in way {
+        for entry in fs::read_dir(top.join(&here))? {
+            let name = entry?.file_name();
+            if name != step {
+                found.push(here.join(name));
+            }
+        }
+        here.push(step);
+    }
+    Ok(found)
+}
+
+/// Whether a permission rule can name this absolute path: a comma or parenthesis would end the rule, and the rest
+/// would match something else.
+fn in_rule(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains([',', '(', ')', '\\', '*', '['])
+        && !path.chars().any(char::is_control)
+}
+
+/// The tokens on a `result` event. What the tool wrote to its cache was read for the first time.
+fn usage(usage: &Value) -> Option<Usage> {
+    let count = |name: &str| usage[name].as_u64();
+    Some(Usage {
+        input: count("input_tokens")?.checked_add(count("cache_creation_input_tokens")?)?,
+        cached: count("cache_read_input_tokens")?,
+        output: count("output_tokens")?,
+    })
 }
 
 pub(super) struct Claude {
@@ -243,6 +411,7 @@ impl Claude {
         Step::Result(JobOutput {
             structured,
             text: text.to_owned(),
+            usage: usage(&event["usage"]),
         })
     }
 }

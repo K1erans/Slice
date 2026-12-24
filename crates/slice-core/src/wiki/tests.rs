@@ -166,7 +166,7 @@ fn everything_on_a_page_survives_its_file() {
         on: "2026-12-23".into(),
     };
     page.sources = [
-        ("1", Source::Code(lines)),
+        ("1", Source::Code(lines.clone())),
         ("2", Source::PullRequest { number: 1524 }),
         (
             "3",
@@ -176,10 +176,10 @@ fn everything_on_a_page_survives_its_file() {
         ),
         (
             "d",
-            Source::Document {
+            Source::Document(Lines {
                 path: "README.md".into(),
-                commit: "4f2a9c1".into(),
-            },
+                ..lines.clone()
+            }),
         ),
         ("n", Source::Note(note)),
     ]

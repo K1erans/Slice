@@ -59,6 +59,8 @@ pub fn pages(now: u64) -> Vec<Page> {
         handed_back: None,
         questions: Vec::new(),
         baseline: None,
+        reasons: Vec::new(),
+        gaps: Vec::new(),
         sources: Default::default(),
         proposal: None,
         rejected: Vec::new(),

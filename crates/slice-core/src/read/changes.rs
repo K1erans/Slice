@@ -37,7 +37,7 @@ pub(super) fn status(root: &Path, stamp: &mut blake3::Hasher) -> Result<Status> 
         } else if let Some(name) = record.strip_prefix("# branch.head ") {
             branch = Some(name);
         } else if let Some(path) = record.strip_prefix("? ") {
-            let content = digest_file(root, path, stamp, budget)?;
+            let content = digest_worktree_file(root, path, stamp, budget)?;
             let diff = patches::added(path, content.as_deref(), &mut budget);
             // A staged deletion followed by recreating the file is reported
             // as two records but names just one path in the UI.
@@ -78,7 +78,7 @@ pub(super) fn status(root: &Path, stamp: &mut blake3::Hasher) -> Result<Status> 
                 _ => FileStatus::Modified,
             };
             if conflict || !matches!(work, b'.' | b'D') {
-                digest_file(root, path, stamp, 0)?;
+                digest_worktree_file(root, path, stamp, 0)?;
             }
             let placeholder = || {
                 FileDiff::new(
@@ -125,6 +125,27 @@ pub(super) fn digest_file(
     stamp: &mut blake3::Hasher,
     budget: usize,
 ) -> Result<Option<Vec<u8>>> {
+    digest_entry(root, path, stamp, budget, false)
+}
+
+// Worktree entries that this user cannot read (such as files a container wrote as root)
+// still participate in the freshness check by size and timestamps instead of blocking load.
+fn digest_worktree_file(
+    root: &Path,
+    path: &str,
+    stamp: &mut blake3::Hasher,
+    budget: usize,
+) -> Result<Option<Vec<u8>>> {
+    digest_entry(root, path, stamp, budget, true)
+}
+
+fn digest_entry(
+    root: &Path,
+    path: &str,
+    stamp: &mut blake3::Hasher,
+    budget: usize,
+    allow_unreadable: bool,
+) -> Result<Option<Vec<u8>>> {
     let file = root.join(path);
     let error = |e| format!("Cannot inspect {path}. {e}");
     let metadata = match fs::symlink_metadata(&file) {
@@ -155,7 +176,21 @@ pub(super) fn digest_file(
         stamp.update(b"non-regular");
         return Ok(None);
     }
-    let mut reader = fs::File::open(file).map_err(error)?;
+    let mut reader = match fs::File::open(file) {
+        Ok(reader) => reader,
+        Err(e) if allow_unreadable && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let modified = metadata.modified().map_err(error)?;
+            stamp.update(format!("unreadable {} {modified:?}", metadata.len()).as_bytes());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                stamp.update(&metadata.ctime().to_le_bytes());
+                stamp.update(&metadata.ctime_nsec().to_le_bytes());
+            }
+            return Ok(None);
+        }
+        Err(e) => return Err(error(e)),
+    };
     let mut digest = blake3::Hasher::new();
     let mut bytes = Vec::new();
     if budget != 0 {

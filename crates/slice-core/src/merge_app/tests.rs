@@ -11,7 +11,9 @@ fn names_refuse_shell_words() {
         assert!(RepoName::parse(bad).is_err(), "{bad:?}");
     }
     assert!(Login::parse("k1erans").is_ok());
-    for bad in ["", "-a", "a_b", "a b", &"a".repeat(40)] {
+    // An Enterprise Managed User: the name, `_`, and the enterprise's short code.
+    assert!(Login::parse("mona-cat_octo").is_ok());
+    for bad in ["", "-a", "_a", "a b", &"a".repeat(40)] {
         assert!(Login::parse(bad).is_err(), "{bad:?}");
     }
 }

@@ -153,9 +153,9 @@ pub(super) fn args(request: &JobRequest, env: impl Fn(&str) -> Option<String>) -
         ("XDG_CONFIG_HOME", &["slice/**"]),
     ] {
         // `//` starts an absolute path in a permission rule. A path with a comma or
-        // parenthesis can't be written in one, and stays covered by the home rules only.
+        // parenthesis can't be written in one, so no rule covers it.
         let Some(dir) = env(var)
-            .filter(|d| d.starts_with('/') && !d.contains([',', '(', ')', '\\', '*', ' ', '\n']))
+            .filter(|d| d.starts_with('/') && !d.contains([',', '(', ')', '\\', '*', '\n']))
         else {
             continue;
         };

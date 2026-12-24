@@ -662,3 +662,23 @@ fn commits_base_is_never_an_option() {
     }
     assert!(!repo.root.join("written").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_untracked_file_leaves_the_repository_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new();
+    r.git(&["commit", "--allow-empty", "-m", "base"]);
+    std::fs::write(r.root.join("other"), "fine\n").unwrap();
+    let secret = r.root.join("secret");
+    std::fs::write(&secret, "x\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(std::fs::File::open(&secret).is_err(), "setup: not run as root");
+    assert_eq!(
+        r.git(&["status", "--porcelain=v2", "--untracked-files=all"]),
+        "? other\n? secret"
+    );
+    assert_eq!(target(&r.root).map(|_| ()), Ok(()));
+    let paths = snapshot(&r.root).map(|s| s.changes.into_iter().map(|e| e.path).collect::<Vec<_>>());
+    assert_eq!(paths, Ok(vec!["other".into(), "secret".into()]));
+}

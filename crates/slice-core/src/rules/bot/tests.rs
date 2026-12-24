@@ -1916,3 +1916,12 @@ fn any_named_reference_in_raw_html_reads_as_github_shows_it() {
 }
 
 mod github;
+
+#[test]
+fn a_decimal_comma_is_not_read_as_its_fraction_by_a_bare_template() {
+    assert_eq!(validate("{n}/5"), Ok(()));
+    assert_eq!(find_in("Score: 3, 4/5", "{n}/5"), Some(4.0));
+    for post in ["Score: 4,5/5", "Score: 2,5/5"] {
+        assert_eq!(find_in(post, "{n}/5"), None, "{post}");
+    }
+}

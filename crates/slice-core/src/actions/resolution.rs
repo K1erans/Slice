@@ -5,7 +5,7 @@ use super::{Result, git};
 use crate::{ConflictFile, ConflictHunk, Resolution};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, ErrorKind, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -54,7 +54,7 @@ fn parse(text: &str, choices: Option<&[ConflictHunk]>) -> Result<(Vec<ConflictHu
     let mut hunks = Vec::new();
     while let Some((line, raw)) = lines.next() {
         if !raw.starts_with("<<<<<<< ") {
-            if marker(raw) {
+            if leftover(raw.as_bytes()) {
                 return Err(CHANGED.into());
             }
             output.push_str(raw);
@@ -106,6 +106,34 @@ fn parse(text: &str, choices: Option<&[ConflictHunk]>) -> Result<(Vec<ConflictHu
     Ok((hunks, output))
 }
 
+/// Whether a line outside a hunk is a marker someone still has to remove. A bare `=======` isn't:
+/// Markdown and reStructuredText underline headings with it.
+fn leftover(line: &[u8]) -> bool {
+    [&b"<<<<<<< "[..], b"||||||| ", b">>>>>>> "]
+        .iter()
+        .any(|m| line.starts_with(m))
+}
+
+/// Whether the file at `path` still has conflict markers, whatever its size or encoding. A deleted
+/// file has none.
+fn has_leftovers(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string()),
+    }
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    for line in BufReader::new(file).split(b'\n') {
+        if leftover(&line.map_err(|e| e.to_string())?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a line inside a hunk looks like any marker. Strict: a hunk that can't be read for certain
+/// has to be resolved outside Slice.
 fn marker(s: &str) -> bool {
     ["<<<<<<<", "|||||||", "=======", ">>>>>>>"]
         .iter()
@@ -126,9 +154,7 @@ pub(super) fn stage(root: &Path, file: &ConflictFile) -> Result<()> {
     }
     let stage = || git(root, &["add", "-A", "--", &file.path]).map(|_| ());
     if file.hunks.is_empty() {
-        if let Ok(text) = read_text(&path)
-            && text.lines().any(marker)
-        {
+        if has_leftovers(&path)? {
             return Err("Resolve the remaining markers outside Slice, then refresh.".into());
         }
         return stage();

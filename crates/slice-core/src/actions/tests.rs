@@ -205,3 +205,82 @@ fn undo_rejects_a_tip_changed_during_validation() {
     assert!(apply(&previous, &Action::Undo(old)).is_err());
     assert_eq!(r.git(&["rev-parse", "HEAD"]), current);
 }
+
+#[test]
+fn a_hand_resolved_file_with_an_underlined_heading_can_be_marked_resolved() {
+    let r = Repo::new();
+    commit(&r, "Title\n=======\n\nbase\n");
+    r.git(&["switch", "-c", "topic"]);
+    commit(&r, "Title\n=======\n\ntheirs\n");
+    r.git(&["switch", "main"]);
+    commit(&r, "Title\n=======\n\nours\n");
+    assert!(act(&r, Action::Merge("topic".into())).is_err());
+    fs::write(r.root.join("file"), "Title\n=======\n\nboth\n").unwrap();
+    assert_eq!(
+        act(&r, Action::Resolve(conflict(&r.root, "file"))),
+        Ok(())
+    );
+    assert_eq!(r.git(&["show", ":file"]), "Title\n=======\n\nboth");
+}
+
+#[test]
+fn a_conflict_in_a_file_with_an_underlined_heading_offers_its_hunk() {
+    let r = Repo::new();
+    commit(&r, "Title\n=======\n\nbase\n");
+    r.git(&["switch", "-c", "topic"]);
+    commit(&r, "Title\n=======\n\ntheirs\n");
+    r.git(&["switch", "main"]);
+    commit(&r, "Title\n=======\n\nours\n");
+    assert!(act(&r, Action::Merge("topic".into())).is_err());
+    assert_eq!(conflict(&r.root, "file").hunks.len(), 1);
+}
+
+/// Merges a conflict in `file` with `filler` around it and tries to mark it resolved untouched.
+fn mark_untouched(filler: &[u8]) -> (Result<()>, bool) {
+    let r = Repo::new();
+    let write = |side: &str| {
+        let mut bytes = format!("{side}\n").into_bytes();
+        bytes.extend_from_slice(filler);
+        fs::write(r.root.join("file"), bytes).unwrap();
+        r.git(&["add", "file"]);
+        r.git(&["commit", "-m", side]);
+    };
+    write("base");
+    r.git(&["switch", "-c", "topic"]);
+    write("theirs");
+    r.git(&["switch", "main"]);
+    write("ours");
+    assert!(act(&r, Action::Merge("topic".into())).is_err());
+    let on_disk = fs::read(r.root.join("file")).unwrap();
+    assert!(on_disk.starts_with(b"<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> "));
+    let result = act(&r, Action::Resolve(conflict(&r.root, "file")));
+    // With nothing left unmerged, Continue commits whatever was staged.
+    let committed = result.is_ok() && {
+        act(&r, Action::Continue).unwrap();
+        let shown = std::process::Command::new("git")
+            .current_dir(&r.root)
+            .args(["show", "HEAD:file"])
+            .output()
+            .unwrap();
+        shown.stdout.starts_with(b"<<<<<<< HEAD\n")
+    };
+    (result, committed)
+}
+
+#[test]
+fn leftover_markers_are_refused_whatever_the_file_size_or_encoding() {
+    let cases: [(&str, Vec<u8>); 4] = [
+        ("small, with a stray marker", b"|||||||\n".to_vec()),
+        ("4,100 lines", b"x\n".repeat(4_100)),
+        ("300 KiB", b"some longer line of text\n".repeat(12_300)),
+        ("Latin-1", b"caf\xe9\n".to_vec()),
+    ];
+    let results: Vec<_> = cases
+        .iter()
+        .map(|(name, filler)| (*name, mark_untouched(filler)))
+        .collect();
+    assert!(
+        results.iter().all(|(_, (staged, _))| staged.is_err()),
+        "(case, (Mark resolved, markers committed)): {results:#?}"
+    );
+}

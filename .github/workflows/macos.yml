@@ -3,6 +3,9 @@ name: Slice for Mac
 on:
   push:
     branches: [main]
+    # A push that changes only documentation makes no new build for installed copies to download.
+    # The last matching pattern wins: slice-core's tests compile docs/AUTO_MERGE.md in, so it still builds.
+    paths: ['**', '!**.md', '!docs/**', 'docs/AUTO_MERGE.md']
   # Pull requests get the same build, so a change that breaks the Mac app shows before it merges.
   pull_request:
 

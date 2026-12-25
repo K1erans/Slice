@@ -216,3 +216,56 @@ fn history_ui_pr_stack_reads_a_lower_layer_again_after_a_push() {
         },
     );
 }
+
+#[test]
+fn history_ui_pr_stack_reads_its_lower_layers_together() {
+    fixture(
+        "history_ui_pr_stack_reads_its_lower_layers_together",
+        || {
+            // #42 on #41 on #40.
+            let mut list = list_reply();
+            for (number, head, base) in [(41, "main", "first"), (40, "first", "trunk")] {
+                let mut pr = pr_42();
+                pr["number"] = json!(number);
+                pr["headRefName"] = json!(head);
+                pr["baseRefName"] = json!(base);
+                list["data"]["repository"]["pullRequests"]["nodes"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(pr);
+                rest(
+                    &format!("repos/test/project/pulls/{number}"),
+                    json!({"number": number, "head": {"sha": "abc"}, "base": {"ref": base}, "changed_files": 1}),
+                );
+            }
+            gql("PullRequests", list);
+            let mut rt = connected();
+            // Each layer's file read waits until both have started: one after another, the first gives up.
+            fs::rename("gh", "gh-fixture").unwrap();
+            script(
+                Path::new("gh"),
+                r#"#!/bin/sh
+case "$6" in */files\?*)
+    touch "started-$(echo "$6" | tr '/?=' '___')"
+    tries=0
+    while test "$(ls started-* | wc -l)" -lt 2; do
+        tries=$((tries + 1))
+        if test $tries -gt 100; then echo "Read alone: $6" >&2; exit 1; fi
+        sleep 0.05
+    done ;;
+esac
+exec ./gh-fixture "$@"
+"#,
+            );
+            show(&mut rt, ReviewTarget::PullRequest(42), true);
+            for number in [40, 41] {
+                assert!(
+                    rt.find(&format!("prs/history/layer/{number}/files/0"))
+                        .is_some(),
+                    "#{number}: {:?}",
+                    texts(&rt)
+                );
+            }
+        },
+    );
+}

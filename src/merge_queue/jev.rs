@@ -19,6 +19,7 @@ use slice_core::rules::jev::{Chunk, FileDiff, Judged, MODEL, cache_key, read_chu
 use slice_core::rules::{ChunkScore, JevState};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -329,7 +330,8 @@ fn run(
     let mut scored = false;
     'heads: for ask in asks {
         let (head, merge_base) = (&ask.key.1, &ask.key.2);
-        let chunks = match read_chunks(&ask.files, head, merge_base, |path, at| {
+        // Only this head's files are read together; heads and scores go one at a time.
+        let chunks = match read_files(&ask.files, head, merge_base, |path, at| {
             repo.file_at(path, at)
         }) {
             Ok(chunks) => chunks,
@@ -435,4 +437,42 @@ impl Scores {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What [`read_chunks`] gives for `files`, with at most [`WORKERS`](super::facts::WORKERS) of them read at once. Files
+/// are handed out in order, and none after one that failed or can't be judged, so every file before the first such one
+/// has been read and that one is the answer. Panics when a read does.
+fn read_files(
+    files: &[Judged],
+    head: &str,
+    base: &str,
+    text: impl Fn(&str, &str) -> crate::github::Result<Option<String>> + Sync,
+) -> crate::github::Result<Result<Vec<Chunk>, String>> {
+    let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let read = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..files.len().min(super::facts::WORKERS) {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(file) = files.get(i) else { break };
+                    let chunks = read_chunks(std::slice::from_ref(file), head, base, &text);
+                    if !matches!(chunks, Ok(Ok(_))) {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    lock(&read).push((i, chunks));
+                }
+            });
+        }
+    });
+    let mut read = read.into_inner().unwrap_or_else(|e| e.into_inner());
+    read.sort_by_key(|(i, _)| *i);
+    let mut all = Vec::new();
+    for (_, chunks) in read {
+        match chunks? {
+            Ok(chunks) => all.extend(chunks),
+            Err(label) => return Ok(Err(label)),
+        }
+    }
+    Ok(Ok(all))
 }

@@ -18,8 +18,9 @@ use std::time::{Duration, Instant};
 /// the fact, but a repository without CI may never have one.
 pub(super) const ASK_SINCE_AGAIN: Duration = Duration::from_secs(5 * 60);
 
-/// The most pull requests read at once. GitHub's secondary rate limits punish many requests at the same time.
-const WORKERS: usize = 4;
+/// The most pull requests read at once, and the most files personal Jev reads at once. GitHub's secondary rate limits
+/// punish many requests at the same time.
+pub(super) const WORKERS: usize = 4;
 
 /// Facts that never change once read.
 #[derive(Clone, Default)]

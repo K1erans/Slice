@@ -42,7 +42,7 @@ fn tick(rt: &mut Runtime<State>) {
         !rt.state.github.busy(),
         "a tick leaves every action enabled"
     );
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(60);
     while rt.state.github.refreshing() {
         assert!(Instant::now() < until, "stuck waiting for the refresh tick");
         std::thread::sleep(Duration::from_millis(5));

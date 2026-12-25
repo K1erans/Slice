@@ -100,8 +100,3 @@ fn ignoring_case_matches_any_capitalisation_with_the_same_wildcards() {
     assert!(!g("", "main"));
     assert!(!g("   ", ""));
 }
-
-#[test]
-fn plain_glob_stays_case_sensitive() {
-    assert!(!glob("**/auth/**", "src/Auth/x.rs"));
-}

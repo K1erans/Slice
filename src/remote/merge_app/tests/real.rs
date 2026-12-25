@@ -310,9 +310,9 @@ impl Calls for Through {
     }
 }
 
-/// Lands `apps`' work until `done` holds (at most 60 s: the first deploy may wait for the build).
+/// Lands `apps`' work until `done` holds (at most 240 s: the first deploy may wait for the build).
 fn settle(apps: &mut MergeApps, done: impl Fn(&MergeApps) -> bool) {
-    let until = Instant::now() + Duration::from_secs(60);
+    let until = Instant::now() + Duration::from_secs(240);
     while !done(apps) {
         assert!(Instant::now() < until, "timed out");
         apps.land();

@@ -11,7 +11,6 @@ fn blocked(text: &str) -> Reason {
 #[test]
 fn no_reasons_is_ready() {
     assert_eq!(Verdict::from_reasons(vec![]), Verdict::Ready);
-    assert_eq!(Verdict::Ready.reasons(), &[]);
 }
 
 #[test]

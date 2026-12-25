@@ -85,9 +85,15 @@ pub fn stack(pr: &PullRequest, open: &[PullRequest]) -> Vec<Layer> {
         .collect()
 }
 
-/// One layer's files, read on demand with the PR's detail.
-pub fn layer_files(repo: &Repo, number: u32) -> Result<Vec<FileDiff>> {
-    repo.detail(number).map(|(pr, _)| pr.files)
+/// One layer's files, read on demand. The PR's whole detail is read only when the short read
+/// can't vouch for them: a layer that moved since the inbox was read, or an incomplete list.
+pub fn layer_files(repo: &Repo, layer: &Layer) -> Result<Vec<FileDiff>> {
+    if !layer.sha.is_empty()
+        && let Some(files) = repo.layer_files(layer.number, &layer.sha, &layer.base)
+    {
+        return Ok(files);
+    }
+    repo.detail(layer.number).map(|(pr, _)| pr.files)
 }
 
 #[cfg(test)]

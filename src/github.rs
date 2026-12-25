@@ -191,6 +191,21 @@ fn files(endpoint: &str) -> Result<Vec<FileDiff>> {
         .collect()
 }
 
+/// Runs three reads at once and waits for all of them. One that panics is an error like any other.
+fn together<A: Send, B: Send, C: Send>(
+    a: impl FnOnce() -> Result<A> + Send,
+    b: impl FnOnce() -> Result<B> + Send,
+    c: impl FnOnce() -> Result<C> + Send,
+) -> (Result<A>, Result<B>, Result<C>) {
+    fn joined<T>(read: std::thread::ScopedJoinHandle<'_, Result<T>>) -> Result<T> {
+        read.join().unwrap_or_else(|_| Err("GitHub worker stopped.".into()))
+    }
+    std::thread::scope(|scope| {
+        let (a, b, c) = (scope.spawn(a), scope.spawn(b), scope.spawn(c));
+        (joined(a), joined(b), joined(c))
+    })
+}
+
 fn slug(url: &str) -> Result<String> {
     let error = "Choose a Git checkout with a github.com origin (HTTPS or SSH).";
     let rest = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
@@ -302,13 +317,20 @@ impl Repo {
         let data = read(graphql::DETAIL, self.variables(Some(n)))?;
         let (mut pr, sha, changed) = graphql::detail(&data, &self.login, n)?;
         let endpoint = format!("repos/{}/pulls/{n}", self.name);
-        pr.files = files(&endpoint)?;
+        // Together, not in turn: the head check below covers all three, so it stays last. Errors
+        // are taken in this order, whichever read ends first.
+        let (files, comments, reviews) = together(
+            || files(&endpoint),
+            || list(&format!("repos/{}/issues/{n}/comments", self.name)),
+            || list(&format!("{endpoint}/reviews")),
+        );
+        pr.files = files?;
         if changed.is_some_and(|count| count != pr.files.len() as u64) {
             return Err("GitHub returned an incomplete file list. Review this PR on GitHub.".into());
         }
         // Inline review comments live in `threads`; the timeline keeps the rest.
-        let mut feed = list(&format!("repos/{}/issues/{n}/comments", self.name))?;
-        feed.extend(list(&format!("{endpoint}/reviews"))?);
+        let mut feed = comments?;
+        feed.extend(reviews?);
         feed.sort_by(|a, b| timestamp(a).cmp(timestamp(b)));
         pr.comments = feed.iter().filter_map(comment).collect();
         let meta = get(&endpoint)?;
@@ -630,6 +652,18 @@ fn comment(v: &Value) -> Option<PrComment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_that_panics_is_an_error_and_keeps_the_others() {
+        let (a, b, c) = together(
+            || Err::<(), _>("No files".into()),
+            || -> Result<()> { panic!("expected in this test") },
+            || Ok(3),
+        );
+        assert_eq!(a, Err("No files".into()));
+        assert_eq!(b, Err("GitHub worker stopped.".into()));
+        assert_eq!(c, Ok(3));
+    }
 
     #[test]
     fn only_single_github_origins_are_accepted() {

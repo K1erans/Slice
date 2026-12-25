@@ -39,6 +39,8 @@ pub struct Fake {
     pub checks: Mutex<BTreeMap<String, Check>>,
     /// Titles of the pages the judge wants.
     pub create: Mutex<Vec<String>>,
+    /// Questions the judge wants to ask a person.
+    pub ask_questions: Mutex<Vec<slice_core::wiki::AskedQuestion>>,
 }
 
 #[derive(Default)]
@@ -93,6 +95,7 @@ impl Fake {
             seen: Mutex::default(),
             checks: Mutex::default(),
             create: Mutex::default(),
+            ask_questions: Mutex::default(),
         })
     }
 
@@ -305,6 +308,7 @@ impl Machine for Fake {
                     reason: "Nothing covers it.".into(),
                 })
                 .collect(),
+            questions: self.ask_questions.lock().unwrap().clone(),
         });
         Worked {
             jobs: vec![job_use(JobKind::Judge, 5, result.is_ok())],

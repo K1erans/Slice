@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::super::{Repo, Result, api, encode, get};
 use super::{RULES_PATH, SaveHow, Saved};
 use slice_core::rules::SETTINGS_PATH;
+use slice_core::wiki::setup::WIKI_SETUP_PATH;
 
 /// Ruleset rules that refuse a plain commit to the branch, or that Slice treats as doing so.
 const BLOCKING_RULES: [&str; 5] = [
@@ -123,6 +124,7 @@ fn branch_name(path: &str) -> &'static str {
     match path {
         RULES_PATH => "merge-rules",
         SETTINGS_PATH => "review-settings",
+        WIKI_SETUP_PATH => "wiki-setup",
         _ => "file",
     }
 }

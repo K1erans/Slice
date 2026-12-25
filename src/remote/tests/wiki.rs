@@ -51,6 +51,9 @@ fn plan_request() -> PlanRequest {
         runner: runner(),
         off: Vec::new(),
         skip: Vec::new(),
+        groups: Vec::new(),
+        instructions: Vec::new(),
+        notes: Vec::new(),
     }
 }
 
@@ -61,6 +64,8 @@ fn page_request() -> PageRequest {
         page: planned(),
         others: Vec::new(),
         skip: Vec::new(),
+        instructions: Vec::new(),
+        notes: Vec::new(),
     }
 }
 
@@ -183,6 +188,9 @@ fn judge_request() -> JudgeRequest {
         keep: Vec::new(),
         merged: Merged::default(),
         skip: Vec::new(),
+        instructions: Vec::new(),
+        notes: Vec::new(),
+        asked: Vec::new(),
     }
 }
 
@@ -216,6 +224,7 @@ fn judged() -> Judged {
             },
             reason: "Nothing covers the queue.".into(),
         }],
+        questions: Vec::new(),
     }
 }
 
@@ -251,6 +260,8 @@ fn revise_request() -> ReviseRequest {
         },
         rejected: Vec::new(),
         skip: Vec::new(),
+        instructions: Vec::new(),
+        notes: Vec::new(),
     }
 }
 

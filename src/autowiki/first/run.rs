@@ -268,7 +268,7 @@ pub fn plan(
         return;
     }
     let make = || {
-        let setup = store.map_or_else(|| Ok(Setup::default()), Store::setup)?;
+        let setup = store.map_or_else(|| Ok(Setup::default()), Store::effective_setup)?;
         let held = Held::make(machine, None)?;
         let slot = slots.wait(cancel).ok_or("Stopped.")?;
         let request = PlanRequest::new(held.copy.clone(), runner.clone(), &setup);
@@ -542,8 +542,8 @@ impl Run {
         let setup = self
             .store
             .as_ref()
-            .map_or_else(|| Ok(Setup::default()), Store::setup);
-        let skip = setup.map(|setup| setup.skip).map_err(|message| JobError {
+            .map_or_else(|| Ok(Setup::default()), Store::effective_setup);
+        let setup = setup.map_err(|message| JobError {
             kind: JobErrorKind::Failed,
             message,
         })?;
@@ -564,7 +564,9 @@ impl Run {
                 runner: board.record.runner.clone(),
                 page: pages[i].plan.clone(),
                 others: planned.chain(written).collect(),
-                skip,
+                skip: setup.skip,
+                instructions: setup.instructions,
+                notes: setup.notes,
             };
             (pages[i].id, request)
         };

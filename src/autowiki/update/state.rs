@@ -21,8 +21,11 @@ impl Updates {
             newest,
             processed,
             settings,
+            setup,
+            device_setup,
             setup_trouble,
             offers,
+            questions,
         } = saved;
         let ours = held.is_some() && held == self.work.ours(begun);
         self.elsewhere = held.is_some() && !ours;
@@ -42,7 +45,10 @@ impl Updates {
         }
         self.processed = processed;
         self.settings = settings;
+        self.setup = setup;
+        self.device_setup = device_setup;
         self.offers = offers;
+        self.questions = questions;
         self.work.unasked = unasked;
         self.work.newest = newest;
         self.work.setup_trouble = setup_trouble;

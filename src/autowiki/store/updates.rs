@@ -10,7 +10,8 @@ use crate::autowiki::update::Settings;
 use crate::autowiki::{Processed, title_free};
 use serde::{Deserialize, Serialize};
 use slice_core::wiki::judge::{Judged, PlannedPage};
-use slice_core::wiki::{Declined, NewPage, Page, PageId};
+use slice_core::wiki::setup::{self, Setup};
+use slice_core::wiki::{Declined, NewPage, OpenQuestion, Page, PageId};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
@@ -75,9 +76,15 @@ pub struct Saved {
     pub newest: u32,
     pub processed: Option<Processed>,
     pub settings: Settings,
+    /// The effective setup (approved repo setup with limits clamped, else device setup).
+    pub setup: Setup,
+    /// This device's own `setup.yml`.
+    pub device_setup: Setup,
     /// Why the setup file can't be used.
     pub setup_trouble: Option<String>,
     pub offers: Vec<NewPage>,
+    /// Questions AutoWiki asked a person (waiting, answered and skipped).
+    pub questions: Vec<OpenQuestion>,
 }
 
 /// Whether the run at `path` is an update.
@@ -98,12 +105,23 @@ impl Store {
         // Looked at first: an update nobody holds isn't being changed.
         let held = self.held_run(newest);
         let setup = self.setup();
+        let approved = self.approved_repo_setup();
+        let (device_setup, effective_setup, setup_trouble) = match setup {
+            Ok(device) => {
+                let eff = setup::effective(&device, approved.as_ref());
+                (device, eff, None)
+            }
+            Err(why) => (Setup::default(), Setup::default(), Some(why)),
+        };
         let mut saved = Saved {
             newest,
             processed: self.processed(),
-            settings: setup.as_ref().map(Settings::of).unwrap_or_default(),
-            setup_trouble: setup.err(),
+            settings: Settings::of(&effective_setup),
+            setup: effective_setup,
+            device_setup,
+            setup_trouble,
             offers: self.offers(),
+            questions: self.questions(),
             ..Saved::default()
         };
         let files = run_files(&self.dir).into_iter().rev();
@@ -227,6 +245,7 @@ impl Store {
             branch,
             commit,
             paused,
+            ..Processed::default()
         })
     }
 

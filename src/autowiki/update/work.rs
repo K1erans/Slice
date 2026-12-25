@@ -293,6 +293,8 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     changed |= poll_run(s, tx);
     changed |= poll_reading(s);
+    changed |= crate::autowiki::custom::poll_repo_setup(s, now, tx);
+    changed |= crate::views::pull_requests::automations::merge::save::poll(s, now, tx);
     let work = &s.autowiki.updates.work;
     let (at_work, look) = (
         work.task.is_some() || work.reading.is_some(),

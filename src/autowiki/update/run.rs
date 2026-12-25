@@ -27,11 +27,11 @@ use slice_core::wiki::judge::{
 use slice_core::wiki::merged::Merged;
 use slice_core::wiki::plan::{Planned, Runner, Worked};
 use slice_core::wiki::revise::ReviseRequest;
-use slice_core::wiki::setup::{ManagedPages, Setup};
+use slice_core::wiki::setup::{ManagedPages, Note, Setup};
 use slice_core::wiki::write::{PageRequest, WrittenPage};
 use slice_core::wiki::{
-    Anchors, GROUPS, NewPage, Origin, Page, PageId, Question, Rejected, Rejection, Source, Written,
-    link_name,
+    Anchors, AskedQuestion, GROUPS, NewPage, Origin, Page, PageId, Question, Rejected, Rejection,
+    Source, Written, link_name,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -144,6 +144,8 @@ struct Shared {
     commit: String,
     merged: Merged,
     skip: Vec<String>,
+    instructions: Vec<String>,
+    notes: Vec<Note>,
     /// Where the wiki was. A page made by hand has no baseline of its own.
     processed: String,
 }
@@ -280,6 +282,16 @@ impl Run {
         self.board().change(|board| board.judged = judged);
         let texts = texts(&pages, &shared.processed);
         let texts: Vec<PageText> = texts.into_iter().map(|(_, text)| text).collect();
+        let asked: Vec<AskedQuestion> = self
+            .store
+            .questions()
+            .into_iter()
+            .map(|q| AskedQuestion {
+                pr: q.pr,
+                question: q.question,
+                page: q.page,
+            })
+            .collect();
         let _slot = self.slots.wait(&self.cancel)?;
         let answer = shared.copy.ask(self, |copy| {
             let request = JudgeRequest {
@@ -291,6 +303,9 @@ impl Run {
                 keep: keep.clone(),
                 merged: shared.merged.clone(),
                 skip: shared.skip.clone(),
+                instructions: shared.instructions.clone(),
+                notes: shared.notes.clone(),
+                asked: asked.clone(),
             };
             self.count(self.machine.judge(request, &self.cancel, &mut |_| {}))
         });
@@ -308,6 +323,9 @@ impl Run {
 
     /// Puts what the judge said into the record. True when that is more than may be done without asking.
     fn take(&self, mut plan: Judged, shared: &Shared) -> bool {
+        if !plan.questions.is_empty() {
+            let _ = self.store.merge_questions(plan.questions.clone(), now());
+        }
         let offers = self.store.offers();
         let there = self.pages();
         let mut titles: BTreeSet<String> = there.iter().map(|p| link_name(p.title())).collect();
@@ -358,7 +376,7 @@ impl Run {
             })
             .collect();
         let changes = pages.iter().filter(|p| p.check == Check::Change).count() + created.len();
-        let limit = self.store.setup().unwrap_or_default().limits;
+        let limit = self.store.effective_setup().unwrap_or_default().limits;
         self.board().change(|board| {
             board.owed.clear();
             // What it did before it had to go on at another commit stays in the record.
@@ -570,6 +588,8 @@ impl Run {
             merged: shared.merged.clone(),
             rejected: page.rejected.clone(),
             skip: shared.skip.clone(),
+            instructions: shared.instructions.clone(),
+            notes: shared.notes.clone(),
         };
         let (revised, _) = shared.copy.ask(self, |copy| {
             let request = request(at_commit(copy, shared)?);
@@ -659,6 +679,8 @@ impl Run {
                 page: plan.clone(),
                 others: self.others(id),
                 skip: shared.skip.clone(),
+                instructions: shared.instructions.clone(),
+                notes: shared.notes.clone(),
             };
             let say = &mut |line: &str| self.say(id, line);
             self.count(self.machine.page(request, &self.cancel, say))
@@ -750,8 +772,8 @@ impl Run {
         shared: &'a Shared,
     ) -> Landing<'a> {
         let runner = self.runner();
-        // As the setup says now. When it can't be read, asking is the careful answer.
-        let setup = self.store.setup();
+        // As the effective setup says now. When it can't be read, asking is the careful answer.
+        let setup = self.store.effective_setup();
         Landing {
             read,
             commit: &shared.commit,

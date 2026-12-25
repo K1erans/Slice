@@ -409,6 +409,7 @@ fn list_read(s: &mut State, head: Option<Head>, tx: &mut Tx) {
 fn head_read(s: &mut State, head: Option<Head>, tx: &mut Tx) {
     if super::has_wiki(s) {
         crate::autowiki::update::refreshed(s, head, tx);
+        crate::autowiki::custom::refresh_repo_setup(s, tx);
     }
 }
 

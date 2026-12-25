@@ -7,8 +7,8 @@
 use std::borrow::Cow;
 use std::thread::JoinHandle;
 
-use rune::{El, Icon, ScrollSpec, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner};
+use rune::{El, Icon, ScrollSpec, TextEdit, Tx, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, TextInput};
 use slice_core::Result;
 use slice_core::wiki::files::Excerpt;
 use slice_core::wiki::text as wiki_text;
@@ -37,6 +37,8 @@ pub struct Reader {
     /// The source a number just led to, and when the mark goes (interface clock).
     marked: Option<(String, f64)>,
     pub github: GitHub,
+    /// Inline answer composer for a gap on a page (`Answer this`).
+    pub answering_gap: Option<(PageId, usize, TextEdit)>,
 }
 
 pub struct Open {
@@ -355,7 +357,7 @@ pub fn made_for(r: &Revision) -> &[u32] {
 /// What the repository doesn't answer, then the Sources list. `None` for a page that has neither.
 pub fn view(s: &State, p: &Page, cites: &Cites, k: &Kit) -> Option<El> {
     let sources = sources(s, p, cites, k);
-    let gaps = gaps(p);
+    let gaps = gaps(s, p, k);
     if sources.is_none() && gaps.is_none() {
         return None;
     }
@@ -370,40 +372,105 @@ pub fn view(s: &State, p: &Page, cites: &Cites, k: &Kit) -> Option<El> {
     )
 }
 
-fn gaps(p: &Page) -> Option<El> {
+fn gaps(s: &State, p: &Page, k: &Kit) -> Option<El> {
     let m = colors();
+    if p.gaps.is_empty() {
+        return None;
+    }
+    let page_id = p.id;
+    let gap_row = |i: usize, gap: &str, single: bool| {
+        let answering = s
+            .autowiki_ui
+            .reader
+            .answering_gap
+            .as_ref()
+            .filter(|(pid, idx, _)| *pid == page_id && *idx == i);
+        let label = if single {
+            format!("The repository doesn't answer: {gap}")
+        } else {
+            gap.to_owned()
+        };
+        let mut item = col().w_full().gap(6.0);
+        let head = row()
+            .w_full()
+            .gap(8.0)
+            .items_start()
+            .children((!single).then(|| text("•").font(ty::BODY).color(m.fg_faint).a11y_hidden()))
+            .child(
+                text(label)
+                    .font(ty::BODY)
+                    .color(m.fg_muted)
+                    .wrap()
+                    .selectable(true)
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .children(answering.is_none().then(|| {
+                Button::new("Answer this")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State, tx: &mut Tx| {
+                        s.autowiki_ui.reader.answering_gap =
+                            Some((page_id, i, TextEdit::default()));
+                        tx.focus(&format!("autowiki/gap-input/{i}"), false);
+                    })
+                    .build(k)
+                    .key(format!("autowiki/gap-answer/{i}"))
+            }));
+        item = item.child(head);
+        if let Some((_, _, draft)) = answering {
+            let can_save = !draft.text.trim().is_empty();
+            let input = TextInput::new(draft)
+                .label("Answer as a project note")
+                .placeholder("Write a project note that answers this…")
+                .width(None)
+                .on_edit_opt(|s: &mut State| {
+                    s.autowiki_ui
+                        .reader
+                        .answering_gap
+                        .as_mut()
+                        .map(|(_, _, edit)| edit)
+                })
+                .on_submit(submit_gap_answer)
+                .build(k)
+                .key(format!("autowiki/gap-input/{i}"));
+            let save = Button::new("Save as note")
+                .control_size(ControlSize::Small)
+                .disabled(!can_save)
+                .on_press(submit_gap_answer)
+                .build(k)
+                .key(format!("autowiki/gap-save/{i}"));
+            let cancel = Button::new("Cancel")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.autowiki_ui.reader.answering_gap = None)
+                .build(k)
+                .key(format!("autowiki/gap-cancel/{i}"));
+            item = item.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .items_center()
+                    .child(input.grow(1.0).shrink().min_w(0.0))
+                    .child(save)
+                    .child(cancel),
+            );
+        }
+        item
+    };
     let words = match p.gaps.as_slice() {
-        [] => return None,
-        [one] => col().child(
-            text(format!("The repository doesn't answer: {one}"))
-                .font(ty::BODY)
-                .color(m.fg_muted)
-                .wrap()
-                .selectable(true),
-        ),
+        [one] => col().w_full().child(gap_row(0, one, true)),
         many => col()
-            .gap(2.0)
+            .w_full()
+            .gap(4.0)
             .child(
                 text("The repository doesn't answer:")
                     .font(ty::BODY)
                     .color(m.fg_muted),
             )
-            .children(many.iter().map(|gap| {
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .child(text("•").font(ty::BODY).color(m.fg_faint).a11y_hidden())
-                    .child(
-                        text(gap.clone())
-                            .font(ty::BODY)
-                            .color(m.fg_muted)
-                            .wrap()
-                            .selectable(true)
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                    )
-            })),
+            .children(many.iter().enumerate().map(|(i, gap)| gap_row(i, gap, false))),
     };
     Some(
         row()
@@ -418,6 +485,17 @@ fn gaps(p: &Page) -> Option<El> {
             )
             .child(words.grow(1.0).shrink().min_w(0.0)),
     )
+}
+
+fn submit_gap_answer(s: &mut State, tx: &mut Tx) {
+    let Some((_, _, edit)) = s.autowiki_ui.reader.answering_gap.as_ref() else {
+        return;
+    };
+    let answer = edit.text.clone();
+    let by = super::signed(s).name;
+    if crate::autowiki::custom::answer_gap(s, &answer, &by, tx) {
+        s.autowiki_ui.reader.answering_gap = None;
+    }
 }
 
 fn sources(s: &State, p: &Page, cites: &Cites, k: &Kit) -> Option<El> {

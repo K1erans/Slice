@@ -24,7 +24,7 @@ use run::{Go, Start};
 use rune::Tx;
 use slice_core::wiki::merged::Merged;
 use slice_core::wiki::setup::{Limits, ManagedPages, Setup, Updates as When};
-use slice_core::wiki::{Declined, NewPage, PageId};
+use slice_core::wiki::{Declined, NewPage, OpenQuestion, PageId};
 pub use work::Work;
 
 /// Where a repository's updates stand. Read from disk with the pages, and kept up by [`refreshed`] and [`poll`].
@@ -38,6 +38,10 @@ pub struct Updates {
     /// The last commit the wiki was brought up to, and whether updates are paused. `None`: there is no wiki to keep.
     pub processed: Option<Processed>,
     pub settings: Settings,
+    /// The effective setup in use (approved repo setup with limits clamped, else device setup).
+    pub setup: Setup,
+    /// This device's own `setup.yml`.
+    pub device_setup: Setup,
     /// What merged since `processed`, as far as Slice has read it.
     pub waiting: Option<Merged>,
     /// When an automatic update may start, Unix seconds: "Updates in 8 min". `None`: nothing waits, or it needs a
@@ -47,6 +51,8 @@ pub struct Updates {
     pub blocked: Option<Block>,
     /// Pages AutoWiki offers to add, and the ones turned down.
     pub offers: Vec<NewPage>,
+    /// Questions AutoWiki asked a person (waiting, answered and skipped).
+    pub questions: Vec<OpenQuestion>,
     pub work: Work,
 }
 

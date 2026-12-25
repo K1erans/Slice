@@ -525,6 +525,7 @@ pub fn updates(now: u64) -> Updates {
             branch: "main".into(),
             commit: NOW_AT.into(),
             paused: false,
+            ..Processed::default()
         }),
         waiting: Some(merged(&[], now)),
         offers: vec![offer(now)],
@@ -621,6 +622,7 @@ pub fn over_limit(now: u64) -> UpdateRecord {
     record.waits = Some(Judged {
         pages: (1..=12).map(check).collect(),
         create: Vec::new(),
+        questions: Vec::new(),
     });
     record
 }

@@ -397,6 +397,7 @@ fn an_update_killed_before_its_record_said_finished_keeps_its_pull_requests() {
     attempt.plan = Some(slice_core::wiki::judge::Judged {
         pages: vec![],
         create: vec![],
+        questions: vec![],
     });
     file.write_update(&attempt).unwrap();
     drop(file);

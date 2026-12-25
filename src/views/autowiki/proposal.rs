@@ -5,7 +5,7 @@
 //! happens and the screen says so.
 
 use rune::{El, Key, KeyEvent, ScrollSpec, Shadow, TextEdit, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Divider, Kit, TextInput};
 use slice_core::wiki::proposal::apply;
 use slice_core::wiki::{Change, Declined, NewPage, Offered, Page, PageId, Proposal, age};
 
@@ -31,6 +31,8 @@ pub struct Asking {
     hidden: Option<PageId>,
     /// **Reject** was pressed on this page: the reason being typed, which may stay empty.
     rejecting: Option<(PageId, TextEdit)>,
+    /// Save the reject reason as a standing instruction in the setup.
+    save_instruction: bool,
 }
 
 impl Asking {
@@ -39,6 +41,7 @@ impl Asking {
         Asking {
             hidden: None,
             rejecting: Some((id, why)),
+            save_instruction: false,
         }
     }
 }
@@ -109,9 +112,15 @@ fn accept(s: &mut State, id: PageId, seen: &Seen, tx: &mut Tx) {
 }
 
 fn reject(s: &mut State, id: PageId, seen: &Seen, tx: &mut Tx) {
+    let save_as_instruction = std::mem::take(&mut s.autowiki_ui.asking.save_instruction);
     let why = s.autowiki_ui.asking.rejecting.take().map(|(_, why)| why);
     let why = why.map(|w| w.text.split_whitespace().collect::<Vec<_>>().join(" "));
     let why = why.filter(|w| !w.is_empty());
+    if save_as_instruction
+        && let Some(reason) = &why
+    {
+        crate::autowiki::custom::add_instruction(s, reason, tx);
+    }
     let Seen::Change {
         base,
         title,
@@ -131,6 +140,7 @@ fn reject(s: &mut State, id: PageId, seen: &Seen, tx: &mut Tx) {
 
 fn ask_why(s: &mut State, id: PageId, tx: &mut Tx) {
     s.autowiki_ui.asking.rejecting = Some((id, TextEdit::default()));
+    s.autowiki_ui.asking.save_instruction = false;
     tx.focus(WHY_KEY, false);
 }
 
@@ -438,7 +448,21 @@ fn rejecting_row(s: &State, id: PageId, why: &TextEdit, seen: Seen, k: &Kit) -> 
             .child(field.grow(1.0).shrink().min_w(0.0))
             .children(buttons)
     };
-    line.px(16.0).py(10.0).gap(8.0)
+    let has_why = !why.text.trim().is_empty();
+    let keep_instr = Checkbox::new(s.autowiki_ui.asking.save_instruction)
+        .label("Save as a standing instruction")
+        .disabled(!has_why)
+        .on_toggle(|s: &mut State| {
+            s.autowiki_ui.asking.save_instruction = !s.autowiki_ui.asking.save_instruction;
+        })
+        .build(k)
+        .key("autowiki/proposal/why/instruction");
+    col()
+        .px(16.0)
+        .py(10.0)
+        .gap(8.0)
+        .child(line.w_full().gap(8.0))
+        .child(keep_instr)
 }
 
 // ---------------------------------------------------------------------------

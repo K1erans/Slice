@@ -12,6 +12,7 @@ use rune_kit::{
 use slice_core::harness::Harness;
 use slice_core::wiki::plan::Runner;
 
+use super::custom::{self, CustomTab};
 use super::{Mode, report, start_new, updates};
 use crate::autowiki::first::{self, First, Planning, Proposed, Row};
 use crate::icons;
@@ -569,6 +570,29 @@ pub fn outline(s: &State, p: &Proposed, k: &Kit, layer: &mut Vec<El>) -> El {
         list = list.child(block);
         from += len;
     }
+    let add_q = Button::new("Add a question")
+        .icon(&icons::PLUS)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State| custom::open(s, CustomTab::Questions))
+        .build(k)
+        .key("autowiki/setup/add-question");
+    let instr_notes = Button::new("Instructions and notes")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State| custom::open(s, CustomTab::Instructions))
+        .build(k)
+        .key("autowiki/setup/instructions-notes");
+    list = list.child(
+        row()
+            .w_full()
+            .pt(12.0)
+            .gap(8.0)
+            .flex_wrap()
+            .items_center()
+            .child(add_q)
+            .child(instr_notes),
+    );
 
     let on = p.rows.iter().any(|r| r.on);
     let ok = ready(s);

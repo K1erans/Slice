@@ -172,12 +172,130 @@ fn history_one_pr_commit_files_across_pages() {
     });
 }
 
+const FILES: &str = "repos/test/project/pulls/42/files?per_page=100";
+const HEAD: &str = "repos/test/project/pulls/42";
+
+/// PR #42 as a layer whose head was `sha` when the inbox was read.
+fn layer(sha: &str) -> history::Layer {
+    history::Layer {
+        number: 42,
+        title: "Example".into(),
+        base: "main".into(),
+        head: "feature".into(),
+        sha: sha.into(),
+    }
+}
+
+/// Reads `layer`'s files: the result, and the endpoints `gh` was asked for, in order.
+fn read_layer(
+    layer: &history::Layer,
+) -> (history::Result<Vec<crate::state::FileDiff>>, Vec<String>) {
+    if !Path::new("gh-fixture").exists() {
+        fs::rename("gh", "gh-fixture").unwrap();
+        script(
+            Path::new("gh"),
+            "#!/bin/sh\necho \"$6\" >> calls\nexec ./gh-fixture \"$@\"\n",
+        );
+    }
+    let files = history::layer_files(&repo(), layer);
+    let calls = fs::read_to_string("calls").unwrap();
+    fs::remove_file("calls").unwrap();
+    (files, calls.lines().map(String::from).collect())
+}
+
 #[test]
-fn history_stack_layer_files_come_from_the_pr_detail() {
-    fixture("history_stack_layer_files_come_from_the_pr_detail", || {
-        let files = history::layer_files(&repo(), 42).unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].path, "test.rs");
-        assert!(history::layer_files(&repo(), 43).is_err());
+fn history_stack_layer_files_take_two_reads_and_match_the_detail() {
+    fixture(
+        "history_stack_layer_files_take_two_reads_and_match_the_detail",
+        || {
+            rest(
+                FILES,
+                json!([
+                    [{"filename": "src/a.rs", "sha": "b1", "patch": "@@ -1 +1 @@\n-old\n+new"}],
+                    [{"filename": "logo.png", "sha": "b2"}],
+                ]),
+            );
+            rest(
+                HEAD,
+                json!({"number": 42, "head": {"sha": "abc"}, "base": {"ref": "main"}, "changed_files": 2}),
+            );
+            let mut detail = detail_reply();
+            detail["data"]["repository"]["pullRequest"]["changedFiles"] = json!(2);
+            gql("PullRequest", detail);
+            let (files, calls) = read_layer(&layer("abc"));
+            assert_eq!(calls, [FILES, HEAD]);
+            let seen = |files: &[crate::state::FileDiff]| -> Vec<_> {
+                files
+                    .iter()
+                    .map(|f| (f.path.clone(), f.unified.clone(), f.blob.clone()))
+                    .collect()
+            };
+            let files = seen(&files.unwrap());
+            assert_eq!(files.len(), 2);
+            assert_eq!(files, seen(&repo().detail(42).unwrap().0.files));
+        },
+    );
+}
+
+#[test]
+fn history_stack_layer_files_fall_back_to_the_detail() {
+    fixture("history_stack_layer_files_fall_back_to_the_detail", || {
+        // The inbox gave no head: there is nothing to check the short read against.
+        let (files, calls) = read_layer(&layer(""));
+        assert_eq!(files.unwrap()[0].path, "test.rs");
+        assert_eq!((calls.len(), calls[0].as_str()), (5, "graphql"));
+        // The layer was pushed to, or moved to another base, since the inbox was read.
+        let mut retargeted = layer("abc");
+        retargeted.base = "trunk".into();
+        for moved in [layer("0ld"), retargeted] {
+            let (files, calls) = read_layer(&moved);
+            assert_eq!(files.unwrap()[0].path, "test.rs");
+            assert_eq!((calls.len(), calls[2].as_str()), (7, "graphql"));
+        }
     });
+}
+
+#[test]
+fn history_stack_layer_files_report_the_details_errors() {
+    fixture(
+        "history_stack_layer_files_report_the_details_errors",
+        || {
+            let incomplete = "GitHub returned an incomplete file list. Review this PR on GitHub.";
+            let count = |files: usize| {
+                rest(
+                    HEAD,
+                    json!({"number": 42, "head": {"sha": "abc"}, "base": {"ref": "main"}, "changed_files": files}),
+                );
+                let mut detail = detail_reply();
+                detail["data"]["repository"]["pullRequest"]["changedFiles"] = json!(files);
+                gql("PullRequest", detail);
+            };
+            // Any list shorter than GitHub's count, and one cut at GitHub's limit of 3,000.
+            count(2);
+            assert_eq!(read_layer(&layer("abc")).0.unwrap_err(), incomplete);
+            count(3001);
+            let many: Vec<Value> = (0..3000)
+                .map(|i| json!({"filename": format!("f{i}.rs")}))
+                .collect();
+            rest(FILES, json!([many]));
+            assert_eq!(read_layer(&layer("abc")).0.unwrap_err(), incomplete);
+            // Exactly 3,000 files is a whole list.
+            count(3000);
+            assert_eq!(read_layer(&layer("abc")).0.unwrap().len(), 3000);
+
+            // A failed read says what the detail's read says.
+            fs::write(
+                "rest/repos_test_project_pulls_42_files_per_page_100.err",
+                "No files",
+            )
+            .unwrap();
+            assert_eq!(read_layer(&layer("abc")).0.unwrap_err(), "No files");
+            let mut missing = layer("abc");
+            missing.number = 43;
+            assert_eq!(
+                read_layer(&missing).0.unwrap_err(),
+                repo().detail(43).unwrap_err()
+            );
+        },
+    );
 }

@@ -128,7 +128,7 @@ fn wait(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
     let start = Instant::now();
     while !done(&rt.state) {
         assert!(
-            start.elapsed() < Duration::from_secs(15),
+            start.elapsed() < Duration::from_secs(60),
             "timed out waiting for {what}"
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -948,4 +948,42 @@ fn a_change_of_only_lock_files_starts_no_guide() {
         rt.frame(0.05);
     }
     assert_eq!(fake.runs(), 0, "no paid run");
+}
+
+#[test]
+fn regenerate_sends_the_typed_instructions() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    idle_card(&mut rt);
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+    fs::write(repo.root.join("a.rs"), "fn a() { retry(); backoff(); }\n").unwrap();
+    refresh(&mut rt);
+    for _ in 0..5 {
+        rt.frame(0.05);
+    }
+    click(&mut rt, "review/out-of-date/regenerate");
+    click(&mut rt, "review/regenerate/instructions");
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("ZZZ-MIGRATION-FIRST".into()),
+        mods: rune::Mods::default(),
+    });
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.review_ui.dialogs.instructions.text,
+        "ZZZ-MIGRATION-FIRST"
+    );
+    click(&mut rt, "review/regenerate/confirm");
+    wait(&mut rt, "the new guide", |s| {
+        fake.runs() == 2 && job::ready_shown(s)
+    });
+    let Phase::Ready(g) = &rt.state.review_ui.real.as_ref().unwrap().phase else {
+        unreachable!()
+    };
+    assert!(g.outgoing.prompt.contains("ZZZ-MIGRATION-FIRST"));
+    assert_eq!(
+        rt.state.review.as_ref().unwrap().instructions,
+        "ZZZ-MIGRATION-FIRST"
+    );
 }

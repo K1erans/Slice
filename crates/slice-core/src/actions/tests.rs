@@ -207,6 +207,21 @@ fn undo_rejects_a_tip_changed_during_validation() {
 }
 
 #[test]
+fn undo_works_after_fetching_an_empty_remote() {
+    let r = Repo::new();
+    let remote = Repo::new();
+    remote.git(&["init", "--bare", "empty.git"]);
+    let base = commit(&r, "base");
+    let tip = commit(&r, "tip");
+    let url = remote.root.join("empty.git");
+    r.git(&["remote", "add", "origin", url.to_str().unwrap()]);
+    crate::worktree::apply(&read::target(&r.root).unwrap(), &Action::Fetch).unwrap();
+    assert_eq!(remote.git(&["--git-dir=empty.git", "for-each-ref"]), "");
+    assert_eq!(act(&r, Action::Undo(tip)), Ok(()));
+    assert_eq!(r.git(&["rev-parse", "HEAD"]), base);
+}
+
+#[test]
 fn a_hand_resolved_file_with_an_underlined_heading_can_be_marked_resolved() {
     let r = Repo::new();
     commit(&r, "Title\n=======\n\nbase\n");

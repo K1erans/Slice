@@ -28,6 +28,8 @@ use std::thread::JoinHandle;
 mod facts;
 mod jev;
 
+#[cfg(test)]
+pub(crate) use facts::read_both_ways;
 use facts::{Cache, Facts, Trust};
 pub(crate) use jev::NO_KEY as JEV_NO_KEY;
 
@@ -231,6 +233,16 @@ impl MergeQueue {
     #[cfg(test)]
     pub fn entry(&self, n: u32) -> Option<&Entry> {
         self.entries.iter().find(|e| e.number == n)
+    }
+
+    /// Puts a read in flight whose third pull request makes its worker panic.
+    #[cfg(test)]
+    pub(crate) fn read_that_panics(&mut self) {
+        self.loading = true;
+        self.work.read = Some(std::thread::spawn(|| {
+            facts::spread(&[1, 2, 3, 4, 5], |_, n| assert_ne!(*n, 3));
+            Err("no worker panicked".into())
+        }));
     }
 
     /// A read, a merge or a personal Jev job is running: the caller polls again soon.
@@ -720,11 +732,8 @@ fn read(repo: &Repo, cache: &Cache, trust: &Trust) -> github::Result<Read> {
             Err(error) => RulesFile::Broken(error),
         },
     };
-    let mut facts = Facts::default();
     let prs = repo.merge_snapshots()?;
-    for (n, pr) in &prs {
-        facts.read(repo, cache, *n, pr, trust);
-    }
+    let facts = Facts::read_all(repo, cache, &prs, trust);
     Ok(Read {
         rules,
         file,

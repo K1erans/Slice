@@ -396,7 +396,8 @@ impl MergeApps {
         self.setup = None;
     }
 
-    /// Reads `app`'s status again (the queue calls this on each inbox refresh; Settings when it opens).
+    /// Reads `app`'s status again (Auto-merge calls this when it opens and on each inbox refresh; Settings
+    /// when it opens).
     pub fn refresh(&mut self, app: &AppName) {
         let Some(host) = self.host(app) else { return };
         if self.work.status.contains_key(app) {
@@ -1042,6 +1043,12 @@ fn finished<K: Clone, T>(jobs: &HashMap<K, JoinHandle<T>>) -> Vec<K> {
 }
 
 /// Lands finished background work. Called from `state::poll` every frame; true when something changed.
-pub fn poll(s: &mut State) -> bool {
-    s.merge_apps.land()
+/// Keeps the window polling while a read, pause or resume runs, so its answer shows when it arrives.
+pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
+    let changed = s.merge_apps.land();
+    let work = &s.merge_apps.work;
+    if !work.status.is_empty() || !work.logs.is_empty() || work.send.is_some() {
+        tx.wake_at(now + 0.05);
+    }
+    changed
 }

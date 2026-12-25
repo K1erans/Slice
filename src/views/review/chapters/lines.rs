@@ -152,6 +152,7 @@ pub fn save_draft(s: &mut State) {
 
 pub fn edit_line_comment(s: &mut State, id: u64) {
     let Some(c) = s.review.as_ref().and_then(|r| r.line_comments.iter().find(|c| c.id == id)).cloned() else { return };
+    drafts::keep(s, Which::Line);
     let ui = &mut s.review_ui.chapters;
     ui.draft = Some(Draft { file: c.file, side: c.side, start: c.start, end: c.end, editing: Some(id) });
     ui.draft_text = focused(TextEdit::new(&c.text));

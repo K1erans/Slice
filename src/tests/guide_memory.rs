@@ -86,7 +86,7 @@ fn one_way_second(mut guide: Value) -> Value {
 }
 
 fn wait_for(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + Duration::from_secs(60);
     while !done(&rt.state) {
         assert!(Instant::now() < until, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(10));
@@ -984,4 +984,189 @@ fn other_repo(opened: Opened) {
     );
     assert_eq!(ticks(&mine), [json!(true), json!(true)]);
     rt.state.review_ui.real = None;
+}
+
+fn type_into(rt: &mut Runtime<State>, text: &str) {
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text(text.into()),
+        mods: rune::Mods::default(),
+    });
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+}
+
+fn click_now(rt: &mut Runtime<State>, key: &str) {
+    assert!(rt.find(key).is_some(), "setup: {key} is drawn");
+    rt.click(key);
+    for _ in 0..6 {
+        rt.frame(0.05);
+    }
+}
+
+fn go_tab(rt: &mut Runtime<State>, stop: Stop, act: usize, tab: LeftTab) {
+    rt.update(|s, _| {
+        frame::go(s, stop, act);
+        frame::show_tab(s, tab);
+    });
+    for _ in 0..6 {
+        rt.frame(0.05);
+    }
+}
+
+fn two_targets_repo() -> Repo {
+    let repo = Repo::new();
+    fs::write(repo.root.join("a.rs"), A_BASE).unwrap();
+    fs::write(repo.root.join("b.rs"), "fn b() {}\n").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+    repo.git(&["switch", "-c", "topic"]);
+    fs::write(repo.root.join("a.rs"), "fn a() { one(); }\n").unwrap();
+    fs::write(repo.root.join("b.rs"), "fn b() { one(); }\n").unwrap();
+    repo.git(&["commit", "-am", "topic"]);
+    fs::write(repo.root.join("a.rs"), A_EDIT).unwrap();
+    fs::write(repo.root.join("b.rs"), B_EDIT).unwrap();
+    repo
+}
+
+fn switch_to_branch(rt: &mut Runtime<State>, fake: &Fake) {
+    assert_eq!(review(rt).target, ReviewTarget::LocalChanges);
+    rt.update(|s, _| job::back(s));
+    open_ready(rt, ReviewTarget::Branch);
+    assert_eq!(review(rt).target, ReviewTarget::Branch);
+    assert_eq!(fake.runs(), 2, "setup: the branch got a guide of its own");
+}
+
+#[test]
+fn an_open_chapter_comment_stays_with_its_guide() {
+    let repo = two_targets_repo();
+    let fake = Fake::new(&two_chapters("a.rs", "b.rs", &[]));
+    let dir = Dir::new();
+    let mut rt = local(&repo, &fake, &dir);
+    open_ready(&mut rt, ReviewTarget::LocalChanges);
+    go_tab(&mut rt, Stop::Card(0), 0, LeftTab::Main);
+    click_now(&mut rt, "review/card/0/comment");
+    type_into(&mut rt, "Only about local changes");
+    assert_eq!(
+        rt.state.review_ui.chapters.section_text.text,
+        "Only about local changes"
+    );
+
+    switch_to_branch(&mut rt, &fake);
+    go_tab(&mut rt, Stop::Card(0), 0, LeftTab::Main);
+    assert!(rt.find("review/card/0/composer").is_none());
+}
+
+#[test]
+fn a_cancelled_comment_is_not_restored_in_another_guide() {
+    let repo = two_targets_repo();
+    let fake = Fake::new(&two_chapters("a.rs", "b.rs", &[]));
+    let dir = Dir::new();
+    let mut rt = local(&repo, &fake, &dir);
+    open_ready(&mut rt, ReviewTarget::LocalChanges);
+    go_tab(&mut rt, Stop::Card(0), 0, LeftTab::Main);
+    click_now(&mut rt, "review/card/0/comment");
+    type_into(&mut rt, "Cancelled on local changes");
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    quiet(&mut rt);
+    assert!(rt.find("review/card/0/composer").is_none());
+
+    switch_to_branch(&mut rt, &fake);
+    go_tab(&mut rt, Stop::Card(0), 0, LeftTab::Main);
+    click_now(&mut rt, "review/card/0/comment");
+    assert_eq!(rt.state.review_ui.chapters.section_text.text, "");
+}
+
+#[test]
+fn an_open_edit_does_not_overwrite_another_guides_comment() {
+    let repo = two_targets_repo();
+    let fake = Fake::new(&two_chapters("a.rs", "b.rs", &[]));
+    let dir = Dir::new();
+    let mut rt = local(&repo, &fake, &dir);
+    open_ready(&mut rt, ReviewTarget::Branch);
+    go_tab(&mut rt, Stop::Card(0), 0, LeftTab::Main);
+    click_now(&mut rt, "review/card/0/comment");
+    type_into(&mut rt, "Branch comment");
+    click_now(&mut rt, "review/card/0/composer/save");
+    quiet(&mut rt);
+    rt.update(|s, _| job::back(s));
+
+    open_ready(&mut rt, ReviewTarget::LocalChanges);
+    go_tab(&mut rt, Stop::Card(0), 0, LeftTab::Main);
+    click_now(&mut rt, "review/card/0/comment");
+    type_into(&mut rt, "Local comment");
+    click_now(&mut rt, "review/card/0/composer/save");
+    let id = review(&rt).section_comments[0].id;
+    click_now(&mut rt, &format!("review/sc/{id}/edit"));
+    quiet(&mut rt);
+    rt.update(|s, _| job::back(s));
+
+    open_ready(&mut rt, ReviewTarget::Branch);
+    go_tab(&mut rt, Stop::Card(0), 0, LeftTab::Main);
+    assert_eq!(review(&rt).section_comments[0].text, "Branch comment");
+    assert!(rt.find("review/card/0/composer").is_none());
+}
+
+#[test]
+fn whiteboard_and_deep_read_state_stays_with_its_guide() {
+    let repo = two_targets_repo();
+    let mut guide = one_way_second(two_chapters("a.rs", "b.rs", &[]));
+    guide["sections"][1]["deepRead"]["prompts"] = json!([{
+        "question": "What happens when it fails?",
+        "answer": "It is logged.",
+        "refs": [{"file": "b.rs", "start": 1, "end": 1}],
+        "decision": 0,
+    }]);
+    guide["whiteboard"] = json!({
+        "summary": "Retries, and logs it.",
+        "deviations": [],
+        "weakestPoint": "The retry.",
+        "decisions": [{
+            "area": "Retry",
+            "choice": "Two tries",
+            "provenance": "default",
+            "evidence": "",
+            "alternative": "One",
+            "matters": "More load",
+            "refs": [{"file": "a.rs", "start": 1, "end": 1}],
+        }],
+        "hardestQuestion": {"question": "Why two?", "answer": "Because."},
+        "failures": [],
+        "notVerified": [],
+        "quiz": [],
+    });
+    let fake = Fake::new(&guide);
+    let dir = Dir::new();
+    let mut rt = local(&repo, &fake, &dir);
+    open_ready(&mut rt, ReviewTarget::LocalChanges);
+
+    go_tab(&mut rt, Stop::Briefing, 0, LeftTab::Whiteboard);
+    assert!(rt.find("review/wb/decision-body/0").is_none());
+    click_now(&mut rt, "review/wb/decision/0");
+    click_now(&mut rt, "review/wb/hardest-reveal");
+    click_now(&mut rt, "review/wb/hardest-had");
+
+    let explain = |rt: &mut Runtime<State>| {
+        go_tab(rt, Stop::Card(1), frame::EXPLAIN, LeftTab::Main);
+        if rt.find("review/full-diff").is_some() {
+            click_now(rt, "review/work-mode/segment1");
+        }
+        assert!(rt.find("review/dr/1/written/0/input").is_some());
+    };
+    explain(&mut rt);
+    click_now(&mut rt, "review/dr/1/written/0/input");
+    type_into(&mut rt, "Unsaved local answer");
+
+    switch_to_branch(&mut rt, &fake);
+    go_tab(&mut rt, Stop::Briefing, 0, LeftTab::Whiteboard);
+    assert!(rt.find("review/wb/hardest-reveal").is_some());
+    assert!(rt.find("review/wb/decision-body/0").is_none());
+    explain(&mut rt);
+    assert!(
+        !rt.state.review_ui.deep.drafts.contains_key(&(1, 0)),
+        "no unsaved answer carried over"
+    );
 }

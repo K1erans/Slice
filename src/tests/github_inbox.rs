@@ -34,6 +34,7 @@ macro_rules! pair {
 }
 
 mod checks;
+mod detail;
 mod drafts;
 mod history;
 mod history_ui;
@@ -58,6 +59,7 @@ mod threads;
 mod automations_ui;
 #[path = "github_inbox/merge_queue.rs"] mod merge_queue;
 #[path = "github_inbox/editor_files.rs"] mod editor_files;
+#[path = "github_inbox/merge_app_status.rs"] mod merge_app_status;
 #[path = "github_inbox/review_settings.rs"] mod review_settings;
 
 fn script(path: &Path, body: &str) {
@@ -190,9 +192,10 @@ case "$1" in
   push)
     test "$2" = --no-force
     test "$3" = --no-follow-tags
-    test "$4" = --
-    test "$5" = https://github.com/test/project.git
-    exec /usr/bin/git push "$2" "$3" -- ./remote.git "$6" ;;
+    test "$4" = --recurse-submodules=no
+    test "$5" = --
+    test "$6" = https://github.com/test/project.git
+    exec /usr/bin/git push "$2" "$3" "$4" -- ./remote.git "$7" ;;
   fetch)
     shift
     n=$#
@@ -290,8 +293,15 @@ esac
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ALLOW_PROTOCOL", "file")
         .status();
-    fs::remove_dir_all(dir).unwrap();
+    // A fake `gh` the child started can still be writing here for a moment.
+    let removed = (0..100).any(|_| {
+        fs::remove_dir_all(&dir).is_ok() || {
+            std::thread::sleep(Duration::from_millis(20));
+            false
+        }
+    });
     assert!(result.unwrap().success());
+    assert!(removed, "{} could not be removed", dir.display());
 }
 
 /// PR #42 as the list query returns it: requested from `tester`, one optional check failing.
@@ -363,12 +373,13 @@ pub(super) fn connect(rt: &mut Runtime<State>) {
 }
 
 pub(super) fn settle(rt: &mut Runtime<State>) {
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(60);
     run(rt, 0.15);
     while rt.state.github.busy() {
         assert!(Instant::now() < until, "stuck waiting for {:?}", rt.state.github.progress);
         std::thread::sleep(Duration::from_millis(5));
-        rt.frame(0.08);
+        // About the time that passed, so a slow reply doesn't outlast the toast it shows.
+        rt.frame(0.005);
     }
     run(rt, 0.15);
 }

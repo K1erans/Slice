@@ -9,6 +9,8 @@ use std::time::Instant;
 
 /// How long one job may take.
 const LIMIT_SECS: u64 = 600;
+/// How often a job is tried.
+pub const TRIES: usize = 2;
 
 /// A job in `copy` that answers in the shape of `schema`. Claude Code may read files in the copy and nowhere else, without
 /// those that `skip` (globs) matches. Codex can't be held to that: it reads what its read-only sandbox reads.
@@ -42,15 +44,34 @@ pub fn ask<T>(
     job: &JobRequest,
     read: impl Fn(&Value) -> Option<T>,
 ) -> Worked<T> {
+    let read = |answer: &Value| read(answer).ok_or_else(String::new);
+    ask_telling(run, kind, TRIES, |_| job.clone(), read)
+}
+
+/// As [`ask`], `tries` times at most (one or more). `read` says what is wrong with an answer it doesn't take, and `job`
+/// makes the next request with it.
+pub fn ask_telling<T>(
+    run: &mut RunJob,
+    kind: JobKind,
+    tries: usize,
+    job: impl Fn(Option<&str>) -> JobRequest,
+    read: impl Fn(&Value) -> Result<T, String>,
+) -> Worked<T> {
     use JobErrorKind::{Cancelled, InvalidOutput, Limited, NotInstalled, SignedOut};
     let mut jobs = Vec::new();
+    let mut wrong: Option<String> = None;
     loop {
+        let request = job(wrong.as_deref());
+        let harness = request.harness;
         let started = Instant::now();
-        let reply = run(job.clone());
+        let reply = run(request);
         let secs = started.elapsed().as_secs();
         let usage = reply.as_ref().ok().and_then(|output| output.usage);
         let result = reply.and_then(|output| {
-            answer(&output, &read).ok_or_else(|| error(job.harness, InvalidOutput, None))
+            answer(&output, &read).map_err(|why| {
+                wrong = Some(why);
+                error(harness, InvalidOutput, None)
+            })
         });
         let failed = result.as_ref().err().map(|e| e.kind);
         // Without the tool, no job ran.
@@ -66,19 +87,24 @@ pub fn ask<T>(
             failed,
             None | Some(Limited | SignedOut | NotInstalled | Cancelled)
         );
-        if ends || jobs.len() == 2 {
+        if ends || jobs.len() >= tries {
             return Worked { result, jobs };
         }
     }
 }
 
 /// What `read` takes from the structured answer, or else from the text once repaired.
-fn answer<T>(output: &JobOutput, read: impl Fn(&Value) -> Option<T>) -> Option<T> {
-    output
-        .structured
-        .as_ref()
-        .and_then(&read)
-        .or_else(|| read(&repaired(&output.text)?))
+fn answer<T>(output: &JobOutput, read: impl Fn(&Value) -> Result<T, String>) -> Result<T, String> {
+    let structured = output.structured.as_ref().map(&read);
+    let wrong = match structured {
+        Some(Ok(taken)) => return Ok(taken),
+        Some(Err(wrong)) => Some(wrong),
+        None => None,
+    };
+    match repaired(&output.text) {
+        Some(value) => read(&value).map_err(|new| wrong.unwrap_or(new)),
+        None => Err(wrong.unwrap_or_else(|| "It wasn't JSON.".into())),
+    }
 }
 
 /// Near-JSON as an object: a code fence or prose around it and trailing commas go. Content is never rewritten.

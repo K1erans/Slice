@@ -122,7 +122,7 @@ fn a_command_over_several_lines_is_marked_once() {
             "$ tee a <<EOF # Not checked\nx\nEOF\noutput",
         ),
     ] {
-        let marked = commands::mark(&format!("```sh\n{block}\n```\n"), &repository);
+        let marked = commands::mark(&format!("```sh\n{block}\n```\n"), &repository, &Before::default());
         assert_eq!(marked, format!("```sh\n{now}\n```\n"));
     }
 }
@@ -199,7 +199,7 @@ fn a_file_of_openings_is_read_quickly() {
     );
     let body = format!("```sh\n{}```\n", "<<A\n".repeat(49_000));
     let started = Instant::now();
-    assert_eq!(commands::mark(&body, &repository), body);
+    assert_eq!(commands::mark(&body, &repository, &Before::default()), body);
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
 }
 

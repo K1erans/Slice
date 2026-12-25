@@ -310,3 +310,9 @@ mod setup_screens;
 
 #[path = "tests/sources.rs"]
 mod sources_below;
+
+#[path = "tests/proposals.rs"]
+mod proposals;
+
+#[path = "tests/updates.rs"]
+mod updates_kept;

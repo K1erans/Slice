@@ -1,25 +1,36 @@
 //! AutoWiki's model: pages, their revisions, where each revision came from, what a page rests on, and whose page it
 //! is. Pure: no files, no clock, no AI. The app stores [`Page`] as JSON; [`setup`] is the setup file.
 //!
-//! Change a page's text through [`Page::edit`], [`Page::restore`], [`Page::accept`] and [`Page::write`]: each adds a
-//! revision with its [`Origin`], and [`Page::owner`] reads the origins, so nothing has to remember to mark a page as
-//! someone's.
+//! Change a page's text through [`Page::edit`], [`Page::restore`], [`Page::accept`], [`Page::accept_edited`],
+//! [`Page::revise`] and [`Page::write`]: each adds a revision with its [`Origin`], and [`Page::owner`] reads the
+//! origins, so nothing has to remember to mark a page as someone's.
 //!
 //! **Sources.** A page marks what a statement rests on with a Markdown footnote marker, `[^id]`, and [`Page::sources`]
 //! holds the source by that id. An id is never given to another source, so an old revision's markers still find
-//! theirs after a restore.
+//! theirs after a restore. A file's lines follow the code: an update points them at where they stand now
+//! ([`Page::settle`]).
 //!
 //! **Changing the stored shape.** A new optional field needs no migration: older files read as its default. Anything
 //! an older Slice would misread, or drop when it saves (a new [`Origin`], [`Source`], [`DefaultId`] or [`Harness`], a
 //! field that matters), needs a new [`VERSION`], which makes older Slices leave the file alone.
 
+pub mod affected;
 mod ask;
+pub mod changes;
 pub mod copy;
 pub mod files;
+pub mod judge;
+pub mod merged;
 pub mod plan;
+pub mod proposal;
+pub mod revise;
 pub mod setup;
 pub mod text;
 pub mod write;
+
+pub use proposal::{
+    Anchors, Archived, Change, Declined, Edits, NewPage, Offered, Proposal, Rejected, Rejection,
+};
 
 use crate::harness::Harness;
 use serde::{Deserialize, Serialize};
@@ -27,8 +38,8 @@ use setup::{DefaultId, Note};
 use std::collections::BTreeMap;
 use std::fmt;
 
-/// The version of a stored page this model reads and writes.
-pub const VERSION: u32 = 1;
+/// The version of a stored page this model reads and writes. 2 added proposals, rejections and archived pages.
+pub const VERSION: u32 = 2;
 
 /// The page list's groups, in order. A page in any other group lists after them.
 pub const GROUPS: [&str; 4] = ["Start here", "Engineering", "Process", "Operations"];
@@ -88,6 +99,9 @@ pub struct Page {
     /// The default-branch commit the page was last checked against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<String>,
+    /// The commit its lines stand at, when that isn't the baseline: someone saved the page while an update worked on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_at: Option<String>,
     /// By the id in the text's `[^id]` markers. Holds every source any revision cites; ids are never reused.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sources: BTreeMap<String, Source>,
@@ -104,6 +118,9 @@ pub struct Page {
     /// Changes someone turned down, so they aren't offered again until their sources change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejected: Vec<Rejection>,
+    /// Taken out of the wiki: not listed, linked to or updated until someone brings it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<Archived>,
 }
 
 /// One saved version of a page: its title and text at that point.
@@ -159,6 +176,20 @@ pub enum Question {
     Own(String),
 }
 
+impl Question {
+    /// The question in words, or those of its default page.
+    pub fn words(&self) -> Vec<String> {
+        match self {
+            Question::Default(id) => {
+                let page = setup::DEFAULTS.iter().find(|d| d.id == *id);
+                let questions = page.map_or(&[][..], |page| page.questions);
+                questions.iter().map(|q| (*q).to_owned()).collect()
+            }
+            Question::Own(question) => vec![question.clone()],
+        }
+    }
+}
+
 /// What a statement rests on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,40 +235,6 @@ pub struct Reason {
     /// them changes, even when the comment doesn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<Lines>,
-}
-
-/// A change AutoWiki offers instead of making, because the page is someone's.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Proposal {
-    /// The revision whose text `changes` replace.
-    pub base: u32,
-    pub changes: Vec<Change>,
-    pub written: Written,
-    /// Unix seconds.
-    pub at: u64,
-}
-
-/// One replacement in a page's text.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Change {
-    /// Appears exactly once in the text.
-    pub old: String,
-    pub new: String,
-    pub reason: String,
-    /// The pull request that led to it, when one did.
-    pub pr: Option<u32>,
-    /// Ids in [`Page::sources`] that `new` rests on.
-    pub sources: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Rejection {
-    pub change: Change,
-    /// Why, when the person said.
-    pub why: Option<String>,
-    pub by: String,
-    /// Unix seconds.
-    pub at: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,11 +290,13 @@ impl Page {
             handed_back: None,
             questions: Vec::new(),
             baseline: None,
+            lines_at: None,
             sources: BTreeMap::new(),
             reasons: Vec::new(),
             gaps: Vec::new(),
             proposal: None,
             rejected: Vec::new(),
+            archived: None,
         };
         page.push(text, by, origin);
         page
@@ -365,17 +364,6 @@ impl Page {
             summary: format!("Restore revision {} ({})", at + 1, old.author),
         };
         self.push(text, by, Origin::Restored { revision: id });
-        true
-    }
-
-    /// A person accepts `seen`, the proposal they were shown; `text` is the page with its changes made. False, and
-    /// nothing happens, when that isn't the pending one (any more).
-    pub fn accept(&mut self, seen: &Proposal, text: Text, by: Signed) -> bool {
-        if self.proposal.as_ref() != Some(seen) {
-            return false;
-        }
-        self.proposal = None;
-        self.push(text, by, Origin::Accepted(seen.written.clone()));
         true
     }
 

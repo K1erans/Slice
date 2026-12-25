@@ -735,6 +735,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= views::tags::poll(s, now, tx);
     changed |= views::autowiki::drafts::poll(s, now, tx);
     changed |= crate::autowiki::first::poll(s, now, tx);
+    changed |= crate::autowiki::update::poll(s, now, tx);
     changed |= views::autowiki::poll(s, now, tx);
     changed |= views::review::dialogs::poll(s, now, tx);
     changed |= views::review::deep_read::poll(s, now, tx);

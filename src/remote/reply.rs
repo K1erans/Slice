@@ -12,10 +12,13 @@ use slice_core::job::{JobError, JobOutput, Usage};
 use slice_core::protocol::{Request, Response};
 use slice_core::wiki::copy::CleanCopy;
 use slice_core::wiki::files::Excerpt;
-use slice_core::wiki::plan::{Outline, PAGE_LIMIT, Worked};
-use slice_core::wiki::write::WrittenPage;
-use slice_core::wiki::{Lines, Source};
-use std::collections::HashMap;
+use slice_core::wiki::judge::{JudgeRequest, Judged, PageCheck, PageText, Why};
+use slice_core::wiki::plan::{Outline, PAGE_LIMIT, Planned, Worked};
+use slice_core::wiki::proposal;
+use slice_core::wiki::revise::{ReviseRequest, Revised};
+use slice_core::wiki::write::{Removed, WrittenPage};
+use slice_core::wiki::{Lines, Reason, Source};
+use std::collections::{HashMap, HashSet};
 
 /// The largest hunk start allowed when the file's text isn't in the reply: well inside
 /// `u32`, so the diff view's line arithmetic can't overflow.
@@ -47,7 +50,12 @@ pub fn check(request: &Request, response: Response) -> Option<Response> {
         (Q::Cancel { .. }, A::Cancelled) => A::Cancelled,
         // Shown as a line under the running guide: one plain line that can't read differently.
         (
-            Q::Job { .. } | Q::Conversation { .. } | Q::WikiPlan { .. } | Q::WikiPage { .. },
+            Q::Job { .. }
+            | Q::Conversation { .. }
+            | Q::WikiPlan { .. }
+            | Q::WikiPage { .. }
+            | Q::WikiJudge { .. }
+            | Q::WikiRevise { .. },
             A::JobProgress(line),
         ) if progress(&line) => A::JobProgress(line),
         (Q::Job { .. }, A::Job(r)) => A::Job(answered(r, output)?),
@@ -67,6 +75,8 @@ pub fn check(request: &Request, response: Response) -> Option<Response> {
         (Q::WikiRemove { .. }, A::WikiRemove(r)) => A::WikiRemove(valid(r, |_| true)?),
         (Q::WikiPlan { .. }, A::WikiPlan(w)) => A::WikiPlan(worked(w, outline)?),
         (Q::WikiPage { .. }, A::WikiPage(w)) => A::WikiPage(worked(w, page)?),
+        (Q::WikiJudge { request }, A::WikiJudge(w)) => A::WikiJudge(worked(w, |j| judged(j, request))?),
+        (Q::WikiRevise { request }, A::WikiRevise(w)) => A::WikiRevise(worked(w, |r| revised(r, request))?),
         (Q::WikiLines { lines, .. }, A::WikiLines(r)) => {
             A::WikiLines(valid(r, |e| excerpt(e, lines))?.map(shown))
         }
@@ -229,16 +239,18 @@ fn inside(path: &str) -> bool {
 fn outline(o: &Outline) -> bool {
     plain(&o.project_kind, 1000)
         && o.pages.len() <= PAGE_LIMIT
-        && o.pages.iter().all(|p| {
-            name(&p.title)
-                && name(&p.group)
-                && p.questions.len() <= 100
-                && p.questions.iter().all(|q| name(q))
-                && p.start_from.len() <= ENTRIES
-                && p.start_from.iter().all(|path| inside(path))
-        })
+        && o.pages.iter().all(planned)
         && o.left_out.len() <= 100
         && o.left_out.iter().all(|l| plain(&l.reason, 1000))
+}
+
+fn planned(p: &Planned) -> bool {
+    name(&p.title)
+        && name(&p.group)
+        && p.questions.len() <= 100
+        && p.questions.iter().all(|q| name(q))
+        && p.start_from.len() <= ENTRIES
+        && p.start_from.iter().all(|path| inside(path))
 }
 
 fn page(p: &WrittenPage) -> bool {
@@ -248,17 +260,131 @@ fn page(p: &WrittenPage) -> bool {
             .all(|n| *n <= ENTRIES)
         && p.sources
             .iter()
-            .all(|(id, s)| !id.is_empty() && plain(id, 100) && source(s))
-        && p.reasons.iter().all(|r| {
-            prose(&r.text, SENTENCE)
-                && prose(&r.quote, SENTENCE)
-                && plain(&r.source, 100)
-                && r.comment.as_ref().is_none_or(cited)
-        })
+            .all(|(id, s)| source_id(id, 0) && source(s))
+        && p.reasons.iter().all(reason)
         && p.gaps.iter().all(|gap| prose(gap, SENTENCE))
-        && p.removed
+        && p.removed.iter().all(removed)
+}
+
+/// Text without characters that nobody sees, which could make it read differently from what it says.
+fn open(s: &str) -> bool {
+    !s.chars().any(slice_core::job::invisible)
+}
+
+/// One answer for every page asked about, in the same order.
+fn judged(j: &Judged, asked: &JudgeRequest) -> bool {
+    let commit = &asked.copy.commit;
+    j.pages.len() == asked.pages.len()
+        && j.pages.iter().zip(&asked.pages).all(|(check, page)| page_check(check, page, commit))
+        && j.create.len() <= 100
+        && j.create.iter().all(|p| {
+            planned(&p.plan)
+                && prose(&p.reason, SENTENCE)
+                && [&p.reason, &p.plan.title].into_iter().chain(&p.plan.questions).all(|s| open(s))
+        })
+}
+
+/// It may point the page's sources and the comments behind its reasons at other lines, those of the copy at `commit`, and
+/// change nothing else about them.
+fn page_check(check: &PageCheck, page: &PageText, commit: &str) -> bool {
+    let moved = |id: &String, now: &Source| match (page.sources.get(id), now) {
+        (Some(Source::Code(_)), Source::Code(lines)) | (Some(Source::Document(_)), Source::Document(lines)) => {
+            cited(lines) && lines.commit == commit
+        }
+        _ => false,
+    };
+    let known = |now: &Reason| {
+        let at_copy = now.comment.as_ref().is_some_and(|lines| cited(lines) && lines.commit == commit);
+        at_copy
+            && page
+                .reasons
+                .iter()
+                .any(|old| (&old.text, &old.source, &old.quote) == (&now.text, &now.source, &now.quote))
+    };
+    check.page == page.id
+        && check.listed.len() <= ENTRIES
+        && check.listed.iter().all(why)
+        && [&check.reason, &check.evidence].iter().all(|s| prose(s, SENTENCE) && open(s))
+        && check.anchors.sources.iter().all(|(id, now)| moved(id, now))
+        && check.anchors.reasons.len() <= ENTRIES
+        && check.anchors.reasons.iter().all(known)
+}
+
+fn why(why: &Why) -> bool {
+    match why {
+        Why::LinesChanged(path) | Why::FileChanged(path) | Why::FileGone(path) | Why::CommentCode(path) => inside(path),
+        Why::TermGone(words) | Why::PageArchived(words) => prose(words, SENTENCE),
+        Why::Added => true,
+    }
+}
+
+/// Changes that fit the text they were asked for, resting on sources the page has or gets, and made for pull requests that
+/// merged, now or when a change that still waits was made.
+fn revised(r: &Revised, asked: &ReviseRequest) -> bool {
+    let edits = &r.edits;
+    let waiting = asked.pending.iter().flat_map(|e| &e.changes);
+    let led = |pr: u32| asked.merged.pr(pr).is_some() || waiting.clone().any(|c| c.pr == Some(pr));
+    let hidden: HashSet<char> = asked
+        .saved
+        .chars()
+        .chain(asked.page.body.chars())
+        .filter(|c| slice_core::job::invisible(*c))
+        .collect();
+    let seen = |s: &str| s.chars().all(|c| !slice_core::job::invisible(c) || hidden.contains(&c));
+    let known = |id: &String| edits.sources.contains_key(id) || asked.page.sources.contains_key(id);
+    [edits.changes.len(), edits.sources.len(), edits.reasons.len(), r.removed.len(), r.turned_down]
+        .iter()
+        .all(|n| *n <= ENTRIES)
+        && edits
+            .changes
             .iter()
-            .all(|r| prose(&r.sentence, SENTENCE) && prose(&r.instead, SENTENCE))
+            .all(|c| prose(&c.new, BODY) && seen(&c.new) && c.pr.is_none_or(led) && c.sources.len() <= ENTRIES && c.sources.iter().all(known))
+        // Each `old` stands in the text once, so it needs no check of its own.
+        && proposal::apply(&asked.saved, &edits.changes).is_some_and(|body| body.chars().count() <= BODY)
+        && edits.sources.iter().all(|(id, s)| source(s) && rests(id, s, asked))
+        && edits.reasons.iter().all(reason)
+        && r.removed.iter().all(removed)
+}
+
+/// Whether source `id` of an edited page may be `now`. One that the page has keeps its meaning: only its lines move. A new
+/// one gets the next free number, and is in the copy or in a pull request that merged or that the page rests on.
+fn rests(id: &str, now: &Source, asked: &ReviseRequest) -> bool {
+    let has = &asked.page.sources;
+    let in_copy = now.lines().is_some_and(|lines| lines.commit == asked.copy.commit);
+    match has.get(id) {
+        // Which of the two kinds of lines it is goes by the file's name, which can change.
+        Some(old) => old == now || (old.lines().is_some() && in_copy),
+        None => {
+            source_id(id, asked.next_source)
+                && match now {
+                    Source::Code(_) | Source::Document(_) => in_copy,
+                    Source::PullRequest { number } => {
+                        asked.merged.pr(*number).is_some() || has.values().any(|s| s == now)
+                    }
+                    Source::Commit { .. } => true,
+                    // A person writes a note.
+                    Source::Note(_) => false,
+                }
+        }
+    }
+}
+
+/// A new source's number, as a page's markers have it. They count up from `first`, so none is far from it.
+fn source_id(id: &str, first: u64) -> bool {
+    id.parse::<u64>().is_ok_and(|n| {
+        n.to_string() == id && n >= first && n - first <= ENTRIES as u64
+    })
+}
+
+fn reason(r: &Reason) -> bool {
+    prose(&r.text, SENTENCE)
+        && prose(&r.quote, SENTENCE)
+        && plain(&r.source, 100)
+        && r.comment.as_ref().is_none_or(cited)
+}
+
+fn removed(r: &Removed) -> bool {
+    prose(&r.sentence, SENTENCE) && prose(&r.instead, SENTENCE)
 }
 
 fn source(s: &Source) -> bool {

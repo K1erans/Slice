@@ -21,17 +21,24 @@ fragment Summary on PullRequest {
   labels(first: 20) { nodes { name } }
 }";
 
-/// One page of open PRs, newest first, with the head commit's check rollup. Pages stay
+/// One page of open PRs, newest first, with the head commit's check rollup, and where the default branch is. Pages stay
 /// small because GitHub computes merge state per PR and times out (HTTP 502) on a page of
 /// 100 in a busy repository.
 pub(super) const LIST: &str = "
 query PullRequests($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
+    defaultBranchRef { name target { oid } }
     pullRequests(states: OPEN, first: 40, after: $after, orderBy: {field: CREATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes { ...Summary commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }
     }
   }
+}";
+
+/// Where the default branch is.
+pub(super) const DEFAULT_BRANCH: &str = "
+query DefaultBranch($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) { defaultBranchRef { name target { oid } } }
 }";
 
 /// One PR in any state, with each check, the review threads and the latest verdicts.

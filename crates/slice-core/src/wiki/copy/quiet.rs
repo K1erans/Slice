@@ -132,7 +132,7 @@ impl<'a> Quiet<'a> {
     }
 
     /// The default branch this repository remembers for `remote`.
-    pub fn remembered(&self, remote: &str) -> Option<String> {
+    fn remembered(&self, remote: &str) -> Option<String> {
         let folder = format!("refs/remotes/{remote}/");
         let head = self
             .text(&["symbolic-ref", "--quiet", &format!("{folder}HEAD")])
@@ -140,26 +140,32 @@ impl<'a> Quiet<'a> {
         head.strip_prefix(&folder).map(str::to_owned)
     }
 
-    /// The default branch `remote` names now, else its `main` or `master`.
-    pub fn ask(&self, remote: &str) -> Result<String> {
-        let (main, master) = ("refs/heads/main", "refs/heads/master");
-        let asked = self.text(&["ls-remote", "--symref", "--", remote, "HEAD", main, master]);
+    /// The default branch `remote` names now. When it can't be asked or names none: the one this repository remembers,
+    /// else `main` or `master`.
+    pub fn default_branch(&self, remote: &str) -> Result<String> {
+        let remembered = self.remembered(remote);
+        let usual: Vec<&str> = remembered
+            .as_deref()
+            .into_iter()
+            .chain(["main", "master"])
+            .collect();
+        let refs: Vec<String> = usual.iter().map(|b| format!("refs/heads/{b}")).collect();
+        let mut args = vec!["ls-remote", "--symref", "--", remote, "HEAD"];
+        args.extend(refs.iter().map(String::as_str));
+        let asked = self.text(&args);
         if let Ok(list) = &asked {
             // "ref: refs/heads/trunk\tHEAD", then "<id>\t<ref>" lines.
             let lines = || list.lines().filter_map(|line| line.split_once('\t'));
             let head = lines()
                 .filter(|(_, name)| *name == "HEAD")
                 .find_map(|(to, _)| to.strip_prefix("ref: refs/heads/"));
-            let usual = || {
-                ["main", "master"]
-                    .into_iter()
-                    .find(|b| lines().any(|(_, name)| name.strip_prefix("refs/heads/") == Some(b)))
-            };
-            if let Some(branch) = head.or_else(usual) {
+            let there =
+                |b: &&str| lines().any(|(_, name)| name.strip_prefix("refs/heads/") == Some(*b));
+            if let Some(branch) = head.or_else(|| usual.iter().copied().find(there)) {
                 return Ok(branch.into());
             }
         }
-        ["main", "master"]
+        usual
             .into_iter()
             .find(|b| self.commit(&format!("refs/remotes/{remote}/{b}")).is_some())
             .map(str::to_owned)
@@ -204,22 +210,9 @@ impl<'a> Quiet<'a> {
     /// Fetches the default branch of `remote` to `to`, and nothing else. Returns the branch and its newest commit.
     pub fn fetch(&mut self, remote: &str, to: &str) -> Result<(String, String)> {
         self.set(&format!("remote.{remote}.followRemoteHEAD"), "never")?;
-        let remembered = self.remembered(remote);
-        let mut branch = match &remembered {
-            Some(branch) => branch.clone(),
-            None => self.ask(remote)?,
-        };
-        let mut fetched = self.fetch_branch(remote, &branch, to);
-        // Renamed or deleted on the remote since this repository last looked.
-        if remembered.is_some()
-            && fetched
-                .as_ref()
-                .is_err_and(|e| e.contains("couldn't find remote ref"))
-        {
-            branch = self.ask(remote)?;
-            fetched = self.fetch_branch(remote, &branch, to);
-        }
-        fetched.map_err(|e| unreachable_remote(remote, &e))?;
+        let branch = self.default_branch(remote)?;
+        self.fetch_branch(remote, &branch, to)
+            .map_err(|e| unreachable_remote(remote, &e))?;
         let commit = self
             .commit(to)
             .ok_or("Git fetched the default branch, but its commit is missing.")?;

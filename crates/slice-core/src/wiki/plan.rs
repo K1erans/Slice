@@ -39,6 +39,10 @@ pub enum JobKind {
     Outline,
     Page,
     ReasonCheck,
+    /// Which pages a merge affects.
+    Judge,
+    /// The replacements on one page.
+    Edit,
 }
 
 /// One AI job that ran, answered or not.

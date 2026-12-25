@@ -12,7 +12,9 @@ use crate::job::{self, Job, JobError, JobErrorKind, JobEvent, JobOutput, JobRequ
 use crate::wiki::Lines;
 use crate::wiki::copy::{self, CleanCopy};
 use crate::wiki::files::{self, Excerpt};
+use crate::wiki::judge::{self, JudgeRequest, Judged};
 use crate::wiki::plan::{self, Outline, PlanRequest, RunJob, Worked};
+use crate::wiki::revise::{self, ReviseRequest, Revised};
 use crate::wiki::write::{self, PageRequest, WrittenPage};
 use crate::worktree::Open;
 use crate::{
@@ -28,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Bumped whenever a request or reply changes shape.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 /// Written by the Slice server on stdout before its first frame, after a newline (see
 /// [`announce`]). The client discards whatever comes before it, up to [`MARKER_WITHIN`] bytes,
@@ -101,8 +103,8 @@ pub enum Request {
     SignIn {
         harness: Harness,
     },
-    /// Stops the running request `id` (a SignIn, a Job, a Conversation, a RunCommand, a WikiPlan or a
-    /// WikiPage).
+    /// Stops the running request `id` (a SignIn, a Job, a Conversation, a RunCommand, a WikiPlan, a
+    /// WikiPage, a WikiJudge or a WikiRevise).
     Cancel {
         id: u64,
     },
@@ -173,6 +175,14 @@ pub enum Request {
     WikiPage {
         request: PageRequest,
     },
+    /// Finds the pages that merged work affects and judges each, like `WikiPlan`; then `Response::WikiJudge`.
+    WikiJudge {
+        request: Box<JudgeRequest>,
+    },
+    /// Changes one page after a merge and checks it, like `WikiPlan`; then `Response::WikiRevise`.
+    WikiRevise {
+        request: Box<ReviseRequest>,
+    },
     /// A cited range as it was at its commit, to show in the reader; see `wiki::files::excerpt`.
     WikiLines {
         root: PathBuf,
@@ -225,6 +235,8 @@ pub enum Response {
     WikiRemove(Result<()>),
     WikiPlan(Worked<Outline>),
     WikiPage(Worked<WrittenPage>),
+    WikiJudge(Worked<Judged>),
+    WikiRevise(Worked<Revised>),
     WikiLines(Result<Excerpt>),
     Cancelled,
     /// The request couldn't be read, or its answer couldn't be sent.
@@ -536,6 +548,26 @@ fn listen<W: Write + Send + 'static>(
                     |run| write::write(run, &request),
                 )));
             }),
+            Request::WikiJudge { request } => c.cancellable(id, move |tools, cancel, send| {
+                send(Response::WikiJudge(in_copy(
+                    tools,
+                    &request.copy,
+                    copy::cache_dir,
+                    cancel,
+                    send,
+                    |run| judge::judge(run, &request),
+                )));
+            }),
+            Request::WikiRevise { request } => c.cancellable(id, move |tools, cancel, send| {
+                send(Response::WikiRevise(in_copy(
+                    tools,
+                    &request.copy,
+                    copy::cache_dir,
+                    cancel,
+                    send,
+                    |run| revise::revise(run, &request),
+                )));
+            }),
             Request::Conversation { request } => {
                 let conversations = c.conversations.clone();
                 c.cancellable(id, move |tools, cancel, send| {
@@ -651,7 +683,9 @@ pub fn answer(request: Request) -> Response {
         | Request::Close { .. }
         | Request::RunCommand { .. }
         | Request::WikiPlan { .. }
-        | Request::WikiPage { .. } => {
+        | Request::WikiPage { .. }
+        | Request::WikiJudge { .. }
+        | Request::WikiRevise { .. } => {
             Response::Error("Only the Slice server runs a harness.".into())
         }
     }

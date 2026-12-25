@@ -7,7 +7,7 @@
 
 use rune::{El, Key, KeyEvent, ScrollSpec, Span, TextEdit, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Field, Kit, SegmentedControl, TextArea, TextAreaMetrics, TextInput};
-use slice_core::wiki::{Page, PageId};
+use slice_core::wiki::{Page, PageId, Proposal};
 
 use super::drafts::Autosave;
 use super::{cancel_edit, markup, overtaken, problem, save, title_error};
@@ -33,6 +33,8 @@ pub struct Editor {
     pub page: Option<PageId>,
     /// The page's revision it was opened on (0 for a new page). Save only replaces this one.
     pub base: u32,
+    /// It opened with this proposal's changes made. Save settles it.
+    pub proposal: Option<Proposal>,
     pub title: TextEdit,
     pub body: TextEdit,
     pub summary: TextEdit,
@@ -54,6 +56,7 @@ impl Editor {
         Editor {
             page: Some(page.id),
             base: page.current().id,
+            proposal: None,
             title: TextEdit::new(page.title()),
             body,
             summary: TextEdit::default(),
@@ -63,6 +66,17 @@ impl Editor {
             failed: None,
             autosave: Autosave::default(),
         }
+    }
+
+    /// Editing `page` with its pending changes made, caret where the first one is. `None` when there are none, or they don't fit its text any more.
+    pub fn proposed(page: &Page) -> Option<Editor> {
+        let text = page.proposed_body()?;
+        let mut body = TextEdit::new(text.as_str());
+        body.focused = true;
+        let same = page.body().chars().zip(text.chars()).take_while(|(a, b)| a == b);
+        let at = same.map(|(c, _)| c.len_utf8()).sum();
+        (body.anchor, body.focus) = (at, at);
+        Some(Editor { proposal: page.proposal.clone(), body, base_body: text, ..Editor::edit(page) })
     }
 
     /// A new page, titled `title` when a link named it (caret in the body), else empty
@@ -78,6 +92,7 @@ impl Editor {
         Editor {
             page: None,
             base: 0,
+            proposal: None,
             title: t,
             body,
             summary: TextEdit::default(),
@@ -96,6 +111,7 @@ impl Editor {
         Editor {
             page: draft.page,
             base: draft.base,
+            proposal: draft.proposal.as_deref().cloned(),
             title: TextEdit::new(draft.title.as_str()),
             body: TextEdit::new(draft.body.as_str()),
             summary: TextEdit::new(draft.summary.as_str()),
@@ -112,6 +128,7 @@ impl Editor {
     pub fn go_on(&mut self, page: &Page, sent: &[String; 3]) {
         self.page = Some(page.id);
         self.base = page.current().id;
+        self.proposal = None;
         self.base_title = page.title().to_owned();
         self.base_body = page.body().to_owned();
         // The summary was about what is saved.
@@ -151,7 +168,7 @@ impl Editor {
     pub fn changed(&self) -> bool {
         match self.page {
             None => !self.title.text.trim().is_empty(),
-            Some(_) => self.title.text.trim() != self.base_title || self.body.text != self.base_body,
+            Some(_) => self.proposal.is_some() || self.title.text.trim() != self.base_title || self.body.text != self.base_body,
         }
     }
 }
@@ -206,7 +223,11 @@ pub fn view(s: &State, e: &Editor, k: &Kit) -> El {
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .child(ui::eyebrow(if e.page.is_some() { "Edit page" } else { "AutoWiki" }))
+                .child(ui::eyebrow(match (&e.proposal, e.page) {
+                    (Some(_), _) => "Edit AutoWiki's proposal",
+                    (None, Some(_)) => "Edit page",
+                    (None, None) => "AutoWiki",
+                }))
                 .child(text(heading).font(ty::TITLE).color(m.fg).wrap()),
         )
         .child(tabs);
@@ -288,6 +309,7 @@ fn write(e: &Editor, k: &Kit) -> El {
         .width(None)
         .rows(16)
         .auto_grow(16, 400)
+        .reveal_caret_on_focus(e.proposal.is_some())
         .return_inserts_newline(true)
         .spans(markdown_spans(&e.body.text))
         .on_edit_opt(|s: &mut State| ed(s).map(|e| &mut e.body))
@@ -345,7 +367,12 @@ fn preview(s: &State, e: &Editor, k: &Kit) -> El {
         return card.child(text("Nothing to preview yet.").font(ty::BODY).color(m.fg_faint));
     }
     let exists = |name: &str| super::find(s, name).is_some();
-    let cites = super::sources::cites_in(&e.body.text, e.page.and_then(|id| s.autowiki.page(id)));
+    let page = e.page.and_then(|id| s.autowiki.page(id));
+    let sources = |id: &str| {
+        let pending = e.proposal.as_ref().and(page).and_then(Page::pending);
+        pending.and_then(|edits| edits.sources.get(id)).or_else(|| page?.sources.get(id))
+    };
+    let cites = super::sources::cites_in(&e.body.text, sources);
     let links = markup::Links { exists: &exists, cites: &cites, on_link: super::sources::follow };
     card.child(markup::render_cited("autowiki/preview", &e.body.text, links, k))
 }

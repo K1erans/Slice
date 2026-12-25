@@ -38,7 +38,13 @@ pub struct Edited {
 /// without anything to introduce. A removed lead-in takes what it introduced: under "Never do these:" a list says the
 /// opposite of what it says alone. Markers move to a sentence that relied on them.
 pub fn edit(body: &str, changes: &BTreeMap<usize, Change>) -> Edited {
-    let mut page = Draft::new(body);
+    edit_beside(body, changes, &[])
+}
+
+/// As [`edit`], without tidying the words or markers of a sentence that `stays` marks. A removed sentence can still
+/// take such a one along: see [`Edited::dropped`].
+pub fn edit_beside(body: &str, changes: &BTreeMap<usize, Change>, stays: &[bool]) -> Edited {
+    let mut page = Draft::new(body, stays);
     for (n, change) in changes {
         page.change(*n, change);
     }
@@ -150,10 +156,12 @@ struct Draft<'a> {
     outdent: Vec<usize>,
     dropped: Vec<(usize, usize)>,
     blocks: Vec<(String, usize)>,
+    /// By sentence: its words and markers aren't tidied.
+    stays: &'a [bool],
 }
 
 impl<'a> Draft<'a> {
-    fn new(body: &'a str) -> Self {
+    fn new(body: &'a str, stays: &'a [bool]) -> Self {
         let parts = parts(body);
         let mut first = Vec::new();
         let mut part_of = Vec::new();
@@ -177,7 +185,12 @@ impl<'a> Draft<'a> {
             now,
             dropped: Vec::new(),
             blocks: Vec::new(),
+            stays,
         }
+    }
+
+    fn stays(&self, n: usize) -> bool {
+        self.stays.get(n) == Some(&true)
     }
 
     fn change(&mut self, n: usize, change: &Change) {
@@ -315,6 +328,7 @@ impl<'a> Draft<'a> {
                 let before = members.clone().take_while(|m| m < n);
                 let last = before.filter(|m| self.now[*m].is_some()).last();
                 if let Some(last) = last
+                    && !self.stays(last)
                     && given != Some(last)
                     && self.old_ids(last).is_empty()
                 {
@@ -334,7 +348,7 @@ impl<'a> Draft<'a> {
     /// "So", "Also," and the like go from a sentence whose predecessor is gone.
     fn drop_connectives(&mut self) {
         for n in 1..self.now.len() {
-            if self.now[n - 1].is_some() {
+            if self.now[n - 1].is_some() || self.stays(n) {
                 continue;
             }
             let (before, part) = (self.part_of[n - 1], self.part_of[n]);
@@ -467,11 +481,14 @@ impl<'a> Draft<'a> {
         }
         if cut {
             let end = out.trim_end().len();
-            let newline = self.body.ends_with('\n') && end > 0;
+            let newline = match self.body {
+                _ if end == 0 => "",
+                body if body.ends_with("\r\n") => "\r\n",
+                body if body.ends_with('\n') => "\n",
+                _ => "",
+            };
             out.truncate(end);
-            if newline {
-                out.push('\n');
-            }
+            out.push_str(newline);
         }
         out
     }

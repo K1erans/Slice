@@ -110,7 +110,7 @@ fn quitting_doesnt_wait_for_the_copy_of_an_outline_nobody_saw() {
     let mut rt = window(&fake, Some(dir.path()));
     rt.update(plan);
     settled("the outline", || {
-        rt.state.autowiki.first_work.threads.borrow()[0].is_finished()
+        rt.state.autowiki.first_work.threads.0.borrow()[0].is_finished()
     });
     // Its host doesn't answer.
     fake.stuck.store(true, Ordering::Release);
@@ -215,14 +215,15 @@ fn a_wiki_dismissed_in_another_window_is_over_in_this_one_too() {
             s.autowiki.first_work.task.is_none()
         });
         let processed = folder(dir.path()).join("wiki.json");
-        fs::write(&processed, "newer").unwrap();
+        let newer = r#"{"version":1,"branch":"main","commit":"newer"}"#;
+        fs::write(&processed, newer).unwrap();
 
         rt.update(again);
         wait(&mut rt, "what is saved", |s| {
             finished(s) && s.autowiki.first_work.task.is_none()
         });
         assert!(!toasted(&rt.state, "Your wiki is ready"));
-        assert_eq!(fs::read_to_string(&processed).unwrap(), "newer");
+        assert_eq!(fs::read_to_string(&processed).unwrap(), newer);
         assert_eq!(fake.started().len(), 2);
     }
 }

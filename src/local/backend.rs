@@ -12,7 +12,9 @@ use slice_core::protocol::{self, Request, Response};
 use slice_core::wiki::Lines;
 use slice_core::wiki::copy::CleanCopy;
 use slice_core::wiki::files::Excerpt;
+use slice_core::wiki::judge::{self, JudgeRequest, Judged};
 use slice_core::wiki::plan::{self, Outline, PlanRequest, Worked};
+use slice_core::wiki::revise::{self, ReviseRequest, Revised};
 use slice_core::wiki::write::{self, PageRequest, WrittenPage};
 use slice_core::worktree::Open;
 use std::collections::HashMap;
@@ -364,6 +366,52 @@ impl Backend {
                 let request = Request::WikiPage { request };
                 worked_on_host(c, request, cancel, on_progress, |reply| match reply {
                     Response::WikiPage(worked) => Some(worked),
+                    _ => None,
+                })
+            }
+        }
+    }
+
+    /// Finds and judges the pages merged work affects, like [`Backend::wiki_plan`].
+    pub fn wiki_judge(
+        &self,
+        tools: &harness::Tools,
+        request: JudgeRequest,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(&str),
+    ) -> Worked<Judged> {
+        match self {
+            Self::Local => judge::judge(
+                &mut |job| tools.run_job(job, cancel, &mut on_progress),
+                &request,
+            ),
+            Self::Remote(c) => {
+                let request = Request::WikiJudge { request: Box::new(request) };
+                worked_on_host(c, request, cancel, on_progress, |reply| match reply {
+                    Response::WikiJudge(worked) => Some(worked),
+                    _ => None,
+                })
+            }
+        }
+    }
+
+    /// Changes one page after a merge and checks it, like [`Backend::wiki_plan`].
+    pub fn wiki_revise(
+        &self,
+        tools: &harness::Tools,
+        request: ReviseRequest,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(&str),
+    ) -> Worked<Revised> {
+        match self {
+            Self::Local => revise::revise(
+                &mut |job| tools.run_job(job, cancel, &mut on_progress),
+                &request,
+            ),
+            Self::Remote(c) => {
+                let request = Request::WikiRevise { request: Box::new(request) };
+                worked_on_host(c, request, cancel, on_progress, |reply| match reply {
+                    Response::WikiRevise(worked) => Some(worked),
                     _ => None,
                 })
             }

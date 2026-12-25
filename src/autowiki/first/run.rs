@@ -2,14 +2,16 @@
 //! never wait for the interface, so they also finish while another repository is open.
 
 use super::super::record::{PageRun, PageState, Record};
-use super::super::{Processed, Refusal, RunFile, Store, now};
+use super::super::{Refusal, RunFile, Store, now};
 use super::outline::Pace;
 use crate::local::{Backend, Location};
 use crate::slots::{MAX_RUNNING, Slots};
 use slice_core::harness::Tools;
 use slice_core::job::{JobError, JobErrorKind};
 use slice_core::wiki::copy::CleanCopy;
-use slice_core::wiki::plan::{JobUse, Outline, PlanRequest, Runner, Worked};
+use slice_core::wiki::judge::{JudgeRequest, Judged};
+use slice_core::wiki::plan::{JobUse, Outline, PlanRequest, Planned, Runner, Worked};
+use slice_core::wiki::revise::{ReviseRequest, Revised};
 use slice_core::wiki::setup::{DefaultId, Setup};
 use slice_core::wiki::write::{PageRequest, WrittenPage};
 use slice_core::wiki::{Origin, Page, PageId, Signed, Text, Written};
@@ -36,6 +38,18 @@ pub trait Machine: Send + Sync {
         cancel: &AtomicBool,
         on_progress: &mut dyn FnMut(&str),
     ) -> Worked<WrittenPage>;
+    fn judge(
+        &self,
+        request: JudgeRequest,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Worked<Judged>;
+    fn revise(
+        &self,
+        request: ReviseRequest,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Worked<Revised>;
 }
 
 /// A real repository.
@@ -95,6 +109,26 @@ impl Machine for Repository {
         self.backend
             .wiki_page(&self.tools, request, cancel, on_progress)
     }
+
+    fn judge(
+        &self,
+        request: JudgeRequest,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Worked<Judged> {
+        self.backend
+            .wiki_judge(&self.tools, request, cancel, on_progress)
+    }
+
+    fn revise(
+        &self,
+        request: ReviseRequest,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Worked<Revised> {
+        self.backend
+            .wiki_revise(&self.tools, request, cancel, on_progress)
+    }
 }
 
 /// A clean copy, removed when this is dropped. That runs Git, so drop it on a thread.
@@ -106,7 +140,7 @@ pub struct Held {
 }
 
 impl Held {
-    fn make(machine: &Arc<dyn Machine>, at: Option<&str>) -> Result<Held, String> {
+    pub fn make(machine: &Arc<dyn Machine>, at: Option<&str>) -> Result<Held, String> {
         machine.connect()?;
         Ok(Held {
             // Asked first: a copy that a newer connection made after all is only made once more.
@@ -128,7 +162,62 @@ impl Drop for Held {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+/// The copy a run's threads read, made again at the same commit when its host went away.
+pub struct SharedCopy(Mutex<Arc<Held>>);
+
+/// What a job that reads the copy needs to know of its run.
+pub trait Stops {
+    fn cancelled(&self) -> bool;
+    /// Slice stops the run itself: `why` stays with its record, unless a person stopped it first.
+    fn halt(&self, why: String);
+}
+
+impl SharedCopy {
+    pub fn new(held: Held) -> SharedCopy {
+        SharedCopy(Mutex::new(Arc::new(held)))
+    }
+
+    /// Runs `job` on the copy. Once more when the host goes away meanwhile.
+    pub fn ask<T>(
+        &self,
+        run: &impl Stops,
+        mut job: impl FnMut(&CleanCopy) -> Result<T, JobError>,
+    ) -> Result<(T, Arc<Held>), JobError> {
+        let mut held = self.current(run)?;
+        let mut result = job(&held.copy);
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind == JobErrorKind::Failed)
+            && !run.cancelled()
+            && held.gone()
+        {
+            held = self.current(run)?;
+            result = job(&held.copy);
+        }
+        result.map(|answer| (answer, held))
+    }
+
+    /// A host that can't be reached stops the run: no other page would fare better.
+    fn current(&self, run: &impl Stops) -> Result<Arc<Held>, JobError> {
+        let mut held = lock(&self.0);
+        if held.gone() {
+            // The other page's thread has just tried.
+            if run.cancelled() {
+                return Err(failure("Stopped.".into()));
+            }
+            match Held::make(&held.machine, Some(&held.copy.commit)) {
+                Ok(new) => *held = Arc::new(new),
+                Err(why) => {
+                    run.halt(why.clone());
+                    return Err(failure(why));
+                }
+            }
+        }
+        Ok(held.clone())
+    }
+}
+
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -270,6 +359,20 @@ impl Drop for Ending<'_> {
     }
 }
 
+impl Stops for Run {
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    fn halt(&self, why: String) {
+        self.board().change(|board| {
+            if !self.cancel.swap(true, Ordering::AcqRel) {
+                board.record.stopped = Some(why);
+            }
+        });
+    }
+}
+
 impl Run {
     pub fn new(
         machine: Arc<dyn Machine>,
@@ -301,10 +404,6 @@ impl Run {
 
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
-    }
-
-    pub fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Acquire)
     }
 
     /// Writes every page of a confirmed outline from the copy it was made from. `off`: the default pages to switch
@@ -378,7 +477,7 @@ impl Run {
 
     /// Two at once, then what is left to do when no page waits any more.
     fn write(&self, held: Held) {
-        let held = Mutex::new(Arc::new(held));
+        let held = SharedCopy::new(held);
         std::thread::scope(|scope| {
             for _ in 0..MAX_RUNNING {
                 scope.spawn(|| self.work(&held));
@@ -389,7 +488,7 @@ impl Run {
         self.close(End::Over);
     }
 
-    fn work(&self, held: &Mutex<Arc<Held>>) {
+    fn work(&self, held: &SharedCopy) {
         while self.board().next().is_some() {
             let Some(_slot) = self.slots.wait(&self.cancel) else {
                 return;
@@ -407,7 +506,7 @@ impl Run {
         Some(i)
     }
 
-    fn write_page(&self, i: usize, shared: &Mutex<Arc<Held>>) {
+    fn write_page(&self, i: usize, shared: &SharedCopy) {
         let state = match self.jobs(i, shared) {
             Ok((written, held)) => self.save_page(i, written, &held.copy),
             Err(e) => match e.kind {
@@ -429,48 +528,13 @@ impl Run {
 
     /// Page `i`'s jobs, and the copy they read. They run once more when the host goes away meanwhile, and not at all
     /// when a person has made a page with this title since: it couldn't be saved.
-    fn jobs(
-        &self,
-        i: usize,
-        shared: &Mutex<Arc<Held>>,
-    ) -> Result<(WrittenPage, Arc<Held>), JobError> {
+    fn jobs(&self, i: usize, shared: &SharedCopy) -> Result<(WrittenPage, Arc<Held>), JobError> {
         let page = self.board().record.pages[i].clone();
         let taken = |store: &Store| store.title_taken(page.id, &page.plan.title);
         if let Some(title) = self.store.as_ref().and_then(taken) {
             return Err(failure(not_saved(Refusal::TitleTaken(title))));
         }
-        let mut held = self.current(shared)?;
-        let mut result = self.ask(i, &held.copy);
-        if result
-            .as_ref()
-            .is_err_and(|e| e.kind == JobErrorKind::Failed)
-            && !self.cancelled()
-            && held.gone()
-        {
-            held = self.current(shared)?;
-            result = self.ask(i, &held.copy);
-        }
-        result.map(|written| (written, held))
-    }
-
-    /// The copy both threads read, made again at the same commit when its host went away. A host that can't be
-    /// reached stops the run: no other page would fare better.
-    fn current(&self, shared: &Mutex<Arc<Held>>) -> Result<Arc<Held>, JobError> {
-        let mut held = lock(shared);
-        if held.gone() {
-            // The other page's thread has just tried.
-            if self.cancelled() {
-                return Err(failure("Stopped.".into()));
-            }
-            match Held::make(&self.machine, Some(&held.copy.commit)) {
-                Ok(new) => *held = Arc::new(new),
-                Err(why) => {
-                    self.halt(why.clone());
-                    return Err(failure(why));
-                }
-            }
-        }
-        Ok(held.clone())
+        shared.ask(self, |copy| self.ask(i, copy))
     }
 
     /// Page `i`'s jobs from `copy`, counted in the record whatever came of them.
@@ -521,30 +585,16 @@ impl Run {
             let board = self.board();
             (board.record.pages[i].clone(), board.record.runner.clone())
         };
-        let text = Text {
-            title: run.plan.title.clone(),
-            body: written.body,
-            summary: String::new(),
-        };
-        let by = Signed {
-            name: "AutoWiki".into(),
-            initials: "AW".into(),
-            at: now(),
-        };
-        let origin = Origin::AutoWiki(Written {
-            prs: Vec::new(),
-            commit: copy.commit.clone(),
-            tool: runner.harness,
-            model: runner.model,
-        });
-        let page = Page {
-            questions: run.plan.stored_questions(),
-            baseline: Some(copy.commit.clone()),
-            sources: written.sources,
-            reasons: written.reasons,
-            gaps: written.gaps,
-            ..Page::new(run.id, &run.plan.group, run.order, text, by, origin)
-        };
+        let removed = written.removed.clone();
+        let page = written_page(
+            run.id,
+            &run.plan,
+            run.order,
+            written,
+            &copy.commit,
+            runner,
+            Vec::new(),
+        );
         let saved = match &self.store {
             Some(store) => store.create(&page),
             None => {
@@ -553,22 +603,11 @@ impl Run {
             }
         };
         match saved {
-            Ok(()) => PageState::Done {
-                removed: written.removed,
-            },
+            Ok(()) => PageState::Done { removed },
             Err(refusal) => PageState::Failed {
                 why: not_saved(refusal),
             },
         }
-    }
-
-    /// Slice stops the run itself: `why` stays with the record, unless the person stopped it first.
-    fn halt(&self, why: String) {
-        self.board().change(|board| {
-            if !self.cancel.swap(true, Ordering::AcqRel) {
-                board.record.stopped = Some(why);
-            }
-        });
     }
 
     fn settle_all(&self) {
@@ -606,10 +645,51 @@ impl Run {
     }
 }
 
-fn failure(message: String) -> JobError {
+pub fn failure(message: String) -> JobError {
     JobError {
         kind: JobErrorKind::Failed,
         message,
+    }
+}
+
+/// AutoWiki, signing now.
+pub fn autowiki() -> Signed {
+    Signed {
+        name: "AutoWiki".into(),
+        initials: "AW".into(),
+        at: now(),
+    }
+}
+
+/// The page a page job wrote at `commit`, with its first revision. `prs`: the merged pull requests behind it.
+pub fn written_page(
+    id: PageId,
+    plan: &Planned,
+    order: u32,
+    written: WrittenPage,
+    commit: &str,
+    runner: Runner,
+    prs: Vec<u32>,
+) -> Page {
+    let text = Text {
+        title: plan.title.clone(),
+        body: written.body,
+        summary: String::new(),
+    };
+    let origin = Origin::AutoWiki(Written {
+        prs,
+        commit: commit.to_owned(),
+        tool: runner.harness,
+        model: runner.model,
+    });
+    Page {
+        questions: plan.stored_questions(),
+        baseline: Some(commit.to_owned()),
+        lines_at: None,
+        sources: written.sources,
+        reasons: written.reasons,
+        gaps: written.gaps,
+        ..Page::new(id, &plan.group, order, text, autowiki(), origin)
     }
 }
 
@@ -623,11 +703,9 @@ pub fn not_saved(refusal: Refusal) -> String {
 
 /// Saves which default pages the setup switches off.
 fn switch_off(store: &Store, off: &[DefaultId]) -> Result<(), String> {
-    let setup = Setup {
-        off: off.to_vec(),
-        ..store.setup()?
-    };
-    store.save_setup(&setup).map_err(why)
+    store
+        .change_setup(|setup| setup.off = off.to_vec())
+        .map_err(why)
 }
 
 /// Run `n` and its file, held. A page saved just before Slice died is done, though the record doesn't say so.
@@ -672,8 +750,5 @@ pub fn dismiss(store: &Store, n: u32) -> Result<bool, String> {
 
 /// Where updates start from. Without it, each page still says which commit it describes.
 fn save_processed(store: &Store, record: &Record) {
-    let _ = store.save_processed(&Processed {
-        branch: record.branch.clone(),
-        commit: record.commit.clone(),
-    });
+    let _ = store.bring_to(&record.branch, &record.commit);
 }

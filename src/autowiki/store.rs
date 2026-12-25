@@ -7,16 +7,18 @@
 //! | `drafts/<id>.lock` | Locked by the window that has the draft open; the system unlocks it if Slice dies |
 //! | `lock` | Locked while a page is read, compared and written, so two windows can't both win |
 //! | `setup.yml`, `updates/<n>.json`, `wiki.json` | The setup, and the runs that write pages ([`runs`]) |
+//! | `offers/<id>.json` | A page AutoWiki offers to add, or one that was turned down ([`updates`]) |
 //!
 //! Files are private and replaced whole. Each says its `version`. One from a newer Slice is left alone; one that
 //! doesn't parse is renamed to a free `.bad` name, never overwritten; one that can't be read stays where it is.
 
 mod runs;
+mod updates;
 
 use crate::local::Location;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use slice_core::wiki::{Page, PageId, VERSION};
+use slice_core::wiki::{Page, PageId, Proposal, VERSION};
 use std::fs::{self, File, TryLockError};
 use std::hash::{BuildHasher, Hasher};
 use std::io;
@@ -25,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{changed, title_free};
 pub use runs::{Processed, RunFile};
+pub use updates::{Attempt, Saved};
 
 /// How long a save waits for another window's. Theirs takes milliseconds, unless that Slice hangs.
 /// Longer in tests, where drawing a few frames meanwhile can take a second on a busy machine.
@@ -40,7 +43,7 @@ pub struct Store {
 /// Why a change wasn't saved. Nothing was written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// The page has a newer revision than the one the change was made on.
+    /// The page has a newer revision than the one the change was made on, or its proposal isn't the one it was about.
     Changed,
     Deleted,
     /// A newer Slice saved the page.
@@ -121,6 +124,9 @@ pub struct Draft {
     pub summary: String,
     /// When it was last written, Unix seconds.
     pub at: u64,
+    /// The proposal whose text it started from. Saving it settles that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<Box<Proposal>>,
 }
 
 /// A draft's place on disk, held so no other window opens it. Dropping it keeps the draft for later.
@@ -208,12 +214,25 @@ impl Store {
         super::title_holder(&pages, id, title).map(|p| p.title().to_owned())
     }
 
-    /// The page as saved, with `change` made to what is on disk now.
+    #[cfg(test)]
     pub fn change(
         &self,
         id: PageId,
         base: u32,
         change: impl FnOnce(&mut Page),
+    ) -> Result<Page, Refusal> {
+        self.change_if(id, base, |page| {
+            change(page);
+            true
+        })
+    }
+
+    /// The page as saved, with `change` made to what is on disk now. `change` says whether the page took it.
+    pub fn change_if(
+        &self,
+        id: PageId,
+        base: u32,
+        change: impl FnOnce(&mut Page) -> bool,
     ) -> Result<Page, Refusal> {
         let _lock = self.lock()?;
         let old = self.page_now(id)?;
@@ -226,9 +245,26 @@ impl Store {
         Ok(page)
     }
 
+    /// Makes `change` to page `id` as it is on disk now, whatever its revision. Nothing is written when it changes
+    /// nothing.
+    pub fn revisit<T>(
+        &self,
+        id: PageId,
+        change: impl FnOnce(&mut Page) -> T,
+    ) -> Result<T, Refusal> {
+        let _lock = self.lock()?;
+        let old = self.page_now(id)?;
+        let mut page = old.clone();
+        let made = change(&mut page);
+        if page != old {
+            self.write_page(&page)?;
+        }
+        Ok(made)
+    }
+
     pub fn delete(&self, id: PageId, base: u32) -> Result<(), Refusal> {
         let _lock = self.lock()?;
-        changed(Some(self.page_now(id)?), base, |_| ())?;
+        changed(Some(self.page_now(id)?), base, |_| true)?;
         fs::remove_file(self.page_path(id)).map_err(|e| failed(&e))
     }
 
@@ -298,7 +334,7 @@ impl Store {
     }
 
     /// Page `id` as it is on disk, for a change to it.
-    fn page_now(&self, id: PageId) -> Result<Page, Refusal> {
+    pub fn page_now(&self, id: PageId) -> Result<Page, Refusal> {
         match read_page(&self.page_path(id), id) {
             Found::Good(page) => Ok(page),
             Found::Nothing => Err(Refusal::Deleted),
@@ -355,9 +391,8 @@ impl Store {
 
     /// Keeps other windows from changing pages until it is dropped.
     fn lock(&self) -> Result<Lock, Refusal> {
-        self.lock_within(WAIT)?.ok_or_else(|| {
-            Refusal::Failed("another Slice window is busy saving; try again".into())
-        })
+        self.lock_within(WAIT)?
+            .ok_or_else(|| Refusal::Failed("another Slice window is busy saving; try again".into()))
     }
 
     /// `None` when another window still has the lock after `wait`.
@@ -443,6 +478,11 @@ fn read_page(path: &Path, id: PageId) -> Found<Page> {
 }
 
 fn read<T: DeserializeOwned>(path: &Path) -> Found<T> {
+    read_up_to(path, VERSION)
+}
+
+/// Reads a file whose newest known version is `newest`.
+fn read_up_to<T: DeserializeOwned>(path: &Path, newest: u32) -> Found<T> {
     #[derive(Deserialize)]
     struct Version {
         version: u64,
@@ -454,7 +494,7 @@ fn read<T: DeserializeOwned>(path: &Path) -> Found<T> {
     };
     // The version alone first: the rest of a newer file may have any shape.
     match serde_json::from_slice::<Version>(&bytes) {
-        Ok(Version { version }) if version > VERSION.into() => return Found::Newer,
+        Ok(Version { version }) if version > newest.into() => return Found::Newer,
         Ok(_) => {}
         Err(_) => return Found::Damaged,
     }
@@ -465,11 +505,11 @@ fn read<T: DeserializeOwned>(path: &Path) -> Found<T> {
 }
 
 fn write<T: Serialize>(path: &Path, data: &T) -> io::Result<()> {
-    let file = Versioned {
-        version: VERSION,
-        data,
-    };
-    crate::private_file::write(path, &serde_json::to_vec(&file)?)
+    write_as(path, VERSION, data)
+}
+
+fn write_as<T: Serialize>(path: &Path, version: u32, data: &T) -> io::Result<()> {
+    crate::private_file::write(path, &serde_json::to_vec(&Versioned { version, data })?)
 }
 
 /// Renames a damaged file to `<name>.bad`, or `.bad2` and so on when that is taken. Its name now, or as it was when

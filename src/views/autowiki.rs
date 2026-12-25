@@ -1,8 +1,6 @@
 //! AutoWiki (Route::AutoWiki): the repository's pages, GitHub-wiki style.
 //!
-//! Middle list: a filter and "New page" over the pages, grouped ("Start here",
-//! "Engineering", …), the open page highlighted; while filtering, matching pages with
-//! the line that matched. Detail: the page read (title, "last edited by", the Markdown
+//! Middle list: [`list`]. Detail: the page read (title, "last edited by", the Markdown
 //! drawn by [`markup`], a contents rail when there is room), its History
 //! ([`history`]), or the editor ([`editor`]).
 //!
@@ -13,6 +11,8 @@
 //! The pages are a [`crate::autowiki::Wiki`]: a real repository's are saved to disk, the
 //! demo's stay in memory. Its first pages can be generated ([`setup`], [`progress`]); [`sources`] shows what a
 //! generated page rests on. What is typed in the editor is kept as a draft ([`drafts`]).
+//! Updates after merges: [`updates`] lists them, [`freshness`] says how current a page is, and
+//! [`proposal`] has a person settle what AutoWiki suggests.
 //! Writing happens off the interface thread ([`saving`]). A change that can't be saved, or that
 //! another window got ahead of, is refused: the editor stays open with its text and [`problem`]
 //! says why.
@@ -21,18 +21,24 @@
 //! Esc cancel / back. Single letters never fire while a text field has focus.
 
 pub mod drafts;
+mod change;
 mod editor;
+mod freshness;
 pub(crate) mod history;
+mod list;
 pub mod markup;
 pub mod progress;
+pub mod proposal;
+mod report;
 pub mod saving;
 pub mod setup;
 pub mod sources;
+pub mod updates;
 
 use rune::{El, Key, KeyEvent, ScrollSpec, Span, TextEdit, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, TextInput};
+use rune_kit::{Button, ButtonVariant, Divider, Kit};
 use slice_core::wiki::plan::Runner;
-use slice_core::wiki::{GROUPS, Page, PageId, Signed, Text, age, breaks_links, link_name};
+use slice_core::wiki::{GROUPS, NewPage, Page, PageId, Proposal, Signed, Text, age, breaks_links, link_name};
 
 pub use editor::{Editor, Tab};
 pub use saving::{restore, save};
@@ -62,6 +68,8 @@ pub enum Mode {
     History,
     /// Generating the wiki: the outline, the progress, or how it went. Shows by itself while there are no pages.
     Run,
+    /// What updates did and will do.
+    Updates,
 }
 
 /// A confirmation waiting on the user.
@@ -73,12 +81,14 @@ pub enum Confirm {
     Delete(PageId),
     /// A link named a page that doesn't exist: create it?
     Create(String),
+    /// Write every page again.
+    Rebuild,
 }
 
 /// View-local state for this area (embedded in `State`).
 #[derive(Default)]
 pub struct AutoWikiUi {
-    /// Id of the page on show; `None` (or a deleted page) shows the first one.
+    /// Id of the page on show, or of one AutoWiki offers to add; `None` (or a deleted page) shows the first one.
     pub current: Option<PageId>,
     /// Filter over titles and text.
     pub search: TextEdit,
@@ -95,6 +105,10 @@ pub struct AutoWikiUi {
     /// The newest run on disk, once looked for: `Some(None)` when there is none.
     pub last_run: Option<Option<Box<Record>>>,
     pub reader: sources::Reader,
+    pub asking: proposal::Asking,
+    pub updates: updates::UpdatesUi,
+    /// The group of archived pages at the end of the list is open.
+    pub archived_open: bool,
     /// Scenes can't sign a coding tool in: the one they show.
     pub sample_runner: Option<(Runner, String)>,
 }
@@ -117,9 +131,17 @@ fn group_rank(group: &str) -> usize {
     GROUPS.iter().position(|x| *x == group).unwrap_or(GROUPS.len())
 }
 
-/// Every page in list order: by group, then position, then title.
+/// Every page in list order: by group, then position, then title. Without the archived ones.
 pub fn ordered(s: &State) -> Vec<&Page> {
-    let mut v: Vec<&Page> = s.autowiki.pages.iter().collect();
+    in_order(s, false)
+}
+
+fn archived(s: &State) -> Vec<&Page> {
+    in_order(s, true)
+}
+
+fn in_order(s: &State, archived: bool) -> Vec<&Page> {
+    let mut v: Vec<&Page> = s.autowiki.pages.iter().filter(|p| p.archived.is_some() == archived).collect();
     v.sort_by(|a, b| {
         (group_rank(&a.group), &a.group, a.order, a.title().to_lowercase()).cmp(&(group_rank(&b.group), &b.group, b.order, b.title().to_lowercase()))
     });
@@ -131,8 +153,25 @@ pub fn current(s: &State) -> Option<&Page> {
     s.autowiki_ui.current.and_then(|id| s.autowiki.page(id)).or_else(|| ordered(s).into_iter().next())
 }
 
-/// The page the detail shows, read or in its History. `None` while it shows the wiki being made.
+/// The page AutoWiki offers to add that the detail shows. One that was just turned down stays until the person goes on.
+fn on_offer(s: &State) -> Option<&NewPage> {
+    let id = s.autowiki_ui.current.filter(|id| s.autowiki.page(*id).is_none())?;
+    let shown = matches!(s.autowiki_ui.mode, Mode::Read | Mode::History);
+    s.autowiki.updates.offers.iter().find(|offer| shown && offer.id == id)
+}
+
+/// The pages AutoWiki offers to add and nobody has settled.
+fn offers(s: &State) -> impl Iterator<Item = &NewPage> {
+    let open = |offer: &&NewPage| offer.declined.is_none() && s.autowiki.page(offer.id).is_none();
+    s.autowiki.updates.offers.iter().filter(open)
+}
+
+/// The page the detail shows, read or in its History. `None` while it shows something else: the wiki being made, its
+/// updates, a page to add.
 fn on_screen(s: &State) -> Option<&Page> {
+    if s.autowiki_ui.mode == Mode::Updates || on_offer(s).is_some() {
+        return None;
+    }
     let page = current(s)?;
     let making = || {
         let started = !matches!(s.autowiki.first, First::None) || progress::has_run(s);
@@ -142,21 +181,16 @@ fn on_screen(s: &State) -> Option<&Page> {
     (s.autowiki_ui.mode != Mode::Run || !making()).then_some(page)
 }
 
-/// Pages passing the filter: title matches first, then text matches, each in list order.
+/// Pages passing the filter: title matches first, then text matches, each in list order. A search finds archived pages
+/// too, after the others.
 pub fn visible(s: &State) -> Vec<&Page> {
     let q = s.autowiki_ui.query();
     let in_title = |p: &Page| p.title().to_lowercase().contains(&q);
     let in_text = |p: &Page| sources::unnumbered(p).to_lowercase().contains(&q);
-    let mut v: Vec<&Page> = ordered(s).into_iter().filter(|p| q.is_empty() || in_title(p) || in_text(p)).collect();
-    v.sort_by_key(|p| !in_title(p));
+    let archived = if q.is_empty() { Vec::new() } else { archived(s) };
+    let mut v: Vec<&Page> = ordered(s).into_iter().chain(archived).filter(|p| q.is_empty() || in_title(p) || in_text(p)).collect();
+    v.sort_by_key(|p| (p.archived.is_some(), !in_title(p)));
     v
-}
-
-/// The first line of `body` holding `q` (lower-case), trimmed of Markdown marks.
-fn snippet(body: &str, q: &str) -> Option<String> {
-    let line = body.lines().find(|l| l.to_lowercase().contains(q))?;
-    let t = line.trim().trim_start_matches(['#', '>', '-', '*', '|', ' ']);
-    Some(markup::inline(t).text)
 }
 
 /// Whether the detail pane is narrow (the editor's bar gets compact).
@@ -171,7 +205,7 @@ fn has_rail(s: &State) -> bool {
 
 /// Whether a diff is on screen (History), so the toolbar offers Split | Unified.
 pub fn shows_diff(s: &State) -> bool {
-    s.autowiki_ui.editor.is_none() && s.autowiki_ui.mode == Mode::History && current(s).is_some()
+    s.autowiki_ui.editor.is_none() && s.autowiki_ui.mode == Mode::History && on_screen(s).is_some()
 }
 
 /// Why the editor's title can't be saved (`None`: it can).
@@ -197,6 +231,7 @@ fn title_shape(e: &Editor) -> Option<String> {
 
 /// Show a page (reading it).
 pub fn open_page(s: &mut State, id: PageId) {
+    s.autowiki_ui.archived_open |= s.autowiki.page(id).is_some_and(|p| p.archived.is_some());
     s.autowiki_ui.show(id);
 }
 
@@ -223,13 +258,16 @@ pub fn open_link(s: &mut State, id: &str, tx: &mut Tx) {
 }
 
 /// Edit the page on show (E), caret in the text. It opens as it is on disk now, or with the
-/// edit a window left behind.
+/// edit a window left behind. While AutoWiki suggests a change to it, it opens with that change made.
 pub fn start_edit(s: &mut State, tx: &mut Tx) {
     if s.autowiki_ui.editor.is_some() {
         return;
     }
-    let Some(id) = current(s).map(|p| p.id) else { return };
-    s.autowiki.work.next = Some(Next::Edit(id));
+    let Some(p) = current(s).filter(|p| p.archived.is_none()) else { return };
+    s.autowiki.work.next = Some(match proposal::to_edit(p) {
+        Some(seen) => Next::Proposal(p.id, Box::new(seen.clone())),
+        None => Next::Edit(p.id),
+    });
     open_next(s, tx);
 }
 
@@ -263,10 +301,38 @@ fn open_next(s: &mut State, tx: &mut Tx) -> bool {
             }
             true
         }
+        Some(Next::Proposal(id, seen)) => {
+            if s.autowiki_ui.editor.is_none() && current(s).is_some_and(|p| p.id == id) {
+                open_proposal(s, id, &seen, tx);
+            }
+            true
+        }
         Some(Next::New(title)) => {
             open_new(s, title, tx);
             true
         }
+    }
+}
+
+/// Opens the editor on page `id` with the changes of `seen` made, unless something else is proposed by now. An edit of
+/// the page that a window left behind goes first: this is the one way back to it.
+fn open_proposal(s: &mut State, id: PageId, seen: &Proposal, tx: &mut Tx) {
+    s.autowiki.reload();
+    if let Some(left) = drafts::left_behind(s, |d| d.page == Some(id)) {
+        if left.proposal.as_ref() != Some(seen) {
+            s.toast("This is the edit you left unfinished, without AutoWiki's change.", false, tx);
+        }
+        s.autowiki_ui.editor = Some(left);
+        tx.focus(BODY_KEY, false);
+        return;
+    }
+    let fresh = s.autowiki.page(id).filter(|p| p.proposal.as_ref() == Some(seen)).and_then(Editor::proposed);
+    match fresh {
+        Some(editor) => {
+            s.autowiki_ui.editor = Some(editor);
+            tx.focus(BODY_KEY, false);
+        }
+        None => s.toast(saving::MOVED_ON, true, tx),
     }
 }
 
@@ -376,7 +442,12 @@ fn refused(wiki: &Wiki, page: Option<PageId>, refusal: &Refusal) -> String {
 pub fn overtaken(wiki: &Wiki, e: &Editor) -> Option<String> {
     let id = e.page?;
     let what = match wiki.page(id) {
-        Some(p) if p.current().id == e.base => return None,
+        Some(p) if p.current().id == e.base => {
+            let moved_on = e.proposal.is_some() && p.proposal != e.proposal;
+            return moved_on.then(|| {
+                "AutoWiki's proposal has changed since you started this edit. Your text is still here: copy it, then cancel to see the new one.".to_owned()
+            });
+        }
         Some(_) => "This page has changed since you started this edit.",
         None if wiki.trouble().hides(id) => return None,
         None => gone(wiki, id),
@@ -401,7 +472,7 @@ pub fn show_history(s: &mut State) {
     }
 }
 
-/// From History back to the page (Esc).
+/// From History or Updates back to the page (Esc).
 pub fn back_to_page(s: &mut State) {
     s.autowiki_ui.mode = Mode::Read;
     s.autowiki_ui.revision = None;
@@ -436,7 +507,10 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             cancel_edit(s, tx);
             return true;
         }
-        if s.autowiki_ui.mode == Mode::History {
+        if proposal::call_off(s) {
+            return true;
+        }
+        if matches!(s.autowiki_ui.mode, Mode::History | Mode::Updates) {
             back_to_page(s);
             return true;
         }
@@ -467,15 +541,15 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// `AppSpec::poll`: what the reader waits for, and the last run. True when something on screen changed.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    sources::poll(s, now, tx) | progress::poll(s)
+    sources::poll(s, now, tx) | progress::poll(s) | updates::poll(s, tx)
 }
 
 /// The detail while the wiki is being made, and before.
-fn making(s: &State, k: &Kit) -> El {
+fn making(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     match &s.autowiki.first {
         First::Planning(p) => setup::planning(s, p, k),
         First::NoPlan(why) => setup::no_plan(why, k),
-        First::Planned(p) => setup::outline(s, p, k),
+        First::Planned(p) => setup::outline(s, p, k, layer),
         _ => progress::view(s, k).unwrap_or_else(|| setup::start(s, k)),
     }
 }
@@ -485,9 +559,13 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let m = colors();
     let detail = if let Some(e) = &s.autowiki_ui.editor {
         editor::view(s, e, k)
+    } else if s.autowiki_ui.mode == Mode::Updates {
+        updates::view(s, k, layer)
+    } else if let Some(offer) = on_offer(s) {
+        proposal::offered(s, offer, k)
     } else {
         match on_screen(s) {
-            None => making(s, k),
+            None => making(s, k, layer),
             Some(p) if s.autowiki_ui.mode == Mode::History => history::view(s, p, k),
             Some(p) => read(s, p, k),
         }
@@ -508,159 +586,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     // Nothing to list yet, so the outline gets the room.
     let planning = matches!(s.autowiki.first, First::Planning(_) | First::NoPlan(_) | First::Planned(_));
     let list = !(planning && s.autowiki.pages.is_empty() && s.autowiki_ui.editor.is_none());
-    row().key("autowiki").grow(1.0).min_w(0.0).h_full().min_h(0.0).children(list.then(|| list_pane(s, k))).child(detail)
-}
-
-// ----- Middle list
-
-fn list_pane(s: &State, k: &Kit) -> El {
-    let m = colors();
-    let mut input = TextInput::new(&s.autowiki_ui.search)
-        .placeholder("Find a page")
-        .label("Find a page")
-        .leading_icon(&icons::SEARCH)
-        .width(None)
-        .on_edit(|s: &mut State| &mut s.autowiki_ui.search)
-        .on_key(|s: &mut State, ev: &KeyEvent, _tx: &mut Tx| {
-            if ev.key == Key::Escape && !s.autowiki_ui.search.text.is_empty() {
-                s.autowiki_ui.search.clear();
-                return true;
-            }
-            false
-        });
-    if !s.autowiki_ui.search.text.is_empty() {
-        input = input.clear_button();
-    }
-    let new = Button::new("New page")
-        .icon(&icons::PLUS)
-        .control_size(ControlSize::Small)
-        .help("Start a new AutoWiki page")
-        .on_press(|s: &mut State, tx: &mut Tx| start_new(s, None, tx))
-        .build(k)
-        .key("autowiki/new");
-    let header = ui::list_header("autowiki/list-header").px(8.0).child(input.build(k).key("autowiki/search").grow(1.0).shrink().min_w(0.0)).child(new);
-    col()
-        .key("autowiki/list-pane")
-        .w(size::LIST_W)
-        .h_full()
-        .min_h(0.0)
-        .fill(m.pane)
-        .border_sides([0.0, 1.0, 0.0, 0.0], m.border)
-        .child(header)
-        .children(progress::strip(s, k))
-        .children(notes(s).into_iter().enumerate().map(|(i, note)| {
-            text(note).key(format!("autowiki/note/{i}")).px(14.0).py(10.0).font(ty::META).color(m.fg_muted).wrap()
-        }))
-        .child(page_list(s, k))
-        .children(progress::list_foot(s, k))
-}
-
-/// What the page list says above the pages: that they won't last, and what isn't among them.
-fn notes(s: &State) -> Vec<String> {
-    let mut out = Vec::new();
-    if s.is_local() && s.autowiki.store().is_none() {
-        out.push("Session only · Pages are cleared when Slice closes.".to_owned());
-    }
-    let trouble = s.autowiki.trouble();
-    match trouble.newer.len() {
-        0 => {}
-        1 => out.push("1 page was made by a newer Slice. Update Slice to open it.".to_owned()),
-        n => out.push(format!("{n} pages were made by a newer Slice. Update Slice to open them.")),
-    }
-    if trouble.newer_drafts > 0 {
-        out.push("An unfinished edit was made by a newer Slice. Update Slice to open it.".to_owned());
-    }
-    match trouble.set_aside.as_slice() {
-        [] => {}
-        [name] => out.push(format!("A damaged wiki file was set aside. Slice kept it as {name}.")),
-        [first, ..] => out.push(format!("{} damaged wiki files were set aside. Slice kept them, the first as {first}.", trouble.set_aside.len())),
-    }
-    if let Some(why) = trouble.unread.first() {
-        out.push(format!("Slice can't read all of this wiki: {why}."));
-    }
-    out
-}
-
-fn page_list(s: &State, k: &Kit) -> El {
-    if s.autowiki.pages.is_empty() {
-        // The detail pane carries the empty state and its call to action.
-        return col().key("autowiki/list-empty").grow(1.0);
-    }
-    let q = s.autowiki_ui.query();
-    let vis = visible(s);
-    if vis.is_empty() {
-        let typed = s.autowiki_ui.search.text.trim().to_owned();
-        let create = Button::new(format!("Create “{typed}”"))
-            .icon(&icons::PLUS)
-            .on_press(move |s: &mut State, tx: &mut Tx| start_new(s, Some(&typed), tx))
-            .build(k)
-            .key("autowiki/search-create");
-        return ui::empty_state(
-            "autowiki/no-results",
-            ui::EmptyKind::List,
-            &icons::SEARCH,
-            &format!("No pages match “{}”", s.autowiki_ui.search.text.trim()),
-            "Try another word, or start the page.",
-            Some(create),
-        );
-    }
-    // Composing a new page: nothing in the list is the page on screen.
-    let open = match &s.autowiki_ui.editor {
-        Some(ed) if ed.page.is_none() => None,
-        Some(_) => current(s).map(|p| p.id),
-        None => on_screen(s).map(|p| p.id),
-    };
-    let mut list = ui::list_body("autowiki/pages", "AutoWiki pages");
-    if q.is_empty() {
-        let mut last: Option<&str> = None;
-        for p in vis {
-            if last != Some(p.group.as_str()) {
-                list = list.child(
-                    row()
-                        .key(format!("autowiki/group/{}", p.group))
-                        .w_full()
-                        .px(8.0)
-                        .pt(if last.is_none() { 4.0 } else { 14.0 })
-                        .pb(4.0)
-                        .child(ui::eyebrow(&p.group)),
-                );
-                last = Some(p.group.as_str());
-            }
-            list = list.child(page_row(p, Some(p.id) == open, None, k));
-        }
-    } else {
-        for p in vis {
-            let snip = if p.title().to_lowercase().contains(&q) { None } else { snippet(&sources::unnumbered(p), &q) };
-            list = list.child(page_row(p, Some(p.id) == open, snip.map(|t| (t, q.clone())), k));
-        }
-    }
-    list
-}
-
-/// A page row: icon, title, age; while filtering, the line that matched below.
-fn page_row(p: &Page, selected: bool, snippet: Option<(String, String)>, k: &Kit) -> El {
-    let m = colors();
-    let id = p.id;
-    let top = row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(rune::icon(&icons::FILE_TEXT, 14.0).color(if selected { m.fg } else { m.fg_muted }))
-        .child(text(p.title().to_owned()).font(if selected { ty::LABEL_MEDIUM } else { ty::LABEL }).color(m.fg).truncate().grow(1.0).shrink().min_w(0.0))
-        .child(text(age(p.current().at, now())).font(ty::META).color(m.fg_faint).nowrap());
-    let mut e = col().key(format!("autowiki/page/{id}")).label(p.title().to_owned()).w_full().px(8.0).py(6.0).gap(2.0).child(top);
-    if let Some((line, q)) = snippet {
-        let mut t = text(line.clone()).font(ty::META).color(m.fg_muted).truncate();
-        // Lowercasing can shift byte offsets outside ASCII; only mark a clean hit.
-        let lower = line.to_lowercase();
-        if let Some(at) = lower.find(&q).filter(|_| lower.len() == line.len()) {
-            if line.is_char_boundary(at) && line.is_char_boundary(at + q.len()) {
-                t = t.spans(vec![Span::new(at, at + q.len()).color(m.fg).weight(600.0)]);
-            }
-        }
-        e = e.child(row().w_full().pl(22.0).child(t.grow(1.0).shrink().min_w(0.0)));
-    }
-    ui::pages_list_option(e, k, selected).press_on_return().on_press(move |s: &mut State| open_page(s, id))
+    row().key("autowiki").grow(1.0).min_w(0.0).h_full().min_h(0.0).children(list.then(|| list::view(s, k))).child(detail)
 }
 
 // ----- Reading a page
@@ -697,13 +623,16 @@ fn read(s: &State, p: &Page, k: &Kit) -> El {
                 .child(text(label).font(ty::LABEL).color(m.fg_muted).spans(underline));
             ui::pressable(link, k)
         });
+    // A suggested change has the one button that edits, and E is its key.
+    let editable = p.archived.is_none() && proposal::to_edit(p).is_none();
+    let quiet = if editable { ButtonVariant::Ghost } else { ButtonVariant::Neutral };
     let actions = row()
         .key("autowiki/actions")
         .w_full()
         .gap(8.0)
         .items_center()
-        .child(Button::new("Edit").icon(&icons::PENCIL).shortcut(keys::AUTOWIKI_EDIT).show_shortcut().on_press(|s: &mut State, tx: &mut Tx| start_edit(s, tx)).build(k).key("autowiki/edit"))
-        .child(Button::new("History").icon(&icons::HISTORY).variant(ButtonVariant::Ghost).shortcut(keys::AUTOWIKI_HISTORY).on_press(|s: &mut State| show_history(s)).build(k).key("autowiki/history-button"))
+        .children(editable.then(|| Button::new("Edit").icon(&icons::PENCIL).shortcut(keys::AUTOWIKI_EDIT).show_shortcut().on_press(|s: &mut State, tx: &mut Tx| start_edit(s, tx)).build(k).key("autowiki/edit")))
+        .child(Button::new("History").icon(&icons::HISTORY).variant(quiet).shortcut(keys::AUTOWIKI_HISTORY).on_press(|s: &mut State| show_history(s)).build(k).key("autowiki/history-button"))
         .child(spacer())
         .child(
             Button::new("Delete…")
@@ -726,10 +655,11 @@ fn read(s: &State, p: &Page, k: &Kit) -> El {
                 .child(ui::eyebrow(&p.group))
                 .child(text(p.title().to_owned()).font(ty::H1).color(m.fg).wrap().selectable(true).role("heading"))
                 .child(meta)
-                .children(sources::provenance(s, p)),
+                .children(freshness::view(s, p, k)),
         )
         .child(actions)
         .child(Divider::horizontal().build(k))
+        .children(proposal::banner(s, p, k))
         .child(if p.body().trim().is_empty() {
             text("This page is empty. Press Edit to write it.").font(ty::BODY).color(m.fg_faint)
         } else {
@@ -817,6 +747,7 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .on_confirm(delete)
                 .build(close, k, layer);
         }
+        Some(Confirm::Rebuild) => updates::rebuild_dialog(s, close, k, layer),
         Some(Confirm::Create(name)) => {
             let title = name.clone();
             ui::confirm_dialog("autowiki/create-dialog", format!("Create “{name}”?"), "Create page", ui::ConfirmTone::Primary)

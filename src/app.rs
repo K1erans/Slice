@@ -115,6 +115,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("prs-live-outdated-note", views::pull_requests::scene_live_outdated_note),
     ("prs-live-open-row", views::pull_requests::scene_open_row),
     ("prs-live-merged", views::pull_requests::scene_merged),
+    ("prs-live-wiki", views::pull_requests::scene_wiki_line),
     ("prs-live-checkout-warning", views::pull_requests::scene_checkout_warning),
     // --- review shell (views/review.rs) ---
     ("review", |s| s.route = Route::Review),
@@ -274,6 +275,40 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("autowiki-page", views::autowiki::sources::scene_page),
     ("autowiki-sources", views::autowiki::sources::scene_sources),
     ("autowiki-written-history", views::autowiki::sources::scene_history),
+    ("autowiki-updates", views::autowiki::updates::scene_list),
+    ("autowiki-updates-current", views::autowiki::updates::scene_nothing_waits),
+    ("autowiki-updates-not-connected", views::autowiki::updates::scene_not_connected),
+    ("autowiki-updates-checking", views::autowiki::updates::scene_checking),
+    ("autowiki-updates-rebuild-stopped", views::autowiki::updates::scene_rebuild_stopped),
+    ("autowiki-updates-due", views::autowiki::updates::scene_due),
+    ("autowiki-updates-waiting", views::autowiki::updates::scene_waiting),
+    ("autowiki-updates-running", views::autowiki::updates::scene_running),
+    ("autowiki-updates-over-limit", views::autowiki::updates::scene_over_limit),
+    ("autowiki-updates-blocked", views::autowiki::updates::scene_blocked),
+    ("autowiki-updates-rewritten", views::autowiki::updates::scene_rewritten),
+    ("autowiki-updates-rebuild", views::autowiki::updates::scene_rebuild),
+    ("autowiki-updates-paused", views::autowiki::updates::scene_paused),
+    ("autowiki-updates-stopped", views::autowiki::updates::scene_stopped),
+    ("autowiki-updates-empty", views::autowiki::updates::scene_empty),
+    ("autowiki-updates-failed", views::autowiki::updates::scene_update_failed),
+    ("autowiki-updates-elsewhere", views::autowiki::updates::scene_elsewhere),
+    ("autowiki-updates-settings", views::autowiki::updates::scene_settings),
+    ("autowiki-current", views::autowiki::updates::scene_current),
+    ("autowiki-behind", views::autowiki::updates::scene_behind),
+    ("autowiki-behind-direct", views::autowiki::updates::scene_behind_direct),
+    ("autowiki-failed", views::autowiki::updates::scene_failed),
+    ("autowiki-updating", views::autowiki::updates::scene_updating),
+    ("autowiki-proposal", views::autowiki::updates::scene_proposal),
+    ("autowiki-proposal-several", views::autowiki::updates::scene_proposal_several),
+    ("autowiki-proposal-long", views::autowiki::updates::scene_proposal_long),
+    ("autowiki-proposal-reject", views::autowiki::updates::scene_proposal_reject),
+    ("autowiki-proposal-edit", views::autowiki::updates::scene_proposal_edit),
+    ("autowiki-proposal-archive", views::autowiki::updates::scene_proposal_archive),
+    ("autowiki-proposed-page", views::autowiki::updates::scene_proposed_page),
+    ("autowiki-proposed-page-rejected", views::autowiki::updates::scene_proposed_page_rejected),
+    ("autowiki-archived", views::autowiki::updates::scene_archived),
+    ("autowiki-update-history", views::autowiki::updates::scene_history),
+    ("autowiki-many", views::autowiki::updates::scene_many),
     ("api-bot", views::api_bot::scene),
     ("layout-sidebar", |s| s.settings.layout = Layout::Sidebar),
     ("layout-rail", |s| s.settings.layout = Layout::Rail),
@@ -346,6 +381,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             views::pull_requests::automations::view(s, &k, &mut layer)
         } else if s.route == Route::AutoMerge {
             views::pull_requests::auto_merge::live::view(s, &k, &mut layer)
+        } else if views::pull_requests::shows_wiki(s) {
+            views::pull_requests::wiki(s, &k, &mut layer)
         } else if matches!(s.route, Route::Settings(_)) {
             // Settings opens over the inbox too (Ctrl+, and the queue's Set up merge App); Done returns to it.
             views::settings::view(s, &k, &mut layer)
@@ -436,6 +473,11 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             && views::review::on_key(s, ev, tx)
         {
             // The guide page took it; keys it leaves go on to the inbox's shortcuts below.
+        } else if views::pull_requests::shows_wiki(s)
+            && s.github.dialog.is_none()
+            && views::autowiki::on_key(s, ev, tx)
+        {
+            // So did AutoWiki, whose edits don't wait for GitHub.
         } else if s.github.live.is_some() && !s.github.busy() && s.github.dialog.is_none() {
             if is("mod+3") || is("mod+4") {
                 views::pull_requests::filter(s, if is("mod+3") { PrFilter::WaitingOnYou } else { PrFilter::Yours }, tx);

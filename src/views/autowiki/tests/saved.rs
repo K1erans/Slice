@@ -367,7 +367,8 @@ fn the_page_list_says_what_it_leaves_out() {
         )
         .remove(0)
     };
-    fs::write(file("Newer"), r#"{"version":2}"#).unwrap();
+    let newer = format!(r#"{{"version":{}}}"#, slice_core::wiki::VERSION + 1);
+    fs::write(file("Newer"), newer).unwrap();
     fs::write(file("Broken"), "{").unwrap();
     drop(rt);
     let rt = window(&repo, config.path());

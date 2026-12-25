@@ -497,6 +497,7 @@ pub(crate) mod ai_ui;
 mod history_ui;
 mod automations_conditions;
 pub(crate) mod autowiki_first;
+pub(crate) mod autowiki_update;
 
 #[test]
 fn history_rows_open_a_diff_focused_commit_that_steps_and_returns() {

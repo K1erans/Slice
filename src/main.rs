@@ -116,5 +116,6 @@ fn main() {
         views::pull_requests::flush(s);
         views::autowiki::drafts::flush(s);
         autowiki::first::quit(s);
+        autowiki::update::quit(s);
     }).run();
 }

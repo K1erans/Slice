@@ -29,43 +29,69 @@ pub struct Ask {
 /// The page job.
 pub fn page(request: &PageRequest) -> Ask {
     let page = &request.page;
-    let list = |items: Vec<String>| match items.is_empty() {
-        true => "(none)".to_owned(),
-        false => items.join("\n"),
-    };
-    let questions = page.questions.iter().map(|q| format!("  - {}", line(q)));
-    let others = request.others.iter().map(|(title, questions)| {
-        let questions: Vec<String> = questions.iter().map(|q| line(q)).collect();
-        format!("- [[{}]]: {}", line(title), questions.join(" "))
-    });
     let start_from: Vec<String> = page.start_from.iter().map(|p| code(p)).collect();
     let start_from = match start_from.is_empty() {
         true => "the README".to_owned(),
         false => start_from.join(", "),
     };
-    let skip: Vec<String> = request.skip.iter().map(|glob| code(glob)).collect();
-    let skip = match skip.is_empty() {
-        true => String::new(),
-        false => format!(
-            "\nThe person who set up this wiki left out the paths that match these patterns. Don't open them, and don't \
-             use or cite anything in them: {}\n",
-            skip.join(", ")
-        ),
-    };
+    let skip = left_out(&request.skip);
     Ask {
         prompt: fill(
             PAGE,
             &[
                 ("title", &line(&page.title)),
                 ("group", &line(&page.group)),
-                ("questions", &list(questions.collect())),
-                ("others", &list(others.collect())),
+                ("questions", &questions(&page.questions)),
+                ("others", &others(&request.others)),
                 ("start_from", &start_from),
                 ("skip", &skip),
             ],
         ),
         schema: schema(PAGE_SCHEMA),
     }
+}
+
+pub fn questions(questions: &[String]) -> String {
+    list(questions.iter().map(|q| format!("  - {}", line(q))))
+}
+
+/// The other pages, by title with their questions.
+pub fn others(others: &[(String, Vec<String>)]) -> String {
+    list(others.iter().map(|(title, questions)| {
+        let questions: Vec<String> = questions.iter().map(|q| line(q)).collect();
+        format!("- [[{}]]: {}", line(title), questions.join(" "))
+    }))
+}
+
+/// One item a line.
+pub fn list(items: impl Iterator<Item = String>) -> String {
+    let items: Vec<String> = items.collect();
+    match items.is_empty() {
+        true => "(none)".to_owned(),
+        false => items.join("\n"),
+    }
+}
+
+/// What a job is told about the globs the setup skips.
+pub fn left_out(skip: &[String]) -> String {
+    let skip: Vec<String> = skip.iter().map(|glob| code(glob)).collect();
+    match skip.is_empty() {
+        true => String::new(),
+        false => format!(
+            "\nThe person who set up this wiki left out the paths that match these patterns. Don't open them, and don't \
+             use or cite anything in them: {}\n",
+            skip.join(", ")
+        ),
+    }
+}
+
+/// What a reason check goes through.
+pub enum Scope<'a> {
+    Whole,
+    /// The sentences with these numbers, from 1: the others stood on the page before.
+    Only(Vec<usize>),
+    /// Sentences that a first check left open.
+    Again(&'a [Again]),
 }
 
 /// A sentence the reason check is asked about again.
@@ -76,8 +102,8 @@ pub struct Again {
     pub quotes: Vec<String>,
 }
 
-/// The reason check of `body`: all of it, or only the sentences `again`.
-pub fn reason_check(title: &str, body: &str, sources: &Sources, again: &[Again]) -> Ask {
+/// The reason check of `body`.
+pub fn reason_check(title: &str, body: &str, sources: &Sources, scope: &Scope) -> Ask {
     let mut numbered = String::with_capacity(body.len() * 2);
     let mut from = 0;
     for (i, sentence) in sentences(body).into_iter().enumerate() {
@@ -91,7 +117,7 @@ pub fn reason_check(title: &str, body: &str, sources: &Sources, again: &[Again])
             REASON_CHECK,
             &[
                 ("title", &line(title)),
-                ("again", &ask_again(again)),
+                ("again", &this_time(scope)),
                 ("page", &fenced("markdown", &numbered, usize::MAX)),
                 ("sources", &cited(sources)),
             ],
@@ -100,11 +126,23 @@ pub fn reason_check(title: &str, body: &str, sources: &Sources, again: &[Again])
     }
 }
 
+fn this_time(scope: &Scope) -> String {
+    match scope {
+        Scope::Whole => String::new(),
+        Scope::Only(numbers) => {
+            let numbers: Vec<String> = numbers.iter().map(usize::to_string).collect();
+            format!(
+                "## This time\n\nOnly some sentences are new. The others stood on the page before, and Slice leaves them \
+                 as they are. Check these and no other, and read the rest only to understand them: {}.\n\n",
+                numbers.join(", ")
+            )
+        }
+        Scope::Again(again) => ask_again(again),
+    }
+}
+
 /// Its list of what can state a reason follows [`super::comments::stating`].
 fn ask_again(again: &[Again]) -> String {
-    if again.is_empty() {
-        return String::new();
-    }
     let mut out = String::from(
         "## This time\n\nThe page was checked once already. Return one entry for each quote listed here, also when \
          two belong to one sentence, one for each sentence listed without a quote, and no other. Fill `instead` for \
@@ -154,6 +192,18 @@ fn cited(sources: &Sources) -> String {
                     cut(shown, left),
                 )
             }
+            Cited::PullRequest { number } => {
+                let said = sources.repository.said(*number);
+                let lines = said.iter().flat_map(|text| text.lines.iter());
+                (
+                    format!("pull request #{number}"),
+                    cut(lines.map(|line| format!("> {line}")), left),
+                )
+            }
+            Cited::Note(note) => (
+                "a project note".to_owned(),
+                cut(note.text.lines().map(|line| format!("> {line}")), left),
+            ),
             Cited::Commit { id: commit } => {
                 let message = sources.repository.commit(commit);
                 let lines = message.iter().flat_map(|(_, text)| text.lines.iter());
@@ -191,15 +241,15 @@ fn cut(lines: impl Iterator<Item = String>, left: usize) -> String {
 }
 
 /// `text` on one line.
-fn line(text: &str) -> String {
+pub fn line(text: &str) -> String {
     clean(text, 500)
 }
 
 /// A path as inline code.
-fn code(path: &str) -> String {
+pub fn code(path: &str) -> String {
     format!("`{}`", line(path).replace('`', "'"))
 }
 
-fn schema(text: &str) -> serde_json::Value {
+pub fn schema(text: &str) -> serde_json::Value {
     serde_json::from_str(text).expect("the schemas in prompts/ are JSON")
 }

@@ -1,6 +1,7 @@
 //! A repository with an origin, and a stand-in coding tool that writes its wiki: all of it real but the tool.
 
 use crate::autowiki::first::{First, Proposed};
+use crate::autowiki::Store;
 use crate::autowiki::record::Record;
 use crate::local::tests::settle;
 use crate::local::{self, Location, Open};
@@ -14,7 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use slice_core::fixture::{Repo, isolate_git};
 use slice_core::harness::{Harness, Tools};
-use slice_core::wiki::{Page, copy};
+use slice_core::wiki::{Page, PageId, copy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,7 +50,7 @@ pub const PROPOSED: [&str; 4] = ["Overview", "Testing", "Contributing", "Retries
 /// One run of the stand-in, as it noted it down.
 #[derive(Deserialize)]
 pub struct Call {
-    /// "outline", "page <title>", "check <title>" or "again <title>".
+    /// "outline", "page <title>", "check <title>", "again <title>", "judge" or "edit <title>".
     pub ask: String,
     pub pid: u32,
     pub argv: Vec<String>,
@@ -205,7 +206,9 @@ impl Rig {
             &["clone", "--quiet", &self.origin(), "other"],
         );
         for (name, text) in files {
-            fs::write(other.join(name), text).unwrap();
+            let path = other.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
         }
         git(&other, &["add", "."]);
         let who = ["-c", "user.name=Else", "-c", "user.email=else@example.test"];
@@ -430,6 +433,11 @@ impl Rig {
         serde_json::from_slice(&fs::read(self.wiki().join(file)).unwrap()).unwrap()
     }
 
+    /// The wiki on disk, as another window has it.
+    pub fn store(&self) -> Store {
+        Store::new(&self.dir.path().join("config"), &self.at)
+    }
+
     /// The pages on disk, by title, each with its file.
     pub fn pages(&self) -> BTreeMap<String, (PathBuf, Page)> {
         let entries = fs::read_dir(self.wiki().join("pages")).unwrap();
@@ -437,7 +445,10 @@ impl Rig {
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|e| e == "json"))
             .map(|path| {
-                let page: Page = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                let mut page: Page = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                // Only the file's name has it.
+                let id = path.file_stem().unwrap().to_str().unwrap();
+                page.id = PageId(u64::from_str_radix(id, 16).unwrap());
                 (page.title().to_owned(), (path, page))
             })
             .collect()
@@ -586,11 +597,11 @@ pub fn paused(rt: &mut Runtime<State>) -> Record {
     }
 }
 
-fn lines(id: u32, kind: &str, path: &str, start: u32, end: u32) -> Value {
+pub fn lines(id: u32, kind: &str, path: &str, start: u32, end: u32) -> Value {
     json!({"id": id, "kind": kind, "path": path, "start": start, "end": end, "ref": ""})
 }
 
-fn entry(n: u32, verdict: &str, quote: &str, instead: &str) -> Value {
+pub fn entry(n: u32, verdict: &str, quote: &str, instead: &str) -> Value {
     json!({"n": n, "claim": "why", "quote": quote, "path": "", "verdict": verdict, "instead": instead})
 }
 
@@ -599,7 +610,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
     let repo = std::mem::ManuallyDrop::new(Repo {
         root: dir.to_owned(),
     });
-    repo.git(args)
+    // The inbox fixture's stand-in for Git only looks at the first word.
+    repo.git(&[&["-C", "."], args].concat())
 }
 
 /// Every file under `root` but Git's objects, with its bytes.

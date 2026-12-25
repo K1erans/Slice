@@ -12,7 +12,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner};
 use slice_core::Result;
 use slice_core::wiki::files::Excerpt;
 use slice_core::wiki::text as wiki_text;
-use slice_core::wiki::{Lines, Origin, Owner, Page, PageId, Revision, Source};
+use slice_core::wiki::{Lines, Origin, Page, PageId, Revision, Source};
 
 use super::markup::{self, Cites};
 use super::{open_link, progress};
@@ -74,7 +74,7 @@ impl GitHub {
 
 /// The numbers of page `p`'s current text.
 pub fn cites(p: &Page) -> Cites {
-    cites_in(p.body(), Some(p))
+    cites_in(p.body(), |id| p.sources.get(id))
 }
 
 /// Page `p`'s text without the markers that are drawn as numbers, as a person who reads it would search it.
@@ -87,9 +87,9 @@ pub fn unnumbered(p: &Page) -> Cow<'_, str> {
     wiki_text::map_prose(body, |part| markup::without(part, known)).into()
 }
 
-/// The numbers of `body`, a text of page `p` or a new one's.
-pub fn cites_in(body: &str, p: Option<&Page>) -> Cites {
-    Cites::of(body, |id| p?.sources.get(id).map(describe))
+/// The numbers of `body`, whose markers name `sources`.
+pub fn cites_in<'a>(body: &str, sources: impl Fn(&str) -> Option<&'a Source>) -> Cites {
+    Cites::of(body, |id| sources(id).map(describe))
 }
 
 /// "src/refunds/worker.ts:12-40", "#123", "9f3c2a1", "Note from kk, 23 Dec 2026".
@@ -139,6 +139,11 @@ pub fn written(p: &Page) -> bool {
     p.revisions
         .iter()
         .any(|r| matches!(r.origin, Origin::AutoWiki(_) | Origin::Accepted(_)))
+}
+
+/// Where `source` is on github.com, when origin is there.
+pub fn on_github(s: &State, source: &Source) -> Option<String> {
+    url(s.autowiki_ui.reader.github.name()?, source)
 }
 
 /// Where `source` is on github.com, in the repository `name`. A note is only here.
@@ -205,7 +210,9 @@ fn toggle(s: &mut State, page: PageId, id: &str, tx: &mut Tx) {
         s.autowiki_ui.reader.open = None;
         return;
     }
-    let source = s.autowiki.page(page).and_then(|p| p.sources.get(id));
+    let offered = s.autowiki.updates.offers.iter().find(|o| o.id == page);
+    let page_shown = s.autowiki.page(page).or(offered.map(|o| &o.page));
+    let source = page_shown.and_then(|p| p.sources.get(id));
     let Some(Source::Code(lines) | Source::Document(lines)) = source else {
         return;
     };
@@ -233,7 +240,7 @@ fn shown<'a>(s: &'a State, page: PageId, id: &str) -> Option<&'a Reading> {
 
 /// Finds out where origin is, the first time a page with sources shows. When the repository can't be read, the next
 /// page asks again.
-fn find_github(s: &mut State, tx: &mut Tx) {
+pub fn find_github(s: &mut State, tx: &mut Tx) {
     if !matches!(s.autowiki_ui.reader.github, GitHub::Unread) {
         return;
     }
@@ -298,7 +305,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn browse(s: &mut State, url: &str, tx: &mut Tx) {
+pub fn browse(s: &mut State, url: &str, tx: &mut Tx) {
     if tx.open_url(url).is_err() {
         s.toast(
             "Slice couldn’t open the link. Copy it into your browser.",
@@ -325,58 +332,21 @@ pub fn author_mark(r: &Revision, diameter: f32) -> El {
         .child(rune::icon(&icons::BOOK_TEXT, diameter * 0.6).color(m.fg_muted))
 }
 
-/// " with Claude Code" after the author of a revision AutoWiki wrote.
+/// After the author of a revision: " with Claude Code" for one AutoWiki wrote, and that the author took its proposal.
 pub fn made_with(r: &Revision) -> String {
     match &r.origin {
         Origin::AutoWiki(w) => format!(" with {}", w.tool.name()),
-        _ => String::new(),
+        Origin::Accepted(_) => " accepted AutoWiki's proposal".to_owned(),
+        Origin::Person | Origin::Restored { .. } => String::new(),
     }
 }
 
-/// Under the title: "Managed by AutoWiki" or "Your page", and the commit the page was written from. Only for a page
-/// AutoWiki ever wrote.
-pub fn provenance(s: &State, p: &Page) -> Option<El> {
-    if !written(p) {
-        return None;
+/// The merged pull requests AutoWiki made a revision for.
+pub fn made_for(r: &Revision) -> &[u32] {
+    match &r.origin {
+        Origin::AutoWiki(w) | Origin::Accepted(w) => &w.prs,
+        Origin::Person | Origin::Restored { .. } => &[],
     }
-    let m = colors();
-    let (words, help) = match p.owner() {
-        Owner::AutoWiki => (
-            "Managed by AutoWiki",
-            "AutoWiki may update this page. Edit it and it becomes yours.",
-        ),
-        Owner::You => (
-            "Your page",
-            "A person changed this page, so AutoWiki won't write over it.",
-        ),
-    };
-    let mut line = row()
-        .key("autowiki/provenance")
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .flex_wrap()
-        .child(text(words).font(ty::LABEL).color(m.fg_muted).help(help));
-    if let Some(commit) = &p.baseline {
-        let from = match progress::branch_of(s, commit) {
-            Some(branch) => format!("From {branch} at"),
-            None => "From commit".to_owned(),
-        };
-        line = line.child(ui::meta_dot()).child(
-            row()
-                .key("autowiki/baseline")
-                .gap(5.0)
-                .items_center()
-                .child(text(from).font(ty::LABEL).color(m.fg_muted))
-                .child(
-                    text(short(commit).to_owned())
-                        .font(ty::LABEL_MONO)
-                        .color(m.fg_muted)
-                        .selectable(true),
-                ),
-        );
-    }
-    Some(line)
 }
 
 // ---------------------------------------------------------------------------
@@ -557,12 +527,7 @@ fn source_row(s: &State, p: &Page, n: usize, id: &str, source: &Source, k: &Kit)
                 .child(rune::icon(icon, 14.0).color(m.fg_muted)),
         )
         .child(what.grow(1.0).shrink().min_w(0.0));
-    let web = s
-        .autowiki_ui
-        .reader
-        .github
-        .name()
-        .and_then(|name| url(name, source));
+    let web = on_github(s, source);
     match source {
         Source::Code(l) | Source::Document(l) => {
             let open = shown(s, p.id, id);
@@ -769,7 +734,7 @@ fn code(key: &str, l: &Lines, found: &Excerpt) -> El {
                     .px(12.0)
                     .a11y_hidden(),
             )
-            .child(if cited { t } else { t.opacity(0.6) });
+            .child(t);
         line = line.border_sides(
             [0.0, 0.0, 0.0, 2.0],
             if cited {

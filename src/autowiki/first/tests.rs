@@ -1,7 +1,7 @@
 //! A first wiki in the real app loop, with a stand-in for the machine that holds the repository: nothing here runs Git
 //! or a coding tool.
 
-mod fake;
+pub(in crate::autowiki) mod fake;
 mod trouble;
 
 use super::*;
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 const WITHIN: Duration = Duration::from_secs(20);
 
-fn planned(title: &str) -> Planned {
+pub(in crate::autowiki) fn planned(title: &str) -> Planned {
     Planned {
         default: setup::DEFAULTS
             .iter()
@@ -34,16 +34,16 @@ fn planned(title: &str) -> Planned {
     }
 }
 
-fn location() -> Location {
+pub(in crate::autowiki) fn location() -> Location {
     Location::Local("/repo".into())
 }
 
-fn store(config: &Path) -> Store {
+pub(in crate::autowiki) fn store(config: &Path) -> Store {
     Store::new(config, &location())
 }
 
 /// A window on the repository, its wiki in `config`.
-fn window(fake: &Arc<Fake>, config: Option<&Path>) -> Runtime<State> {
+pub(in crate::autowiki) fn window(fake: &Arc<Fake>, config: Option<&Path>) -> Runtime<State> {
     let mut rt = App::new(crate::spec()).headless_runtime((1440.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.state.local.set_location(Some(location()));
@@ -57,7 +57,11 @@ fn window(fake: &Arc<Fake>, config: Option<&Path>) -> Runtime<State> {
     rt
 }
 
-fn wait(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
+pub(in crate::autowiki) fn wait(
+    rt: &mut Runtime<State>,
+    what: &str,
+    done: impl Fn(&State) -> bool,
+) {
     let until = Instant::now() + WITHIN;
     while !done(&rt.state) {
         assert!(Instant::now() < until, "stuck waiting for {what}");
@@ -66,7 +70,7 @@ fn wait(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
     }
 }
 
-fn settled(what: &str, done: impl Fn() -> bool) {
+pub(in crate::autowiki) fn settled(what: &str, done: impl Fn() -> bool) {
     let until = Instant::now() + WITHIN;
     while !done() {
         assert!(Instant::now() < until, "stuck waiting for {what}");
@@ -106,7 +110,9 @@ fn paused(s: &State) -> Option<&Record> {
 }
 
 fn wait_paused(rt: &mut Runtime<State>) -> Record {
-    wait(rt, "the run to pause", |s| paused(s).is_some() && !s.autowiki.busy());
+    wait(rt, "the run to pause", |s| {
+        paused(s).is_some() && !s.autowiki.busy()
+    });
     paused(&rt.state).unwrap().clone()
 }
 
@@ -123,11 +129,11 @@ fn titles(s: &State) -> Vec<&str> {
     pages.into_iter().map(Page::title).collect()
 }
 
-fn toasted(s: &State, text: &str) -> bool {
+pub(in crate::autowiki) fn toasted(s: &State, text: &str) -> bool {
     s.toasts.iter().any(|t| t.message.contains(text))
 }
 
-fn by_hand(title: &str) -> Page {
+pub(in crate::autowiki) fn by_hand(title: &str) -> Page {
     let text = Text {
         title: title.into(),
         body: "Mine.\n".into(),
@@ -141,7 +147,7 @@ fn by_hand(title: &str) -> Page {
     Page::new(new_id(), NEW_GROUP, 4, text, by, Origin::Person)
 }
 
-fn folder(config: &Path) -> PathBuf {
+pub(in crate::autowiki) fn folder(config: &Path) -> PathBuf {
     let dirs = fs::read_dir(config.join("wiki")).unwrap();
     dirs.map(|d| d.unwrap().path()).next().unwrap()
 }
@@ -398,7 +404,7 @@ fn quitting_ends_the_jobs_and_removes_the_copies_without_dropping_anything() {
     let mut rt = window(&fake, Some(dir.path()));
     rt.update(plan);
     settled("the outline, which nobody looks at", || {
-        rt.state.autowiki.first_work.threads.borrow()[0].is_finished()
+        rt.state.autowiki.first_work.threads.0.borrow()[0].is_finished()
     });
     quit(&mut rt.state);
     assert_eq!(fake.copies(), 0);
@@ -499,7 +505,9 @@ fn two_windows_with_an_outline_write_one_wiki() {
     // Dismissing keeps the wiki and forgets the pages that failed.
     other.update(|s, _| dismiss(s));
     assert!(matches!(other.state.autowiki.first, First::None));
-    wait(&mut other, "the record", |s| s.autowiki.first_work.task.is_none());
+    wait(&mut other, "the record", |s| {
+        s.autowiki.first_work.task.is_none()
+    });
     wait(&mut other, "the pages again", finished);
     drop(other);
     assert!(finished(&window(&fake, Some(dir.path())).state));

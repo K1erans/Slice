@@ -6,6 +6,8 @@
 //! Two links point at pages nobody has written yet ([[Local ledger sandbox]] and
 //! [[Deploy checklist]]), so the AutoWiki shows its missing-page links.
 
+pub mod updates;
+
 use slice_core::harness::Harness;
 use slice_core::job::Usage;
 use slice_core::wiki::copy::CleanCopy;
@@ -70,11 +72,13 @@ pub fn pages(now: u64) -> Vec<Page> {
         handed_back: None,
         questions: Vec::new(),
         baseline: None,
+        lines_at: None,
         sources: Default::default(),
         reasons: Vec::new(),
         gaps: Vec::new(),
         proposal: None,
         rejected: Vec::new(),
+        archived: None,
     };
     raw().into_iter().enumerate().map(page).collect()
 }

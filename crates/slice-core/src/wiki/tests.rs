@@ -1,3 +1,4 @@
+use super::proposal::apply;
 use super::*;
 
 fn by(name: &str, at: u64) -> Signed {
@@ -40,15 +41,28 @@ fn managed() -> Page {
 fn proposal(page: &Page) -> Proposal {
     Proposal {
         base: page.current().id,
-        changes: vec![Change {
-            old: "5 s".into(),
-            new: "8 s [^2]".into(),
-            reason: "Refund batches timed out".into(),
-            pr: Some(1524),
-            sources: vec!["2".into()],
-        }],
+        what: Offered::Edit(edits("5 s", "8 s [^2]")),
+        reason: "Refund batches timed out".into(),
         written: written(1524),
+        before: Some("4f2a9c1".into()),
         at: 200,
+    }
+}
+
+fn edits(old: &str, new: &str) -> Edits {
+    Edits {
+        changes: vec![change(old, new)],
+        sources: BTreeMap::from([("2".into(), Source::PullRequest { number: 1524 })]),
+        reasons: Vec::new(),
+    }
+}
+
+fn change(old: &str, new: &str) -> Change {
+    Change {
+        old: old.into(),
+        new: new.into(),
+        pr: Some(1524),
+        sources: vec!["2".into()],
     }
 }
 
@@ -107,20 +121,22 @@ fn accepting_a_proposal_leaves_the_owner_as_it_was() {
     let mut page = managed();
     let offered = proposal(&page);
     page.proposal = Some(offered.clone());
-    assert!(page.accept(&offered, text("Times out after 8 s [^2].\n"), by("kk", 300)));
+    assert!(page.accept(&offered, by("kk", 300)));
+    assert_eq!(page.body(), "Times out after 8 s [^2].\n");
+    assert_eq!(page.sources["2"], Source::PullRequest { number: 1524 });
     assert_eq!(page.owner(), Owner::AutoWiki);
     assert_eq!(page.current().origin, Origin::Accepted(written(1524)));
     assert_eq!(page.current().author, "kk");
     assert_eq!(page.proposal, None);
     assert!(
-        !page.accept(&offered, text("Twice"), by("kk", 400)),
+        !page.accept(&offered, by("kk", 400)),
         "nothing is pending any more"
     );
 
-    page.edit(text("Mine.\n"), by("kk", 500));
+    page.edit(text("Mine, 5 s.\n"), by("kk", 500));
     let offered = proposal(&page);
     page.proposal = Some(offered.clone());
-    assert!(page.accept(&offered, text("Mine, 8 s.\n"), by("kk", 600)));
+    assert!(page.accept(&offered, by("kk", 600)));
     assert_eq!(page.owner(), Owner::You, "still yours after accepting");
 }
 
@@ -187,7 +203,8 @@ fn everything_on_a_page_survives_its_file() {
     .into();
     page.proposal = Some(proposal(&page));
     page.rejected = vec![Rejection {
-        change: proposal(&page).changes.remove(0),
+        what: Rejected::Change(change("5 s", "8 s [^2]")),
+        cited: vec![Source::PullRequest { number: 1524 }],
         why: Some("Not yet".into()),
         by: "kk".into(),
         at: 400,
@@ -297,6 +314,208 @@ fn only_the_proposal_the_person_saw_is_accepted() {
         ..seen.clone()
     });
     let before = page.clone();
-    assert!(!page.accept(&seen, text("8 s\n"), by("kk", 300)));
+    assert!(!page.accept(&seen, by("kk", 300)));
     assert_eq!(page, before, "the newer one still waits");
+}
+
+#[test]
+fn changes_are_made_only_when_each_fits_its_text_once() {
+    let two = [change("one", "1"), change("three", "3")];
+    assert_eq!(apply("one two three", &two).as_deref(), Some("1 two 3"));
+    let swapped = [change("three", "one"), change("one", "3")];
+    assert_eq!(apply("one three", &swapped).as_deref(), Some("3 one"), "all at once");
+    assert_eq!(apply("as it is", &[]).as_deref(), Some("as it is"));
+    for (body, old) in [("one two", "three"), ("one one", "one"), ("aaa", "aa"), ("éé", "é"), ("x", "")] {
+        assert_eq!(apply(body, &[change(old, "new")]), None, "{old:?} in {body:?}");
+    }
+    let overlap = [change("one two", ""), change("two three", "")];
+    assert_eq!(apply("one two three", &overlap), None);
+}
+
+#[test]
+fn a_proposal_a_person_wrote_over_is_dropped_and_its_merges_are_looked_at_again() {
+    let mut page = managed();
+    page.edit(text("Mine, 5 s, and more.\n"), by("kk", 200));
+    page.baseline = Some("old".into());
+    page.propose(Proposal { before: page.baseline.clone(), ..proposal(&page) });
+    page.settle("new", Anchors::default());
+    page.propose(Proposal { before: page.baseline.clone(), ..proposal(&page) });
+    page.edit(text("Mine, 5 s, and a word more.\n"), by("kk", 300));
+    assert_eq!(page.proposed_body().as_deref(), Some("Mine, 8 s [^2], and a word more.\n"));
+    assert!(!page.drop_stale());
+
+    page.edit(text("Mine, however long.\n"), by("kk", 400));
+    let seen = page.proposal.clone().unwrap();
+    assert!(page.stale() && !page.accept(&seen, by("kk", 500)));
+    assert!(page.drop_stale());
+    assert_eq!((page.proposal.as_ref(), page.baseline.as_deref()), (None, Some("old")));
+    assert_eq!(page.body(), "Mine, however long.\n");
+}
+
+#[test]
+fn a_typed_marker_never_comes_to_stand_for_a_source_that_was_offered() {
+    let mut page = managed();
+    page.edit(text("Mine, 5 s.\n"), by("kk", 200));
+    page.propose(proposal(&page));
+    let seen = page.proposal.clone().unwrap();
+    assert!(!page.stale());
+    // The offer's new source is number 2.
+    page.edit(text("Mine, 5 s. See[^2].\n"), by("kk", 300));
+    assert!(page.stale() && !page.accept(&seen, by("kk", 400)));
+    assert!(page.restore(2, by("kk", 500)));
+    assert!(page.stale(), "revision 3 can be restored too");
+    assert_eq!(page.sources, BTreeMap::new());
+}
+
+#[test]
+fn a_rejection_keeps_what_it_rested_on() {
+    let mut page = managed();
+    page.edit(text("Mine, 5 s.\n"), by("kk", 200));
+    let seen = proposal(&page);
+    page.propose(seen.clone());
+    assert!(page.reject(&seen, Some("Not yet".into()), "kk", 300));
+    assert!(!page.reject(&seen, None, "kk", 300), "only once");
+    assert_eq!(page.body(), "Mine, 5 s.\n");
+    assert_eq!(page.sources, BTreeMap::new());
+    assert_eq!(page.rejected[0].cited, [Source::PullRequest { number: 1524 }]);
+}
+
+#[test]
+fn an_edited_proposal_is_the_persons_text() {
+    let mut page = managed();
+    let seen = proposal(&page);
+    page.propose(seen.clone());
+    assert!(page.accept_edited(&seen, text("Times out after 8 s [^2], I think.\n"), by("kk", 300)));
+    assert_eq!((page.owner(), page.proposal.as_ref()), (Owner::You, None));
+    assert!(page.sources.contains_key("2"));
+}
+
+#[test]
+fn autowiki_revises_only_pages_it_manages() {
+    let mut page = managed();
+    assert!(page.revise(edits("5 s", "8 s [^2]"), "Longer", by("AutoWiki", 200), written(1524)));
+    assert_eq!((page.body(), page.owner()), ("Times out after 8 s [^2].\n", Owner::AutoWiki));
+    page.edit(text("Mine, 5 s.\n"), by("kk", 300));
+    let before = page.clone();
+    assert!(!page.revise(edits("5 s", "9 s"), "", by("AutoWiki", 400), written(2)));
+    assert_eq!(page, before);
+}
+
+#[test]
+fn an_archived_page_keeps_everything_and_comes_back() {
+    let mut page = managed();
+    page.edit(text("Mine.\n"), by("kk", 200));
+    page.baseline = proposal(&page).before;
+    let before = page.clone();
+    let seen = Proposal { what: Offered::Archive, ..proposal(&page) };
+    page.propose(seen.clone());
+    assert!(page.accept(&seen, by("kk", 300)));
+    assert_eq!(page.archived.as_ref().map(|a| a.by.as_str()), Some("kk"));
+    assert_eq!(page.revisions, before.revisions);
+    assert!(page.unarchive() && !page.unarchive());
+    assert_eq!(page, before);
+}
+
+#[test]
+fn a_new_source_gets_an_id_no_revision_ever_cited() {
+    let mut page = managed();
+    assert_eq!(page.next_source(), 1);
+    page.edit(text("Mine [^7].\n"), by("kk", 200));
+    page.edit(text("Mine.\n"), by("kk", 300));
+    assert_eq!(page.next_source(), 8);
+    page.propose(Proposal { what: Offered::Edit(Edits { sources: BTreeMap::from([("9".into(), Source::PullRequest { number: 1 })]), ..edits("Mine", "Ours") }), ..proposal(&page) });
+    assert_eq!(page.next_source(), 10);
+}
+
+#[test]
+fn an_id_far_above_the_others_is_passed_over() {
+    let mut page = managed();
+    page.edit(text(&format!("Mine [^7][^{}].\n", u64::MAX)), by("kk", 200));
+    assert_eq!(page.next_source(), 8);
+    page.sources.insert(u64::MAX.to_string(), Source::PullRequest { number: 1 });
+    assert_eq!(page.next_source(), 8);
+}
+
+/// AutoWiki offers to archive `page`, and a person accepts.
+fn archive(page: &mut Page) {
+    let seen = Proposal { what: Offered::Archive, before: page.baseline.clone(), ..proposal(page) };
+    page.settle("new", Anchors::default());
+    page.propose(seen.clone());
+    assert!(page.accept(&seen, by("kk", 300)));
+}
+
+#[test]
+fn a_page_brought_back_is_looked_at_against_the_merge_that_got_it_archived() {
+    let mut page = managed();
+    page.baseline = Some("old".into());
+    archive(&mut page);
+    let mut stored: Page = serde_json::from_str(&serde_json::to_string(&page).unwrap()).unwrap();
+    assert!(stored.unarchive());
+    assert_eq!(stored.baseline.as_deref(), Some("old"));
+
+    // One archived before Slice kept that stays where it was.
+    let mut json = serde_json::to_value(&page).unwrap();
+    json["archived"].as_object_mut().unwrap().remove("before");
+    let mut older: Page = serde_json::from_value(json).unwrap();
+    assert!(older.unarchive());
+    assert_eq!(older.baseline.as_deref(), Some("new"));
+}
+
+#[test]
+fn a_refusal_to_archive_leaves_the_baseline() {
+    let mut page = managed();
+    page.baseline = Some("old".into());
+    let seen = Proposal { what: Offered::Archive, before: page.baseline.clone(), ..proposal(&page) };
+    page.settle("new", Anchors::default());
+    page.propose(seen.clone());
+    page.sources.insert("1".into(), lines("a.rs", 3, 3, "gone", "older"));
+    assert!(page.reject(&seen, None, "kk", 300));
+    assert_eq!(page.baseline.as_deref(), Some("new"));
+    // As they stood when the person refused.
+    assert_eq!(page.rejected[0].cited, [lines("a.rs", 3, 3, "gone", "new")]);
+}
+
+fn lines(path: &str, start: u32, end: u32, hash: &str, commit: &str) -> Source {
+    Source::Code(Lines { path: path.into(), start, end, hash: hash.into(), commit: commit.into() })
+}
+
+#[test]
+fn a_pages_own_lines_move_along_with_the_wider_ones_of_its_proposal() {
+    // The proposal took the comment above line 3 in.
+    let own = lines("a.rs", 3, 3, "own", "c1");
+    let offered = |now: Source| {
+        let mut page = managed();
+        page.sources.insert("1".into(), own.clone());
+        let mut edits = edits("5 s", "8 s [^2]");
+        edits.sources.insert("1".into(), lines("a.rs", 2, 3, "wide", "c2"));
+        page.propose(Proposal { what: Offered::Edit(edits), ..proposal(&page) });
+        page.settle("c3", Anchors { sources: BTreeMap::from([("1".into(), now.clone())]), reasons: Vec::new() });
+        assert_eq!(page.pending().unwrap().sources["1"], now);
+        page.sources["1"].clone()
+    };
+    assert_eq!(offered(lines("b.rs", 12, 13, "wide", "c3")), lines("b.rs", 13, 13, "own", "c3"));
+    // They read differently now: which of them are the page's own can't be told, so it cites them all.
+    let changed = lines("b.rs", 12, 14, "changed", "c3");
+    assert_eq!(offered(changed.clone()), changed);
+}
+
+#[test]
+fn a_proposal_that_changes_nothing_is_none() {
+    let mut page = managed();
+    let nothing = [Edits::default(), edits("5 s", "5 s")];
+    for edits in nothing {
+        let empty = Proposal { what: Offered::Edit(edits), ..proposal(&page) };
+        page.propose(proposal(&page));
+        assert!(!page.propose(empty.clone()));
+        assert_eq!(page.proposal, None);
+
+        // One that was stored all the same is dropped by the next update.
+        page.proposal = Some(empty.clone());
+        let before = page.clone();
+        assert!(!page.accept(&empty, by("kk", 300)));
+        assert_eq!(page, before);
+        assert!(page.drop_stale());
+        assert_eq!((page.proposal.as_ref(), page.revisions.len()), (None, 1));
+    }
+    assert!(page.propose(proposal(&page)));
 }

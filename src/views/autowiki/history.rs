@@ -1,16 +1,16 @@
 //! A page's History: its revisions newest first (author, age, summary, +/−), and the
 //! picked revision's changes against the one before it, drawn by the shared diff view
-//! (`views::diff`, unified or split as the toolbar says). Any older revision can be
-//! restored, which saves its text as a new revision.
+//! (`views::diff`) when split, and with whole paragraphs ([`change`]) when unified, as the
+//! toolbar says. Any older revision can be restored, which saves its text as a new revision.
 
 use std::sync::Arc;
 
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Kit};
-use slice_core::wiki::{Page, age};
+use slice_core::wiki::{Page, Revision, age};
 
-use super::sources::{author_mark, made_with};
-use super::{back_to_page, restore};
+use super::sources::{author_mark, find_github, made_for, made_with};
+use super::{back_to_page, change, freshness, restore, updates};
 use crate::autowiki::now;
 use crate::icons;
 use crate::state::*;
@@ -32,7 +32,7 @@ fn lines(s: &str) -> Vec<&str> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Op {
+pub enum Op {
     Same,
     Del,
     Add,
@@ -40,7 +40,7 @@ enum Op {
 
 /// The edit script from `a` to `b` (longest common subsequence), as ops with the line
 /// each one draws.
-fn script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(Op, &'a str)> {
+pub fn script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(Op, &'a str)> {
     let (n, m) = (a.len(), b.len());
     // lcs[i][j]: common lines of a[i..] and b[j..].
     let mut lcs = vec![vec![0u32; m + 1]; n + 1];
@@ -80,21 +80,26 @@ fn script<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<(Op, &'a str)> {
 
 /// `old` → `new` as hunks only (from the first `@@`), the form `FileDiff` holds.
 pub fn unified(old: &str, new: &str) -> String {
+    hunks(old, new, CONTEXT)
+}
+
+/// The same with `context` unchanged lines around each change.
+fn hunks(old: &str, new: &str, context: usize) -> String {
     let (a, b) = (lines(old), lines(new));
     let ops = script(&a, &b);
     let changed: Vec<usize> = ops.iter().enumerate().filter(|(_, o)| o.0 != Op::Same).map(|(i, _)| i).collect();
     let mut out = String::new();
     let mut ci = 0;
     while ci < changed.len() {
-        let start = changed[ci].saturating_sub(CONTEXT);
+        let start = changed[ci].saturating_sub(context);
         // Grow the hunk while the next change is close enough to share context.
         let mut last = changed[ci];
         // As git does: when the unchanged lines between two changes are all context.
-        while ci + 1 < changed.len() && changed[ci + 1] - last - 1 <= 2 * CONTEXT {
+        while ci + 1 < changed.len() && changed[ci + 1] - last - 1 <= 2 * context {
             ci += 1;
             last = changed[ci];
         }
-        let end = (last + CONTEXT + 1).min(ops.len());
+        let end = (last + context + 1).min(ops.len());
         let before = |op: Op| ops[..start].iter().filter(|o| o.0 == Op::Same || o.0 == op).count();
         let (old_before, new_before) = (before(Op::Del), before(Op::Add));
         let old_n = ops[start..end].iter().filter(|o| o.0 != Op::Add).count();
@@ -116,7 +121,7 @@ pub fn unified(old: &str, new: &str) -> String {
 }
 
 /// The file name a page's Markdown would have in a GitHub wiki repository.
-pub fn file_name(title: &str) -> String {
+fn file_name(title: &str) -> String {
     format!("{}.md", title.trim().replace(' ', "-"))
 }
 
@@ -124,11 +129,17 @@ pub fn file_name(title: &str) -> String {
 pub fn revision_diff(page: &Page, i: usize) -> FileDiff {
     let r = &page.revisions[i];
     let old = if i == 0 { "" } else { page.revisions[i - 1].body.as_str() };
-    let mut f = FileDiff::new(&file_name(&r.title), &unified(old, &r.body));
-    // Knowing the whole page lets the unchanged lines around a change expand. (Not for a
-    // page that was or became empty: there is nothing around.)
-    if !old.is_empty() && !r.body.is_empty() {
-        let mut head = r.body.clone();
+    page_diff(&r.title, old, &r.body, CONTEXT)
+}
+
+/// What turns the text `old` of page `title` into `new`.
+pub fn page_diff(title: &str, old: &str, new: &str, context: usize) -> FileDiff {
+    let mut f = FileDiff::new(&file_name(title), &hunks(old, new, context));
+    // Knowing the whole page lets the unchanged lines around a change expand, and colours a line as what it is: from a
+    // few lines alone, the end of a code block reads as the start of one. (Not for a page that was or became empty:
+    // there is nothing around.)
+    if !old.is_empty() && !new.is_empty() {
+        let mut head = new.to_owned();
         if !head.ends_with('\n') {
             head.push('\n');
         }
@@ -230,6 +241,7 @@ fn revision_row(page: &Page, i: usize, selected: bool, k: &Kit) -> El {
         .gap(8.0)
         .items_center()
         .child(text(format!("{}{} · {when} · Revision {}", r.author, made_with(r), i + 1)).font(ty::META).color(m.fg_muted).truncate().grow(1.0).shrink().min_w(0.0))
+        .children(for_prs(r))
         .child(diff::stats(f.additions(), f.deletions()));
     let id = r.id;
     let e = row()
@@ -244,6 +256,18 @@ fn revision_row(page: &Page, i: usize, selected: bool, k: &Kit) -> El {
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(top).child(meta))
         .on_press(move |s: &mut State| s.autowiki_ui.revision = Some(id));
     ui::pages_list_option(e, k, selected).press_on_return()
+}
+
+/// "#1524", or "3 pull requests": what merged that AutoWiki made the revision for.
+fn for_prs(r: &Revision) -> Option<El> {
+    let m = colors();
+    let words = match made_for(r) {
+        [] => return None,
+        [one] => text(format!("#{one}")).font(ty::META_MONO),
+        many => text(format!("{} pull requests", many.len())).font(ty::META),
+    };
+    let icon = rune::icon(&icons::GIT_PULL_REQUEST, 11.0).color(m.fg_muted);
+    Some(row().gap(4.0).items_center().mr(6.0).child(icon).child(words.color(m.fg_muted).nowrap()))
 }
 
 /// The picked revision's changes: a heading with Restore, a rename note, the diff.
@@ -266,7 +290,17 @@ fn changes(s: &State, page: &Page, i: usize, k: &Kit) -> El {
                 .key("autowiki/restore"),
         );
     }
-    let mut c = col().key("autowiki/changes").w_full().gap(12.0).pt(8.0).child(head);
+    let mut c = col().key("autowiki/changes").w_full().gap(12.0).pt(8.0).on_mount(find_github).child(head);
+    let prs = made_for(r);
+    if !prs.is_empty() {
+        let line = row().gap(6.0).items_center().flex_wrap().child(rune::icon(&icons::GIT_PULL_REQUEST, 14.0).color(m.fg_muted));
+        let title = match prs {
+            [one] => updates::pr_title(s, *one),
+            _ => None,
+        };
+        let title = title.map(|t| text(t.to_owned()).font(ty::LABEL).color(m.fg_muted).truncate().shrink().min_w(0.0));
+        c = c.child(line.children(freshness::prs(s, prs, "autowiki/changes", k)).children(title));
+    }
     if i > 0 && page.revisions[i - 1].title != r.title {
         c = c.child(
             row()
@@ -278,6 +312,13 @@ fn changes(s: &State, page: &Page, i: usize, k: &Kit) -> El {
         );
     }
     let f = revision_diff(page, i);
+    let key = format!("autowiki/diff/{}/{}", page.id, r.id);
+    let drawn = match s.diff_mode {
+        // Side by side, each side is too narrow for a paragraph either way.
+        DiffMode::Split => diff::file_diff(s, &key, &f, s.diff_mode, k),
+        // Inside the card's own border, which its fill would cover.
+        DiffMode::Unified => col().w_full().min_w(0.0).padding(1.0).child(diff::file_header(&key, &f, k)).child(change::view(&format!("{key}/body"), &f).corners([0.0, 0.0, size::RADIUS_LG - 1.0, size::RADIUS_LG - 1.0])),
+    };
     c.child(
         col()
             .key("autowiki/diff-card")
@@ -286,7 +327,7 @@ fn changes(s: &State, page: &Page, i: usize, k: &Kit) -> El {
             .radius(size::RADIUS_LG)
             .border(1.0, m.border)
             .clip_rounded(size::RADIUS_LG)
-            .child(diff::file_diff(s, &format!("autowiki/diff/{}/{}", page.id, r.id), &f, s.diff_mode, k)),
+            .child(drawn),
     )
 }
 

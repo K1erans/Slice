@@ -6,10 +6,12 @@ hold/<ask>      it reads on until this is gone, Slice tells it to stop, or Slice
 limit/<ask>     it is over its usage limit instead of answering.
 calls           what each run was asked, given and able to read, one JSON object a line.
 
-<ask> is "outline", "page <title>", "check <title>", or "again <title>" for a second reason check.
+<ask> is "outline", "page <title>", "check <title>", or "again <title>" for a second reason check. For an update it is
+"judge" or "edit <title>"; the judge's answer names pages by title, and those the prompt doesn't have are left out.
 """
 import json
 import os
+import re
 import select
 import subprocess
 import sys
@@ -46,8 +48,12 @@ if prompt.startswith("# Plan a wiki"):
     ask = "outline"
 elif prompt.startswith("# Write one wiki page"):
     ask = "page " + named("- Title: ")
+elif prompt.startswith("# Decide which wiki pages"):
+    ask = "judge"
+elif prompt.startswith("# Update one wiki page"):
+    ask = "edit " + named("- Page: ").rpartition(" (")[0]
 else:
-    ask = ("again " if "## This time" in prompt else "check ") + named("## The page: ")
+    ask = ("again " if "The page was checked once already" in prompt else "check ") + named("## The page: ")
 
 files = {}
 for folder, folders, names in os.walk("."):
@@ -78,6 +84,10 @@ if ask.startswith("check ") and not os.path.exists(at("answers", ask)):
     answer = dict(checked=[])
 else:
     answer = json.load(open(at("answers", ask)))
+if ask == "judge":
+    ids = {title: page for title, page in re.findall(r"^### (.+)\n\n- id: `(.+)`$", prompt, re.M)}
+    ids |= {title: page for page, title in re.findall(r"^- `(.+?)` (.+?): ", prompt, re.M)}
+    answer["pages"] = [entry | dict(page=ids[entry["page"]]) for entry in answer["pages"] if entry["page"] in ids]
 usage = dict(input_tokens=100, cache_creation_input_tokens=20, cache_read_input_tokens=300, output_tokens=40)
 say(type="result", subtype="success", is_error=False, result="", structured_output=answer, usage=usage)
 # Like the real one, it stays for another prompt until its input closes.

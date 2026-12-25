@@ -30,7 +30,7 @@ fn type_text(rt: &mut Runtime<State>, text: &str) {
 }
 
 /// `start` to `end` of `path`, whose text is `text`, as a page stores them.
-fn cited(rig: &Rig, path: &str, (start, end): (usize, usize), text: &str) -> Lines {
+pub(super) fn cited(rig: &Rig, path: &str, (start, end): (usize, usize), text: &str) -> Lines {
     let lines: Vec<&str> = text.lines().collect();
     let hash = blake3::hash(lines[start - 1..end].join("\n").as_bytes());
     Lines {
@@ -188,9 +188,10 @@ fn on_screen(rt: &mut Runtime<State>) {
     shows(rt, &lines);
 
     wait(rt, "the way to the last run", |rt| {
-        rt.find("autowiki/list-foot/open").is_some()
+        rt.find("autowiki/updates/open").is_some()
     });
-    click(rt, "autowiki/list-foot/open");
+    click(rt, "autowiki/updates/open");
+    click(rt, "autowiki/updates/first");
     let run = [
         "3 of 3 pages",
         "Removed by the checks",

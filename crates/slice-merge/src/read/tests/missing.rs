@@ -1,5 +1,6 @@
 //! A rules or review settings file that's missing: remembered with the commit it's missing at, and with nothing less.
 
+use super::polling::with_required_ci;
 use super::{BOT, NOW, VALID_RULES, file_body, pr, serve, token};
 use crate::github::Github;
 use crate::read::{RULES_PATH, Reader, RepoRead};
@@ -298,9 +299,10 @@ fn an_error_reading_at_the_tip_fails_the_read_and_is_not_a_miss() {
 #[test]
 fn reading_the_ref_doesnt_make_a_pull_request_look_changed() {
     let mut r = rig();
+    push(&r.fake, "c1", &[RULES_PATH]);
     r.read();
     r.read();
-    push(&r.fake, "c2", &[]);
+    push(&r.fake, "c2", &[RULES_PATH]);
     r.read();
     assert_eq!(r.fake.requests_to("POST", "/graphql").len(), 1);
     // Nor do they hide a change.
@@ -311,7 +313,52 @@ fn reading_the_ref_doesnt_make_a_pull_request_look_changed() {
         json!([{"user": {"login": "bob"}, "state": "COMMENTED", "commit_id": "h1",
             "submitted_at": super::SUITE_TIME}]),
     );
-    push(&r.fake, "c3", &[]);
+    push(&r.fake, "c3", &[RULES_PATH]);
     r.read();
     assert_eq!(r.fake.requests_to("POST", "/graphql").len(), 2);
+}
+
+/// The reads without rules take the check runs' `fresh` with them, so what GraphQL said before can't be kept.
+#[test]
+fn a_rules_file_back_after_a_pass_without_one_is_judged_with_the_required_checks_of_now() {
+    for fails_once in [false, true] {
+        let mut r = rig();
+        push(&r.fake, "c1", &[RULES_PATH]);
+        assert!(r.read().prs[0].snapshot.checks.is_empty());
+        // `ci` starts, required, while there is no rules file: that pass is the first to read the new check runs.
+        serve(&r.fake, None, &[with_required_ci(pr(1))]);
+        push(&r.fake, "c2", &[]);
+        if fails_once {
+            // The first pass without the file forgets GraphQL too, though it can't read the pull request.
+            r.fake.route(
+                "GET",
+                "/repos/o/r/commits/h1/check-runs",
+                500,
+                json!({"message": "Server Error"}),
+            );
+            assert_eq!(r.read().errors.len(), 1);
+            serve(&r.fake, None, &[with_required_ci(pr(1))]);
+        }
+        r.fake.clear_requests();
+        assert_eq!(r.read().rules, RulesFile::Missing);
+        assert!(r.fake.requests_to("POST", "/graphql").is_empty());
+        push(&r.fake, "c3", &[RULES_PATH]);
+        let read = r.read();
+        assert!(matches!(read.rules, RulesFile::Rules(_)));
+        assert!(read.prs[0].snapshot.checks[0].required);
+        assert!(read.prs[0].snapshot.files.is_some());
+    }
+}
+
+/// Ten minutes on, a repository with rules reads GraphQL again; one without has nothing to ask it.
+#[test]
+fn without_a_rules_file_graphql_is_never_asked() {
+    let mut r = rig();
+    let prs: Vec<_> = (1..=5).map(pr).collect();
+    serve(&r.fake, None, &prs);
+    for at in [0, 30, 600, 1_200] {
+        let read = r.reader.repo(&r.gh, &token(), "o/r", BOT, NOW + at);
+        assert_eq!(read.expect("the repository reads").prs.len(), 5);
+    }
+    assert_eq!(r.fake.requests_to("POST", "/graphql").len(), 0);
 }

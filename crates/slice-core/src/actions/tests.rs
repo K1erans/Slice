@@ -284,3 +284,29 @@ fn leftover_markers_are_refused_whatever_the_file_size_or_encoding() {
         "(case, (Mark resolved, markers committed)): {results:#?}"
     );
 }
+
+#[test]
+fn unlabeled_and_longer_conflict_markers_are_still_refused() {
+    for (label, content) in [
+        ("unlabeled", "<<<<<<<\nours\n=======\ntheirs\n>>>>>>>\n"),
+        (
+            "marker-size-8",
+            "<<<<<<<< HEAD\nours\n========\ntheirs\n>>>>>>>> topic\n",
+        ),
+    ] {
+        let r = Repo::new();
+        commit(&r, "base\n");
+        r.git(&["switch", "-c", "topic"]);
+        commit(&r, "theirs\n");
+        r.git(&["switch", "main"]);
+        commit(&r, "ours\n");
+        assert!(act(&r, Action::Merge("topic".into())).is_err());
+        fs::write(r.root.join("file"), content).unwrap();
+        let file = conflict(&r.root, "file");
+        assert!(file.hunks.is_empty(), "{label}: no standard hunks parsed");
+        assert!(
+            act(&r, Action::Resolve(file)).is_err(),
+            "{label}: Mark resolved must refuse leftover markers"
+        );
+    }
+}

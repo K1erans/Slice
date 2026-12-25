@@ -1198,7 +1198,15 @@ fn claude_denies_credential_folders_where_the_environment_moves_them() {
     }
     assert_eq!(moved.len(), base.len() + 4);
     // A path that can't be written in a rule, or isn't absolute, adds nothing.
-    for dir in ["relative/codex", "/a,Bash(rm:*)", "/x)", "/*", ""] {
+    for dir in [
+        "relative/codex",
+        "/a,Bash(rm:*)",
+        "/x)",
+        "/*",
+        "/srv/my codex[1]",
+        "/srv/my codex?",
+        "",
+    ] {
         assert_eq!(denied(&[("CODEX_HOME", dir)]), base, "{dir:?}");
     }
 }

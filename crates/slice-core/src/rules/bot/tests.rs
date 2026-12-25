@@ -1924,4 +1924,5 @@ fn a_decimal_comma_is_not_read_as_its_fraction_by_a_bare_template() {
     for post in ["Score: 4,5/5", "Score: 2,5/5"] {
         assert_eq!(find_in(post, "{n}/5"), None, "{post}");
     }
+    assert_eq!(find_in("GPT-4,5/5", "GPT-4,{n}/5"), Some(5.0));
 }

@@ -5,7 +5,7 @@ use super::{Result, git};
 use crate::{ConflictFile, ConflictHunk, Resolution};
 use std::{
     fs,
-    io::{BufRead, BufReader, ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -107,14 +107,16 @@ fn parse(text: &str, choices: Option<&[ConflictHunk]>) -> Result<(Vec<ConflictHu
 }
 
 /// Whether a line outside a hunk is a marker someone still has to remove. A bare `=======` isn't:
-/// Markdown and reStructuredText underline headings with it.
+/// Markdown and reStructuredText underline headings with it. Matches 7-character markers with or
+/// without a label, as well as longer markers (`conflict-marker-size > 7`).
 fn leftover(line: &[u8]) -> bool {
-    [&b"<<<<<<< "[..], b"||||||| ", b">>>>>>> "]
+    [&b"<<<<<<<"[..], b"|||||||", b">>>>>>>"]
         .iter()
         .any(|m| line.starts_with(m))
 }
 
-/// Whether the file at `path` still has conflict markers, whatever its size or encoding. A deleted
+/// Whether the file at `path` still has conflict markers, whatever its size or encoding. Streams
+/// in fixed-size chunks so arbitrarily large files without newlines use bounded memory. A deleted
 /// file has none.
 fn has_leftovers(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
@@ -123,10 +125,30 @@ fn has_leftovers(path: &Path) -> Result<bool> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.to_string()),
     }
-    let file = fs::File::open(path).map_err(|e| e.to_string())?;
-    for line in BufReader::new(file).split(b'\n') {
-        if leftover(&line.map_err(|e| e.to_string())?) {
-            return Ok(true);
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 8192];
+    let mut prefix = [0u8; 7];
+    let mut prefix_len = 0;
+    let mut at_start = true;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if b == b'\n' {
+                prefix_len = 0;
+                at_start = true;
+            } else if at_start {
+                prefix[prefix_len] = b;
+                prefix_len += 1;
+                if prefix_len == prefix.len() {
+                    if leftover(&prefix) {
+                        return Ok(true);
+                    }
+                    at_start = false;
+                }
+            }
         }
     }
     Ok(false)

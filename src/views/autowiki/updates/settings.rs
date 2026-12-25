@@ -34,9 +34,9 @@ pub struct Edit {
     day: NumberFieldState,
 }
 
-/// Has the number fields show the settings, unless one is being typed in.
+/// Has the number fields show the device's limits (the upper bound on this device), unless one is being typed in.
 pub fn sync(s: &mut State) {
-    let limits = s.autowiki.updates.settings.limits;
+    let limits = s.autowiki.updates.device_setup.limits;
     let edit = &mut s.autowiki_ui.updates.settings;
     for (field, is) in [
         (&mut edit.pages, limits.pages_per_update),
@@ -49,9 +49,10 @@ pub fn sync(s: &mut State) {
 }
 
 fn change(s: &mut State, tx: &mut Tx, change: impl FnOnce(&mut Settings)) {
-    let mut settings = s.autowiki.updates.settings;
+    let base = Settings::of(&s.autowiki.updates.device_setup);
+    let mut settings = base;
     change(&mut settings);
-    if settings != s.autowiki.updates.settings {
+    if settings != base {
         update::set(s, settings, tx);
     }
 }
@@ -194,20 +195,33 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .color(m.fg_muted)
                 .wrap(),
         );
+    let mut items = Vec::new();
+    if matches!(
+        s.autowiki.repo_setup,
+        crate::autowiki::custom::RepoSetup::Approved { .. }
+    ) {
+        items.push(
+            text("Schedule and managed pages come from .github/slice-wiki.yml. Your limits below still cap updates.")
+                .key("autowiki/updates/repo-note")
+                .font(ty::META)
+                .color(m.fg_muted)
+                .wrap()
+                .px(14.0)
+                .py(10.0),
+        );
+    }
+    items.extend([
+        stacked("When to update", when(s, width, k, layer)),
+        stacked("Pages AutoWiki manages", managed),
+        yours,
+        beside("Ask me above this many pages", pages),
+        beside("Automatic updates a day", day),
+        beside("Pause automatic updates", pause),
+    ]);
     col()
         .key("autowiki/updates/settings")
         .w_full()
         .gap(10.0)
         .child(ui::eyebrow("Settings"))
-        .child(card(
-            "autowiki/updates/settings/card",
-            [
-                stacked("When to update", when(s, width, k, layer)),
-                stacked("Pages AutoWiki manages", managed),
-                yours,
-                beside("Ask me above this many pages", pages),
-                beside("Automatic updates a day", day),
-                beside("Pause automatic updates", pause),
-            ],
-        ))
+        .child(card("autowiki/updates/settings/card", items))
 }

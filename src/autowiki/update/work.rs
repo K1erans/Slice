@@ -124,7 +124,7 @@ impl Trouble {
 }
 
 impl Work {
-    pub(super) fn run(&self) -> Option<&Run> {
+    pub(crate) fn run(&self) -> Option<&Run> {
         self.task.as_ref().map(|task| &*task.run)
     }
 
@@ -269,10 +269,12 @@ pub fn start(s: &mut State, go: Go, tx: &mut Tx) {
 }
 
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    if s.autowiki.store.is_none() {
-        return false;
-    }
     let mut changed = false;
+    changed |= crate::autowiki::custom::poll_repo_setup(s, now, tx);
+    changed |= crate::views::pull_requests::automations::merge::save::poll(s, now, tx);
+    if s.autowiki.store.is_none() {
+        return changed;
+    }
     for said in std::mem::take(&mut s.autowiki.updates.work.said) {
         changed = true;
         let refusal = match said {

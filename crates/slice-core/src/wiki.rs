@@ -29,7 +29,8 @@ pub mod text;
 pub mod write;
 
 pub use proposal::{
-    Anchors, Archived, Change, Declined, Edits, NewPage, Offered, Proposal, Rejected, Rejection,
+    Anchors, Archived, AskedQuestion, Change, Declined, Edits, MAX_WAITING_QUESTIONS, NewPage,
+    Offered, OpenQuestion, Proposal, QuestionState, Rejected, Rejection, merge_asked, question_key,
 };
 
 use crate::harness::Harness;

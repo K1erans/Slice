@@ -11,7 +11,7 @@ mod conditions;
 mod describe;
 mod editor;
 mod log;
-mod merge;
+pub(crate) mod merge;
 mod preview;
 mod review;
 mod scenes;

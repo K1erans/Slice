@@ -4,7 +4,7 @@
 use super::gather::Repository;
 use super::{FEATURE_LIMIT, LeftOut, Outline, PAGE_LIMIT, Planned, id_text};
 use crate::job::clean;
-use crate::wiki::setup::{DEFAULTS, DefaultId, DefaultPage};
+use crate::wiki::setup::{DEFAULTS, DefaultId, DefaultPage, Group};
 use crate::wiki::{GROUPS, NEW_GROUP, breaks_links, link_name};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -18,8 +18,14 @@ const QUESTION_LIMIT: usize = 6;
 const START_LIMIT: usize = 8;
 
 /// `None`: the answer holds no page that can be written.
-pub fn outline(reply: &Value, repository: &Repository, off: &[DefaultId]) -> Option<Outline> {
-    let pages = pages(reply, repository, off);
+pub fn outline(
+    reply: &Value,
+    repository: &Repository,
+    off: &[DefaultId],
+    custom: &[Group],
+) -> Option<Outline> {
+    let mut pages = pages(reply, repository, off, custom);
+    ensure_custom(&mut pages, custom);
     (!pages.is_empty()).then(|| Outline {
         project_kind: whole_words(&text(reply, "project_kind", usize::MAX), KIND_MAX),
         left_out: left_out(reply, &pages, off),
@@ -27,10 +33,21 @@ pub fn outline(reply: &Value, repository: &Repository, off: &[DefaultId]) -> Opt
     })
 }
 
-fn pages(reply: &Value, repository: &Repository, off: &[DefaultId]) -> Vec<Planned> {
+fn pages(
+    reply: &Value,
+    repository: &Repository,
+    off: &[DefaultId],
+    custom: &[Group],
+) -> Vec<Planned> {
     let mut pages: Vec<Planned> = Vec::new();
     let mut names = HashSet::new();
     let mut groups: Vec<String> = GROUPS.map(String::from).to_vec();
+    for g in custom {
+        let trimmed = g.name.trim();
+        if !trimmed.is_empty() && !groups.iter().any(|k| k.eq_ignore_ascii_case(trimmed)) {
+            groups.push(trimmed.to_owned());
+        }
+    }
     let mut features = 0;
     for item in list(reply, "pages") {
         if pages.len() == PAGE_LIMIT {
@@ -76,6 +93,68 @@ fn pages(reply: &Value, repository: &Repository, off: &[DefaultId]) -> Vec<Plann
         });
     }
     pages
+}
+
+/// Ensures every custom section/page from the setup is present in the outline with all of its questions,
+/// sanitized and kept within [`PAGE_LIMIT`] and [`QUESTION_LIMIT`].
+fn ensure_custom(pages: &mut Vec<Planned>, custom: &[Group]) {
+    let mut custom_keys = HashSet::new();
+    for group in custom {
+        let group_name = clean(&group.name, GROUP_MAX);
+        if group_name.is_empty() {
+            continue;
+        }
+        for own in &group.pages {
+            let title = clean(&own.title, TITLE_MAX);
+            let key = link_name(&title);
+            if key.is_empty() || breaks_links(&title) {
+                continue;
+            }
+            let own_qs: Vec<String> = own
+                .questions
+                .iter()
+                .map(|q| clean(q, QUESTION_MAX))
+                .filter(|q| !q.is_empty())
+                .take(QUESTION_LIMIT)
+                .collect();
+            if own_qs.is_empty() {
+                continue;
+            }
+            custom_keys.insert(key.clone());
+            if let Some(existing) = pages.iter_mut().find(|p| link_name(&p.title) == key) {
+                existing.group = group_name.clone();
+                for q in own_qs {
+                    if existing.questions.len() >= QUESTION_LIMIT {
+                        break;
+                    }
+                    if !existing
+                        .questions
+                        .iter()
+                        .any(|have| have.eq_ignore_ascii_case(&q))
+                    {
+                        existing.questions.push(q);
+                    }
+                }
+            } else {
+                let planned = Planned {
+                    default: None,
+                    title,
+                    group: group_name.clone(),
+                    questions: own_qs,
+                    start_from: Vec::new(),
+                };
+                if pages.len() < PAGE_LIMIT {
+                    pages.push(planned);
+                } else if let Some(drop_at) = pages
+                    .iter()
+                    .rposition(|p| !custom_keys.contains(&link_name(&p.title)))
+                {
+                    pages.remove(drop_at);
+                    pages.push(planned);
+                }
+            }
+        }
+    }
 }
 
 /// The default page called `name`, by its id or its title.

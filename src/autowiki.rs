@@ -7,6 +7,7 @@
 //! Every change names the revision it was made on. When another window saved a newer one, or deleted the page, the
 //! change is refused and the pages are read again, so the window shows what is there now.
 
+pub mod custom;
 pub mod first;
 pub mod record;
 mod store;
@@ -16,7 +17,10 @@ mod writer;
 use slice_core::wiki::{Page, PageId, link_name};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use store::{Draft, DraftFile, Processed, Refusal, RunFile, Saved, Store, Trouble, new_id, reason};
+pub use store::{
+    Draft, DraftFile, Processed, Refusal, RepoSetupState, RunFile, Saved, Store, Trouble, new_id,
+    reason,
+};
 pub use writer::Slot;
 
 use crate::views::autowiki::saving::Work;
@@ -29,6 +33,9 @@ pub struct Wiki {
     pub first_work: first::Work,
     /// Keeping it current.
     pub updates: update::Updates,
+    /// Shared `.github/slice-wiki.yml` read from the connected default branch.
+    pub repo_setup: custom::RepoSetup,
+    pub(super) repo_setup_work: custom::RepoSetupWork,
     /// In no particular order.
     pub pages: Vec<Page>,
     /// What the screen asked for that hasn't landed. It stays with the wiki when its repository is switched away from.
@@ -105,6 +112,8 @@ impl Wiki {
             first: first::First::None,
             first_work: first::Work::default(),
             updates: update::Updates::default(),
+            repo_setup: custom::RepoSetup::default(),
+            repo_setup_work: custom::RepoSetupWork::default(),
             pages,
             work: Work::default(),
             store: None,
@@ -160,6 +169,25 @@ impl Wiki {
         pages.extend(hidden.filter(|p| trouble.hides(p.id)));
         self.pages = pages;
         self.trouble.follow(trouble);
+        if matches!(self.repo_setup, custom::RepoSetup::Unread)
+            && let Some((hash, yaml, setup)) = updates.approved_repo.clone()
+        {
+            let branch = updates
+                .processed
+                .as_ref()
+                .map(|p| p.branch.clone())
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| "main".into());
+            self.repo_setup = custom::RepoSetup::Approved {
+                read: crate::github::RulesRead {
+                    branch,
+                    yaml: Some(yaml),
+                    blob: None,
+                },
+                setup,
+                hash,
+            };
+        }
         self.updates.take_in(updates, begun);
         let followed = matches!(self.first, first::First::Elsewhere(_));
         self.look_for_run();

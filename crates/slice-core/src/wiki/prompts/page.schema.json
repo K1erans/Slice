@@ -37,7 +37,8 @@
       "enum": [
        "code",
        "document",
-       "commit"
+       "commit",
+       "note"
       ]
      },
      "path": {

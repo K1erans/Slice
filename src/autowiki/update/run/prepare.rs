@@ -14,7 +14,7 @@ impl Run {
         if saved.held.is_some() {
             return Err(End::Elsewhere);
         }
-        let setup = self.store.setup().map_err(End::Trouble)?;
+        let setup = self.store.effective_setup().map_err(End::Trouble)?;
         match go {
             Go::New(start) => {
                 if let Start::Due { waiting, noticed } = start
@@ -75,6 +75,8 @@ impl Run {
             commit,
             merged,
             skip: setup.skip,
+            instructions: setup.instructions,
+            notes: setup.notes,
             processed,
         })
     }
@@ -184,6 +186,8 @@ impl Run {
             commit,
             merged,
             skip: setup.skip,
+            instructions: setup.instructions,
+            notes: setup.notes,
             processed,
         })
     }

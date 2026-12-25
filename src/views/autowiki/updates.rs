@@ -17,6 +17,7 @@ use slice_core::wiki::{PageId, age};
 pub use runs::{open_update, outcome_words};
 pub use scenes::*;
 
+use super::custom::{self, CustomTab};
 use super::freshness::{pending, update_button};
 use super::setup::{counted, tool};
 use super::sources;
@@ -271,7 +272,14 @@ pub fn foot(s: &State, k: &Kit) -> Option<El> {
         Standing::Failed(n) => (format!("{n} failed"), m.danger),
         Standing::Due(at) => (format!("In {}", until(at, now())), m.fg_muted),
         Standing::Waiting => (merges_waiting(u), m.fg_muted),
-        Standing::Current => ("Current".to_owned(), m.fg_muted),
+        Standing::Current => {
+            let waiting = custom::waiting_count(s);
+            if waiting > 0 {
+                (counted(waiting, "question"), m.fg)
+            } else {
+                ("Current".to_owned(), m.fg_muted)
+            }
+        }
     };
     let lead = match standing {
         Standing::Running(_) | Standing::NotRead => {
@@ -349,13 +357,22 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 .key("autowiki/updates/settings-toggle"),
         );
     }
-    buttons = buttons.child(
-        Button::new("Back to the wiki")
-            .icon(&icons::BOOK_TEXT)
-            .on_press(close)
-            .build(k)
-            .key("autowiki/updates/close"),
-    );
+    buttons = buttons
+        .child(
+            Button::new("Setup")
+                .icon(&icons::LIST)
+                .variant(ButtonVariant::Ghost)
+                .on_press(|s: &mut State| custom::open(s, CustomTab::Questions))
+                .build(k)
+                .key("autowiki/updates/custom-setup"),
+        )
+        .child(
+            Button::new("Back to the wiki")
+                .icon(&icons::BOOK_TEXT)
+                .on_press(close)
+                .build(k)
+                .key("autowiki/updates/close"),
+        );
     let heading = col()
         .gap(6.0)
         .child(
@@ -386,6 +403,9 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .max_w(LIST_W)
         .gap(28.0)
         .child(card(s, k));
+    if let Some(ask) = custom::waiting_card(s, k) {
+        list = list.child(ask);
+    }
     if open && !beside {
         list = list.child(settings::view(s, k, layer));
     }

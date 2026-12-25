@@ -5,7 +5,9 @@ use crate::wiki::Source;
 use crate::wiki::ask::{fenced, fill};
 use crate::wiki::changes::{Changes, Hunk};
 use crate::wiki::text::cited;
-use crate::wiki::write::prompt::{Ask, code, left_out, line, list, others, questions, schema};
+use crate::wiki::write::prompt::{
+    Ask, code, instructions_block, left_out, line, list, notes_block, others, questions, schema,
+};
 use crate::wiki::write::sources::Repository;
 
 const EDIT: &str = include_str!("../prompts/edit.md");
@@ -51,6 +53,8 @@ impl<'a> Prompt<'a> {
             )
         });
         let why = format!("{} {}", self.request.reason, self.request.evidence);
+        let instructions = instructions_block(&self.request.instructions);
+        let notes = notes_block(&self.request.notes);
         Ask {
             prompt: fill(
                 EDIT,
@@ -60,6 +64,8 @@ impl<'a> Prompt<'a> {
                     ("questions", &questions(&page.questions)),
                     ("others", &others(pages)),
                     ("skip", &left_out(&self.request.skip)),
+                    ("instructions", &instructions),
+                    ("notes", &notes),
                     ("next", &self.request.next_source.to_string()),
                     ("again", &again),
                     ("why", &fenced("text", why.trim(), 10_000)),

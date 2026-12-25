@@ -20,6 +20,7 @@
 //! Keys (`app::on_key` routes here): E edit, H history, / find a page, Ctrl+S save,
 //! Esc cancel / back. Single letters never fire while a text field has focus.
 
+pub mod custom;
 pub mod drafts;
 mod change;
 mod editor;
@@ -70,6 +71,8 @@ pub enum Mode {
     Run,
     /// What updates did and will do.
     Updates,
+    /// Custom questions, instructions, project notes, Questions for you, and setup sharing.
+    Setup,
 }
 
 /// A confirmation waiting on the user.
@@ -107,8 +110,11 @@ pub struct AutoWikiUi {
     pub reader: sources::Reader,
     pub asking: proposal::Asking,
     pub updates: updates::UpdatesUi,
+    pub custom: custom::CustomUi,
     /// The group of archived pages at the end of the list is open.
     pub archived_open: bool,
+    /// The pull request just opened by "Share with the repository" (`.github/slice-wiki.yml`).
+    pub shared_pr: Option<(u32, String)>,
     /// Scenes can't sign a coding tool in: the one they show.
     pub sample_runner: Option<(Runner, String)>,
 }
@@ -510,6 +516,10 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if proposal::call_off(s) {
             return true;
         }
+        if s.autowiki_ui.mode == Mode::Setup {
+            custom::close(s);
+            return true;
+        }
         if matches!(s.autowiki_ui.mode, Mode::History | Mode::Updates) {
             back_to_page(s);
             return true;
@@ -559,6 +569,8 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let m = colors();
     let detail = if let Some(e) = &s.autowiki_ui.editor {
         editor::view(s, e, k)
+    } else if s.autowiki_ui.mode == Mode::Setup {
+        custom::view(s, k, layer)
     } else if s.autowiki_ui.mode == Mode::Updates {
         updates::view(s, k, layer)
     } else if let Some(offer) = on_offer(s) {
@@ -756,6 +768,12 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .build(close, k, layer);
         }
     }
+    crate::views::pull_requests::automations::merge::save::dialog_for_path(
+        s,
+        slice_core::wiki::setup::WIKI_SETUP_PATH,
+        k,
+        layer,
+    );
 }
 
 // ---------------------------------------------------------------------------

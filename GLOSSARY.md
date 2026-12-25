@@ -145,3 +145,11 @@ _Avoid_: Automatic page, generated page
 **Project note**:
 Something the code can't say, in a person's words, such as why a choice was made. It counts as a **source**.
 _Avoid_: Comment, memory
+
+**Standing instruction**:
+A preference in the **wiki setup** that shapes tone, audience or focus across every page. It never turns off source or reason checks and never overwrites **your page**.
+_Avoid_: System prompt, custom rule
+
+**Questions for you**:
+Questions **AutoWiki** asks a person when a merged pull request leaves an important reason unstated or appears to contradict a **project note**. At most one per pull request and three waiting at a time; an answer becomes a **project note**, and skipping drops it for good.
+_Avoid_: Clarification prompt, follow-up

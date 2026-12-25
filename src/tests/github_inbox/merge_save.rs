@@ -415,3 +415,45 @@ rig!(
         );
     }
 );
+
+rig!(
+    a_pull_request_save_of_the_wiki_setup_uses_its_own_branch_name,
+    || {
+        let wiki_path = slice_core::wiki::setup::WIKI_SETUP_PATH;
+        canned(
+            "rest/repos_test_project_git_ref_heads_main.json",
+            r#"{"object":{"sha":"deadbeef"}}"#,
+        );
+        canned(
+            "reply/POST_repos_test_project_git_refs.json",
+            r#"{"ref":"refs/heads/slice/wiki-setup-1"}"#,
+        );
+        canned(
+            "reply/PUT_repos_test_project_contents_.github_slice-wiki.yml.json",
+            r#"{"commit":{"sha":"c0ffee"}}"#,
+        );
+        canned(
+            "reply/POST_repos_test_project_pulls.json",
+            r#"{"number":12,"html_url":"https://github.com/test/project/pull/12"}"#,
+        );
+        let how = SaveHow::PullRequest {
+            title: "Add AutoWiki setup".into(),
+            body: "Updates `.github/slice-wiki.yml` from Slice's AutoWiki setup.".into(),
+        };
+        assert_eq!(
+            repo().save_file(wiki_path, "version: 1\n", None, &how),
+            Ok(Saved::Opened {
+                number: 12,
+                url: "https://github.com/test/project/pull/12".into()
+            })
+        );
+        let bodies = bodies();
+        let reference = bodies[0]["ref"].as_str().unwrap();
+        assert!(
+            reference
+                .strip_prefix("refs/heads/slice/wiki-setup-")
+                .is_some_and(|secs| secs.parse::<u64>().is_ok()),
+            "{reference}"
+        );
+    }
+);

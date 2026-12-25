@@ -6,6 +6,7 @@ use super::{PageText, Why};
 use crate::job::clean;
 use crate::wiki::affected::sources;
 use crate::wiki::ask::{fenced, fill};
+use crate::wiki::write::prompt::{instructions_block, notes_block};
 use crate::wiki::{Lines, PageId, Source};
 
 const PROMPT: &str = include_str!("../prompts/judge.md");
@@ -74,6 +75,22 @@ pub fn all(found: &Found) -> Result<String, String> {
         );
         parts.push(declined.join("\n"));
     }
+    if !request.asked.is_empty() {
+        let already: Vec<String> = request
+            .asked
+            .iter()
+            .map(|q| match q.pr {
+                Some(pr) => format!("- PR #{pr}: {}", line(&q.question, 300)),
+                None => format!("- {}", line(&q.question, 300)),
+            })
+            .collect();
+        parts.push(
+            "## Questions already asked\n\nDon't ask these again, and don't ask another question for any PR listed \
+             below."
+                .to_owned(),
+        );
+        parts.push(already.join("\n"));
+    }
     finish(found, &parts.join("\n\n"), "")
 }
 
@@ -108,10 +125,14 @@ fn finish(found: &Found, pages: &str, again: &str) -> Result<String, String> {
             .map_err(|_| "Slice can't read what changed in the repository.")?,
         None => "(none)".to_owned(),
     };
+    let instructions = instructions_block(&request.instructions);
+    let notes = notes_block(&request.notes);
     Ok(fill(
         PROMPT,
         &[
             ("skip", &skip),
+            ("instructions", &instructions),
+            ("notes", &notes),
             ("again", again),
             ("pages", pages),
             ("pr", &request.merged.prompt()),

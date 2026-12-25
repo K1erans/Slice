@@ -16,7 +16,7 @@ mod work;
 use super::first::run::Stops;
 use super::first::{self, First};
 use super::record::UpdateRecord;
-use super::{Processed, Wiki, now as unix};
+use super::{Processed, RepoSetupState, Wiki, now as unix};
 use crate::github::merged::{Head, Since};
 use crate::state::State;
 use crate::views::review::job::Blocked;
@@ -24,7 +24,7 @@ use run::{Go, Start};
 use rune::Tx;
 use slice_core::wiki::merged::Merged;
 use slice_core::wiki::setup::{Limits, ManagedPages, Setup, Updates as When};
-use slice_core::wiki::{Declined, NewPage, PageId};
+use slice_core::wiki::{Declined, NewPage, OpenQuestion, PageId};
 pub use work::Work;
 
 /// Where a repository's updates stand. Read from disk with the pages, and kept up by [`refreshed`] and [`poll`].
@@ -38,6 +38,10 @@ pub struct Updates {
     /// The last commit the wiki was brought up to, and whether updates are paused. `None`: there is no wiki to keep.
     pub processed: Option<Processed>,
     pub settings: Settings,
+    /// The effective setup in use (approved repo setup with limits clamped, else device setup).
+    pub setup: Setup,
+    /// This device's own `setup.yml`.
+    pub device_setup: Setup,
     /// What merged since `processed`, as far as Slice has read it.
     pub waiting: Option<Merged>,
     /// When an automatic update may start, Unix seconds: "Updates in 8 min". `None`: nothing waits, or it needs a
@@ -47,6 +51,10 @@ pub struct Updates {
     pub blocked: Option<Block>,
     /// Pages AutoWiki offers to add, and the ones turned down.
     pub offers: Vec<NewPage>,
+    /// Questions AutoWiki asked a person (waiting, answered and skipped).
+    pub questions: Vec<OpenQuestion>,
+    /// Stored approval/dismissal state for `.github/slice-wiki.yml` and repository name.
+    pub repo_setup_state: RepoSetupState,
     pub work: Work,
 }
 
@@ -286,9 +294,14 @@ pub fn pause(s: &mut State, paused: bool, tx: &mut Tx) {
     }
 }
 
-/// Saves the settings into the setup file. What can't be saved is toasted, and the old ones show again.
+/// Saves the device's update settings into `setup.yml` and recomputes effective settings.
+/// What can't be saved is toasted, and the old ones show again.
 pub fn set(s: &mut State, settings: Settings, tx: &mut Tx) {
-    s.autowiki.updates.settings = settings;
+    let device = &mut s.autowiki.updates.device_setup;
+    device.updates = settings.when;
+    device.managed_pages = settings.managed;
+    device.limits = settings.limits;
+    super::custom::recompute_effective(s);
     s.autowiki.change_beside(move |store| {
         store.change_setup(|setup| {
             setup.updates = settings.when;

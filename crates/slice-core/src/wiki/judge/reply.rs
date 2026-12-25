@@ -4,6 +4,7 @@ use super::find::Found;
 use super::{Check, JudgeRequest, PlannedPage};
 use crate::job::clean;
 use crate::wiki::plan::{Planned, Runner};
+use crate::wiki::proposal::{AskedQuestion, question_key};
 use crate::wiki::{GROUPS, NEW_GROUP, PageId, breaks_links, link_name};
 use serde::Deserialize;
 use serde_json::Value;
@@ -43,6 +44,15 @@ struct New {
     group: String,
     questions: Vec<String>,
     reason: String,
+}
+
+#[derive(Deserialize)]
+struct AskedIn {
+    #[serde(default)]
+    pr: u32,
+    question: String,
+    #[serde(default)]
+    page: String,
 }
 
 /// The usable entries, one a page: of two about the same page, the one that asks for more. One without a reason, or a
@@ -180,6 +190,64 @@ fn words(question: &str) -> String {
     let words = question.split(|c: char| !c.is_alphanumeric());
     let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
     words.join(" ").to_lowercase()
+}
+
+/// Questions to ask a person: at most one per merged pull request, skipping any already asked.
+pub fn questions(answer: &Value, found: &Found) -> Vec<AskedQuestion> {
+    let request = found.request;
+    let valid_prs: HashSet<u32> = request.merged.prs.iter().map(|p| p.number).collect();
+    let mut seen_prs: HashSet<u32> = request.asked.iter().filter_map(|q| q.pr).collect();
+    let mut seen_unattributed = false;
+    let mut seen_text: HashSet<String> = request
+        .asked
+        .iter()
+        .map(|q| question_key(&q.question))
+        .collect();
+    let mut out = Vec::new();
+    for one in entries::<AskedIn>(answer, "questions") {
+        let question = clean(&one.question, QUESTION_MAX);
+        let key = question_key(&question);
+        if key.is_empty() {
+            continue;
+        }
+        let pr = if one.pr > 0 {
+            if !valid_prs.contains(&one.pr) || seen_prs.contains(&one.pr) {
+                continue;
+            }
+            Some(one.pr)
+        } else if valid_prs.is_empty() {
+            if seen_unattributed {
+                continue;
+            }
+            None
+        } else {
+            // Pull requests merged in this update, so every question must name one of them.
+            continue;
+        };
+        if !seen_text.insert(key) {
+            continue;
+        }
+        if let Some(n) = pr {
+            seen_prs.insert(n);
+        } else {
+            seen_unattributed = true;
+        }
+        let name = one.page.trim().trim_matches('`');
+        let page = (!name.is_empty())
+            .then(|| {
+                request
+                    .pages
+                    .iter()
+                    .find(|p| p.id.to_string() == name || link_name(&p.title) == link_name(name))
+                    .map(|p| p.id)
+            })
+            .flatten();
+        out.push(AskedQuestion { pr, question, page });
+        if out.len() >= crate::wiki::MAX_WAITING_QUESTIONS {
+            break;
+        }
+    }
+    out
 }
 
 /// For a page that no answer had a usable entry about.

@@ -12,6 +12,7 @@ use rune_kit::{
 use slice_core::harness::Harness;
 use slice_core::wiki::plan::Runner;
 
+use super::custom::{self, CustomTab};
 use super::{Mode, report, start_new, updates};
 use crate::autowiki::first::{self, First, Planning, Proposed, Row};
 use crate::icons;
@@ -255,6 +256,13 @@ pub fn start(s: &State, k: &Kit) -> El {
                     .max_w(420.0),
             ),
     );
+    let setup_btn = Button::new("AutoWiki setup")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .icon(&icons::SETTINGS)
+        .on_press(|s: &mut State| super::custom::open(s, super::custom::CustomTab::Questions))
+        .build(k)
+        .key("autowiki/empty-setup");
     match runner(s) {
         Ok((r, place)) => {
             let go = Button::new("Generate wiki")
@@ -266,14 +274,24 @@ pub fn start(s: &State, k: &Kit) -> El {
                         .w_full()
                         .gap(8.0)
                         .justify_center()
+                        .flex_wrap()
                         .child(ui::primary_when_actionable(go, true, k).key("autowiki/generate"))
                         .child(other),
                 )
+                .child(row().w_full().justify_center().child(setup_btn))
                 .child(steps(&tool(&r), place_name(&place)));
         }
         Err(blocked) => {
             c = c
-                .child(row().w_full().justify_center().child(other))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .justify_center()
+                        .flex_wrap()
+                        .child(other)
+                        .child(setup_btn),
+                )
                 .child(shell_pages::blocked(s, &blocked, &AIM, k));
         }
     }
@@ -569,6 +587,29 @@ pub fn outline(s: &State, p: &Proposed, k: &Kit, layer: &mut Vec<El>) -> El {
         list = list.child(block);
         from += len;
     }
+    let add_q = Button::new("Add a question")
+        .icon(&icons::PLUS)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State| custom::open(s, CustomTab::Questions))
+        .build(k)
+        .key("autowiki/setup/add-question");
+    let instr_notes = Button::new("Instructions and notes")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State| custom::open(s, CustomTab::Instructions))
+        .build(k)
+        .key("autowiki/setup/instructions-notes");
+    list = list.child(
+        row()
+            .w_full()
+            .pt(12.0)
+            .gap(8.0)
+            .flex_wrap()
+            .items_center()
+            .child(add_q)
+            .child(instr_notes),
+    );
 
     let on = p.rows.iter().any(|r| r.on);
     let ok = ready(s);

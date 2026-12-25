@@ -21,6 +21,8 @@ pub struct Repository {
     root: String,
     /// What pull requests say, by number.
     said: BTreeMap<u32, Rc<Text>>,
+    /// Project notes from the setup, numbered from 1 in prompts.
+    notes: Vec<(Note, Rc<Text>)>,
     texts: RefCell<HashMap<String, Option<Rc<Text>>>>,
     mentions: RefCell<HashMap<String, bool>>,
 }
@@ -56,6 +58,7 @@ impl Repository {
             files,
             root: root.to_string_lossy().into_owned(),
             said: BTreeMap::new(),
+            notes: Vec::new(),
             texts: RefCell::default(),
             mentions: RefCell::default(),
         }
@@ -70,6 +73,23 @@ impl Repository {
             said: said.collect(),
             ..self
         }
+    }
+
+    /// With these project notes available as sources and for command checks.
+    pub fn with_notes(self, notes: &[Note]) -> Repository {
+        let notes = notes
+            .iter()
+            .map(|note| (note.clone(), Text::prose(&note.text)))
+            .collect();
+        Repository { notes, ..self }
+    }
+
+    /// The 1-based project note.
+    pub fn note(&self, number: usize) -> Option<&Note> {
+        number
+            .checked_sub(1)
+            .and_then(|i| self.notes.get(i))
+            .map(|(note, _)| note)
     }
 
     pub fn said(&self, number: u32) -> Option<Rc<Text>> {
@@ -158,8 +178,11 @@ impl Repository {
         paths.binary_search_by(|p| p.as_str().cmp(path)).is_ok()
     }
 
-    /// Whether some file has `words` on one line.
+    /// Whether some file or project note has `words` on one line.
     pub fn mentions(&self, words: &str) -> bool {
+        if self.notes.iter().any(|(note, _)| note.text.contains(words)) {
+            return true;
+        }
         let mut mentions = self.mentions.borrow_mut();
         *mentions
             .entry(words.to_owned())
@@ -213,6 +236,17 @@ fn pr_number(text: &str) -> Option<u32> {
     let text = text.trim().to_lowercase();
     let text = text.strip_prefix("pr").unwrap_or(&text).trim_start();
     text.strip_prefix('#').unwrap_or(text).parse().ok()
+}
+
+/// The 1-based note index in "1", "#1", "note 1", or `start`.
+fn note_number(text: &str, start: i64) -> Option<usize> {
+    let text = text.trim().to_lowercase();
+    let text = text.strip_prefix("note").unwrap_or(&text).trim_start();
+    let text = text.strip_prefix('#').unwrap_or(text);
+    text.parse::<usize>()
+        .ok()
+        .or_else(|| usize::try_from(start).ok())
+        .filter(|n| *n >= 1)
 }
 
 /// Where a reason's words stand.
@@ -294,6 +328,10 @@ impl<'a> Sources<'a> {
             "pr" => pr_number(commit)
                 .filter(|number| self.repository.said.contains_key(number))
                 .map(|number| Cited::PullRequest { number }),
+            "note" => note_number(commit, lines.0)
+                .or_else(|| note_number(path, lines.0))
+                .and_then(|n| self.repository.note(n))
+                .map(|note| Cited::Note(note.clone())),
             _ => None,
         };
         let Some(cited) = cited else { return };
@@ -428,15 +466,21 @@ impl<'a> Sources<'a> {
             named.map_or(path.trim().eq_ignore_ascii_case("pr"), |n| n == **number)
                 && !text.words.find(quote).is_empty()
         });
-        let source = match said {
-            Some((number, _)) => Cited::PullRequest { number: *number },
-            None => {
-                let (id, message) = self.repository.commit(path)?;
-                if message.words.find(quote).is_empty() {
-                    return None;
-                }
-                Cited::Commit { id }
+        let source = if let Some((number, _)) = said {
+            Cited::PullRequest { number: *number }
+        } else if let Some((note, _)) = self
+            .repository
+            .notes
+            .iter()
+            .find(|(_, text)| !text.words.find(quote).is_empty())
+        {
+            Cited::Note(note.clone())
+        } else {
+            let (id, message) = self.repository.commit(path)?;
+            if message.words.find(quote).is_empty() {
+                return None;
             }
+            Cited::Commit { id }
         };
         let id = self.holding(source);
         Some(Place {

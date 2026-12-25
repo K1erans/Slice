@@ -74,6 +74,9 @@ fn plan_request(copy: CleanCopy) -> Request {
             runner: runner(),
             off: Vec::new(),
             skip: Vec::new(),
+            groups: Vec::new(),
+            instructions: Vec::new(),
+            notes: Vec::new(),
         },
     }
 }
@@ -92,6 +95,8 @@ fn page_request(copy: CleanCopy) -> Request {
             },
             others: Vec::new(),
             skip: Vec::new(),
+            instructions: Vec::new(),
+            notes: Vec::new(),
         },
     }
 }

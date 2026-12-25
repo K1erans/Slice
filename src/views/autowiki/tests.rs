@@ -316,3 +316,6 @@ mod proposals;
 
 #[path = "tests/updates.rs"]
 mod updates_kept;
+
+#[path = "tests/custom.rs"]
+mod custom_setup;

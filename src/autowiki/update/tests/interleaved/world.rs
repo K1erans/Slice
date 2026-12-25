@@ -206,6 +206,7 @@ impl World {
         Judged {
             pages,
             create: self.missing(request, to),
+            questions: Vec::new(),
         }
     }
 

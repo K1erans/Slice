@@ -216,6 +216,7 @@ mod tests {
             waits: Some(Judged {
                 pages: vec![],
                 create: vec![],
+                questions: vec![],
             }),
             ..covering(&[1])
         };

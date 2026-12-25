@@ -621,6 +621,7 @@ pub fn over_limit(now: u64) -> UpdateRecord {
     record.waits = Some(Judged {
         pages: (1..=12).map(check).collect(),
         create: Vec::new(),
+        questions: Vec::new(),
     });
     record
 }

@@ -8,7 +8,9 @@
 //! Try again and Regenerate read the change again first, so a job never gets an old patch.
 //!
 //! When the checkout or the pull request moves on, an idle card reads it again, a running job
-//! for the old revision is cancelled, and a Ready guide says it is out of date.
+//! for the old revision is cancelled, and a Ready guide says it is out of date. Staging and
+//! fetching move the checkout but not the code: a running job is kept once a read behind it
+//! has found the same change.
 //!
 //! One [`Session`] at a time, so there is at most one guide job. A phase owns its worker's
 //! channel: replacing the phase (cancel, a new target, Regenerate) drops the receiver, so
@@ -67,10 +69,13 @@ pub struct Session {
     pub now: f64,
     /// The checkout this session read. A new one makes an idle session read it again.
     snapshot: Option<Target>,
+    /// That checkout hid a file ([`hides_a_file`]): what a job started on it can read may change
+    /// with the revision the same.
+    hid: bool,
     pub phase: Phase,
     /// The target's review memory, once a guide was Ready (`remember`).
     memory: Option<remember::Remembered>,
-    /// A Ready guide's change moved on: it is being read again behind the guide.
+    /// A Ready guide's change, or a running job's, moved on: it is being read again behind it.
     refresh: Option<Refresh>,
     /// The checkout and head a read behind the guide last failed for: not tried again.
     tried: Option<Mark>,
@@ -93,7 +98,8 @@ struct PreviousGuide {
     instructions: Option<String>,
 }
 
-/// Reading a Ready guide's change again, off the UI thread, while the guide stays on show.
+/// Reading a Ready guide's or a running job's change again, off the UI thread, while the guide
+/// stays on show or the job runs.
 struct Refresh {
     job: JoinHandle<Result<Gathered, String>>,
     snapshot: Option<Target>,
@@ -381,6 +387,7 @@ pub fn open(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
         runner: runner(s),
         now: tx.clock(),
         snapshot: None,
+        hid: false,
         phase: Phase::Unreadable(String::new()),
         memory: None,
         refresh: None,
@@ -558,9 +565,12 @@ fn read(s: &mut State, then_run: bool, tx: &mut Tx) {
         Err(e) => Phase::Unreadable(e),
     };
     let snapshot = s.local.target.clone();
+    let hid = hides_a_file(s);
     let x = s.review_ui.real.as_mut().expect("checked above");
     x.runner = runner;
+    x.hid = hid;
     x.snapshot = snapshot;
+    x.refresh = None;
     x.phase = phase;
     tx.wake_at(tx.clock() + 0.05);
 }
@@ -593,6 +603,35 @@ fn moved_on(s: &State, x: &Session) -> bool {
     }
 }
 
+/// Local changes that moved on where they were read: the same checkout, branch and commit, so
+/// it may be only the index or another ref, and the code a running job reads the same.
+fn same_place(s: &State, x: &Session) -> bool {
+    match (&x.target, &x.snapshot, &s.local.target) {
+        (ReviewTarget::LocalChanges, Some(was), Some(now)) => {
+            (&was.root, &was.branch, &was.head) == (&now.root, &now.branch, &now.head)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the same revision means the same code: it is a hash of the patches' text, and a
+/// binary's or a very large file's says only that there is one, whatever the file holds.
+fn all_text(files: &[FileDiff]) -> bool {
+    files.iter().all(|f| {
+        f.unified.starts_with("@@ ")
+            && f.unified
+                .lines()
+                .all(|l| l.is_empty() || l.starts_with(['@', ' ', '+', '-', '\\']))
+    })
+}
+
+/// A file taken out of the index and still there: its patch is the deletion, not what it holds.
+fn hides_a_file(s: &State) -> bool {
+    s.local.entries.iter().any(|e| {
+        e.status == FileStatus::Deleted && e.staged.is_some() && e.unstaged.is_some()
+    })
+}
+
 /// A Ready guide on the guide page whose change has moved on, or that was written for an
 /// earlier revision and shown over this one: it says so, with Regenerate.
 pub fn out_of_date(s: &State) -> bool {
@@ -615,8 +654,8 @@ fn mark(s: &State) -> Mark {
     (s.local.target.clone(), head)
 }
 
-/// The change behind a Ready guide moved on: read it again behind the guide, once per
-/// checkout and head. `false` when nothing started.
+/// The change behind a Ready guide or a running job moved on: read it again behind it, once
+/// per checkout and head. `false` when nothing started.
 fn start_refresh(s: &mut State, tx: &mut Tx) -> bool {
     let mark = mark(s);
     let Some(x) = s.review_ui.real.as_ref() else {
@@ -648,7 +687,7 @@ fn start_refresh(s: &mut State, tx: &mut Tx) -> bool {
     }
 }
 
-/// A read behind a Ready guide finished: `true` when it was taken in.
+/// A read behind a Ready guide or a running job finished: `true` when it was taken in.
 fn poll_refresh(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let Some(x) = s.review_ui.real.as_mut() else {
         return false;
@@ -670,13 +709,32 @@ fn poll_refresh(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// The change read again behind a Ready guide. The same revision changes nothing. A new one
 /// shows its Done guide when there is one, else the guide on show over the new patch, its
 /// changed chapters flagged and last round carried over (Regenerate writes a new one).
+///
+/// Behind a running job, the same change keeps the job. Anything else, a failed read too,
+/// cancels it: its guide would be for code nobody can say it read.
 fn refreshed_change(s: &mut State, refresh: Refresh, tx: &mut Tx) {
     let Refresh {
         job,
         snapshot,
         mark,
     } = refresh;
-    let read = match job.join() {
+    let read = job.join();
+    if let Some(x) = s.review_ui.real.as_mut()
+        && let Phase::Running(r) = &x.phase
+    {
+        let was = &r.gathered;
+        if matches!(&read, Ok(Ok(g)) if g.revision == was.revision
+            && g.subject == was.subject
+            && all_text(&g.files))
+        {
+            x.snapshot = snapshot;
+            tx.wake_at(tx.clock() + 0.05);
+        } else {
+            cancel_and_read(s, tx);
+        }
+        return;
+    }
+    let read = match read {
         Ok(Ok(g)) => g,
         _ => {
             if let Some(x) = s.review_ui.real.as_mut() {
@@ -732,6 +790,16 @@ fn earlier_guide(s: &mut State, read: &Gathered) -> Option<(Guide, Revision)> {
     let r = s.review.as_ref().filter(|r| r.target == target)?;
     let real = r.real.as_ref().filter(|real| real.revision != read.revision)?;
     Some((r.guide.clone()?, real.revision.clone()))
+}
+
+/// A running job's change is not the one it was started for: stop it, and read the new one. A
+/// guide it was replacing is for an older change too, so the card shows instead of it.
+fn cancel_and_read(s: &mut State, tx: &mut Tx) {
+    stop_running(s);
+    if let Some(x) = s.review_ui.real.as_mut() {
+        x.previous = None;
+    }
+    read(s, false, tx);
 }
 
 fn gathered(x: &Session) -> Option<&Gathered> {
@@ -911,7 +979,8 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     let x = s.review_ui.real.as_ref().expect("checked above");
     // What was read is for an older change: read it again. A running job for it is cancelled,
-    // so its result is never shown; a Ready guide stays, saying it is out of date.
+    // so its result is never shown, unless a read behind it finds the same code; a Ready guide
+    // stays, saying it is out of date.
     if moved_on(s, x) {
         match &x.phase {
             Phase::Ready(_) => {
@@ -927,11 +996,16 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 return true;
             }
             Phase::Running(_) => {
-                // The guide being replaced is for an older change too, so stop the run
-                // without restoring it (or resetting `asked`) and show the card instead.
-                stop_running(s);
-                s.review_ui.real.as_mut().expect("checked above").previous = None;
-                read(s, false, tx);
+                let keep = same_place(s, x) && !x.hid && !hides_a_file(s);
+                if keep && start_refresh(s, tx) {
+                    return true;
+                }
+                let reading = s.review_ui.real.as_ref().is_some_and(|x| x.refresh.is_some());
+                if keep && reading {
+                    // The job's answer waits in its channel until the read is in.
+                    return poll_refresh(s, now, tx) || changed;
+                }
+                cancel_and_read(s, tx);
                 return true;
             }
             _ => {
@@ -1005,6 +1079,10 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let Phase::Running(r) = &mut x.phase else {
         return changed;
     };
+    // The checkout moved and moved back: the answer still waits for the read of what it was.
+    if x.refresh.is_some() {
+        return changed;
+    }
     let mut done = None;
     loop {
         match r.events.try_recv() {

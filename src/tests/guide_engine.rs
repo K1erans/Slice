@@ -1,7 +1,7 @@
 //! Real guides end to end, headless: a fixture repository, a fake `claude` that speaks the
 //! stream-json protocol, and the review page from Generate guide to the guided frame.
 use crate::guide::{CodeRef, ReviewStatus, ReviewTarget};
-use crate::jobs::Revision;
+use crate::jobs::{JobKind, Revision};
 use crate::local::fixture::Repo;
 use crate::local::tests::{click, open_local, settle};
 use crate::state::{Route, State};
@@ -12,9 +12,11 @@ use rune::Runtime;
 use serde_json::{Value, json};
 use slice_core::harness::{self, Harness};
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 static ID: AtomicUsize = AtomicUsize::new(0);
@@ -22,6 +24,7 @@ static ID: AtomicUsize = AtomicUsize::new(0);
 /// A fake Claude Code in its own folder, which is also its HOME. It records its argv, working
 /// directory, pid and each run, then answers every turn with `guide.json`. A file `slow` makes
 /// it hang mid-turn until it is stopped (well past any wall time a loaded test box takes);
+/// `hold` makes it wait until the file is gone;
 /// `overload` makes it fail the way an overloaded API does.
 pub(crate) struct Fake {
     dir: PathBuf,
@@ -42,6 +45,7 @@ while IFS= read -r line; do
     *)
       echo '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"git diff --stat"}}]}}'
       if test -f "$HOME/slow"; then sleep 600; fi
+      while test -f "$HOME/hold"; do sleep 0.02; done
       if test -f "$HOME/overload"; then
         echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: 529 Overloaded"}'
         exit 1
@@ -666,6 +670,330 @@ fn an_edit_during_a_run_brings_back_the_card_with_the_new_patch() {
         r.guide.as_ref().unwrap().unplaced.is_empty(),
         "c.rs is placed"
     );
+}
+
+/// A run on `repo`'s local changes that waits for `finish`, and its harness's pid.
+fn waiting_run(rt: &mut Runtime<State>, fake: &Fake) -> String {
+    fake.touch("hold");
+    idle_card(rt);
+    click(rt, "review/guide/generate");
+    wait(rt, "the job", |_| !fake.read("pid").is_empty());
+    fake.read("pid").trim().to_owned()
+}
+
+/// The fake answers now, and its process ends: its result waits in the session's channel.
+fn answer(fake: &Fake, pid: &str) {
+    fake.remove("hold");
+    wait_dead(pid, "the fake didn't answer");
+}
+
+fn is_running(s: &State) -> bool {
+    phase_is(s, |p| matches!(p, Phase::Running(_)))
+}
+
+#[test]
+fn staging_during_a_run_keeps_it() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    let pid = waiting_run(&mut rt, &fake);
+
+    // Stage, unstage, and a fetch that moves a ref: the code is the same each time.
+    for git in [
+        &["add", "a.rs"][..],
+        &["add", "b.rs"],
+        &["reset", "-q", "a.rs"],
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    ] {
+        repo.git(git);
+        refresh(&mut rt);
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(0.05);
+        }
+        assert!(is_running(&rt.state), "still running after git {git:?}");
+        assert!(alive(&pid), "the same harness after git {git:?}");
+    }
+    answer(&fake, &pid);
+    wait(&mut rt, "the guide", job::ready_shown);
+    assert_eq!(fake.runs(), 1);
+    assert!(rt.find("review/out-of-date").is_none(), "up to date");
+}
+
+/// Holds the next read of the change at `revision` where it looks for a saved guide: a pipe
+/// stands in for that guide's record until the read has opened it.
+struct Gate {
+    record: PathBuf,
+    opened: mpsc::Receiver<()>,
+    held: mpsc::Sender<()>,
+}
+
+impl Gate {
+    fn new(fake: &Fake, revision: &Revision) -> Self {
+        let id = serde_json::to_string(&("job", revision, JobKind::Guide)).unwrap();
+        let name = format!("{}.json", blake3::hash(id.as_bytes()).to_hex());
+        let record = fake.dir.join("store").join(name);
+        fs::create_dir_all(record.parent().unwrap()).unwrap();
+        let _ = fs::rename(&record, record.with_extension("aside"));
+        let made = std::process::Command::new("mkfifo").arg(&record).status();
+        assert!(made.unwrap().success());
+        let (send, opened) = mpsc::channel();
+        let (held, release) = mpsc::channel::<()>();
+        let pipe = record.clone();
+        std::thread::spawn(move || {
+            let mut file = fs::File::options().write(true).open(&pipe).unwrap();
+            let _ = send.send(());
+            // A test that fails while it holds the read must not hang.
+            let _ = release.recv_timeout(Duration::from_secs(30));
+            // What a read without the gate finds.
+            let _ = file.write_all(&fs::read(&pipe).unwrap_or_default());
+        });
+        Self {
+            record,
+            opened,
+            held,
+        }
+    }
+
+    /// The read is waiting; everyone else sees the store as it was. Dropping this lets it go.
+    fn reached(self) -> mpsc::Sender<()> {
+        let opened = self.opened.recv_timeout(Duration::from_secs(15));
+        fs::remove_file(&self.record).unwrap();
+        let _ = fs::rename(self.record.with_extension("aside"), &self.record);
+        opened.expect("the change is read again");
+        self.held
+    }
+}
+
+fn frames(rt: &mut Runtime<State>) {
+    for _ in 0..20 {
+        rt.frame(0.05);
+    }
+}
+
+fn revision(s: &State) -> Revision {
+    match &s.review_ui.real.as_ref().unwrap().phase {
+        Phase::Running(r) => r.gathered.revision.clone(),
+        _ => card(s).revision.clone(),
+    }
+}
+
+#[test]
+fn a_result_waits_for_the_change_to_be_read_again() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    let pid = waiting_run(&mut rt, &fake);
+    let gate = Gate::new(&fake, &revision(&rt.state));
+    repo.git(&["add", "a.rs"]);
+    refresh(&mut rt);
+    let read = gate.reached();
+    answer(&fake, &pid);
+    frames(&mut rt);
+    assert!(is_running(&rt.state), "not shown before the code is known");
+    drop(read);
+    wait(&mut rt, "the guide", job::ready_shown);
+    assert_eq!(fake.runs(), 1);
+    assert!(rt.find("review/out-of-date").is_none(), "up to date");
+}
+
+#[test]
+fn a_waiting_result_is_dropped_when_the_code_did_change() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    let (was, edit) = ("fn a() { retry(); }\n", "fn a() { retry(); retry(); }\n");
+    // The edit's revision, to hold its read below.
+    fs::write(repo.root.join("a.rs"), edit).unwrap();
+    refresh(&mut rt);
+    idle_card(&mut rt);
+    let edited = revision(&rt.state);
+    fs::write(repo.root.join("a.rs"), was).unwrap();
+    refresh(&mut rt);
+
+    let pid = waiting_run(&mut rt, &fake);
+    assert_ne!(revision(&rt.state), edited);
+    let gate = Gate::new(&fake, &edited);
+    fs::write(repo.root.join("a.rs"), edit).unwrap();
+    refresh(&mut rt);
+    let read = gate.reached();
+    answer(&fake, &pid);
+    frames(&mut rt);
+    assert!(is_running(&rt.state));
+    drop(read);
+    wait(&mut rt, "the card", settled);
+    assert_eq!(card(&rt.state).revision, edited);
+    assert!(
+        rt.state.review.is_none(),
+        "the old code's guide isn't shown"
+    );
+}
+
+#[test]
+fn a_second_change_during_the_read_is_read_too() {
+    for edited in [false, true] {
+        let repo = changed_repo();
+        let fake = Fake::new(&guide(&["a.rs", "b.rs", "new.rs"]));
+        let mut rt = open_with(&repo, &fake);
+        let pid = waiting_run(&mut rt, &fake);
+        let before = revision(&rt.state);
+        let gate = Gate::new(&fake, &before);
+        repo.git(&["add", "a.rs"]);
+        refresh(&mut rt);
+        let read = gate.reached();
+        if edited {
+            fs::write(repo.root.join("b.rs"), "fn b() { log(); flush(); }\n").unwrap();
+        } else {
+            repo.git(&["add", "b.rs"]);
+        }
+        refresh(&mut rt);
+        answer(&fake, &pid);
+        frames(&mut rt);
+        assert!(is_running(&rt.state));
+        drop(read);
+        wait(&mut rt, "the last read", settled);
+        if edited {
+            assert_ne!(card(&rt.state).revision, before);
+            assert!(
+                rt.state.review.is_none(),
+                "the old code's guide isn't shown"
+            );
+        } else {
+            assert!(job::ready_shown(&rt.state));
+            assert!(rt.find("review/out-of-date").is_none(), "up to date");
+        }
+        assert_eq!(fake.runs(), 1);
+    }
+}
+
+#[test]
+fn a_read_that_fails_during_a_run_cancels_it() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    let pid = waiting_run(&mut rt, &fake);
+    // The checkout moved again since Slice's last look, so its patch is refused.
+    rt.state.local.target.as_mut().unwrap().stamp = "earlier".into();
+    wait(&mut rt, "the change read again", settled);
+    assert!(shows(&rt, "The checkout changed"));
+    wait_dead(&pid, "a job for unknown code still runs");
+    assert!(rt.state.review.is_none());
+
+    refresh(&mut rt);
+    wait(&mut rt, "the card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_)))
+    });
+}
+
+#[test]
+fn staging_during_a_regenerate_keeps_it_and_cancel_brings_the_guide_back() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    idle_card(&mut rt);
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+
+    fake.touch("hold");
+    rt.update(job::regenerate);
+    wait(&mut rt, "the second run", |s| {
+        fake.runs() == 2 && is_running(s)
+    });
+    let gate = Gate::new(&fake, &revision(&rt.state));
+    repo.git(&["add", "a.rs"]);
+    refresh(&mut rt);
+    let read = gate.reached();
+    answer(&fake, &fake.read("pid"));
+    frames(&mut rt);
+    assert!(is_running(&rt.state));
+    drop(read);
+    wait(&mut rt, "the new guide", job::ready_shown);
+    assert!(!rt.state.review.as_ref().unwrap().cached, "just written");
+    assert_eq!(fake.runs(), 2);
+
+    fake.touch("hold");
+    rt.update(job::regenerate);
+    wait(&mut rt, "the third run", |s| {
+        fake.runs() == 3 && is_running(s)
+    });
+    let gate = Gate::new(&fake, &revision(&rt.state));
+    repo.git(&["add", "b.rs"]);
+    refresh(&mut rt);
+    let read = gate.reached();
+    click(&mut rt, "review/guide/cancel");
+    assert!(job::ready_shown(&rt.state), "the guide it was replacing");
+    drop(read);
+    frames(&mut rt);
+    wait_dead(&fake.read("pid"), "the cancelled job still runs");
+    assert!(job::ready_shown(&rt.state));
+}
+
+#[test]
+fn cancel_during_the_read_returns_to_the_card() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    let pid = waiting_run(&mut rt, &fake);
+    let gate = Gate::new(&fake, &revision(&rt.state));
+    repo.git(&["add", "a.rs"]);
+    refresh(&mut rt);
+    let read = gate.reached();
+    click(&mut rt, "review/guide/cancel");
+    wait(&mut rt, "the card", settled);
+    wait_dead(&pid, "the cancelled job still runs");
+    drop(read);
+    frames(&mut rt);
+    assert!(phase_is(&rt.state, |p| matches!(p, Phase::Idle(_))));
+    assert!(rt.state.review.is_none());
+    assert_eq!(fake.runs(), 1);
+
+    fake.remove("hold");
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+}
+
+/// The revision is the patch's text, which says nothing of what a binary holds, or of a file
+/// taken out of the index and still there.
+#[test]
+fn an_edit_the_revision_cannot_see_cancels_the_run() {
+    for binary in [true, false] {
+        let repo = changed_repo();
+        let (file, bodies) = if binary {
+            ("data.bin", ["\0one", "\0two"])
+        } else {
+            repo.git(&["rm", "-q", "--cached", "a.rs"]);
+            ("a.rs", ["fn a() { one(); }\n", "fn a() { two(); }\n"])
+        };
+        fs::write(repo.root.join(file), bodies[0]).unwrap();
+        let fake = Fake::new(&guide(&["b.rs", "new.rs"]));
+        let mut rt = open_with(&repo, &fake);
+        let pid = waiting_run(&mut rt, &fake);
+        let before = revision(&rt.state);
+        fs::write(repo.root.join(file), bodies[1]).unwrap();
+        refresh(&mut rt);
+        wait(&mut rt, "the card", settled);
+        assert_eq!(card(&rt.state).revision, before, "{file}: the same text");
+        wait_dead(&pid, "the job for the old code still runs");
+        assert!(rt.state.review.is_none());
+    }
+}
+
+/// Deleting the file itself leaves the patch and the revision as they were, and nothing hidden in
+/// the new checkout: only the one the job started on tells that its code went.
+#[test]
+fn deleting_a_file_already_out_of_the_index_cancels_the_run() {
+    let repo = changed_repo();
+    repo.git(&["rm", "-q", "--cached", "a.rs"]);
+    let fake = Fake::new(&guide(&["b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    let pid = waiting_run(&mut rt, &fake);
+    let before = revision(&rt.state);
+    fs::remove_file(repo.root.join("a.rs")).unwrap();
+    refresh(&mut rt);
+    wait(&mut rt, "the card", settled);
+    assert_eq!(card(&rt.state).revision, before, "the same text");
+    wait_dead(&pid, "the job for the old code still runs");
+    assert!(rt.state.review.is_none());
 }
 
 #[test]

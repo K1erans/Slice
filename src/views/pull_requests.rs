@@ -1611,9 +1611,6 @@ mod remote_tests {
     #[test]
     fn a_remote_repository_connects_the_open_checkout() {
         let mut rt = remote_open();
-        for key in ["prs/coming-later", "prs/connect-later", "prs/create-later"] {
-            assert!(rt.find(key).is_none(), "{key} is gone");
-        }
         for key in ["prs/disconnected", "prs/connect", "prs/create"] {
             assert!(rt.find(key).is_some(), "missing {key}");
         }

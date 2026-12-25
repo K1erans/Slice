@@ -394,8 +394,9 @@ impl Repo {
     /// The commit pull request diffs from `base_sha` (the base branch's commit) to `head` start from: their merge
     /// base, where the merge App's Jev reads removed lines.
     pub fn merge_base(&self, base_sha: &str, head: &str) -> Result<String> {
+        // GitHub sends the changed files, patches and all, on page 1 only; every page names the merge base.
         let reply = get(&format!(
-            "repos/{}/compare/{}...{}?per_page=1",
+            "repos/{}/compare/{}...{}?per_page=1&page=2",
             self.name,
             encode(base_sha),
             encode(head)

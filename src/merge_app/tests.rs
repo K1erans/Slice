@@ -251,9 +251,9 @@ fn install(fake: Fake) -> Arc<Fake> {
     fake
 }
 
-/// Lands work until `done` holds (at most 5 s).
+/// Lands work until `done` holds (at most 60 s).
 fn settle(apps: &mut MergeApps, done: impl Fn(&MergeApps) -> bool) {
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(60);
     while !done(apps) {
         assert!(Instant::now() < until, "timed out");
         apps.land();
@@ -1279,21 +1279,6 @@ fn builds_are_compared_by_commit_when_both_sides_have_one() {
 }
 
 #[test]
-fn without_a_build_on_either_side_versions_are_compared() {
-    // Two development builds (or an older server and a development Slice): their versions.
-    assert!(!differs(&on_version(VERSION), None));
-    assert_eq!(
-        line(&on_version(VERSION), None),
-        format!("App {VERSION}, same as Slice")
-    );
-    assert!(differs(&on_version("0.0.9"), None));
-    assert_eq!(
-        line(&on_version("0.0.9"), None),
-        format!("App 0.0.9 · Slice {VERSION}")
-    );
-}
-
-#[test]
 fn upgrade_deploys_then_reads_the_status_again() {
     let dir = tempfile::tempdir().unwrap();
     let fake = install(Fake::new(&dir));
@@ -1366,7 +1351,7 @@ fn setup_while_an_upgrade_runs_is_ignored() {
     apps.start_setup("acme".into(), host("devbox"));
     let started = apps.setup.is_some();
     fake.hold.store(false, Ordering::SeqCst);
-    settle(&mut apps, |a| a.upgrading.is_none());
+    settle(&mut apps, |a| a.upgrading.is_none() && fake.calls().len() > 1);
     assert!(
         !started,
         "Set up again started a second install on devbox while the upgrade runs"

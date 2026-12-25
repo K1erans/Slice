@@ -17,7 +17,7 @@ fn a_second_read_of_an_unchanged_repository_costs_only_304s() {
         "creator": {"login": "kk"}, "updated_at": "2026-12-19T02:00:00Z"}]);
     let fake = FakeGithub::start();
     serve(&fake, Some(VALID_RULES), &[reviewed, pr(2)]);
-    // A missing settings file is a 404 each time (GitHub sends no ETag with one), so serve one.
+    // A missing settings file is a 404 for the first reads (GitHub sends no ETag with one), so serve one.
     fake.route(
         "GET",
         "/repos/o/r/contents/.github/slice-review.yml?ref=main",
@@ -212,7 +212,7 @@ fn a_pull_request_with_no_head_or_a_graphql_error_is_left_out() {
 }
 
 /// A check run `ci` on `p`'s head, which the head's GraphQL rollup says is required.
-fn with_required_ci(mut p: Pr) -> Pr {
+pub(super) fn with_required_ci(mut p: Pr) -> Pr {
     p.runs = json!({"total_count": 1, "check_runs": [{
         "id": 7, "name": "ci", "head_sha": "h1", "status": "completed", "conclusion": "success",
         "started_at": "2026-12-19T01:00:00Z", "completed_at": "2026-12-19T01:05:00Z",
@@ -314,4 +314,115 @@ fn an_unchanged_read_after_a_graphql_failure_tries_graphql_again() {
     assert_eq!(fake.requests_to("POST", "/graphql").len(), 1);
     assert_eq!(read.prs[0].snapshot.unresolved_threads, Some(0));
     assert!(read.errors.is_empty());
+}
+
+/// `p` after bob commented on a line: a review REST lists, and its thread, which only GraphQL says is unresolved.
+fn with_unresolved_thread(mut p: Pr) -> Pr {
+    p.reviews = json!([{"id": 1, "user": {"login": "bob"}, "state": "COMMENTED", "body": "",
+        "commit_id": p.pull["head"]["sha"], "submitted_at": SUITE_TIME}]);
+    p.graphql["reviewThreads"]["nodes"] = json!([{"isResolved": false}]);
+    p
+}
+
+/// Reads `o/r`, holding only pull request 1, at each of `times` (seconds after the first read): the time, the
+/// unresolved threads (`None`: left out, with an error) and the GraphQL queries sent.
+fn threads_at(
+    fake: &FakeGithub,
+    gh: &Github,
+    reader: &mut Reader,
+    times: &[i64],
+) -> Vec<(i64, Option<usize>, usize)> {
+    let mut seen = vec![];
+    for &at in times {
+        fake.clear_requests();
+        let read = reader
+            .repo(gh, &token(), "o/r", BOT, NOW + at)
+            .expect("the repository reads");
+        assert_eq!(read.prs.len() + read.errors.len(), 1);
+        let threads = read.prs.first().map(|p| {
+            p.snapshot
+                .unresolved_threads
+                .expect("the threads are known")
+        });
+        seen.push((at, threads, fake.requests_to("POST", "/graphql").len()));
+    }
+    seen
+}
+
+/// The failed read already took the changed reply, so later reads are 304s: they mustn't bring back the facts from
+/// before the change.
+#[test]
+fn a_change_whose_read_failed_isnt_judged_on_the_graphql_facts_from_before_it() {
+    // What fails after the changed reviews were read, and the GraphQL queries sent in that poll.
+    for (method, path, asked) in [
+        ("POST", "/graphql", 1),
+        ("GET", "/repos/o/r/commits/h1/check-suites", 0),
+    ] {
+        let fake = FakeGithub::start();
+        serve(&fake, Some(VALID_RULES), &[pr(1)]);
+        let gh = Github::new(&fake.url);
+        let mut reader = Reader::new();
+        let mut seen = threads_at(&fake, &gh, &mut reader, &[0]);
+        let changed = || [with_unresolved_thread(pr(1))];
+        serve(&fake, Some(VALID_RULES), &changed());
+        fake.route(method, path, 502, json!({"message": "Bad Gateway"}));
+        seen.extend(threads_at(&fake, &gh, &mut reader, &[30]));
+        serve(&fake, Some(VALID_RULES), &changed());
+        seen.extend(threads_at(&fake, &gh, &mut reader, &[60, 90, 570, 600]));
+        assert_eq!(
+            seen,
+            [
+                (0, Some(0), 1),
+                (30, None, asked),
+                (60, Some(1), 1),
+                (90, Some(1), 0),
+                (570, Some(1), 0),
+                (600, Some(1), 0),
+            ],
+            "{path} fails: (seconds, unresolved threads, GraphQL queries)"
+        );
+    }
+}
+
+/// GraphQL had answered before the role lookup failed: asking it again each poll would tell nothing new.
+#[test]
+fn a_role_lookup_that_keeps_failing_doesnt_read_graphql_again() {
+    let mut p = pr(1);
+    p.statuses = json!([{"context": "Slice / door", "state": "success", "description": "",
+        "creator": {"login": "kk"}, "updated_at": SUITE_TIME}]);
+    let fake = FakeGithub::start();
+    serve(&fake, Some(VALID_RULES), &[p]);
+    fake.route(
+        "GET",
+        "/repos/o/r/collaborators/kk/permission",
+        403,
+        json!({"message": "Forbidden"}),
+    );
+    let gh = Github::new(&fake.url);
+    let mut reader = Reader::new();
+    let times: Vec<i64> = (0..10).map(|poll| poll * 30).collect();
+    let seen = threads_at(&fake, &gh, &mut reader, &times);
+    assert!(seen.iter().all(|(_, threads, _)| threads.is_none()));
+    let asked: Vec<usize> = seen.iter().map(|(_, _, asked)| *asked).collect();
+    assert_eq!(asked, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+}
+
+/// Nothing changed was taken yet when `/pulls/{n}` itself fails, so the facts still stand.
+#[test]
+fn a_failed_first_read_of_a_pull_request_keeps_its_graphql_facts() {
+    let fake = FakeGithub::start();
+    serve(&fake, Some(VALID_RULES), &[pr(1)]);
+    let gh = Github::new(&fake.url);
+    let mut reader = Reader::new();
+    let mut seen = threads_at(&fake, &gh, &mut reader, &[0]);
+    fake.route(
+        "GET",
+        "/repos/o/r/pulls/1",
+        502,
+        json!({"message": "Bad Gateway"}),
+    );
+    seen.extend(threads_at(&fake, &gh, &mut reader, &[30]));
+    serve(&fake, Some(VALID_RULES), &[pr(1)]);
+    seen.extend(threads_at(&fake, &gh, &mut reader, &[60]));
+    assert_eq!(seen, [(0, Some(0), 1), (30, None, 0), (60, Some(0), 0)]);
 }

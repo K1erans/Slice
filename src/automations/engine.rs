@@ -14,10 +14,11 @@ use super::store::{self, Ledger, LogEntry, Outcome, Pending};
 use super::work::{self, Ctx, Target};
 use super::{Action, Changed, Event, Rule};
 use crate::connectors::Connector;
+use crate::github::FilePatch;
 use crate::jobs::{Store, Trigger};
-use crate::state::{PrState, PullRequest, State};
+use crate::state::{FileDiff, PrState, PullRequest, State};
 use rune::Tx;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -156,6 +157,15 @@ impl Runtime {
     }
 }
 
+/// A file's line counts, from its patch: a file without one (a binary) counts none.
+fn changed(f: &FileDiff) -> Changed {
+    Changed {
+        path: f.path.clone(),
+        added: f.additions(),
+        removed: f.deletions(),
+    }
+}
+
 /// The same rule waiting on the same pull request head.
 fn same(a: &Pending, b: &Pending) -> bool {
     a.rule == b.rule && a.pr == b.pr && a.head == b.head
@@ -258,9 +268,19 @@ pub fn preview(s: &State, rule: &Rule) -> Vec<(u32, Verdict)> {
         .collect()
 }
 
-/// Starts reading the changed files of every pull request in the inbox that isn't cached for its head yet.
+/// Starts reading the changed files of every pull request in the inbox that isn't cached for its head yet. Those the
+/// merge queue has read are taken from it.
 pub fn want_files(s: &mut State, tx: &mut Tx) {
     let Some(live) = &s.github.live else { return };
+    for pr in &live.prs {
+        let key = (pr.number, pr.head_sha.clone());
+        if let Entry::Vacant(slot) = s.automations.files.entry(key)
+            && let Some(files) = live.merge.files_of(pr)
+        {
+            let diff = |f: &FilePatch| FileDiff::new(&f.path, f.patch.as_deref().unwrap_or(""));
+            slot.insert(Some(files.iter().map(|f| changed(&diff(f))).collect()));
+        }
+    }
     let wanted = live
         .prs
         .iter()
@@ -567,16 +587,9 @@ impl Runtime {
         let repo = repo.clone();
         std::thread::spawn(move || {
             for (n, head) in wanted {
-                let files = repo.files_at(n, &head).map(|files| {
-                    files
-                        .iter()
-                        .map(|f| Changed {
-                            path: f.path.clone(),
-                            added: f.additions(),
-                            removed: f.deletions(),
-                        })
-                        .collect()
-                });
+                let files = repo
+                    .files_at(n, &head)
+                    .map(|files| files.iter().map(changed).collect());
                 if send.send((n, head, files)).is_err() {
                     return;
                 }
@@ -721,4 +734,16 @@ pub fn queue_for_test(s: &mut State, rule: &Rule, n: u32, event: Event) {
     };
     s.automations
         .fire(&ctx, rule, target, event, Vec::new(), &s.connectors.list);
+}
+
+/// The changed files known for pull request `n` at `head`, as (path, added, removed).
+#[cfg(test)]
+pub fn files_for_test(s: &State, n: u32, head: &str) -> Option<Vec<(String, usize, usize)>> {
+    let files = s.automations.files.get(&(n, head.to_owned()))?.as_ref()?;
+    Some(
+        files
+            .iter()
+            .map(|f| (f.path.clone(), f.added, f.removed))
+            .collect(),
+    )
 }

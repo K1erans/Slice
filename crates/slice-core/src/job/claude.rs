@@ -155,11 +155,12 @@ const SETTINGS: &str = r#"{"disableAllHooks":true}"#;
 
 /// The argv for `request`. `env` is the child's environment: a credential folder moved by
 /// `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GH_CONFIG_DIR`, `SLICE_CONFIG_DIR` or `XDG_CONFIG_HOME` is
-/// denied where it is. An error says why the policy can't be kept, so the job must not start.
+/// denied where it is. Returns `Err` if a configured absolute path cannot be safely represented in
+/// a permission rule, or if the clean-copy policy can't be kept, so the job never starts unprotected.
 pub(super) fn args(
     request: &JobRequest,
     env: impl Fn(&str) -> Option<String>,
-) -> Result<Vec<String>, &'static str> {
+) -> Result<Vec<String>, String> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -217,11 +218,17 @@ pub(super) fn args(
         ("SLICE_CONFIG_DIR", &["**"]),
         ("XDG_CONFIG_HOME", &["slice/**"]),
     ] {
-        // `//` starts an absolute path in a permission rule. A path that can't be written in one
-        // stays covered by the home rules only.
-        let Some(dir) = env(var).filter(|d| in_rule(d) && !d.contains(' ')) else {
+        // `//` starts an absolute path in a permission rule. If an absolute path contains
+        // characters that break rule syntax or glob-match a different folder, refuse the job
+        // instead of starting without a deny rule.
+        let Some(dir) = env(var).filter(|d| d.starts_with('/')) else {
             continue;
         };
+        if dir.contains([',', '(', ')', '\\', '*', '?', '[', ']', '\n']) {
+            return Err(format!(
+                "{var} contains characters that cannot be represented in a Claude permission rule."
+            ));
+        }
         let dir = dir.trim_end_matches('/');
         denied.extend(files.iter().map(|f| format!("Read(/{dir}/{f})")));
     }

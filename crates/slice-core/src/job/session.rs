@@ -222,7 +222,7 @@ pub(super) fn start(tools: &Tools, request: JobRequest) -> Result<Job, JobError>
                         .flatten()
                 })
             })
-            .map_err(failed)?,
+            .map_err(|msg| failed(&msg))?,
             Box::new(claude::Claude::new(&request)),
         ),
         Harness::Codex => (

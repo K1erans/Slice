@@ -1,8 +1,14 @@
 //! AM-22's reads: one repository's rules file, review settings file and open pull requests, from GitHub into slice-core snapshots.
 //!
-//! Every REST read is conditional ([`Github::get`]), so an unchanged repository costs only 304s. GraphQL fills what
+//! Every REST read is conditional ([`Github::get`]), so an unchanged repository costs only 304s. GitHub's 404s have no
+//! ETag, so a missing rules or review settings file is remembered with the commit it's missing at, and not asked for
+//! again until the default branch moves ([`Reader::file`]). GraphQL fills what
 //! REST lacks (review decision, unresolved threads, reviewers' write access, required checks, force pushes onto the
-//! head), once per pull request whose REST reads changed, or 10 minutes after its last GraphQL read.
+//! head), once per pull request whose REST reads changed, whose last read failed partway or that was read again before a
+//! merge, or 10 minutes after its last GraphQL read.
+//!
+//! Without a rules file there is nothing to judge, only a check run saying so: then a pull request is just its head
+//! commit from the list and the App's own check run ([`PrReader::head_only`]).
 //!
 //! Every fact about the code is read for the head sha `/pulls/{n}` gave, so a push mid-read can't mix two heads:
 //! changed files and diffs come from `compare/{base sha}...{head}` (or, when it lists 300 and may be cut short,
@@ -40,7 +46,8 @@ pub struct RepoRead {
     pub rules: RulesFile,
     /// The review settings file on the default branch.
     pub settings: SettingsFile,
-    /// Open pull requests, by number, but those that couldn't be read.
+    /// Open pull requests, by number, but those that couldn't be read. When `rules` is Missing, each one's snapshot
+    /// holds only its head.
     pub prs: Vec<PrRead>,
     /// Each pull request left out of `prs`: its number, and a line saying which and why.
     pub errors: Vec<(u64, String)>,
@@ -91,17 +98,25 @@ pub struct OwnCheck {
     pub text: String,
 }
 
-/// Reads repositories, remembering each pull request's GraphQL facts between polls.
+/// Reads repositories, remembering each pull request's GraphQL facts and which files are missing between polls.
 #[derive(Default)]
 pub struct Reader {
     /// (`owner/name`, number) -> when GraphQL was read, and what it said.
     graphql: HashMap<(String, u64), (i64, graphql::Extras)>,
+    /// (`owner/name`, path) of each file missing when last read -> the commit it's known to be missing at, if any.
+    missing: HashMap<(String, &'static str), Option<String>>,
 }
 
 impl Reader {
     /// A reader with nothing remembered.
     pub fn new() -> Reader {
         Reader::default()
+    }
+
+    /// Forgets pull request `n`'s GraphQL facts, so its next read asks for them. For after a [`recheck`]: that took
+    /// any changed REST reply, and the next poll would see it as unchanged.
+    pub fn forget(&mut self, repo: &str, n: u64) {
+        self.graphql.remove(&(repo.to_string(), n));
     }
 
     /// Reads `repo` (`owner/name`) as an installation. `bot_login` is the App's (`<slug>[bot]`), to tell its own check
@@ -123,36 +138,36 @@ impl Reader {
             .as_str()
             .ok_or_else(|| Error::Decode(format!("{repo} has no default branch")))?
             .to_string();
-        let contents = |path: &str| {
-            let at = format!(
-                "/repos/{repo}/contents/{path}?ref={}",
-                encode(&default_branch)
-            );
-            match gh.get(auth, &at) {
-                Ok(reply) => Ok(Some(reply.body)),
-                Err(Error::Status { status: 404, .. }) => Ok(None),
-                Err(e) => Err(e),
-            }
-        };
-        let rules = contents(RULES_PATH)?.map_or(RulesFile::Missing, |b| rest::rules_file(&b));
-        let settings =
-            contents(SETTINGS_PATH)?.map_or(SettingsFile::Missing, |b| rest::settings_file(&b));
+        let mut tip = Tip::Unread;
+        let mut rules = self.file(gh, auth, repo, &default_branch, &mut tip, RULES_PATH)?;
+        let at_tip = matches!(tip, Tip::At(_));
+        let settings = self.file(gh, auth, repo, &default_branch, &mut tip, SETTINGS_PATH)?;
+        // The settings are the branch's then, which may have moved on from the commit the rules were read at.
+        if at_tip && matches!(tip, Tip::Unusable) {
+            rules = self.file(gh, auth, repo, &default_branch, &mut tip, RULES_PATH)?;
+        }
+        let rules = rules.map_or(RulesFile::Missing, |b| rest::rules_file(&b));
+        let settings = settings.map_or(SettingsFile::Missing, |b| rest::settings_file(&b));
         let (list, _) = gh.get_all(
             auth,
             &format!("/repos/{repo}/pulls?state=open&per_page=100"),
         )?;
-        let mut numbers = list
-            .iter()
-            .map(|pr| {
-                pr["number"]
-                    .as_u64()
-                    .ok_or_else(|| Error::Decode(format!("a pull request in {repo} has no number")))
-            })
-            .collect::<Result<Vec<u64>, Error>>()?;
-        numbers.sort_unstable();
-        numbers.dedup();
-        self.graphql
-            .retain(|(r, n), _| r != repo || numbers.binary_search(n).is_ok());
+        let mut open =
+            list.iter()
+                .map(|pr| {
+                    pr["number"].as_u64().map(|n| (n, pr)).ok_or_else(|| {
+                        Error::Decode(format!("a pull request in {repo} has no number"))
+                    })
+                })
+                .collect::<Result<Vec<(u64, &Value)>, Error>>()?;
+        open.sort_by_key(|(n, _)| *n);
+        open.dedup_by_key(|(n, _)| *n);
+        // `head_only` reads check runs without reading GraphQL again when they changed, and the next read sees them
+        // as unchanged: facts kept past it could name yesterday's required checks once a rules file is added.
+        let no_rules = rules == RulesFile::Missing;
+        self.graphql.retain(|(r, n), _| {
+            r != repo || (!no_rules && open.binary_search_by_key(n, |(n, _)| *n).is_ok())
+        });
         let mut read = PrReader {
             gh,
             auth,
@@ -163,8 +178,12 @@ impl Reader {
         };
         let mut prs = Vec::new();
         let mut errors = Vec::new();
-        for &n in &numbers {
-            match read.pr(&mut self.graphql, n) {
+        for (n, listed) in open {
+            let pr = match no_rules {
+                true => read.head_only(n, listed),
+                false => read.pr(&mut self.graphql, n),
+            };
+            match pr {
                 Ok(pr) => prs.push(pr),
                 Err(e) => errors.push((n, format!("Can't read pull request #{n} in {repo}: {e}"))),
             }
@@ -176,6 +195,93 @@ impl Reader {
             prs,
             errors,
         })
+    }
+
+    /// `path`'s contents reply on `branch`, the default branch; `None` when the file is missing.
+    ///
+    /// A file that was missing last time is looked for at the branch's tip commit: still missing while the tip is a
+    /// commit it's known to be missing at, else read at that commit, never at the branch, which may have moved since.
+    /// Only GitHub's plain "Not Found" says a commit lacks the file: a commit GitHub doesn't know yet is a 404 too.
+    /// With no usable tip, the file is read at the branch and nothing is known of any commit.
+    fn file(
+        &mut self,
+        gh: &Github,
+        auth: Auth,
+        repo: &str,
+        branch: &str,
+        tip: &mut Tip,
+        path: &'static str,
+    ) -> Result<Option<Value>, Error> {
+        // `Err` holds the message of a 404.
+        let read = |at: &str| {
+            let url = format!("/repos/{repo}/contents/{path}?ref={}", encode(at));
+            match gh.get(auth, &url) {
+                Ok(reply) => Ok(Ok(reply.body)),
+                Err(Error::Status {
+                    status: 404,
+                    message,
+                }) => Ok(Err(message)),
+                Err(e) => Err(e),
+            }
+        };
+        let key = (repo.to_string(), path);
+        if let Some(missing_at) = self.missing.get(&key) {
+            if matches!(tip, Tip::Unread) {
+                *tip = Tip::read(gh, auth, repo, branch);
+            }
+            if let Tip::At(sha) = &*tip {
+                if missing_at.as_ref() == Some(sha) {
+                    return Ok(None);
+                }
+                match read(sha)? {
+                    Ok(body) => {
+                        self.missing.remove(&key);
+                        return Ok(Some(body));
+                    }
+                    Err(message) if message == "Not Found" => {
+                        self.missing.insert(key, Some(sha.clone()));
+                        return Ok(None);
+                    }
+                    // Both files at the branch then, not one of them at an older commit.
+                    Err(_) => *tip = Tip::Unusable,
+                }
+            }
+        }
+        match read(branch)? {
+            Ok(body) => {
+                self.missing.remove(&key);
+                Ok(Some(body))
+            }
+            Err(_) => {
+                self.missing.insert(key, None);
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// The default branch's tip commit in one poll of one repository, read once and only for a file missing last time.
+enum Tip {
+    /// Not asked for yet.
+    Unread,
+    /// Its sha.
+    At(String),
+    /// GitHub didn't say, or doesn't know the commit yet.
+    Unusable,
+}
+
+impl Tip {
+    fn read(gh: &Github, auth: Auth, repo: &str, branch: &str) -> Tip {
+        match gh.get(
+            auth,
+            &format!("/repos/{repo}/git/ref/heads/{}", encode(branch)),
+        ) {
+            Ok(reply) => match rest::text(&reply.body["object"]["sha"]) {
+                "" => Tip::Unusable,
+                sha => Tip::At(sha.to_string()),
+            },
+            Err(_) => Tip::Unusable,
+        }
     }
 }
 
@@ -246,21 +352,55 @@ impl PrReader<'_> {
         self.pr_from(cache, n, pull)
     }
 
-    /// The rest of [`PrReader::pr`], from `pull`, the `/pulls/{n}` reply.
+    /// Pull request `n` as far as a repository without a rules file needs it, from `listed`, its entry in the list:
+    /// its head and the App's own check run there. Every other fact is left unknown.
+    fn head_only(&self, n: u64, listed: &Value) -> Result<PrRead, Error> {
+        let head = self.head(n, listed)?;
+        let (runs, _) = self.gh.get_all(self.auth, &self.check_runs_path(&head))?;
+        let (_, own_check) = rest::check_runs(&runs, self.bot_login, &graphql::Extras::default());
+        Ok(PrRead {
+            number: n,
+            snapshot: Snapshot {
+                head,
+                ..Snapshot::default()
+            },
+            patches: Vec::new(),
+            own_check,
+            base_sha: String::new(),
+            merge_base: String::new(),
+        })
+    }
+
+    /// The head commit of `pull`, pull request `n`.
+    fn head(&self, n: u64, pull: &Value) -> Result<String, Error> {
+        match rest::text(&pull["head"]["sha"]) {
+            "" => Err(Error::Decode(format!(
+                "pull request {n} in {} has no head commit",
+                self.repo
+            ))),
+            sha => Ok(sha.to_string()),
+        }
+    }
+
+    fn check_runs_path(&self, head: &str) -> String {
+        format!(
+            "/repos/{}/commits/{head}/check-runs?per_page=100",
+            self.repo
+        )
+    }
+
+    /// The rest of [`PrReader::pr`], from `pull`, the `/pulls/{n}` reply. When it fails before the GraphQL facts are
+    /// known to be current, `cache` forgets them: a changed REST reply it already took is unchanged to the next read.
     fn pr_from(
         &mut self,
         cache: &mut HashMap<(String, u64), (i64, graphql::Extras)>,
         n: u64,
         pull: Reply,
     ) -> Result<PrRead, Error> {
+        let key = (self.repo.to_string(), n);
+        let known = cache.remove(&key);
         let base = format!("/repos/{}", self.repo);
-        let head = rest::text(&pull.body["head"]["sha"]).to_string();
-        if head.is_empty() {
-            return Err(Error::Decode(format!(
-                "pull request {n} in {} has no head commit",
-                self.repo
-            )));
-        }
+        let head = self.head(n, &pull.body)?;
         let base_sha = rest::text(&pull.body["base"]["sha"]).trim();
         if base_sha.is_empty() {
             return Err(Error::Decode(format!(
@@ -293,19 +433,22 @@ impl PrReader<'_> {
         };
         let reviews = all(format!("{base}/pulls/{n}/reviews?per_page=100"))?;
         let comments = all(format!("{base}/issues/{n}/comments?per_page=100"))?;
-        let runs = all(format!("{base}/commits/{head}/check-runs?per_page=100"))?;
+        let runs = all(self.check_runs_path(&head))?;
         let statuses = all(format!("{base}/commits/{head}/statuses?per_page=100"))?;
         let suites = all(format!("{base}/commits/{head}/check-suites?per_page=100"))?;
 
-        let key = (self.repo.to_string(), n);
-        let due = cache.get(&key).is_none_or(|(at, extras)| {
-            fresh || self.now - at >= GRAPHQL_EVERY || extras.head.as_deref() != Some(head.as_str())
+        let known = known.filter(|(at, extras)| {
+            !fresh && self.now - at < GRAPHQL_EVERY && extras.head.as_deref() == Some(head.as_str())
         });
-        if due {
-            let extras = graphql::read(self.gh, self.auth, self.repo, n, &head)?;
-            cache.insert(key.clone(), (self.now, extras));
-        }
-        let (_, extras) = &cache[&key];
+        let current = match known {
+            Some(known) => known,
+            None => (
+                self.now,
+                graphql::read(self.gh, self.auth, self.repo, n, &head)?,
+            ),
+        };
+        // Before the role lookups: one that keeps failing mustn't cost a GraphQL query per poll.
+        let (_, extras) = &*cache.entry(key).or_insert(current);
 
         let statuses = rest::newest_statuses(&statuses);
         let mut maintainers = HashMap::new();

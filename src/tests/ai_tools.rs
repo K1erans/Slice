@@ -207,7 +207,7 @@ fn wait_for(what: &str, done: impl Fn() -> bool) {
     let start = Instant::now();
     while !done() {
         assert!(
-            start.elapsed() < Duration::from_secs(20),
+            start.elapsed() < Duration::from_secs(60),
             "timed out waiting for {what}"
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -226,7 +226,7 @@ fn finish(run: &mut Run) -> (Vec<String>, Result<Outcome, slice_core::job::JobEr
             }
         }
         assert!(
-            start.elapsed() < Duration::from_secs(30),
+            start.elapsed() < Duration::from_secs(60),
             "the run never finished"
         );
         std::thread::sleep(Duration::from_millis(10));

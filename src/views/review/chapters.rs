@@ -296,6 +296,9 @@ pub(super) fn follow_reveal(s: &mut State, tx: &mut Tx) {
 /// The field takes focus at once (through its model), so typed letters go into
 /// it and never reach the review's J / K / H / L / W keys.
 pub fn open_chapter_comment(s: &mut State, ci: usize) {
+    if let Some((old_ci, _)) = s.review_ui.chapters.section_draft {
+        super::drafts::keep(s, super::drafts::Which::Chapter(old_ci));
+    }
     let ui = &mut s.review_ui.chapters;
     ui.section_draft = Some((ci, None));
     ui.section_text = focused(TextEdit::default());
@@ -327,6 +330,9 @@ const GLOBAL_COMPOSER: &str = "review/global/composer";
 
 fn edit_chapter_comment(s: &mut State, id: u64) {
     let Some(c) = s.review.as_ref().and_then(|r| r.section_comments.iter().find(|c| c.id == id)).cloned() else { return };
+    if let Some((old_ci, _)) = s.review_ui.chapters.section_draft {
+        super::drafts::keep(s, super::drafts::Which::Chapter(old_ci));
+    }
     let ui = &mut s.review_ui.chapters;
     ui.section_draft = Some((c.section, Some(id)));
     ui.section_text = focused(TextEdit::new(&c.text));
@@ -368,6 +374,7 @@ fn delete_chapter_comment(s: &mut State, id: u64) {
 
 /// Open the "Comment on the whole change" composer (on the Briefing's Global comment tab).
 pub fn open_global_comment(s: &mut State) {
+    super::drafts::keep(s, super::drafts::Which::Global);
     let ui = &mut s.review_ui.chapters;
     ui.global_draft = Some(None);
     ui.global_text = focused(TextEdit::default());
@@ -376,6 +383,7 @@ pub fn open_global_comment(s: &mut State) {
 
 fn edit_global_comment(s: &mut State, id: u64) {
     let Some(c) = s.review.as_ref().and_then(|r| r.global_comments.iter().find(|c| c.id == id)).cloned() else { return };
+    super::drafts::keep(s, super::drafts::Which::Global);
     let ui = &mut s.review_ui.chapters;
     ui.global_draft = Some(Some(id));
     ui.global_text = focused(TextEdit::new(&c.text));
@@ -1799,5 +1807,32 @@ mod tests {
         rt.click("review/wb/misread/anyway");
         run(&mut rt, 0.2);
         assert_eq!(frame::current(&rt.state).0, Stop::Card(1));
+    }
+
+    #[test]
+    fn another_chapters_composer_keeps_the_half_written_comment() {
+        let mut rt = rt();
+        rt.click("review/card/0/comment");
+        run(&mut rt, 0.2);
+        type_text(&mut rt, "Half a thought on chapter one");
+        assert_eq!(
+            rt.state.review_ui.chapters.section_text.text,
+            "Half a thought on chapter one"
+        );
+        rt.update(|s, _| frame::go(s, Stop::Card(1), 0));
+        run(&mut rt, 0.2);
+        rt.click("review/card/1/comment");
+        run(&mut rt, 0.2);
+        assert_eq!(rt.state.review_ui.chapters.section_draft, Some((1, None)));
+        rt.update(|s, _| frame::go(s, Stop::Card(0), 0));
+        run(&mut rt, 0.2);
+        rt.click("review/card/0/comment");
+        run(&mut rt, 0.2);
+        assert_eq!(rt.state.review_ui.chapters.section_draft, Some((0, None)));
+        assert_eq!(
+            rt.state.review_ui.chapters.section_text.text,
+            "Half a thought on chapter one",
+            "chapter one's text is back"
+        );
     }
 }

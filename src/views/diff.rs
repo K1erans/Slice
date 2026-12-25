@@ -22,6 +22,7 @@ pub mod select;
 pub mod syntax;
 
 use std::collections::HashMap;
+use std::hash::Hash;
 
 use rune::{Color, Cursor, El, Span, col, row, text};
 use rune_kit::Kit;
@@ -189,6 +190,14 @@ pub fn stat_bar(adds: usize, dels: usize) -> El {
 /// Just the hunks of [`file_diff`], without the header.
 pub fn hunks(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, k: &Kit) -> El {
     hunks_with(s, key, diff, mode, None, k)
+}
+
+/// Everything [`hunks`] draws from, as the version of a `rune::memo` around it. Anything
+/// new it reads must join this, or the page keeps showing the old diff.
+pub fn hunks_version(s: &State, diff: &FileDiff, mode: DiffMode) -> impl Hash {
+    let id = model::file_id(diff);
+    // `is_local` picks the words for a diff without hunks.
+    (id, mode, revealed(s, id), crate::theme::generation(), DISPLAY.with(|d| d.get()), s.is_local())
 }
 
 /// The hunks, with expanders around them and, with `comments`, selectable line

@@ -495,6 +495,7 @@ mod ai_tools;
 mod ai_rereview;
 pub(crate) mod ai_ui;
 mod history_ui;
+mod history_list;
 mod automations_conditions;
 
 #[test]

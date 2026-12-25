@@ -2205,10 +2205,10 @@ rules:
     assert_eq!(statuses(&rt), expected);
     // Only the queue asks for these; the inbox reads beside it.
     let calls = gh_calls();
-    let (count, peak, wall) = overlap(&calls, |e| e.contains("/compare/") || e.contains("/check-suites"));
+    let (count, peak) = overlap(&calls, |e| e.contains("/compare/") || e.contains("/check-suites"));
     let (roles, ..) = overlap(&calls, |e| e.contains("/collaborators/"));
     println!(
-        "queue read: {} gh calls in all, {roles} about roles, {count} watched, peak {peak}, {wall:?}",
+        "queue read: {} gh calls in all, {roles} about roles, {count} watched, peak {peak}",
         calls.len() / 2
     );
     assert_eq!(count, 40);
@@ -2253,36 +2253,33 @@ fn slow_gh(secs: &str) {
         Path::new("gh"),
         &format!(
             "#!/bin/sh
-echo \"+ $(date +%s%N) $6\" >> calls
+echo \"+ $6\" >> calls
 sleep {secs}
 code=0
 ./gh-fixture \"$@\" || code=$?
-echo \"- $(date +%s%N) $6\" >> calls
+echo \"- $6\" >> calls
 exit $code
 "
         ),
     );
 }
 
-/// Each logged start (`true`) and end of a `gh` call: when, in nanoseconds, and its endpoint.
-fn gh_calls() -> Vec<(bool, u64, String)> {
+/// Each logged start (`true`) and end of a `gh` call, in order, and its endpoint.
+fn gh_calls() -> Vec<(bool, String)> {
     fs::read_to_string("calls")
         .unwrap_or_default()
         .lines()
         .map(|line| {
-            let mut parts = line.splitn(3, ' ');
-            let start = parts.next() == Some("+");
-            let at = parts.next().unwrap().parse().unwrap();
-            (start, at, parts.next().unwrap().to_owned())
+            let (mark, endpoint) = line.split_once(' ').unwrap();
+            (mark == "+", endpoint.to_owned())
         })
         .collect()
 }
 
-/// Of the calls whose endpoint is `watched`: how many, the most at once, and from the first start to the last end.
-fn overlap(calls: &[(bool, u64, String)], watched: impl Fn(&str) -> bool) -> (usize, usize, Duration) {
+/// Of the calls whose endpoint is `watched`: how many, and the most at once.
+fn overlap(calls: &[(bool, String)], watched: impl Fn(&str) -> bool) -> (usize, usize) {
     let (mut count, mut now, mut peak) = (0, 0, 0);
-    let watched: Vec<_> = calls.iter().filter(|(_, _, e)| watched(e)).collect();
-    for (start, _, _) in &watched {
+    for (start, _) in calls.iter().filter(|(_, e)| watched(e)) {
         if *start {
             count += 1;
             now += 1;
@@ -2291,9 +2288,5 @@ fn overlap(calls: &[(bool, u64, String)], watched: impl Fn(&str) -> bool) -> (us
             now -= 1;
         }
     }
-    let wall = match (watched.first(), watched.last()) {
-        (Some(first), Some(last)) => Duration::from_nanos(last.1 - first.1),
-        _ => Duration::ZERO,
-    };
-    (count, peak, wall)
+    (count, peak)
 }

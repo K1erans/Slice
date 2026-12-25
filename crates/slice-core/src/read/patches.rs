@@ -80,7 +80,11 @@ pub(super) fn stash(root: &Path, sha: &str, budget: &mut usize) -> Result<Vec<Fi
     Ok(files)
 }
 
-pub(super) fn load_changes(root: &Path, changes: &mut [Entry]) -> Result<()> {
+pub(super) fn load_changes(
+    root: &Path,
+    changes: &mut [Entry],
+    unreadable: &HashSet<String>,
+) -> Result<()> {
     let mut by_path: HashMap<_, _> = changes.iter_mut().map(|e| (e.path.clone(), e)).collect();
     if by_path.values().any(|e| e.staged.is_some()) {
         for diff in read(root, &["diff", "--cached", "--diff-filter=u"], &["--"])? {
@@ -92,12 +96,38 @@ pub(super) fn load_changes(root: &Path, changes: &mut [Entry]) -> Result<()> {
     }
     // --ours avoids combined patches for conflicts. Their working file is
     // compared with stage two and can also be reviewed in the conflict view.
-    if by_path.values().any(|e| e.unstaged.is_some()) {
-        for diff in read(root, &["diff", "--ours", "--diff-filter=u"], &["--"])? {
-            let entry = by_path
-                .get_mut(&diff.path)
-                .ok_or("The worktree changed. Refresh to try again.")?;
-            entry.unstaged = Some(diff);
+    // Skip worktree files this user cannot open so Git does not abort the whole load.
+    if unreadable.is_empty() {
+        if by_path.values().any(|e| e.unstaged.is_some()) {
+            for diff in read(root, &["diff", "--ours", "--diff-filter=u"], &["--"])? {
+                let entry = by_path
+                    .get_mut(&diff.path)
+                    .ok_or("The worktree changed. Refresh to try again.")?;
+                entry.unstaged = Some(diff);
+            }
+        }
+    } else {
+        let paths: Vec<String> = by_path
+            .values()
+            .filter(|e| e.unstaged.is_some() && !unreadable.contains(&e.path))
+            .map(|e| e.path.clone())
+            .collect();
+        let mut budget = TOTAL_BYTES;
+        for chunk in paths.chunks(200) {
+            let mut tail = Vec::with_capacity(1 + chunk.len());
+            tail.push("--");
+            tail.extend(chunk.iter().map(String::as_str));
+            for mut diff in read(root, &["diff", "--ours", "--diff-filter=u"], &tail)? {
+                if !fits(&diff.unified, budget) {
+                    diff.unified = LARGE.into();
+                } else {
+                    budget -= json_len(&diff.unified);
+                }
+                let entry = by_path
+                    .get_mut(&diff.path)
+                    .ok_or("The worktree changed. Refresh to try again.")?;
+                entry.unstaged = Some(diff);
+            }
         }
     }
     Ok(())

@@ -99,7 +99,8 @@ impl RepoName {
     }
 }
 
-/// A GitHub login (`A-Z a-z 0-9 -`, at most 39): who paused, as the log and banner show it. Safe as a shell word.
+/// A GitHub login (`A-Z a-z 0-9 -`, at most 39, and `_` before an Enterprise Managed User's short code): who paused,
+/// as the log and banner show it. Safe as a shell word.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Login(String);
 
@@ -107,8 +108,8 @@ impl Login {
     pub fn parse(s: &str) -> Result<Login, String> {
         let ok = !s.is_empty()
             && s.len() <= 39
-            && !s.starts_with('-')
-            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            && !s.starts_with(['-', '_'])
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
         if ok {
             Ok(Login(s.to_string()))
         } else {

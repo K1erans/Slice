@@ -243,6 +243,19 @@ impl MergeQueue {
         self.work.read.is_some()
     }
 
+    /// Inbox pull request `pr`'s changed files at its head, as the last read found them. `None`: not read, too many
+    /// for GitHub to list, the pull request was pushed to or retargeted since, or the last read failed.
+    pub(crate) fn files_of(&self, pr: &PullRequest) -> Option<&[github::FilePatch]> {
+        let current = |e: &&Entry| e.number == pr.number && e.snap.base == pr.base;
+        self.entries
+            .iter()
+            .find(current)
+            .filter(|_| self.error.is_none())?;
+        let base = &self.work.beside.get(&pr.number)?.base;
+        let files = self.work.cache.head_files(pr.number, &pr.head_sha, base)?;
+        files.changed.is_some().then_some(&files.patches)
+    }
+
     /// Slice is scoring personal Jev statements on pull request `n`.
     pub fn jev_running(&self, n: u32) -> bool {
         self.work.jev.running(n)

@@ -193,7 +193,8 @@ fn suggestions(opened: Opened) {
     assert_eq!(rt.state.github.error, None);
     assert_eq!(last()["comments"][0]["body"], "```suggestion\n```");
 
-    // A merged PR is read-only: no suggestion.
+    // A merged PR is read-only: no suggestion. The list read after the review would bring the open row back.
+    after_write::idle(&mut rt);
     rt.update(|s, _| s.github.live.as_mut().unwrap().prs[0].state = crate::state::PrState::Merged);
     pick(&mut rt, Side::Additions, "");
     assert!(rt.find("prs/line-composer/suggest").is_none());

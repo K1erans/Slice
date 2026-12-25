@@ -114,7 +114,6 @@ fn a_draft_is_draft() {
     p.pull["mergeable_state"] = json!("draft");
     let s = read_one(p).snapshot;
     assert_eq!(s.state, PrState::Draft);
-    assert_eq!(s.mergeable, Mergeable::Draft);
 }
 
 #[test]

@@ -17,7 +17,7 @@ fn a_second_read_of_an_unchanged_repository_costs_only_304s() {
         "creator": {"login": "kk"}, "updated_at": "2026-12-19T02:00:00Z"}]);
     let fake = FakeGithub::start();
     serve(&fake, Some(VALID_RULES), &[reviewed, pr(2)]);
-    // A missing settings file is a 404 each time (GitHub sends no ETag with one), so serve one.
+    // A missing settings file is a 404 for the first reads (GitHub sends no ETag with one), so serve one.
     fake.route(
         "GET",
         "/repos/o/r/contents/.github/slice-review.yml?ref=main",
@@ -212,7 +212,7 @@ fn a_pull_request_with_no_head_or_a_graphql_error_is_left_out() {
 }
 
 /// A check run `ci` on `p`'s head, which the head's GraphQL rollup says is required.
-fn with_required_ci(mut p: Pr) -> Pr {
+pub(super) fn with_required_ci(mut p: Pr) -> Pr {
     p.runs = json!({"total_count": 1, "check_runs": [{
         "id": 7, "name": "ci", "head_sha": "h1", "status": "completed", "conclusion": "success",
         "started_at": "2026-12-19T01:00:00Z", "completed_at": "2026-12-19T01:05:00Z",

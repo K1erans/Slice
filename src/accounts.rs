@@ -14,7 +14,7 @@ use std::thread;
 use crate::local::Backend;
 use crate::remote::{Client, Host};
 use crate::state::{Route, SettingsTab, State};
-use crate::views::add_repo::{self, AddTab};
+use crate::views::add_repo::{self, AddTab, remote::RemoteMode};
 use rune::Tx;
 use rune_kit::{CopyButtonState, SelectState};
 use serde::{Deserialize, Serialize};
@@ -655,9 +655,16 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         a.check_host(host);
     }
     let welcome = s.route == Route::Welcome;
+    let host_flow = matches!(a.flow, Flow::HostSignIn { .. } | Flow::HostTerminal { .. });
+    let shows_host_signin = s.route == Route::Review
+        || (matches!(s.route, Route::PullRequests(_))
+            && s.prs_ui.tab == crate::views::pull_requests::PrTab::Tools);
+    let keep_flow = welcome
+        || s.route == Route::Settings(SettingsTab::Account)
+        || (host_flow && shows_host_signin);
     let mut changed = a.copy.poll(now);
     let mut browser_error = None;
-    if !welcome && s.route != Route::Settings(SettingsTab::Account) && a.flow != Flow::Idle {
+    if !keep_flow && a.flow != Flow::Idle {
         a.end_attempt();
         changed = true;
     }
@@ -769,7 +776,12 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     }
     let listing = (welcome && a.step == Step::Repository)
-        || (s.add_repo_ui.open && s.add_repo_ui.tab == AddTab::Clone);
+        || (s.add_repo_ui.open
+            && match s.add_repo_ui.tab {
+                AddTab::Clone => true,
+                AddTab::Remote => s.add_repo_ui.remote == RemoteMode::Clone,
+                _ => false,
+            });
     if !listing && a.repos != Repositories::Idle {
         a.stop(Task::Repos);
         a.repos = Repositories::Idle;

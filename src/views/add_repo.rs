@@ -18,7 +18,7 @@ use crate::state::*;
 use crate::theme::{self, colors, size, ty};
 use crate::ui;
 
-mod remote;
+pub(crate) mod remote;
 
 /// Which tab of the dialog is showing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

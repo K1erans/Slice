@@ -343,38 +343,55 @@ pub(crate) fn mirror(s: &mut State, n: u32, lines: Vec<(u64, Inline)>, body: Str
     let ui = &mut s.prs_ui;
     let record = ui.records.get_mut(&n).expect("connected");
     let old = std::mem::take(&mut record.guide.lines);
+    let mut dirty = false;
     for (id, _) in &old {
         if !lines.iter().any(|(new, _)| new == id) {
+            let before = record.notes.len();
             record.notes.retain(|note| note.guide != Some(*id));
+            dirty |= record.notes.len() != before;
         }
     }
-    for (id, line) in &lines {
-        if old.iter().any(|(was, before)| was == id && same_line(before, line)) {
+    let mut mirrored = Vec::with_capacity(lines.len());
+    for (id, line) in lines {
+        if old.iter().any(|(was, before)| *was == id && same_line(before, &line)) {
+            mirrored.push((id, line));
             continue;
         }
-        let at = record.notes.iter().position(|note| note.guide == Some(*id));
+        let at = record.notes.iter().position(|note| note.guide == Some(id));
         let Some(f) = files.iter().find(|f| f.path == line.path) else {
+            // Keep any existing note and leave a new comment unmirrored while its file is absent,
+            // so a temporary blank file list never causes take_reader_changes to delete it.
             if let Some(at) = at {
-                record.notes.remove(at);
+                mirrored.push((id, record.notes[at].line.clone()));
             }
             continue;
         };
         let mut note = progress::Note::new(line.clone(), f);
-        note.guide = Some(*id);
+        note.guide = Some(id);
         match at {
             Some(at) => record.notes[at] = note,
             None => record.notes.push(note),
         }
+        mirrored.push((id, line));
+        dirty = true;
     }
-    record.guide.lines = lines;
+    dirty |= mirrored.len() != old.len()
+        || mirrored
+            .iter()
+            .zip(&old)
+            .any(|(a, b)| a.0 != b.0 || !same_line(&a.1, &b.1));
+    record.guide.lines = mirrored;
     if record.guide.body != body {
         let summary = splice(&ui.review.text, &record.guide.body, &body);
         if summary != ui.review.text {
             ui.review.replace_text(&summary);
         }
         record.guide.body = body;
+        dirty = true;
     }
-    progress::save(s, n);
+    if dirty {
+        progress::save(s, n);
+    }
 }
 
 /// What the reader did in PR `n`'s pending review since the guide last mirrored into it, for
@@ -561,5 +578,73 @@ mod tests {
         assert_eq!(splice("Rewritten by hand", "A", ""), "Rewritten by hand", "nothing to take out");
         assert_eq!(splice("Rewritten by hand", "A", "B"), "Rewritten by hand\n\nB", "a changed block is added");
         assert_eq!(splice("  \n", "", "A"), "A", "a blank summary is no summary");
+    }
+
+    #[test]
+    fn a_guide_comment_written_while_a_file_is_absent_survives_when_the_file_returns() {
+        let mut s = State::new();
+        super::super::scene_live_list(&mut s);
+        let n = 1482;
+        s.prs_ui.records.entry(n).or_default();
+        assert!(connected(&s, n), "setup: PR detail loaded with a pending record");
+
+        let existing = crate::github::Inline {
+            body: "Initial note.".into(),
+            path: crate::mock_guide::CLIENT.into(),
+            left: false,
+            start: 28,
+            end: 28,
+        };
+        mirror(&mut s, n, vec![(1, existing.clone())], String::new());
+        assert_eq!(s.prs_ui.notes(n).len(), 1);
+
+        let saved_files = s
+            .github
+            .live
+            .as_mut()
+            .unwrap()
+            .prs
+            .iter_mut()
+            .find(|p| p.number == n)
+            .map(|p| std::mem::take(&mut p.files))
+            .unwrap();
+        let edited = crate::github::Inline {
+            body: "Edited while files absent.".into(),
+            ..existing
+        };
+        let added = crate::github::Inline {
+            body: "Check idempotency key.".into(),
+            path: crate::mock_guide::CLIENT.into(),
+            left: false,
+            start: 29,
+            end: 30,
+        };
+        mirror(
+            &mut s,
+            n,
+            vec![(1, edited.clone()), (2, added.clone())],
+            String::new(),
+        );
+        assert_eq!(s.prs_ui.notes(n).len(), 1, "existing note is kept, not removed");
+
+        s.github
+            .live
+            .as_mut()
+            .unwrap()
+            .prs
+            .iter_mut()
+            .find(|p| p.number == n)
+            .unwrap()
+            .files = saved_files;
+
+        let unsent = std::collections::BTreeSet::from([1, 2]);
+        let changes = take_reader_changes(&mut s, n, &unsent, || 99);
+        assert!(changes.removed.is_empty(), "neither comment looks removed");
+        assert!(changes.edited.is_empty(), "existing note does not look reader-edited");
+
+        mirror(&mut s, n, vec![(1, edited.clone()), (2, added)], String::new());
+        assert_eq!(s.prs_ui.notes(n).len(), 2);
+        assert_eq!(s.prs_ui.notes(n)[0].line.body, edited.body);
+        assert_eq!(s.prs_ui.notes(n)[1].guide, Some(2));
     }
 }

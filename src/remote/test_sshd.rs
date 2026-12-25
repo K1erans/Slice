@@ -18,7 +18,7 @@ pub fn server_binary() -> &'static Path {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY.get_or_init(|| {
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/remote-tests");
-        let status = Command::new(option_env!("CARGO").unwrap_or("cargo"))
+        let built = Command::new(option_env!("CARGO").unwrap_or("cargo"))
             .args([
                 "build",
                 "--locked",
@@ -31,9 +31,13 @@ pub fn server_binary() -> &'static Path {
             ])
             .arg(&target)
             .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .status()
+            .output()
             .expect("cargo runs");
-        assert!(status.success(), "building slice-server failed");
+        assert!(
+            built.status.success(),
+            "building slice-server failed: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
         target.join("debug/slice-server")
     })
 }

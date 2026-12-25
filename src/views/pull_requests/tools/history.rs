@@ -200,10 +200,13 @@ fn read_layer(page: &mut Page, number: u32, again: bool, tx: &mut Tx) {
     if !again && page.layer_files.contains_key(&number) {
         return;
     }
-    let repo = repo.clone();
+    let Some(layer) = page.layers.iter().find(|l| l.number == number) else {
+        return;
+    };
+    let (repo, layer) = (repo.clone(), layer.clone());
     page.layer_files.insert(
         number,
-        spawn(move || history::layer_files(&repo, number), tx),
+        spawn(move || history::layer_files(&repo, &layer), tx),
     );
 }
 

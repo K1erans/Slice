@@ -1015,15 +1015,21 @@ fn a_steady_stream_of_wakes_for_one_repository_doesnt_hold_off_the_full_pass() {
     f.poll();
     let before = f.fake.requests_to("GET", "/app/installations").len();
     let (stop, thread) = wake_steadily(&f);
-    let mut full = 0;
+    let mut passes = Vec::new();
     let start = Instant::now();
-    while full < 5 && start.elapsed() < Duration::from_secs(20) {
+    while passes.len() < 5 && start.elapsed() < Duration::from_secs(20) {
         f.poller.step();
-        full = f.fake.requests_to("GET", "/app/installations").len() - before;
+        let full = f.fake.requests_to("GET", "/app/installations").len() - before;
+        if full > passes.len() {
+            passes.push(Instant::now());
+        }
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     thread.join().unwrap();
-    assert!(full >= 5, "{full} full passes in 20 s with a 150 ms interval");
+    assert_eq!(passes.len(), 5, "full passes in 20 s with a 150 ms interval");
+    // A busy machine may delay some passes, but not every one.
+    let quickest = passes.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+    assert!(quickest < Duration::from_secs(1), "{quickest:?} between passes");
 }
 
 #[test]

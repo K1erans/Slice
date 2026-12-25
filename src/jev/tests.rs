@@ -242,6 +242,10 @@ fn the_key_is_never_in_argv_or_environment() {
         "the key did arrive"
     );
     assert!(
+        std::path::Path::new("/proc/self/cmdline").exists(),
+        "this check needs /proc"
+    );
+    assert!(
         !seen[0].key_in_proc,
         "the key was visible in a process's argv or environment"
     );

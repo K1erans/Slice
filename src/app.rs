@@ -484,7 +484,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             && views::autowiki::on_key(s, ev, tx)
         {
             // So did AutoWiki, whose edits don't wait for GitHub.
-        } else if s.github.live.is_some() && !s.github.busy() && s.github.dialog.is_none() {
+        } else if s.github.live.is_some() && !s.github.held() && s.github.dialog.is_none() {
             if is("mod+3") || is("mod+4") {
                 views::pull_requests::filter(s, if is("mod+3") { PrFilter::WaitingOnYou } else { PrFilter::Yours }, tx);
             } else if is("mod+r") {

@@ -36,6 +36,7 @@ macro_rules! pair {
 }
 
 mod checks;
+mod click_while_loading;
 mod connect;
 mod detail;
 mod drafts;

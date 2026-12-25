@@ -89,7 +89,7 @@ fn queue_reads() -> usize {
 }
 
 /// Waits until neither the page, the refresh nor the merge queue is reading, in far less than a refresh interval.
-fn idle(rt: &mut Runtime<State>) {
+pub(super) fn idle(rt: &mut Runtime<State>) {
     let until = Instant::now() + Duration::from_secs(20);
     let mut quiet = 0;
     while quiet < 5 {

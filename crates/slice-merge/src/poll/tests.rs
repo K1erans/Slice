@@ -2655,3 +2655,118 @@ fn a_pull_request_with_more_files_than_github_lists_never_passes_on_jev() {
         JevState::Unreadable(TOO_MANY_FILES.into())
     );
 }
+
+// ---- archived repositories ----
+
+/// Lists `o/r` as the App's only repository, archived or not. As GitHub does, an archived one takes no writes.
+fn list_archived(fake: &FakeGithub, archived: bool) {
+    fake.route(
+        "GET",
+        "/installation/repositories",
+        200,
+        json!({"total_count": 1, "repositories": [{"full_name": REPO, "archived": archived}]}),
+    );
+    let (status, body) = match archived {
+        true => (
+            403,
+            json!({"message": "Repository was archived so is read-only."}),
+        ),
+        false => (201, json!({"id": 900})),
+    };
+    fake.route("POST", "/repos/o/r/check-runs", status, body.clone());
+    fake.route("PATCH", "/repos/o/r/check-runs/900", status, body);
+}
+
+/// The error the last full pass recorded for Slice.
+fn recorded_error(f: &Fixture) -> Option<String> {
+    let text = std::fs::read_to_string(f.state().join("status.json")).unwrap();
+    serde_json::from_str::<status::PollRecord>(&text)
+        .unwrap()
+        .error
+}
+
+#[test]
+fn an_archived_repository_costs_nothing_but_its_listing_and_isnt_an_error() {
+    let mut f = fixture(Some(AUTO_APPROVED), &[pr(1), pr(2)]);
+    list_archived(&f.fake, true);
+    f.poll();
+    f.poll();
+    let before = f.poller.github.requests();
+    let stats = f.poll();
+    let after = f.poller.github.requests();
+    let sent = after.sent - before.sent;
+    let charged = sent - (after.not_modified - before.not_modified);
+    // The installations and the installation's repositories, both 304s.
+    assert_eq!((sent, charged), (2, 0));
+    assert_eq!((stats.repos, stats.errors.len()), (0, 0));
+    assert_eq!(recorded_error(&f), None);
+}
+
+#[test]
+fn a_wake_for_an_archived_repository_is_dropped() {
+    let mut f = fixture(Some(AUTO_APPROVED), &[pr(1)]);
+    list_archived(&f.fake, true);
+    f.poller.interval = Duration::from_millis(400);
+    let start = Instant::now();
+    f.poll();
+    f.fake.clear_requests();
+    f.poller._sender.send(Wake::Repo(REPO.into())).unwrap();
+    // The step waits for the interval's full pass, and that pass is the only one.
+    assert_eq!(f.poller.step().repos, 0);
+    assert!(start.elapsed() >= Duration::from_millis(390));
+    assert_eq!(f.fake.requests_to("GET", "/app/installations").len(), 1);
+    assert!(f.poller.woken.is_empty());
+}
+
+#[test]
+fn a_repository_archived_between_passes_leaves_nothing_behind_and_unarchived_is_polled_again() {
+    let mut f = fixture(Some(AUTO_APPROVED), &[pr(1)]);
+    f.poll();
+    // Archived on GitHub while the poller still knows it as open: the post of a new text fails.
+    list_archived(&f.fake, true);
+    serve(&f.fake, Some(AUTO_APPROVED), &[pr(1).draft()]);
+    assert_eq!(f.poller.poll_once(Some(REPO)).errors.len(), 1);
+    f.fake
+        .route("GET", "/repos/o/r", 500, json!({"message": "Server Error"}));
+    assert_eq!(f.poller.poll_once(Some(REPO)).errors.len(), 1);
+    assert!(f.poller.errors.contains_key(REPO));
+    f.poller.woken.insert(REPO.into());
+
+    let stats = f.poll();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    assert_eq!(recorded_error(&f), None);
+    assert!(f.poller.prs.is_empty() && f.poller.errors.is_empty() && f.poller.woken.is_empty());
+    // Its heads can't move while it's archived: when each was first seen still holds.
+    assert!(f.poller.heads.see(REPO, 1, "h1", i64::MAX) < i64::MAX);
+
+    list_archived(&f.fake, false);
+    serve(&f.fake, Some(AUTO_APPROVED), &[pr(1).draft()]);
+    f.fake.clear_requests();
+    let stats = f.poll();
+    assert_eq!((stats.repos, stats.evaluations), (1, 1));
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    assert!(f.checks().last().unwrap().2.contains("Draft"));
+    // Wakes for it count again.
+    f.poller._sender.send(Wake::Repo(REPO.into())).unwrap();
+    f.fake.clear_requests();
+    assert_eq!(f.poller.step().repos, 1);
+    assert!(f.fake.requests_to("GET", "/app/installations").is_empty());
+}
+
+#[test]
+fn a_listing_that_fails_changes_nothing_about_which_repositories_are_archived() {
+    for path in ["/app/installations", "/installation/repositories"] {
+        for archived in [false, true] {
+            let mut f = fixture(Some(AUTO_APPROVED), &[pr(1)]);
+            list_archived(&f.fake, archived);
+            f.poll();
+            f.fake
+                .route("GET", path, 500, json!({"message": "Server Error"}));
+            let stats = f.poll();
+            assert_eq!(stats.repos, usize::from(!archived), "{path}");
+            assert_eq!(stats.errors.len(), 1, "{:?}", stats.errors);
+            assert_eq!(f.poller.installations.contains_key(REPO), !archived);
+            assert_eq!(f.poller.archived.contains_key(REPO), archived);
+        }
+    }
+}

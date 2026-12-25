@@ -477,3 +477,97 @@ fn next_after_merge(opened: Opened) {
     assert_eq!(calls().iter().filter(|c| *c == "PullRequest").count(), 1);
     assert_eq!(status(&rt, 43), MergeStatus::Clean);
 }
+
+/// The open list as GitHub answers its query: #42 and #43, without mergeStateStatus.
+fn list_without() {
+    let nodes = [42, 43].map(|n| {
+        let mut pr = pr_42();
+        pr["number"] = json!(n);
+        pr.as_object_mut().unwrap().remove("mergeStateStatus");
+        pr
+    });
+    gql(
+        "PullRequests",
+        json!({"data": {"repository": {"pullRequests": {"nodes": nodes}}}}),
+    );
+}
+
+one!(
+    the_list_without_a_merge_state_changes_nothing_opened,
+    listed_without
+);
+
+/// A row says unknown until its PR's own read lands. Only what that read says asks again, and no list read undoes it.
+fn listed_without(opened: Opened) {
+    list_without();
+    serve(43, "UNKNOWN");
+    let mut rt = opened_as(opened, "CLEAN");
+    assert_eq!(status(&rt, 43), MergeStatus::Unknown);
+    assert!(merge_on(&mut rt));
+    pass(&mut rt, 10.0);
+    assert_eq!(calls(), [""; 0], "#42 is settled");
+
+    // GitHub is still checking #43.
+    rt.update(|s, tx| open(s, 43, tx));
+    idle(&mut rt);
+    assert!(!merge_on(&mut rt));
+    serve(43, "CLEAN");
+    forget();
+    pass(&mut rt, 1.5);
+    assert_eq!(calls(), [""; 0]);
+    pass(&mut rt, 1.0);
+    assert_eq!(calls(), ["PullRequest"]);
+    assert_eq!(status(&rt, 43), MergeStatus::Clean);
+    assert!(merge_on(&mut rt));
+
+    // The list alone is read after a comment.
+    rt.update(|s, tx| send(s, 43, github::Action::Comment("Hi".into()), tx));
+    idle(&mut rt);
+    forget();
+    pass(&mut rt, 5.0);
+    assert!(!calls().contains(&"PullRequest".into()), "{:?}", calls());
+    assert_eq!(status(&rt, 43), MergeStatus::Clean);
+    assert!(merge_on(&mut rt));
+}
+
+one!(
+    merge_waits_for_the_prs_own_read_whatever_its_row_says,
+    own_read
+);
+
+fn own_read(opened: Opened) {
+    let mut rt = opened_as(opened, "CLEAN");
+    let has = |rt: &Runtime<State>, key: &str| {
+        let all = rt.elements();
+        all.iter()
+            .any(|e| !e.exiting && e.key.as_deref() == Some(key))
+    };
+    for lists in [list_without as fn(), || list_both("CLEAN")] {
+        lists();
+        serve(42, "CLEAN");
+        rt.click("prs/refresh");
+        idle(&mut rt);
+        rt.update(|s, tx| open(s, 42, tx));
+        idle(&mut rt);
+        run(&mut rt, 0.2);
+        assert!(has(&rt, "prs/merge"));
+
+        // Its read is on its way, then fails.
+        gql("PullRequest.43", json!({"errors": [{"message": "Bad"}]}));
+        fs::write("hold-PullRequest", "").unwrap();
+        rt.update(|s, tx| open(s, 43, tx));
+        run(&mut rt, 0.5);
+        assert!(rt.state.github.busy());
+        assert!(!has(&rt, "prs/merge") && !has(&rt, "prs/readiness"));
+        fs::remove_file("hold-PullRequest").unwrap();
+        idle(&mut rt);
+        assert_eq!(rt.state.github.live.as_ref().unwrap().selected, Some(43));
+        assert_eq!(sha(&rt), None);
+        forget();
+        for _ in 0..5 {
+            pass(&mut rt, 1.0);
+            assert!(!has(&rt, "prs/merge") && !has(&rt, "prs/readiness"));
+        }
+        assert_eq!(calls(), [""; 0], "a row's state asks for nothing");
+    }
+}

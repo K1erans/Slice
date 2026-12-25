@@ -481,14 +481,11 @@ pub fn regenerate(s: &mut State, tx: &mut Tx) {
     }
 }
 
-/// Cancel on the running page: back to the summary card, or to the guide Regenerate was
-/// replacing, the harness stopped. Anything else stays as it is.
-pub fn cancel(s: &mut State) {
-    let Some(x) = s.review_ui.real.as_mut() else {
-        return;
-    };
+/// Stops a running guide job and records it as cancelled, returning its gathered input.
+fn stop_running(s: &mut State) -> Option<Box<Gathered>> {
+    let x = s.review_ui.real.as_mut()?;
     if !matches!(x.phase, Phase::Running(_)) {
-        return;
+        return None;
     }
     let Phase::Running(mut running) =
         std::mem::replace(&mut x.phase, Phase::Unreadable(String::new()))
@@ -496,7 +493,7 @@ pub fn cancel(s: &mut State) {
         unreachable!("checked above")
     };
     running.cancel.store(true, Ordering::Release);
-    let mut gathered = std::mem::replace(&mut running.gathered, Box::new(empty_gathered()));
+    let gathered = std::mem::replace(&mut running.gathered, Box::new(empty_gathered()));
     if let (Some(store), Some(record)) = (store(s), running.record.take()) {
         let cancelled = JobError {
             kind: JobErrorKind::Cancelled,
@@ -504,6 +501,15 @@ pub fn cancel(s: &mut State) {
         };
         headless::close(&store, record, &Err(cancelled));
     }
+    Some(gathered)
+}
+
+/// Cancel on the running page: back to the summary card, or to the guide Regenerate was
+/// replacing, the harness stopped. Anything else stays as it is.
+pub fn cancel(s: &mut State) {
+    let Some(mut gathered) = stop_running(s) else {
+        return;
+    };
     // A cancelled Regenerate goes back to the guide it was writing again, even if changed
     // instructions missed the cache.
     if let Some(prev) = s.review_ui.real.as_mut().and_then(|x| x.previous.take()) {
@@ -921,11 +927,15 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 return true;
             }
             Phase::Running(_) => {
-                cancel(s);
+                // The guide being replaced is for an older change too, so stop the run
+                // without restoring it (or resetting `asked`) and show the card instead.
+                stop_running(s);
+                s.review_ui.real.as_mut().expect("checked above").previous = None;
                 read(s, false, tx);
                 return true;
             }
             _ => {
+                s.review_ui.real.as_mut().expect("checked above").previous = None;
                 read(s, false, tx);
                 return true;
             }

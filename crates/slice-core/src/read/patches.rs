@@ -299,15 +299,16 @@ fn fits(text: &str, budget: usize) -> bool {
 }
 
 /// An untracked file's diff, reading as [`read`] gives it once the file is staged: staging alone
-/// must not look like an edit. `bytes` may stop one byte past the budget.
-pub(super) fn added(path: &str, bytes: Option<&[u8]>, budget: &mut usize) -> FileDiff {
-    let Some(bytes) = bytes else {
+/// must not look like an edit. A read cut by the preview limit stops one byte
+/// past the budget.
+pub(super) fn added(path: &str, content: Option<super::changes::Content>, budget: &mut usize) -> FileDiff {
+    let Some((bytes, cut)) = content else {
         return FileDiff::new(path, "Preview unavailable for this file.");
     };
-    let text = match std::str::from_utf8(bytes) {
+    let text = match std::str::from_utf8(&bytes) {
         Ok(text) => text,
         // Cut inside a character, not a file that isn't UTF-8.
-        Err(e) if bytes.len() > FILE_BYTES.min(*budget) && e.error_len().is_none() => {
+        Err(e) if cut && e.error_len().is_none() => {
             return FileDiff::new(path, LARGE);
         }
         Err(_) => return FileDiff::new(path, BINARY),

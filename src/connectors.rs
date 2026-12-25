@@ -626,7 +626,9 @@ pub fn poll(s: &mut State) -> bool {
     };
     c.log.record(entry.clone());
     x.phase = Phase::Done { name, outcome };
-    if !c.save_log() {
+    if c.save_log() {
+        c.pending_log.clear();
+    } else {
         c.pending_log.push(entry);
     }
     true

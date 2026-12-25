@@ -154,19 +154,49 @@ fn a_re_run_keeps_only_what_attempts_since_the_last_finished_run_got() {
     assert!(jev.needs(&h, &[]), "the head is read again");
 }
 
+/// Saves one score as a job of its own would.
+fn save_one(path: &Path, id: &str, score: f64) {
+    let mut scores = Scores::default();
+    scores.buy(id.into(), score);
+    save_bought(path, &Mutex::new(scores)).unwrap();
+}
+
 #[test]
 fn a_leftover_job_keeps_what_another_saved() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(SCORES_FILE);
-    save_bought(&path, &[("a".into(), 0.2)]).unwrap();
+    save_one(&path, "a", 0.2);
     std::thread::scope(|scope| {
         for i in 0..8 {
             let path = &path;
-            scope.spawn(move || save_bought(path, &[(format!("job {i}"), 0.5)]).unwrap());
+            scope.spawn(move || save_one(path, &format!("job {i}"), 0.5));
         }
     });
-    save_bought(&path, &[("a".into(), 0.9)]).unwrap();
+    save_one(&path, "a", 0.9);
     let back = Scores::load(&path);
     assert_eq!(back.get("a"), Some(0.9));
     assert!((0..8).all(|i| back.get(&format!("job {i}")) == Some(0.5)));
+}
+
+/// A save that fails loses nothing: the next one writes its scores too, beside what another job saved meanwhile.
+#[test]
+fn a_failed_save_goes_with_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SCORES_FILE);
+    let scores = Mutex::new(Scores::default());
+    lock(&scores).buy("first".into(), 0.2);
+    // A folder in the file's place stops the save.
+    std::fs::create_dir(&path).unwrap();
+    assert!(save_bought(&path, &scores).is_err());
+    std::fs::remove_dir(&path).unwrap();
+    save_one(&path, "other job", 0.5);
+
+    lock(&scores).buy("second".into(), 0.9);
+    save_bought(&path, &scores).unwrap();
+    let back = Scores::load(&path);
+    assert_eq!(
+        ["first", "other job", "second"].map(|id| back.get(id)),
+        [Some(0.2), Some(0.5), Some(0.9)]
+    );
+    assert!(lock(&scores).unsaved.is_empty(), "written once");
 }

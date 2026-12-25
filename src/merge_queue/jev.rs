@@ -369,8 +369,8 @@ fn run(
                     }
                     match crate::jev::score(&key, statement, &chunk.text, base) {
                         Ok(score) => {
-                            lock(scores).insert(id.clone(), score);
-                            bought.push((id, score));
+                            lock(scores).buy(id.clone(), score);
+                            bought.push(id);
                         }
                         Err(e) => break 'ask Some(e),
                     }
@@ -378,14 +378,13 @@ fn run(
             }
             None
         };
-        if !bought.is_empty()
-            && let Some(path) = path
-        {
-            let _ = save_bought(path, &bought);
+        if let Some(path) = path {
+            // What a failed save leaves unsaved goes with the next one.
+            let _ = save_bought(path, scores);
         }
         let Some(stopped) = stopped else { continue };
         let mut got = ask.got;
-        got.extend(bought.into_iter().map(|(id, _)| id));
+        got.extend(bought);
         done.got.push((ask.key.clone(), got));
         match stopped {
             crate::jev::ScoreError::Refused => {
@@ -399,16 +398,23 @@ fn run(
     done
 }
 
-/// Adds `bought` to the scores file at `path`, one job at a time: a job left over from before a disconnect may still
-/// be scoring beside the current one, and neither may drop or age what the other saved.
-fn save_bought(path: &Path, bought: &[(String, f64)]) -> std::io::Result<()> {
+/// Adds the bought scores no save has written yet to the scores file at `path`, one job at a time: a job left over
+/// from before a disconnect may still be scoring beside the current one, and neither may drop or age what the other
+/// saved.
+fn save_bought(path: &Path, scores: &Mutex<Scores>) -> std::io::Result<()> {
     static FILE: Mutex<()> = Mutex::new(());
     let _one = lock(&FILE);
+    let unsaved = lock(scores).unsaved.clone();
+    if unsaved.is_empty() {
+        return Ok(());
+    }
     let mut saved = Scores::load(path);
-    for (id, score) in bought {
+    for (id, score) in &unsaved {
         saved.insert(id.clone(), *score);
     }
-    saved.save(path)
+    saved.save(path)?;
+    lock(scores).unsaved.drain(..unsaved.len());
+    Ok(())
 }
 
 /// A changed file as [`slice_core::rules::jev::judged_files`] picks from.
@@ -425,6 +431,8 @@ pub(super) fn diff(p: &FilePatch) -> FileDiff<'_> {
 pub(super) struct Scores {
     scores: HashMap<String, f64>,
     order: VecDeque<String>,
+    /// Bought scores the file doesn't have yet, oldest first.
+    unsaved: Vec<(String, f64)>,
 }
 
 impl Scores {
@@ -460,6 +468,12 @@ impl Scores {
                 self.scores.remove(&old);
             }
         }
+    }
+
+    /// Keeps a score just bought, for the next [`save_bought`] too.
+    fn buy(&mut self, key: String, score: f64) {
+        self.insert(key.clone(), score);
+        self.unsaved.push((key, score));
     }
 
     /// Writes the scores to `path`, oldest first, as a private file (mode 0600) replaced whole.

@@ -18,6 +18,11 @@ pub(super) const TOO_LARGE: &str = "Git output exceeds the preview limit.";
 /// `--all-targets` build) still uses the user's Git config.
 pub(super) static TEST_CONFIG: AtomicBool = AtomicBool::new(false);
 
+/// Whether Git is kept away from the user's and the system's config.
+pub(super) fn testing() -> bool {
+    cfg!(test) || (cfg!(feature = "fixture") && TEST_CONFIG.load(Ordering::Relaxed))
+}
+
 pub(super) fn isolate(cmd: &mut Command) {
     for key in [
         "GIT_DIR",
@@ -46,7 +51,7 @@ pub(super) fn isolate(cmd: &mut Command) {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("LC_ALL", "C");
-    if cfg!(test) || (cfg!(feature = "fixture") && TEST_CONFIG.load(Ordering::Relaxed)) {
+    if testing() {
         cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ALLOW_PROTOCOL", "file")

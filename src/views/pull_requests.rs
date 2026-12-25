@@ -11,6 +11,7 @@ pub(crate) mod pending;
 mod progress;
 mod threads;
 mod tools;
+mod wiki_line;
 mod workspace;
 
 /// Review tools on the review page of local changes and a branch.
@@ -29,6 +30,7 @@ pub use tools::history::{scene_real_commits, scene_real_stack};
 pub(crate) use tools::history;
 pub(crate) use tools::scenes as tools_scenes;
 pub use open::{scene_checkout_warning, scene_merged, scene_open_row};
+pub use wiki_line::scene_wiki_line;
 #[cfg(test)]
 pub(crate) use workspace::send;
 #[cfg(test)]
@@ -542,6 +544,32 @@ fn shown_for(s: &State, filter: PrFilter) -> Option<&PullRequest> {
     shown(s, &list)
 }
 
+/// Whether the connected inbox is the open repository's. Slice holds the open repository's wiki, so another one's
+/// inbox has none to show.
+pub fn has_wiki(s: &State) -> bool {
+    let live = s.github.live.as_ref();
+    live.is_some_and(|live| s.local.location() == Some(&live.repo.location))
+}
+
+/// AutoWiki has the connected inbox's place.
+pub fn shows_wiki(s: &State) -> bool {
+    s.route == Route::AutoWiki && has_wiki(s)
+}
+
+/// AutoWiki below the connected inbox's toolbar and tabs.
+pub fn wiki(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    controls::dialogs(s, k, layer);
+    let error = s.github.error.as_ref().filter(|_| s.github.dialog.is_none());
+    col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(controls::toolbar(s, k))
+        .child(crate::views::sidebar::collaboration_tabs(s))
+        .children(error.map(|e| col().w_full().px(18.0).py(8.0).child(controls::error(e))))
+        .child(row().w_full().grow(1.0).min_h(0.0).min_w(0.0).child(crate::views::autowiki::view(s, k, layer)))
+}
+
 /// Keep sync neutral when a review action already has the accent.
 pub fn has_primary(s: &State, filter: PrFilter) -> bool {
     shown_for(s, filter).is_some_and(|p| guided::primary(s, p) || can_review(s, p))
@@ -995,6 +1023,7 @@ fn header(s: &State, p: &PullRequest, k: &Kit) -> El {
                 .child(status)
                 .child(actions),
         )
+        .children(wiki_line::view(s, p, k))
 }
 
 // ----- Conversation

@@ -281,7 +281,7 @@ const NO_CONDITIONS: &str = "when needs conditions; leave it out to apply to eve
 
 /// A `when` key: `None` when absent, a `None` value when written with no value (`key:`, `key: ~`), which is an
 /// error rather than a condition quietly left out.
-pub(super) type Given<T> = Option<Spanned<Option<T>>>;
+pub(crate) type Given<T> = Option<Spanned<Option<T>>>;
 
 /// The strings of a [`List`], before the check that the list is there.
 type Items = Vec<Spanned<String>>;
@@ -334,7 +334,7 @@ struct WhenIn {
 }
 
 /// A key that is present, null or not. A plain `Option` field would read null as absent.
-pub(super) fn given<'de, D, T>(deserializer: D) -> Result<Given<T>, D::Error>
+pub(crate) fn given<'de, D, T>(deserializer: D) -> Result<Given<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -343,7 +343,7 @@ where
 }
 
 /// A present key's value, or an error on its line saying it `needs` one.
-pub(super) fn needs<T>(key: Given<T>, needs: &str) -> Result<Option<Spanned<T>>, ParseError> {
+pub(crate) fn needs<T>(key: Given<T>, needs: &str) -> Result<Option<Spanned<T>>, ParseError> {
     match key {
         None => Ok(None),
         Some(Spanned {
@@ -561,7 +561,7 @@ fn unknown_version(version: &Spanned<u32>) -> ParseError {
 
 /// The library's defaults, tightened for a small hand-written file: an alias bomb hits a limit within milliseconds,
 /// while a thousand rules still fit.
-pub(super) fn options_for_rules() -> Options {
+pub(crate) fn options_for_rules() -> Options {
     let mut budget = Budget::default();
     budget.max_nodes = 100_000;
     budget.max_recorded_anchor_events = 10_000;
@@ -632,7 +632,7 @@ const KEEP_OUT: &str = "use never_touches for paths to keep out";
 
 /// A glob that [`super::glob::glob`] can match something with. The rest would silently never match. `exclude` is the
 /// advice for a glob starting with `!`, which depends on the file.
-pub(super) fn checked_glob(glob: Spanned<String>, exclude: &str) -> Result<String, ParseError> {
+pub(crate) fn checked_glob(glob: Spanned<String>, exclude: &str) -> Result<String, ParseError> {
     match glob_problem(glob.value.trim(), exclude) {
         Some(message) => Err(at(&glob, message)),
         None => Ok(glob.value),
@@ -733,7 +733,7 @@ fn empty<T>(value: &Spanned<T>, key: &str) -> ParseError {
     )
 }
 
-pub(super) fn at<T>(value: &Spanned<T>, message: String) -> ParseError {
+pub(crate) fn at<T>(value: &Spanned<T>, message: String) -> ParseError {
     located(Some(value.referenced), message)
 }
 
@@ -748,7 +748,7 @@ fn located(location: Option<Location>, message: String) -> ParseError {
 
 /// Whether `yaml` holds nothing: no lines, or only blank lines and comments (after any byte order mark). Read from
 /// the text itself, never from the library's error words, which can quote a key or value of the file.
-pub(super) fn blank(yaml: &str) -> bool {
+pub(crate) fn blank(yaml: &str) -> bool {
     yaml.trim_start_matches('\u{feff}').lines().all(|line| {
         let line = line.trim();
         line.is_empty() || line.starts_with('#')
@@ -757,7 +757,7 @@ pub(super) fn blank(yaml: &str) -> bool {
 
 /// The YAML library's error in plain words, with its position moved into the fields. `yaml` gives the key the
 /// error is about, which the library's words often leave out.
-pub(super) fn library(error: serde_saphyr::Error, yaml: &str) -> ParseError {
+pub(crate) fn library(error: serde_saphyr::Error, yaml: &str) -> ParseError {
     let mut message = error.without_snippet().to_string();
     if let Some(cut) = message.rfind(" at line ") {
         message.truncate(cut);

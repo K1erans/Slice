@@ -4,6 +4,7 @@
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
 
 use super::*;
+use slice_core::wiki::{NEW_GROUP, Origin};
 
 fn app() -> Runtime<State> {
     let mut rt = App::new(crate::spec()).headless_runtime((1440.0, 900.0), Env::new(true, 1.0));
@@ -11,7 +12,19 @@ fn app() -> Runtime<State> {
     rt
 }
 
+/// Time passes, and what was asked of the disk by then lands.
 fn run(rt: &mut Runtime<State>, secs: f64) {
+    frames(rt, secs);
+    let start = std::time::Instant::now();
+    while rt.state.autowiki.busy() {
+        assert!(start.elapsed().as_secs() < 15, "the wiki's thread is stuck");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        frames(rt, 0.02);
+    }
+}
+
+/// Time passes, whatever the disk does.
+fn frames(rt: &mut Runtime<State>, secs: f64) {
     for _ in 0..(secs * 60.0).ceil() as usize {
         rt.frame(1.0 / 60.0);
     }
@@ -31,11 +44,11 @@ fn ctrl_s(rt: &mut Runtime<State>) {
     run(rt, 0.1);
 }
 
-fn page_id(s: &State, title: &str) -> u32 {
+fn page_id(s: &State, title: &str) -> PageId {
     find(s, title).unwrap_or_else(|| panic!("page {title}")).id
 }
 
-fn page<'a>(s: &'a State, title: &str) -> &'a AutoWikiPage {
+fn page<'a>(s: &'a State, title: &str) -> &'a Page {
     find(s, title).unwrap_or_else(|| panic!("page {title}"))
 }
 
@@ -118,10 +131,10 @@ fn a_missing_link_offers_to_create_the_page() {
 
     type_text(&mut rt, "Run the ledger in Docker with no network.");
     ctrl_s(&mut rt);
-    let n = rt.state.autowiki.len();
+    let n = rt.state.autowiki.pages.len();
     let p = find(&rt.state, "Local ledger sandbox").expect("created");
     assert_eq!(p.body(), "Run the ledger in Docker with no network.\n");
-    assert_eq!(p.section, NEW_SECTION);
+    assert_eq!(p.group, NEW_GROUP);
     assert_eq!(current(&rt.state).map(|p| p.id), Some(p.id), "the new page shows");
     assert!(rt.state.autowiki_ui.editor.is_none());
     assert_eq!(n, 9);
@@ -149,7 +162,7 @@ fn saving_adds_a_revision() {
     assert_eq!(p.revisions.len(), before + 1, "a revision was added");
     let r = p.current();
     assert!(r.body.contains("Ask in #payments-dev when stuck."));
-    assert_eq!((r.author.as_str(), r.summary.as_str(), r.age.as_str()), ("kk", "Where to ask", "just now"));
+    assert_eq!((r.author.as_str(), r.summary.as_str(), age(r.at, now())), ("kk", "Where to ask", "just now".to_owned()));
     assert!(rt.state.autowiki_ui.editor.is_none(), "the editor closes");
     assert!(p.revisions.windows(2).all(|w| w[0].id < w[1].id), "revision ids grow");
 
@@ -204,23 +217,23 @@ fn restoring_saves_the_old_text_as_a_new_revision() {
 #[test]
 fn deleting_a_page_after_confirmation() {
     let mut rt = open_on("Idempotency keys");
-    let n = rt.state.autowiki.len();
+    let n = rt.state.autowiki.pages.len();
     rt.click("autowiki/delete");
     run(&mut rt, 0.3);
     rt.click("autowiki/delete-dialog/cancel");
     run(&mut rt, 0.3);
-    assert_eq!(rt.state.autowiki.len(), n, "cancel keeps it");
+    assert_eq!(rt.state.autowiki.pages.len(), n, "cancel keeps it");
 
     rt.click("autowiki/delete");
     run(&mut rt, 0.3);
     rt.click("autowiki/delete-dialog/confirm");
     run(&mut rt, 0.3);
-    assert_eq!(rt.state.autowiki.len(), n - 1);
+    assert_eq!(rt.state.autowiki.pages.len(), n - 1);
     assert!(find(&rt.state, "Idempotency keys").is_none());
     assert_eq!(current(&rt.state).map(|p| p.title()), Some("Home"), "back to the first page");
 
     // Delete everything: the empty AutoWiki offers a first page.
-    rt.update(|s, _| s.autowiki.clear());
+    rt.update(|s, _| s.autowiki.pages.clear());
     run(&mut rt, 0.2);
     assert!(rt.find("autowiki/empty").is_some());
     rt.click("autowiki/empty-create");
@@ -285,3 +298,24 @@ fn letter_keys_do_nothing_while_typing() {
     assert!(e.body.text.ends_with("\nhe"), "typed into the page");
     assert_eq!(rt.state.autowiki_ui.mode, Mode::Read);
 }
+
+#[path = "tests/saved.rs"]
+mod saved;
+
+#[path = "tests/slow.rs"]
+mod slow;
+
+#[path = "tests/setup.rs"]
+mod setup_screens;
+
+#[path = "tests/sources.rs"]
+mod sources_below;
+
+#[path = "tests/proposals.rs"]
+mod proposals;
+
+#[path = "tests/updates.rs"]
+mod updates_kept;
+
+#[path = "tests/custom.rs"]
+mod custom_setup;

@@ -4,6 +4,7 @@ use rune::{TextEdit, Tx};
 use std::{collections::BTreeSet, thread::JoinHandle};
 
 use super::{PrTab, PullRequestsUi, ReviewKind};
+use crate::github::merged::Head;
 use crate::github::{Action, Method, Repo, Result};
 use crate::local::Location;
 use crate::state::{PrFilter, PrState, PullRequest, State};
@@ -28,6 +29,8 @@ pub struct Workspace {
     /// The auto-refresh read in flight, with the `runs` it started under.
     tick: Option<(u64, JoinHandle<Result<Fresh>>)>,
     next_tick: Option<f64>,
+    /// The ticks read the list, not the default branch alone.
+    ticks_list: bool,
     /// A write reloaded only its PR: the list alone is read as soon as no job runs.
     list_due: bool,
     /// The selected PR turned out merged or closed with nothing else listed: the next list read selects its first PR.
@@ -38,11 +41,14 @@ pub struct Workspace {
     runs: u64,
 }
 
-/// Seconds between automatic re-reads while the Pull requests page shows (or an automation is on).
+/// Seconds between automatic re-reads while the Pull requests page shows (or an automation or the wiki needs them).
 pub const REFRESH_SECS: f64 = 60.0;
 
-/// An auto-refresh read: the open PRs and the selected PR's detail with its head sha.
-type Fresh = (Vec<PullRequest>, Option<(PullRequest, String)>);
+/// An auto-refresh read: the default branch, and unless it was read alone, the open PRs.
+type Fresh = (Option<Head>, Option<Listed>);
+
+/// The open PRs, and the selected one's detail with its head sha.
+type Listed = (Vec<PullRequest>, Option<(PullRequest, String)>);
 
 pub const SENDING: &str = "Sending to GitHub…";
 const LOADING: &str = "Loading conversation and files…";
@@ -78,7 +84,7 @@ pub enum Dialog {
 }
 
 enum Reply {
-    Inbox(Repo, Vec<PullRequest>, BTreeSet<u32>),
+    Inbox(Repo, Vec<PullRequest>, Option<Head>, BTreeSet<u32>),
     Detail(PullRequest, String),
     /// The selected PR, read again after a write to it.
     Reloaded(PullRequest, String),
@@ -133,14 +139,14 @@ impl Workspace {
         let location = self.live.as_ref().map_or(location, |l| l.repo.location.clone());
         let expected = self.live.as_ref().map(|l| (l.repo.name.clone(), l.repo.login.clone()));
         self.start("Loading pull requests…", tx, move || {
-            let (repo, prs) = Repo::connect(location)?;
+            let (repo, prs, head) = Repo::connect(location)?;
             if let Some((name, login)) = expected
                 && (name != repo.name || login != repo.login)
             {
                 return Err("The repository or account changed. Disconnect and reconnect.".into());
             }
             let pending = super::progress::pending_index(&repo, &prs);
-            Ok(Reply::Inbox(repo, prs, pending))
+            Ok(Reply::Inbox(repo, prs, head, pending))
         });
     }
 }
@@ -187,6 +193,11 @@ pub fn select(s: &mut State, n: Option<u32>, tx: &mut Tx) {
 }
 
 pub fn filter(s: &mut State, f: PrFilter, tx: &mut Tx) {
+    use crate::state::Route;
+    // The connected inbox's other pages give way to the list, also while it loads.
+    if s.github.live.is_some() && matches!(s.route, Route::AutoMerge | Route::Automations | Route::AutoWiki) {
+        s.navigate(Route::PullRequests(f));
+    }
     if s.github.busy() {
         return;
     }
@@ -275,7 +286,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     };
     match result {
         Err(e) => s.github.error = Some(e),
-        Ok(Reply::Inbox(repo, prs, saved_pending)) => {
+        Ok(Reply::Inbox(repo, prs, head, saved_pending)) => {
             let create = s.github.dialog == Some(Dialog::ConnectForCreate);
             if create && (repo.branch.is_empty() || repo.commit.is_empty()) {
                 s.github.error = Some("Check out a branch with commits to create a pull request.".into());
@@ -309,8 +320,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 saved_pending,
                 merge,
             });
-            crate::automations::engine::refreshed(s, tx);
-            crate::merge_queue::refreshed(s);
+            list_read(s, head, tx);
             let list = super::listed(s, filter);
             let n = list
                 .iter()
@@ -423,19 +433,42 @@ impl Workspace {
     }
 }
 
+/// What goes by the list, after each successful read of it: automations, the open repository's wiki when this is its
+/// inbox, and the merge queue.
+fn list_read(s: &mut State, head: Option<Head>, tx: &mut Tx) {
+    crate::automations::engine::refreshed(s, tx);
+    head_read(s, head, tx);
+    crate::merge_queue::refreshed(s);
+}
+
+/// The open repository's wiki goes by the default branch's `head`, when this is its inbox.
+fn head_read(s: &mut State, head: Option<Head>, tx: &mut Tx) {
+    if super::has_wiki(s) {
+        let commit = head.as_ref().map(|h| h.commit.clone());
+        crate::autowiki::update::refreshed(s, head, tx);
+        crate::autowiki::custom::refresh_repo_setup_for_head(s, commit.as_deref(), tx);
+    }
+}
+
 /// Auto-refresh: while the connected Pull requests page shows, or the connected repository has
-/// an enabled automation, re-read the open PRs and the selected PR every [`REFRESH_SECS`] on a
-/// worker thread, without the busy state. A tick that finds a job running skips; a read
-/// overtaken by a user's job is dropped. After a write that reloaded only its PR, the list alone is
-/// read as soon as no job runs, on any page, again if a job overtakes it.
+/// an enabled automation or a wiki to keep current, re-read the open PRs and the selected PR every
+/// [`REFRESH_SECS`] on a worker thread, without the busy state. When only the wiki needs it, the default branch alone is
+/// read. A tick that finds a job running skips; a read overtaken by a user's job is dropped. After a write that reloaded
+/// only its PR, the list alone is read as soon as no job runs, on any page, again if a job overtakes it.
 pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let on_page = matches!(s.route, crate::state::Route::PullRequests(_) | crate::state::Route::AutoMerge);
-    let showing = on_page || s.github.list_due || crate::automations::engine::active(s);
+    let wiki = super::has_wiki(s) && crate::autowiki::update::active(s);
+    let list = on_page || s.github.list_due || crate::automations::engine::active(s);
     let g = &mut s.github;
-    if !showing || g.live.is_none() {
+    if !(list || wiki) || g.live.is_none() {
         g.next_tick = None;
         return false;
     }
+    if list && !g.ticks_list {
+        // Reads of the branch alone didn't keep the list fresh.
+        g.next_tick = None;
+    }
+    g.ticks_list = list;
     if let Some((_, job)) = &g.tick {
         if !job.is_finished() {
             tx.wake_at(now + 0.05);
@@ -448,14 +481,18 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             return false;
         }
         match result {
-            Ok((prs, detail)) => {
+            Ok((head, None)) => {
+                s.github.stale = None;
+                head_read(s, head, tx);
+            }
+            Ok((head, Some((prs, detail)))) => {
                 match detail {
                     Some(detail) => merge(s, prs, detail, now),
                     None => keep_detail(s, prs, now, on_page),
                 }
-                crate::automations::engine::refreshed(s, tx);
-                crate::merge_queue::refreshed(s);
-                if on_page && std::mem::take(&mut s.github.reselect)
+                list_read(s, head, tx);
+                if on_page
+                    && std::mem::take(&mut s.github.reselect)
                     && let Some(live) = &s.github.live
                     && live.selected.is_none()
                     && let Some(n) = super::listed(s, live.filter).first().map(|p| p.number)
@@ -465,7 +502,10 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             Err(_) => {
                 s.github.list_due = false;
-                s.github.stale = Some(format!("Last updated {}", crate::views::review::dialogs::posted::ago(now - s.github.loaded_at)));
+                s.github.stale = Some(format!(
+                    "Last updated {}",
+                    crate::views::review::dialogs::posted::ago(now - s.github.loaded_at)
+                ));
             }
         }
         return true;
@@ -486,9 +526,12 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     g.tick = Some((
         g.runs,
         std::thread::spawn(move || {
-            let prs = repo.list()?;
+            if !list {
+                return Ok((repo.head()?, None));
+            }
+            let (prs, head) = repo.list()?;
             let detail = selected.map(|n| repo.detail(n)).transpose()?;
-            Ok((prs, detail))
+            Ok((head, Some((prs, detail))))
         }),
     ));
     tx.wake_at(now + 0.05);

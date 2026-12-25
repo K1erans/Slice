@@ -1,5 +1,5 @@
 //! Runs automations for the connected inbox: detects events on each refresh, evaluates rules, queues and runs their
-//! actions (at most `MAX_RUNNING` jobs at once), and keeps the ledger and run log.
+//! actions (in the places of [`crate::slots`]), and keeps the ledger and run log.
 //!
 //! The connected repository's rules and ledger load when its inbox connects. After every inbox list is applied,
 //! [`refreshed`] diffs it against the ledger's `seen`, cancels runs on heads that moved, and evaluates each enabled
@@ -24,9 +24,6 @@ use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use runs::Worker;
-
-/// Automatic jobs running at once across repositories; the rest wait in order.
-pub const MAX_RUNNING: usize = 2;
 
 /// Seconds between checks of the job store for doors that waiting rules need.
 const DOORS_EVERY: f64 = 2.0;
@@ -296,7 +293,7 @@ pub fn want_files(s: &mut State, tx: &mut Tx) {
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     sync(s);
     let arrived = s.automations.drain_reads();
-    let (updates, finished) = s.automations.runs.poll(&s.automations.worker());
+    let (updates, finished) = s.automations.runs.poll(&s.automations.worker(), &s.local.slots);
     let changed = !arrived.is_empty() || !updates.is_empty();
     for u in updates {
         let moved = u.outcome == Outcome::Cancelled(NEW_COMMITS.into());

@@ -23,6 +23,8 @@ pub fn lost(host: &str) -> String {
 }
 
 pub struct Connection {
+    /// No other connection of this process has it.
+    pub id: u64,
     host: String,
     next: AtomicU64,
     /// Frames for the writer thread, so no caller ever blocks on a full pipe.
@@ -182,7 +184,9 @@ impl Connection {
                 }
             }
         });
+        static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
         Ok(Arc::new(Connection {
+            id: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
             host: host.as_str().to_owned(),
             next: AtomicU64::new(1),
             frames,

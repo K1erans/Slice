@@ -526,7 +526,7 @@ fn login(author: &Value) -> String {
 
 /// An `Actor { __typename login }`'s login as rules spell it: GitHub gives a bot's login without `[bot]`
 /// (`greptile-apps`), rules and the From picker write `greptile-apps[bot]`. `None`: no actor or no login.
-pub(super) fn actor(v: &Value) -> Option<String> {
+pub(in crate::github) fn actor(v: &Value) -> Option<String> {
     actor_login(v, &v["__typename"])
 }
 

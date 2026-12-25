@@ -9,6 +9,13 @@ use crate::exec::{self, CommandOutput, CommandRun};
 use crate::harness::{Harness, HarnessStatus, Prompt, Tools};
 use crate::inbox::{self, Checkout, PrHead};
 use crate::job::{self, Job, JobError, JobErrorKind, JobEvent, JobOutput, JobRequest};
+use crate::wiki::Lines;
+use crate::wiki::copy::{self, CleanCopy};
+use crate::wiki::files::{self, Excerpt};
+use crate::wiki::judge::{self, JudgeRequest, Judged};
+use crate::wiki::plan::{self, Outline, PlanRequest, RunJob, Worked};
+use crate::wiki::revise::{self, ReviseRequest, Revised};
+use crate::wiki::write::{self, PageRequest, WrittenPage};
 use crate::worktree::Open;
 use crate::{
     Action, Commit, FileDiff, FileStat, Result, Snapshot, Target, context, read, worktree,
@@ -23,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Bumped whenever a request or reply changes shape.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 7;
 
 /// Written by the Slice server on stdout before its first frame, after a newline (see
 /// [`announce`]). The client discards whatever comes before it, up to [`MARKER_WITHIN`] bytes,
@@ -96,7 +103,8 @@ pub enum Request {
     SignIn {
         harness: Harness,
     },
-    /// Stops the running request `id` (a SignIn, a Job, a Conversation or a RunCommand).
+    /// Stops the running request `id` (a SignIn, a Job, a Conversation, a RunCommand, a WikiPlan, a
+    /// WikiPage, a WikiJudge or a WikiRevise).
     Cancel {
         id: u64,
     },
@@ -149,6 +157,37 @@ pub enum Request {
         root: PathBuf,
         base: String,
     },
+    /// Makes a clean copy of the default branch in this machine's cache folder; see `wiki::copy::make`.
+    WikiCopy {
+        repo: PathBuf,
+        at: Option<String>,
+    },
+    /// Removes a clean copy; see `wiki::copy::remove`.
+    WikiRemove {
+        copy: CleanCopy,
+    },
+    /// Proposes the wiki's pages with the harness signed in on this machine: `Response::JobProgress` replies with the
+    /// same id, then `Response::WikiPlan`. `Cancel` stops it.
+    WikiPlan {
+        request: PlanRequest,
+    },
+    /// Writes and checks one page, like `WikiPlan`; then `Response::WikiPage`.
+    WikiPage {
+        request: PageRequest,
+    },
+    /// Finds the pages that merged work affects and judges each, like `WikiPlan`; then `Response::WikiJudge`.
+    WikiJudge {
+        request: Box<JudgeRequest>,
+    },
+    /// Changes one page after a merge and checks it, like `WikiPlan`; then `Response::WikiRevise`.
+    WikiRevise {
+        request: Box<ReviseRequest>,
+    },
+    /// A cited range as it was at its commit, to show in the reader; see `wiki::files::excerpt`.
+    WikiLines {
+        root: PathBuf,
+        lines: Lines,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -192,6 +231,13 @@ pub enum Response {
     RunCommand(Result<CommandOutput>),
     Session(Result<Option<String>>),
     Commits(Result<Vec<Commit>>),
+    WikiCopy(Result<CleanCopy>),
+    WikiRemove(Result<()>),
+    WikiPlan(Worked<Outline>),
+    WikiPage(Worked<WrittenPage>),
+    WikiJudge(Worked<Judged>),
+    WikiRevise(Worked<Revised>),
+    WikiLines(Result<Excerpt>),
     Cancelled,
     /// The request couldn't be read, or its answer couldn't be sent.
     Error(String),
@@ -374,6 +420,27 @@ struct Connection<W> {
     build: String,
 }
 
+impl<W: Write + Send + 'static> Connection<W> {
+    /// The work of request `id`, which `Cancel` and the connection's end stop through the flag it gets. Its replies
+    /// go to `send`.
+    fn cancellable(
+        &self,
+        id: u64,
+        work: impl FnOnce(&Tools, &AtomicBool, &dyn Fn(Response)) + Send + 'static,
+    ) -> Box<dyn FnOnce() + Send> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        lock(&self.jobs).push((id, cancel.clone()));
+        let (output, tools, jobs) = (self.output.clone(), self.tools.clone(), self.jobs.clone());
+        Box::new(move || {
+            work(&tools, &cancel, &|response| {
+                // A failed write means the connection is gone; `serve` sees that on input.
+                let _ = reply(&output, id, &response);
+            });
+            lock(&jobs).retain(|(_, flag)| !Arc::ptr_eq(flag, &cancel));
+        })
+    }
+}
+
 /// A running sign-in's request id and its cancel flag.
 type SignIn = (u64, Arc<AtomicBool>);
 
@@ -455,30 +522,56 @@ fn listen<W: Write + Send + 'static>(
                     let _ = reply(&output, id, &Response::SignIn(result));
                 })
             }
-            Request::Job { request } => {
-                let cancel = Arc::new(AtomicBool::new(false));
-                lock(&c.jobs).push((id, cancel.clone()));
-                let jobs = c.jobs.clone();
-                Box::new(move || {
-                    let progress = |line: &str| {
-                        let _ = reply(&output, id, &Response::JobProgress(line.to_owned()));
-                    };
-                    let answer = |result| {
-                        let _ = reply(&output, id, &Response::Job(result));
-                    };
-                    run_job(&tools, request, &cancel, progress, answer);
-                    lock(&jobs).retain(|(_, flag)| !Arc::ptr_eq(flag, &cancel));
-                })
-            }
+            Request::Job { request } => c.cancellable(id, move |tools, cancel, send| {
+                let progress = |line: &str| send(Response::JobProgress(line.to_owned()));
+                run_job(tools, request, cancel, progress, |result| {
+                    send(Response::Job(result))
+                });
+            }),
+            Request::WikiPlan { request } => c.cancellable(id, move |tools, cancel, send| {
+                send(Response::WikiPlan(in_copy(
+                    tools,
+                    &request.copy,
+                    copy::cache_dir,
+                    cancel,
+                    send,
+                    |run| plan::plan(run, &request),
+                )));
+            }),
+            Request::WikiPage { request } => c.cancellable(id, move |tools, cancel, send| {
+                send(Response::WikiPage(in_copy(
+                    tools,
+                    &request.copy,
+                    copy::cache_dir,
+                    cancel,
+                    send,
+                    |run| write::write(run, &request),
+                )));
+            }),
+            Request::WikiJudge { request } => c.cancellable(id, move |tools, cancel, send| {
+                send(Response::WikiJudge(in_copy(
+                    tools,
+                    &request.copy,
+                    copy::cache_dir,
+                    cancel,
+                    send,
+                    |run| judge::judge(run, &request),
+                )));
+            }),
+            Request::WikiRevise { request } => c.cancellable(id, move |tools, cancel, send| {
+                send(Response::WikiRevise(in_copy(
+                    tools,
+                    &request.copy,
+                    copy::cache_dir,
+                    cancel,
+                    send,
+                    |run| revise::revise(run, &request),
+                )));
+            }),
             Request::Conversation { request } => {
-                let cancel = Arc::new(AtomicBool::new(false));
-                lock(&c.jobs).push((id, cancel.clone()));
-                let (jobs, conversations) = (c.jobs.clone(), c.conversations.clone());
-                Box::new(move || {
-                    converse(&tools, request, &cancel, &conversations, id, |response| {
-                        let _ = reply(&output, id, &response);
-                    });
-                    lock(&jobs).retain(|(_, flag)| !Arc::ptr_eq(flag, &cancel));
+                let conversations = c.conversations.clone();
+                c.cancellable(id, move |tools, cancel, send| {
+                    converse(tools, request, cancel, &conversations, id, send)
                 })
             }
             Request::Turn {
@@ -500,20 +593,14 @@ fn listen<W: Write + Send + 'static>(
                 reply(&output, id, &Response::Closed)?;
                 continue;
             }
-            Request::RunCommand { run } => {
-                let cancel = Arc::new(AtomicBool::new(false));
-                lock(&c.jobs).push((id, cancel.clone()));
-                let jobs = c.jobs.clone();
-                Box::new(move || {
-                    let result = if checkout_root(&run.cwd) {
-                        exec::run(&run, &cancel)
-                    } else {
-                        Err(NOT_ROOT.into())
-                    };
-                    lock(&jobs).retain(|(_, flag)| !Arc::ptr_eq(flag, &cancel));
-                    let _ = reply(&output, id, &Response::RunCommand(result));
-                })
-            }
+            Request::RunCommand { run } => c.cancellable(id, move |_, cancel, send| {
+                let result = if checkout_root(&run.cwd) {
+                    exec::run(&run, cancel)
+                } else {
+                    Err(NOT_ROOT.into())
+                };
+                send(Response::RunCommand(result));
+            }),
             Request::Harness { harness } => {
                 let closed = c.closed.clone();
                 Box::new(move || {
@@ -577,6 +664,13 @@ pub fn answer(request: Request) -> Response {
             Response::Commits(Err("The comparison base is not valid.".into()))
         }
         Request::Commits { root, base } => Response::Commits(read::commits(&root, &base)),
+        Request::WikiCopy { repo, at } => Response::WikiCopy(
+            copy::cache_dir().and_then(|cache| copy::make(&repo, &cache, at.as_deref())),
+        ),
+        Request::WikiRemove { copy } => Response::WikiRemove(
+            copy::cache_dir().and_then(|cache| copy::remove(&copy, &cache)),
+        ),
+        Request::WikiLines { root, lines } => Response::WikiLines(files::excerpt(&root, &lines)),
         // A harness runs with the tools `serve` was given, and a sign-in needs the connection
         // for its prompts; Slice checks its own computer's harnesses through the accounts module.
         // A command is cancelled through the connection too.
@@ -587,7 +681,11 @@ pub fn answer(request: Request) -> Response {
         | Request::Conversation { .. }
         | Request::Turn { .. }
         | Request::Close { .. }
-        | Request::RunCommand { .. } => {
+        | Request::RunCommand { .. }
+        | Request::WikiPlan { .. }
+        | Request::WikiPage { .. }
+        | Request::WikiJudge { .. }
+        | Request::WikiRevise { .. } => {
             Response::Error("Only the Slice server runs a harness.".into())
         }
     }
@@ -651,6 +749,51 @@ fn run_job(
             }
         }
     }
+}
+
+/// Runs a wiki request's `work` in `copy`, for a client: it gets this server's way to run one job, which returns once
+/// the job's process group is gone. Refused unless `copy` lies where Slice keeps its copies, in `cache`.
+fn in_copy<T>(
+    tools: &Tools,
+    copy: &CleanCopy,
+    cache: impl FnOnce() -> Result<PathBuf>,
+    cancel: &AtomicBool,
+    send: &dyn Fn(Response),
+    work: impl FnOnce(&mut RunJob) -> Worked<T>,
+) -> Worked<T> {
+    let refused = |error| Worked {
+        result: Err(error),
+        jobs: Vec::new(),
+    };
+    if !checkout_root(&copy.root) {
+        return refused(not_root());
+    }
+    let made = cache().and_then(|cache| {
+        let real = |path: &Path| std::fs::canonicalize(path).ok();
+        real(&copy.root)
+            .zip(real(&cache.join("wiki")))
+            .is_some_and(|(root, copies)| root != copies && root.starts_with(copies))
+            .then_some(())
+            .ok_or_else(|| "The folder isn't a clean copy that Slice made.".into())
+    });
+    if let Err(message) = made {
+        return refused(JobError {
+            kind: JobErrorKind::Failed,
+            message,
+        });
+    }
+    work(&mut |request| {
+        // A cancel between two jobs: don't start a tool only to stop it.
+        if cancel.load(Ordering::Acquire) {
+            return Err(job::error(request.harness, JobErrorKind::Cancelled, None));
+        }
+        let mut outcome = None;
+        let progress = |line: &str| send(Response::JobProgress(line.to_owned()));
+        run_job(tools, request, cancel, progress, |result| {
+            outcome = Some(result)
+        });
+        outcome.expect("run_job always answers")
+    })
 }
 
 /// Runs one conversation for a client: each reply to `send`, the last one

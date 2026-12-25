@@ -1,7 +1,7 @@
 //! Codex's app-server session: JSON-RPC, one message per line, over the child's stdio. Proven
 //! against codex-cli 0.177.3 (RUN/research/protocol.md).
 use super::{
-    JobErrorKind, JobOutput, JobRequest, classify, clean, error, progress,
+    JobErrorKind, JobOutput, JobRequest, Usage, classify, clean, error, progress,
     session::{Protocol, Step},
 };
 use crate::harness::Harness;
@@ -49,6 +49,11 @@ pub(super) struct Codex {
     /// A non-retried error the server reported during the turn.
     error: Option<Value>,
     interrupt_id: Option<u64>,
+    /// What the thread has used by its newest report. `None`: this turn reported nothing yet, or
+    /// something odd.
+    total: Option<Usage>,
+    /// `total` when the turn began.
+    before: Option<Usage>,
 }
 
 impl Codex {
@@ -67,6 +72,8 @@ impl Codex {
             acted: false,
             error: None,
             interrupt_id: None,
+            total: Some(Usage::default()),
+            before: None,
         }
     }
 
@@ -78,6 +85,7 @@ impl Codex {
         self.answer = None;
         self.acted = false;
         self.error = None;
+        self.before = self.total.take();
         let mut params = json!({
             "threadId": self.thread,
             "input": [{"type": "text", "text": prompt}],
@@ -181,6 +189,16 @@ impl Codex {
         }
     }
 
+    /// The running turn's part of the thread's total.
+    fn share(&self) -> Option<Usage> {
+        let (total, before) = (self.total?, self.before?);
+        Some(Usage {
+            input: total.input.checked_sub(before.input)?,
+            cached: total.cached.checked_sub(before.cached)?,
+            output: total.output.checked_sub(before.output)?,
+        })
+    }
+
     fn completed(&mut self, turn: &Value) -> Step {
         self.busy = false;
         match turn["status"].as_str() {
@@ -194,7 +212,11 @@ impl Codex {
                     .as_ref()
                     .and_then(|_| serde_json::from_str::<Value>(text.trim()).ok())
                     .filter(|v| v.is_object() || v.is_array());
-                Step::Result(JobOutput { structured, text })
+                Step::Result(JobOutput {
+                    structured,
+                    text,
+                    usage: self.share(),
+                })
             }
             Some("failed") => {
                 let e = Some(&turn["error"])
@@ -211,6 +233,17 @@ impl Codex {
             )),
         }
     }
+}
+
+/// A `tokenUsage.total`. Its input count includes the cached tokens.
+fn usage(total: &Value) -> Option<Usage> {
+    let count = |name: &str| total[name].as_u64();
+    let cached = count("cachedInputTokens")?;
+    Some(Usage {
+        input: count("inputTokens")?.checked_sub(cached)?,
+        cached,
+        output: count("outputTokens")?,
+    })
 }
 
 /// The kind a Codex error code names, if any.
@@ -349,6 +382,10 @@ impl Protocol for Codex {
             Some("item/completed") => self.item(&params["item"], false),
             Some("error") if params["willRetry"] != true => {
                 self.error = Some(params["error"].clone());
+                Vec::new()
+            }
+            Some("thread/tokenUsage/updated") => {
+                self.total = usage(&params["tokenUsage"]["total"]);
                 Vec::new()
             }
             Some("turn/completed") if self.busy => vec![self.completed(&params["turn"])],

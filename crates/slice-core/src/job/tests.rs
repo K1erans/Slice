@@ -5,6 +5,9 @@ use crate::harness::tests::Scripts;
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Instant};
 
+mod clean_copy;
+mod usage;
+
 const WAIT: Duration = Duration::from_secs(10);
 
 fn request(harness: Harness, cwd: &Path) -> JobRequest {
@@ -231,7 +234,8 @@ fn claude_streams_progress_then_the_structured_result() {
         results(&got),
         [&JobOutput {
             structured: Some(json!({"title": "T"})),
-            text: r#"{"title":"T"}"#.into()
+            text: r#"{"title":"T"}"#.into(),
+            usage: None,
         }]
     );
     job.close();
@@ -814,7 +818,8 @@ fn codex_streams_progress_then_the_structured_result() {
         results(&got),
         [&JobOutput {
             structured: Some(json!({"title": "T"})),
-            text: r#"{"title":"T"}"#.into()
+            text: r#"{"title":"T"}"#.into(),
+            usage: None,
         }]
     );
     job.close();
@@ -866,7 +871,8 @@ fn codex_text_only_and_near_json_answers() {
         out,
         JobOutput {
             structured: None,
-            text: "```json\n{\"title\": \"T\",}\n```".into()
+            text: "```json\n{\"title\": \"T\",}\n```".into(),
+            usage: None,
         }
     );
 
@@ -1350,7 +1356,7 @@ fn refused(policy: Policy, tool: &str, input: &str) -> bool {
 }
 
 fn allowed(policy: Policy, tool: &str, input: &str) -> bool {
-    policy_rules(policy, "--allowedTools")
+    policy_rules(policy.clone(), "--allowedTools")
         .iter()
         .any(|rule| rule == tool || rule_matches(rule, tool, input))
         && !refused(policy, tool, input)

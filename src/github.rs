@@ -12,6 +12,7 @@ mod commits;
 mod graphql;
 mod merge;
 pub(crate) mod merge_app;
+pub mod merged;
 
 pub use merge::{BotPost, Fetched, FilePatch, HeadFiles, PrRead, RULES_PATH, RulesRead, SaveHow, Saved};
 
@@ -206,7 +207,7 @@ fn together<A: Send, B: Send, C: Send>(
     })
 }
 
-fn slug(url: &str) -> Result<String> {
+pub(crate) fn slug(url: &str) -> Result<String> {
     let error = "Choose a Git checkout with a github.com origin (HTTPS or SSH).";
     let rest = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
         .into_iter()
@@ -277,8 +278,9 @@ pub use slice_core::initials;
 
 impl Repo {
     /// Reads the checkout on its own machine, which also canonicalizes its path there.
-    /// A host whose connection was lost is reconnected first.
-    pub fn connect(location: Location) -> Result<(Self, Vec<PullRequest>)> {
+    /// A host whose connection was lost is reconnected first. With the open PRs and the default branch, as
+    /// [`Repo::list`] gives them.
+    pub fn connect(location: Location) -> Result<(Self, Vec<PullRequest>, Option<merged::Head>)> {
         let backend = location.backend();
         backend.connect()?;
         let checkout = backend.checkout(location.path())?;
@@ -310,14 +312,26 @@ impl Repo {
             base: required(&info, "default_branch")?,
             methods,
         };
-        let prs = listed(&pages?, &repo.login)?;
-        Ok((repo, prs))
+        let pages = pages?;
+        let head = pages.first().and_then(merged::Head::of);
+        let prs = listed(&pages, &repo.login)?;
+        Ok((repo, prs, head))
     }
 
     /// The open PRs, newest first, with checks and readiness: one GraphQL request per 40
-    /// PRs (up to 1,000), no Git.
-    pub fn list(&self) -> Result<Vec<PullRequest>> {
-        listed(&list_pages(&self.name)?, &self.login)
+    /// PRs (up to 1,000), no Git. And where the default branch was when the read began, if GitHub said.
+    pub fn list(&self) -> Result<(Vec<PullRequest>, Option<merged::Head>)> {
+        let pages = list_pages(&self.name)?;
+        let head = pages.first().and_then(merged::Head::of);
+        Ok((listed(&pages, &self.login)?, head))
+    }
+
+    /// Where the default branch is, if GitHub says: one small request.
+    pub fn head(&self) -> Result<Option<merged::Head>> {
+        Ok(merged::Head::of(&read(
+            graphql::DEFAULT_BRANCH,
+            self.variables(None),
+        )?))
     }
 
     pub fn url(&self, n: u32) -> String {

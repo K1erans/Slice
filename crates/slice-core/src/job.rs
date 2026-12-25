@@ -17,11 +17,25 @@ mod session;
 pub use session::Job;
 
 /// What the agent may do besides reading and searching files and running read-only Git.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Policy {
     ReadOnly,
     /// Also `gh pr view` and `gh pr diff`, for a pull request's own description and patch.
     ReadOnlyPr,
+    /// The job runs in a clean copy of the default branch (`wiki::copy`), reads files there and nowhere else, and is kept
+    /// out of `checkout`, the user's own: its files, its uncommitted and stashed work and its other branches. A copy or
+    /// checkout whose path no rule can name refuses the job.
+    ///
+    /// This guards against a job that is talked into looking; it isn't a sandbox. Claude Code gets a list of allowed
+    /// and denied paths and Git arguments, and a branch given by its bare name gets through. Codex takes no such list:
+    /// it has only its read-only sandbox, which can read the whole disk.
+    CleanCopy {
+        checkout: PathBuf,
+        /// Globs, from the copy's root, of files it isn't to read either. None may match a folder without all that is
+        /// in it, as a rule for it would. One that no rule can hold is left to the prompt, and Git still shows what a
+        /// commit holds: this is about what is wanted in a wiki, not a secret.
+        skip: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -47,6 +61,18 @@ pub struct JobOutput {
     pub structured: Option<serde_json::Value>,
     /// The final message text. It may hold near-JSON for the caller to repair.
     pub text: String,
+    /// What the turn used, when the tool said.
+    #[serde(default)]
+    pub usage: Option<Usage>,
+}
+
+/// Tokens one turn used, as the tool reports them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    /// Read for the first time, so not from the tool's cache.
+    pub input: u64,
+    pub cached: u64,
+    pub output: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

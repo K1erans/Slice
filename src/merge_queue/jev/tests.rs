@@ -191,20 +191,20 @@ fn a_path_listed_twice_that_fails_once_isnt_scored() {
     assert_eq!(read, Err("HTTP 502".into()));
 }
 
+/// Every file but the first fails, so each worker reads one that fails and takes no other, whichever is faster.
 #[test]
 fn an_early_failure_stops_the_other_reads() {
     let reads = AtomicUsize::new(0);
     let read = read_files(&many(20), "h", "b", |path, _| {
         reads.fetch_add(1, Ordering::SeqCst);
-        if path == "f1" {
+        if path != "f0" {
             return Err("HTTP 403".into());
         }
-        pause(50);
         Ok(Some("x".into()))
     });
     assert_eq!(read, Err("HTTP 403".into()));
     let reads = reads.into_inner();
-    assert!(reads <= 8, "{reads} reads");
+    assert!(reads <= 5, "{reads} reads");
 }
 
 impl Personal {

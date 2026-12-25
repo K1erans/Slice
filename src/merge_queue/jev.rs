@@ -19,7 +19,7 @@ use slice_core::rules::jev::{Chunk, FileDiff, Judged, MODEL, cache_key, read_chu
 use slice_core::rules::{ChunkScore, JevState};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -448,17 +448,18 @@ fn read_files(
     base: &str,
     text: impl Fn(&str, &str) -> crate::github::Result<Option<String>> + Sync,
 ) -> crate::github::Result<Result<Vec<Chunk>, String>> {
-    let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let next = AtomicUsize::new(0);
     let read = Mutex::new(Vec::new());
     std::thread::scope(|s| {
         for _ in 0..files.len().min(super::facts::WORKERS) {
             s.spawn(|| {
-                while !stop.load(Ordering::Relaxed) {
+                loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(file) = files.get(i) else { break };
                     let chunks = read_chunks(std::slice::from_ref(file), head, base, &text);
                     if !matches!(chunks, Ok(Ok(_))) {
-                        stop.store(true, Ordering::Relaxed);
+                        // Past the last file: none is left to hand out.
+                        next.store(files.len(), Ordering::Relaxed);
                     }
                     lock(&read).push((i, chunks));
                 }

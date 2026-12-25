@@ -2450,16 +2450,18 @@ one!(
     personal_jev_failed_read
 );
 
-/// The second of #42's 20 files can't be read: only the reads already handed out finish, Jev is asked nothing about
+/// Only the first of #42's 20 files can be read: only the reads already handed out finish, Jev is asked nothing about
 /// #42, whose step says why, and #43 is scored.
 fn personal_jev_failed_read(opened: Opened) {
     fixture(Some(RULES));
     prs_42_43("4343434");
     changes(42, "abc1234", 20);
     changes(43, "4343434", 2);
-    let bad = "rest/repos_test_project_contents_p42_f1.rs_ref_abc1234";
-    fs::remove_file(format!("{bad}.json")).unwrap();
-    fs::write(format!("{bad}.err"), "gh: secondary rate limit (HTTP 403)").unwrap();
+    for i in 1..20 {
+        let bad = format!("rest/repos_test_project_contents_p42_f{i}.rs_ref_abc1234");
+        fs::remove_file(format!("{bad}.json")).unwrap();
+        fs::write(format!("{bad}.err"), "gh: secondary rate limit (HTTP 403)").unwrap();
+    }
     let jev = fake(vec![Reply::Answer(|_| 0.95)]);
     let mut rt = open(opened);
     use_jev(&mut rt, &jev, true);
@@ -2467,7 +2469,7 @@ fn personal_jev_failed_read(opened: Opened) {
     personal_rules(&mut rt, vec![jev_rule(&[("makes network calls", 0.7)])]);
     let (count, _) = overlap(&gh_calls(), |e| e.contains("/contents/p42/"));
     println!("a failed read: {count} of 20 files read");
-    assert!(count <= 8, "{count} reads after an early failure");
+    assert!(count <= 5, "{count} reads after an early failure");
     let why = reasons_of_steps(&rt, 42);
     assert!(why[0].contains("secondary rate limit"), "{why:?}");
     assert_ne!(button(&rt, 42), MergeButton::Ready);

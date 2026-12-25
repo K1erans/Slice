@@ -34,6 +34,7 @@ macro_rules! pair {
 }
 
 mod checks;
+mod detail;
 mod drafts;
 mod history;
 mod history_ui;

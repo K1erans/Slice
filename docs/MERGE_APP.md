@@ -6,7 +6,7 @@ The App runs as the `slice-merge` program, one user service per App. Slice creat
 
 What the App does on each poll, every 30 seconds by default:
 
-- It reads the rules file and the review settings file from the default branch of every repository it is installed on.
+- It reads the rules file and the review settings file from the default branch of every repository it is installed on, except archived ones. GitHub makes those read-only, so the App skips them until a poll finds them unarchived.
 - It posts a `Slice merge` check run on each pull request's head commit with the verdict and its reasons.
 - It merges a Ready pull request under an automatic rule, with the head commit pinned, then comments on the pull request with what the rule checked. Right before the merge it reads the pull request again and judges it again. It merges only when the same rule is still Ready on the same head and base. Otherwise it logs the merge as cancelled, and the next poll judges the pull request again. What remains is the moment between that last read and GitHub handling the merge. In that moment the pinned head covers a push, and GitHub's branch protection covers required checks and required reviews. Another change in that moment, such as a new label, isn't seen. The rules and review settings files are read once per poll, so a change to them applies from the next poll. When GitHub refuses the merge, the App sends it again after 10 minutes, or as soon as the head, the pull request or the base commit changes.
 - It asks GitHub to update a branch that is behind its base, but only under an automatic rule that needs zero approvals, and only when being behind is the one thing the verdict waits for.

@@ -1,9 +1,9 @@
 //! AM-22 to AM-27: the poll-evaluate-act loop.
 //!
-//! Each pass lists the App's installations and their repositories, reads each repository ([`Reader::repo`], all
-//! conditional), and judges each open pull request again only when its evaluation key changed: its snapshot (with
-//! Jev's results), the rules file, the review settings file, or the repository's pause state. Unchanged pull requests
-//! cost nothing but 304s.
+//! Each pass lists the App's installations and their repositories, reads each repository that isn't archived
+//! ([`Reader::repo`], all conditional), and judges each open pull request again only when its evaluation key changed:
+//! its snapshot (with Jev's results), the rules file, the review settings file, or the repository's pause state.
+//! Unchanged pull requests cost nothing but 304s.
 //!
 //! Judging a pull request: [`decide`] -> post or update the `Slice merge` check run -> log the verdict when it changed
 //! -> when an automatic rule makes it Ready, read the pause file again, read the pull request again ([`read::recheck`])
@@ -88,8 +88,11 @@ pub struct Poller {
     woken: BTreeSet<String>,
     /// Repositories (or [`EVERY_REPO`]) polled on a wake less than [`WAKE_GAP`] ago -> when.
     polled: HashMap<String, Instant>,
-    /// `owner/name` -> installation, from the last full pass.
+    /// `owner/name` -> installation, from the last full pass; archived repositories are in `archived` instead.
     installations: HashMap<String, u64>,
+    /// `owner/name` -> installation of each archived repository. GitHub makes them read-only, so they aren't polled
+    /// and wakes for them are dropped until a full pass lists them unarchived.
+    archived: HashMap<String, u64>,
     /// (`owner/name`, number) -> what was last judged and done.
     prs: HashMap<(String, u64), Seen>,
     /// Where the last pass failed (a repository, or [`EVERY_REPO`]) -> the error text, logged once per change.
@@ -180,6 +183,7 @@ impl Poller {
             _sender: sender,
             _listener: listener,
             installations: HashMap::new(),
+            archived: HashMap::new(),
             prs: HashMap::new(),
             errors: HashMap::new(),
             limited: HashMap::new(),
@@ -188,7 +192,7 @@ impl Poller {
         })
     }
 
-    /// One pass over every installed repository, or only `only` (`owner/name`).
+    /// One pass over every installed repository that isn't archived, or only `only` (`owner/name`).
     pub fn poll_once(&mut self, only: Option<&str>) -> PollStats {
         let now = crate::now();
         let mut stats = PollStats::default();
@@ -285,6 +289,7 @@ impl Poller {
                 for wake in std::iter::once(first).chain(self.wake.try_iter()) {
                     let repo = match wake {
                         Wake::Repo(r) if self.installations.contains_key(&r) => r,
+                        Wake::Repo(r) if self.archived.contains_key(&r) => continue,
                         Wake::Repo(_) | Wake::All => EVERY_REPO.to_string(),
                     };
                     self.woken.insert(repo);
@@ -293,9 +298,10 @@ impl Poller {
         }
     }
 
-    /// Lists every installation's repositories into `self.installations`, forgetting repositories no longer installed.
-    /// An installation that can't be listed keeps the repositories it had, and when the App first saw heads is
-    /// forgotten only after a pass that listed every installation.
+    /// Lists every installation's repositories into `self.installations` and `self.archived`, forgetting what is
+    /// remembered about repositories no longer installed or archived since. An installation that can't be listed
+    /// keeps the repositories it had, and when the App first saw heads is forgotten only after a pass that listed
+    /// every installation.
     fn list_repos(&mut self, now: i64, stats: &mut PollStats) {
         let installations = match self.apps.installations(now) {
             Ok(i) => i,
@@ -309,6 +315,7 @@ impl Poller {
             }
         };
         let mut listed = HashMap::new();
+        let mut archived = HashMap::new();
         let mut trouble = vec![];
         let mut every_listed = true;
         for installation in &installations {
@@ -318,7 +325,13 @@ impl Poller {
             };
             match repos {
                 Ok(repos) => {
-                    listed.extend(repos.into_iter().map(|r| (r, installation.id)));
+                    for repo in repos {
+                        let to = match repo.archived {
+                            true => &mut archived,
+                            false => &mut listed,
+                        };
+                        to.insert(repo.full_name, installation.id);
+                    }
                 }
                 Err(e) => {
                     every_listed = false;
@@ -335,12 +348,16 @@ impl Poller {
                             installation.account
                         ));
                     }
-                    listed.extend(
-                        self.installations
-                            .iter()
-                            .filter(|(_, i)| **i == installation.id)
-                            .map(|(r, i)| (r.clone(), *i)),
-                    );
+                    for (from, to) in [
+                        (&self.installations, &mut listed),
+                        (&self.archived, &mut archived),
+                    ] {
+                        to.extend(
+                            from.iter()
+                                .filter(|(_, i)| **i == installation.id)
+                                .map(|(r, i)| (r.clone(), *i)),
+                        );
+                    }
                 }
             }
         }
@@ -357,6 +374,7 @@ impl Poller {
         self.errors
             .retain(|r, _| r == EVERY_REPO || r == HEADS_PLACE || listed.contains_key(r));
         self.installations = listed;
+        self.archived = archived;
     }
 
     fn poll_repo(&mut self, repo: &str, installation: u64, now: i64, stats: &mut PollStats) {

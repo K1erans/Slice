@@ -125,6 +125,12 @@ impl Trouble {
 }
 
 impl Work {
+    /// What merged is being read, or was and isn't considered yet: an update may start from it.
+    #[cfg(test)]
+    pub(super) fn reading(&self) -> bool {
+        self.reading.is_some() || self.dirty
+    }
+
     pub(crate) fn run(&self) -> Option<&Run> {
         self.task.as_ref().map(|task| &*task.run)
     }

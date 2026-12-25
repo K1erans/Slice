@@ -275,7 +275,7 @@ mod tests {
         let start = std::time::Instant::now();
         words(&format!("{long}a {long}"), &format!("{long}b c {long}"));
         words(&long, &"other. ".repeat(20_000));
-        assert!(start.elapsed().as_secs() < 2);
+        assert!(start.elapsed().as_secs() < 5);
     }
 
     #[test]

@@ -215,6 +215,7 @@ impl Rig {
         rt.update(|s, tx| refreshed(s, Some(head), tx));
         rt.frame(0.1);
         rt.frame(0.1);
+        wait(rt, "what merged", |s| !s.autowiki.updates.work.reading());
     }
 
     /// Its text rests on `path`, too.
@@ -283,7 +284,8 @@ impl Rig {
 
 fn idle(s: &State) -> bool {
     let updates = &s.autowiki.updates;
-    updates.running.is_none() && updates.work.run().is_none() && !s.autowiki.busy()
+    let at_work = updates.running.is_some() || updates.work.run().is_some();
+    !at_work && !updates.work.reading() && !s.autowiki.busy()
 }
 
 /// Waits until the update at work, if any, is over and shown.

@@ -1,0 +1,86 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Each push to main tests only its own changes, so a later push must not cancel it.
+concurrency:
+  group: slice-tests-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Run the tests this change can affect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      # Keeps the cache small. Panics still name their file and line.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Choose packages
+        id: affected
+        env:
+          # A pull request is checked out merged into its base, which is the first parent.
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          changed=$(git diff --name-only --no-renames "$BASE" HEAD) || changed='unknown base'
+          packages=$(scripts/affected-tests.sh <<< "$changed")
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          echo "Testing: ${packages:-nothing, no test reads these files}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Install Rust and system libraries
+        if: steps.affected.outputs.packages
+        id: rust
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libxkbcommon-dev libwayland-dev libfontconfig1-dev fonts-noto-color-emoji fonts-dejavu-core zip
+          rustup update stable --no-self-update && rustup default stable
+          git config --global user.name ci && git config --global user.email ci@example.invalid
+          echo "version=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - name: Restore locked dependencies
+        if: steps.affected.outputs.packages
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+            target/remote-tests
+          key: ubuntu-24.04-tests-v1-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock') }}
+      - name: Test
+        if: steps.affected.outputs.packages
+        run: cargo test --locked --no-fail-fast ${{ steps.affected.outputs.packages }}
+      # Only main saves, and only after building everything, so every pull request can reuse it.
+      # Slice's own crates are rebuilt each run, so they stay out.
+      - name: Trim the cache
+        id: trim
+        if: >-
+          github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
+          && contains(steps.affected.outputs.packages, '-p slice-core -p slice-merge -p slice-server -p slice')
+        run: |
+          for dir in target target/remote-tests; do
+            cargo clean --locked --target-dir "$dir" -p slice -p slice-core -p slice-merge -p slice-server
+          done
+          echo "done=true" >> "$GITHUB_OUTPUT"
+      - name: Save locked dependencies
+        if: steps.trim.outputs.done
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+            target/remote-tests
+          key: ${{ steps.cache.outputs.cache-primary-key }}

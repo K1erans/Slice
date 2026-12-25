@@ -414,7 +414,7 @@ fn gaps(s: &State, p: &Page, k: &Kit) -> Option<El> {
                     .on_press(move |s: &mut State, tx: &mut Tx| {
                         s.autowiki_ui.reader.answering_gap =
                             Some((page_id, i, TextEdit::default()));
-                        tx.focus(&format!("autowiki/gap-input/{i}"), false);
+                        tx.focus(format!("autowiki/gap-input/{i}"), false);
                     })
                     .build(k)
                     .key(format!("autowiki/gap-answer/{i}"))

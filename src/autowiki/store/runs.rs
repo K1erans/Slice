@@ -323,7 +323,7 @@ impl Store {
             };
             out.push((label, parsed));
         }
-        out.sort_by(|(a, _), (b, _)| a.to_lowercase().cmp(&b.to_lowercase()));
+        out.sort_by_key(|(a, _)| a.to_lowercase());
         out
     }
 

@@ -70,6 +70,8 @@ impl RepoSetup {
 #[derive(Default)]
 pub struct RepoSetupWork {
     reading: Option<Receiver<crate::github::Result<Fetched>>>,
+    /// Last default-branch commit we started reading `.github/slice-wiki.yml` for.
+    last_commit: Option<String>,
     /// Optional canned fetch answer in tests/scenes.
     #[cfg(test)]
     pub canned: Option<crate::github::Result<Fetched>>,
@@ -112,13 +114,6 @@ pub fn refresh_repo_setup(s: &mut State, tx: &mut Tx) {
     let Some(live) = &s.github.live else {
         return;
     };
-    let repo_name = live.repo.name.clone();
-    if let Some(store) = s.autowiki.store().cloned() {
-        s.autowiki.change_beside(move |_| {
-            let _ = store.remember_repo_name(&repo_name);
-            Ok(None)
-        });
-    }
     if s.autowiki.repo_setup_work.reading.is_some() {
         return;
     }
@@ -140,6 +135,20 @@ pub fn refresh_repo_setup(s: &mut State, tx: &mut Tx) {
     });
     s.autowiki.repo_setup_work.reading = Some(recv);
     tx.request_poll();
+}
+
+/// Refreshes `.github/slice-wiki.yml` only when the default branch moved to a new commit or it has never been read.
+pub fn refresh_repo_setup_for_head(s: &mut State, commit: Option<&str>, tx: &mut Tx) {
+    let unchanged = commit.is_some()
+        && s.autowiki.repo_setup_work.last_commit.as_deref() == commit
+        && !matches!(s.autowiki.repo_setup, RepoSetup::Unread);
+    if unchanged {
+        return;
+    }
+    if let Some(sha) = commit {
+        s.autowiki.repo_setup_work.last_commit = Some(sha.to_owned());
+    }
+    refresh_repo_setup(s, tx);
 }
 
 /// Polls an in-flight `.github/slice-wiki.yml` read and reconciles it with stored approval state.
@@ -310,10 +319,25 @@ fn mutate_device_setup(
 ) {
     edit(&mut s.autowiki.updates.device_setup);
     recompute_effective(s);
+    let repo_name = s
+        .github
+        .live
+        .as_ref()
+        .filter(|_| crate::views::pull_requests::has_wiki(s))
+        .map(|l| l.repo.name.clone())
+        .filter(|name| {
+            s.autowiki.updates.repo_setup_state.repo_name.as_deref() != Some(name.as_str())
+        });
+    if let Some(name) = &repo_name {
+        s.autowiki.updates.repo_setup_state.repo_name = Some(name.clone());
+    }
     if s.autowiki.store().is_some() {
         let toast_clone = toast.clone();
         s.autowiki.change_beside(move |store| {
             store.change_setup(edit)?;
+            if let Some(name) = &repo_name {
+                let _ = store.remember_repo_name(name);
+            }
             Ok(toast_clone)
         });
         tx.request_poll();

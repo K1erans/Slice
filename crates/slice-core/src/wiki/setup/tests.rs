@@ -432,7 +432,10 @@ fn suggest_page_matches_existing_or_proposes_new_title() {
         )
     };
     assert_eq!(
-        suggest_page("How does Guided review pick chapters?", &[page.clone()]),
+        suggest_page(
+            "How does Guided review pick chapters?",
+            std::slice::from_ref(&page)
+        ),
         PageSuggestion::Existing(PageId(42))
     );
     assert_eq!(

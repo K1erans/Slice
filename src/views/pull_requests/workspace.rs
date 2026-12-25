@@ -408,8 +408,9 @@ fn list_read(s: &mut State, head: Option<Head>, tx: &mut Tx) {
 /// The open repository's wiki goes by the default branch's `head`, when this is its inbox.
 fn head_read(s: &mut State, head: Option<Head>, tx: &mut Tx) {
     if super::has_wiki(s) {
+        let commit = head.as_ref().map(|h| h.commit.clone());
         crate::autowiki::update::refreshed(s, head, tx);
-        crate::autowiki::custom::refresh_repo_setup(s, tx);
+        crate::autowiki::custom::refresh_repo_setup_for_head(s, commit.as_deref(), tx);
     }
 }
 

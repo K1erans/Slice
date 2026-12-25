@@ -549,7 +549,7 @@ fn aw20_copy_leaves_notes_behind_repo_setup_requires_approval_and_clamps_limits(
     );
 
     // Approve it -> instructions activate, but limits stay clamped to device's (4, 2)!
-    rt.update(|s, tx| wiki_custom::approve_repo_setup(s, tx));
+    rt.update(wiki_custom::approve_repo_setup);
     wait_idle(&mut rt);
     let eff = store_b.effective_setup().unwrap();
     assert_eq!(eff.instructions, ["Shared repo style."]);

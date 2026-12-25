@@ -482,6 +482,7 @@ pub fn question_key(text: &str) -> String {
 /// - at most [`MAX_WAITING_QUESTIONS`] waiting questions at a time
 /// - at most one question per pull request (across waiting, answered and skipped)
 /// - no duplicate wording (across waiting, answered and skipped)
+///
 /// Returns how many new waiting questions were added.
 pub fn merge_asked(
     existing: &mut Vec<OpenQuestion>,

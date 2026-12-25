@@ -1376,6 +1376,95 @@ fn a_binary_jev_skips_is_left_out_and_one_it_doesnt_stops_jev_naming_the_file() 
     assert!(summary.contains(&why), "{summary}");
 }
 
+/// The file each head changes at two places, so Jev has two chunks to score, both naming `head`.
+fn two_chunks(head: &str) -> String {
+    format!("fn one() {{\n    {head}()\n}}\n\nfn two() {{\n    {head}()\n}}\n")
+}
+
+/// Pull request `number`, changing two chunks of code no other head has.
+fn with_code(number: u64) -> Pr {
+    let mut p = pr(number);
+    p.files = json!([{
+        "filename": "src/a.rs", "status": "modified", "additions": 2, "deletions": 2,
+        "patch": format!(
+            "@@ -1,3 +1,3 @@\n fn one() {{\n-    0\n+    h{number}()\n }}\n@@ -5,3 +5,3 @@\n fn two() {{\n-    0\n+    h{number}()\n }}"
+        ),
+    }]);
+    p
+}
+
+/// The `src/a.rs` reads at `head` and the Jev calls about `head`'s code.
+fn bought(f: &Fixture, head: &str) -> (usize, usize) {
+    let reads = f.fake.requests_to("GET", "/repos/o/r/contents/src/a.rs");
+    let calls = f.fake.requests_to("POST", "/v1/systemone");
+    (
+        reads
+            .iter()
+            .filter(|r| r.path.ends_with(&format!("ref={head}")))
+            .count(),
+        calls
+            .iter()
+            .filter(|r| r.body.contains(&format!("{head}()")))
+            .count(),
+    )
+}
+
+#[test]
+fn a_fork_buys_no_jev_scores_and_reads_no_files_while_others_still_do() {
+    // From another repository, and from one deleted since.
+    let mut fork = with_code(1);
+    fork.pull["head"]["repo"] = json!({"full_name": "stranger/r"});
+    let mut deleted = with_code(2);
+    deleted.pull["head"]["repo"] = Value::Null;
+    let mut f = fixture_with(Some(ASK_JEV), &[fork, deleted, with_code(3)], |c| {
+        let dir = c.key_path.parent().expect("a folder").to_path_buf();
+        c.jev_key_path = Some(private_file(&dir, "jev-key", "ts_test-key"));
+        c.jev_url = c.api_url.clone();
+    });
+    f.fake.route(
+        "POST",
+        "/v1/systemone",
+        200,
+        json!({"answers": {"q0": {"noul": 0.95}}}),
+    );
+    for head in ["h1", "h2", "h3"] {
+        let path = format!("/repos/o/r/contents/src/a.rs?ref={head}");
+        f.fake
+            .route("GET", &path, 200, file_body(&two_chunks(head)));
+    }
+    f.poll();
+    // The one worker takes the heads in turn, so once h3 is scored, anything asked for the forks is done too.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while bought(&f, "h3").1 < 2 {
+        assert!(Instant::now() < deadline, "h3 is never scored");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(bought(&f, "h3"), (1, 2));
+    assert_eq!(
+        [bought(&f, "h1"), bought(&f, "h2")],
+        [(0, 0), (0, 0)],
+        "(file reads, Jev calls)"
+    );
+
+    // Both stay Blocked for being forks, and the check run says why there are no scores, to people and to Slice.
+    let (checks, reports) = (f.checks(), f.reports());
+    for head in ["h1", "h2"] {
+        let at = reports
+            .iter()
+            .position(|r| r.head == head)
+            .expect("a report");
+        let (title, _, summary) = &checks[at];
+        assert!(title.starts_with("Blocked: "), "{title}");
+        assert!(summary.contains("Opened from a fork"), "{summary}");
+        assert!(summary.contains(JEV_FORK), "{summary}");
+        assert_eq!(reports[at].jev.len(), 1);
+        assert_eq!(
+            reports[at].jev[0].state,
+            JevState::Unavailable(JEV_FORK.into())
+        );
+    }
+}
+
 // ---- the merge comment ----
 
 const DOCS_COMMENT: &str = "**Auto-merged** by Slice merge under rule **Docs** (squash, at h1).\n\n\

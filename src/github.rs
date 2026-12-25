@@ -242,6 +242,37 @@ fn number(v: &Value) -> Result<u32> {
 fn login() -> Result<String> {
     required(&get("user")?, "login")
 }
+
+/// The GraphQL variables naming repository `name` (`owner/name`).
+fn variables(name: &str) -> Value {
+    let (owner, name) = name.split_once('/').unwrap_or((name, ""));
+    json!({"owner":owner,"name":name})
+}
+
+/// Every page of repository `name`'s open PRs, as GitHub sent them.
+fn list_pages(name: &str) -> Result<Vec<Value>> {
+    let mut pages = vec![];
+    let mut vars = variables(name);
+    for _ in 0..25 {
+        let data = read(graphql::LIST, vars.clone())?;
+        let next = graphql::next_page(&data);
+        pages.push(data);
+        match next {
+            Some(cursor) if vars["after"] != cursor.as_str() => vars["after"] = json!(cursor),
+            _ => break,
+        }
+    }
+    Ok(pages)
+}
+
+/// The PRs in `pages`, in order, as `login` sees them.
+fn listed(pages: &[Value], login: &str) -> Result<Vec<PullRequest>> {
+    let mut prs = vec![];
+    for page in pages {
+        prs.extend(graphql::list(page, login)?);
+    }
+    Ok(prs)
+}
 pub use slice_core::initials;
 
 impl Repo {
@@ -252,8 +283,10 @@ impl Repo {
         backend.connect()?;
         let checkout = backend.checkout(location.path())?;
         let name = slug(&checkout.origin)?;
-        let login = login()?;
-        let info = get(&format!("repos/{name}"))?;
+        // Together, not in turn. Errors are taken in this order, whichever read ends first.
+        let endpoint = format!("repos/{name}");
+        let (login, info, pages) = together(login, || get(&endpoint), || list_pages(&name));
+        let (login, info) = (login?, info?);
         if !required(&info, "full_name")?.eq_ignore_ascii_case(&name) {
             return Err("The repository moved. Update origin first.".into());
         }
@@ -277,24 +310,14 @@ impl Repo {
             base: required(&info, "default_branch")?,
             methods,
         };
-        let prs = repo.list()?;
+        let prs = listed(&pages?, &repo.login)?;
         Ok((repo, prs))
     }
 
     /// The open PRs, newest first, with checks and readiness: one GraphQL request per 40
     /// PRs (up to 1,000), no Git.
     pub fn list(&self) -> Result<Vec<PullRequest>> {
-        let mut prs = vec![];
-        let mut vars = self.variables(None);
-        for _ in 0..25 {
-            let data = read(graphql::LIST, vars.clone())?;
-            prs.extend(graphql::list(&data, &self.login)?);
-            match graphql::next_page(&data) {
-                Some(cursor) if vars["after"] != cursor.as_str() => vars["after"] = json!(cursor),
-                _ => break,
-            }
-        }
-        Ok(prs)
+        listed(&list_pages(&self.name)?, &self.login)
     }
 
     pub fn url(&self, n: u32) -> String {
@@ -302,8 +325,7 @@ impl Repo {
     }
 
     fn variables(&self, n: Option<u32>) -> Value {
-        let (owner, name) = self.name.split_once('/').unwrap_or((&self.name, ""));
-        let mut vars = json!({"owner":owner,"name":name});
+        let mut vars = variables(&self.name);
         if let Some(n) = n {
             vars["n"] = json!(n);
         }

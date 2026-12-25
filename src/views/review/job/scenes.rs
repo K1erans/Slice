@@ -60,11 +60,14 @@ fn scene(s: &mut State, runner: Runner, phase: impl FnOnce(&State, &Runner) -> P
         runner,
         now: 0.0,
         snapshot: None,
+        hid: false,
         phase,
         memory: None,
         refresh: None,
         tried: None,
         asked: false,
+        instructions: None,
+        previous: None,
     });
 }
 
@@ -192,11 +195,14 @@ pub fn scene_pr_ready(s: &mut State) {
         runner,
         now: 0.0,
         snapshot: None,
+        hid: false,
         phase: Phase::Ready(Box::new(gathered)),
         memory: None,
         refresh: None,
         tried: None,
         asked: false,
+        instructions: None,
+        previous: None,
     });
 }
 

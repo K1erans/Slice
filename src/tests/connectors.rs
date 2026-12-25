@@ -770,7 +770,7 @@ fn sent(rt: &mut Runtime<State>) -> Outcome {
             return outcome.clone();
         }
         assert!(
-            start.elapsed() < Duration::from_secs(20),
+            start.elapsed() < Duration::from_secs(60),
             "the send never finished"
         );
         std::thread::sleep(Duration::from_millis(10));

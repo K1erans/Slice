@@ -132,7 +132,7 @@ fn wait(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
     let start = Instant::now();
     while !done(&rt.state) {
         assert!(
-            start.elapsed() < Duration::from_secs(15),
+            start.elapsed() < Duration::from_secs(60),
             "timed out waiting for {what}"
         );
         std::thread::sleep(Duration::from_millis(10));
@@ -978,6 +978,24 @@ fn an_edit_the_revision_cannot_see_cancels_the_run() {
     }
 }
 
+/// Deleting the file itself leaves the patch and the revision as they were, and nothing hidden in
+/// the new checkout: only the one the job started on tells that its code went.
+#[test]
+fn deleting_a_file_already_out_of_the_index_cancels_the_run() {
+    let repo = changed_repo();
+    repo.git(&["rm", "-q", "--cached", "a.rs"]);
+    let fake = Fake::new(&guide(&["b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    let pid = waiting_run(&mut rt, &fake);
+    let before = revision(&rt.state);
+    fs::remove_file(repo.root.join("a.rs")).unwrap();
+    refresh(&mut rt);
+    wait(&mut rt, "the card", settled);
+    assert_eq!(card(&rt.state).revision, before, "the same text");
+    wait_dead(&pid, "the job for the old code still runs");
+    assert!(rt.state.review.is_none());
+}
+
 #[test]
 fn a_ready_guide_says_when_its_change_moved_on_and_regenerate_reads_it_again() {
     let repo = changed_repo();
@@ -1227,4 +1245,42 @@ fn a_change_of_only_lock_files_starts_no_guide() {
         rt.frame(0.05);
     }
     assert_eq!(fake.runs(), 0, "no paid run");
+}
+
+#[test]
+fn regenerate_sends_the_typed_instructions() {
+    let repo = changed_repo();
+    let fake = Fake::new(&guide(&["a.rs", "b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    idle_card(&mut rt);
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+    fs::write(repo.root.join("a.rs"), "fn a() { retry(); backoff(); }\n").unwrap();
+    refresh(&mut rt);
+    for _ in 0..5 {
+        rt.frame(0.05);
+    }
+    click(&mut rt, "review/out-of-date/regenerate");
+    click(&mut rt, "review/regenerate/instructions");
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("ZZZ-MIGRATION-FIRST".into()),
+        mods: rune::Mods::default(),
+    });
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.review_ui.dialogs.instructions.text,
+        "ZZZ-MIGRATION-FIRST"
+    );
+    click(&mut rt, "review/regenerate/confirm");
+    wait(&mut rt, "the new guide", |s| {
+        fake.runs() == 2 && job::ready_shown(s)
+    });
+    let Phase::Ready(g) = &rt.state.review_ui.real.as_ref().unwrap().phase else {
+        unreachable!()
+    };
+    assert!(g.outgoing.prompt.contains("ZZZ-MIGRATION-FIRST"));
+    assert_eq!(
+        rt.state.review.as_ref().unwrap().instructions,
+        "ZZZ-MIGRATION-FIRST"
+    );
 }

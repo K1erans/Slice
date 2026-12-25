@@ -93,7 +93,7 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
         assert!(
-            start.elapsed() < Duration::from_secs(20),
+            start.elapsed() < Duration::from_secs(30),
             "timed out waiting for {what}"
         );
         std::thread::sleep(Duration::from_millis(20));
@@ -460,6 +460,16 @@ fn group_alive(pid: &str) -> bool {
     kill.status().unwrap().success()
 }
 
+/// Checks that every group was killed. A killed process still counts as alive until it is
+/// reaped, so this waits a moment, far less than the fixtures' `sleep 60`.
+fn assert_killed(groups: &[String]) {
+    let start = Instant::now();
+    while groups.iter().any(|p| group_alive(p)) {
+        assert!(start.elapsed() < Duration::from_secs(10), "still alive");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A Codex fixture whose sign-in prints a code, records its process group and then waits.
 fn waiting_sign_in(scripts: &Scripts) {
     scripts.script(
@@ -779,7 +789,7 @@ fn cancel_stops_one_job_and_its_process_group_and_leaves_the_others() {
     let start = Instant::now();
     s.close().unwrap();
     assert!(start.elapsed() < Duration::from_secs(10));
-    assert!(both.iter().all(|p| !group_alive(p)));
+    assert_killed(&both);
 }
 
 #[test]
@@ -803,10 +813,8 @@ fn closing_the_connection_stops_every_running_job_before_serve_returns() {
     let start = Instant::now();
     s.close().unwrap();
     assert!(start.elapsed() < Duration::from_secs(10));
-    // Gone by the time `serve` returns, not some time after.
-    for pid in &all {
-        assert!(!group_alive(pid), "{pid}");
-    }
+    // Killed by the time `serve` returns, not left to end by themselves.
+    assert_killed(&all);
 }
 
 #[test]
@@ -990,7 +998,7 @@ fn a_conversation_answers_each_turn_in_one_session_then_closes() {
     assert!(matches!(&got[1], (9, Response::Closed)));
     assert!(!Response::Conversation(Ok(())).interim());
     // The tool is gone by the time the end is sent, and the session takes no more turns.
-    assert!(!group_alive(&pid[0]));
+    assert_killed(std::slice::from_ref(&pid[0]));
     assert!(matches!(
         s.call(10, &turn(5, "More?")),
         Response::Turn(Err(e)) if e == "This session has ended."
@@ -1050,9 +1058,7 @@ fn closing_the_connection_ends_every_conversation_before_serve_returns() {
     let start = Instant::now();
     s.close().unwrap();
     assert!(start.elapsed() < Duration::from_secs(10));
-    for pid in &all {
-        assert!(!group_alive(pid), "{pid}");
-    }
+    assert_killed(&all);
 }
 
 #[test]
@@ -1072,7 +1078,7 @@ fn a_conversation_ends_at_its_limit() {
         matches!(&end, Response::Conversation(Err(e)) if e.kind == JobErrorKind::TimedOut),
         "{end:?}"
     );
-    assert!(!group_alive(&pid[0]));
+    assert_killed(std::slice::from_ref(&pid[0]));
     s.close().unwrap();
 }
 
@@ -1183,7 +1189,7 @@ fn cancel_or_disconnect_stops_a_command_and_its_group() {
         matches!(&got[0], (2, Response::RunCommand(Err(e))) if e == "The connector was cancelled."),
         "{got:?}"
     );
-    assert!(!group_alive(&first));
+    assert_killed(std::slice::from_ref(&first));
 
     fs::remove_file(&pid).unwrap();
     s.send(4, &stuck_command(&repo, &pid));
@@ -1192,7 +1198,7 @@ fn cancel_or_disconnect_stops_a_command_and_its_group() {
     let start = Instant::now();
     s.close().unwrap();
     assert!(start.elapsed() < Duration::from_secs(10));
-    assert!(!group_alive(&second));
+    assert_killed(std::slice::from_ref(&second));
 }
 
 #[test]

@@ -2,6 +2,8 @@
 //! markers over "author · age — first message line"; then line counts, file count and short
 //! SHA in aligned columns. Return or a click opens the commit.
 
+use std::hash::Hash;
+
 use rune::{El, col, row, text};
 use rune_kit::Kit;
 
@@ -16,6 +18,20 @@ use crate::views::diff;
 const STATS_W: f32 = 112.0;
 const FILES_W: f32 = 56.0;
 const SHA_W: f32 = 60.0;
+
+/// Everything [`view`] reads, as the version of the `rune::memo` around a row. Anything new
+/// it reads must join this, or the list keeps showing the old row.
+pub fn version(s: &State, c: &Commit, selected: bool) -> impl Hash {
+    let text = (&c.sha, &c.summary, &c.description, &c.author, &c.author_initials, &c.age, &c.tags);
+    // `generation` stands for the colours and the kit.
+    (text, s.is_unpushed(c), totals(c), selected, crate::theme::generation())
+}
+
+/// Lines added, lines deleted and files changed, once they load.
+fn totals(c: &Commit) -> Option<(usize, usize, usize)> {
+    let files = c.file_stats()?;
+    Some((files.iter().map(|f| f.additions).sum(), files.iter().map(|f| f.deletions).sum(), files.len()))
+}
 
 pub fn view(s: &State, c: &Commit, selected: bool, k: &Kit) -> El {
     let m = colors();
@@ -43,17 +59,11 @@ pub fn view(s: &State, c: &Commit, selected: bool, k: &Kit) -> El {
         .child(summary)
         .child(text(meta).font(ty::META).color(m.fg_muted).truncate());
 
-    let files = c.file_stats();
-    let (stats, count) = match files.as_deref() {
-        Some(files) => {
-            let adds = files.iter().map(|f| f.additions).sum();
-            let dels = files.iter().map(|f| f.deletions).sum();
-            let n = files.len();
-            (
-                Some(row().gap(6.0).center_y().child(diff::stats(adds, dels)).child(diff::stat_bar(adds, dels))),
-                Some(text(if n == 1 { "1 file".to_owned() } else { format!("{n} files") }).font(ty::COUNT).color(m.fg_muted)),
-            )
-        }
+    let (stats, count) = match totals(c) {
+        Some((adds, dels, n)) => (
+            Some(row().gap(6.0).center_y().child(diff::stats(adds, dels)).child(diff::stat_bar(adds, dels))),
+            Some(text(if n == 1 { "1 file".to_owned() } else { format!("{n} files") }).font(ty::COUNT).color(m.fg_muted)),
+        ),
         None => (None, None),
     };
 

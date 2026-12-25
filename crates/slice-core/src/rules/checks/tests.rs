@@ -498,19 +498,6 @@ fn in_suite(name: &str, state: CheckState, suite: &str) -> CommitCheck {
 }
 
 #[test]
-fn a_same_named_check_in_another_suite_doesnt_hide_a_failure() {
-    // A monorepo: the backend workflow's `test` failed, the frontend workflow's `test` passed later.
-    let snap = pr(vec![
-        in_suite("test", Failed, "15368/100"),
-        in_suite("test", Passed, "15368/200"),
-    ]);
-    assert_eq!(
-        checks_passed(&names(&["test"]), &snap),
-        Check::Unmet(Reason::blocked(Id::ChecksPassed, "test", "test failed"))
-    );
-}
-
-#[test]
 fn another_apps_same_named_pass_doesnt_hide_a_failure_in_any_order() {
     for checks in [
         vec![

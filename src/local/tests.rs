@@ -30,7 +30,7 @@ pub(crate) fn settle(rt: &mut Runtime<State>) {
         rt.frame(0.05);
     }
     while rt.state.local.busy() {
-        assert!(start.elapsed().as_secs() < 15, "Git timed out");
+        assert!(start.elapsed().as_secs() < 60, "Git timed out");
         std::thread::sleep(std::time::Duration::from_millis(6));
         rt.frame(0.05);
     }

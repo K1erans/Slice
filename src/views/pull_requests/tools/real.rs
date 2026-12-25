@@ -687,6 +687,24 @@ fn poll_one(s: &mut State, i: usize, now: f64, tx: &mut Tx) -> bool {
     }
     let moved = moved_on(s, &s.prs_ui.real[i]);
     changed |= std::mem::replace(&mut s.prs_ui.real[i].moved, moved) != moved;
+    let visible = match target {
+        ReviewTarget::PullRequest(n) => {
+            matches!(s.route, Route::PullRequests(_))
+                && s.prs_ui.tab == PrTab::Tools
+                && s.github
+                    .live
+                    .as_ref()
+                    .is_some_and(|l| l.selected == Some(n) && l.sha.is_some())
+        }
+        _ => {
+            s.route == Route::Review
+                && s.is_local()
+                && s.review_ui.tools.as_ref() == Some(&target)
+        }
+    };
+    if visible && matches!(s.prs_ui.real[i].method, Method::Commits | Method::Stack) {
+        super::history::ensure(s, &target, tx);
+    }
     // Who runs the tools, as of now: a new model or a sign-in changes what would be sent.
     let runner = job::tools_runner(&job::runner(s));
     let location = location(s, &target);

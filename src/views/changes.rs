@@ -495,7 +495,10 @@ fn detail(s: &State, k: &Kit) -> El {
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
-            .child(diff::hunks(s, "changes/diff/body", patch, s.diff_mode, k)),
+            // Kept between frames, so typing a commit message doesn't build every line again.
+            .child(rune::memo("changes/diff/body", diff::hunks_version(s, patch, s.diff_mode), || {
+                diff::hunks(s, "changes/diff/body", patch, s.diff_mode, k)
+            })),
     )
 }
 

@@ -69,6 +69,9 @@ pub struct Session {
     pub now: f64,
     /// The checkout this session read. A new one makes an idle session read it again.
     snapshot: Option<Target>,
+    /// That checkout hid a file ([`hides_a_file`]): what a job started on it can read may change
+    /// with the revision the same.
+    hid: bool,
     pub phase: Phase,
     /// The target's review memory, once a guide was Ready (`remember`).
     memory: Option<remember::Remembered>,
@@ -79,6 +82,20 @@ pub struct Session {
     /// The reviewer asked for a new guide (Generate, Try again, Regenerate) and has none yet:
     /// a read that can't run it shows the card, never an earlier revision's guide.
     asked: bool,
+    /// Instructions typed in the Regenerate dialog for this session, overriding standing instructions.
+    pub(crate) instructions: Option<String>,
+    /// The Ready guide Regenerate is replacing, so Cancel always restores it even when new
+    /// instructions changed the cache key.
+    previous: Option<PreviousGuide>,
+}
+
+struct PreviousGuide {
+    gathered: Box<Gathered>,
+    guide: Guide,
+    cached: bool,
+    written_for: Option<Revision>,
+    snapshot: Option<Target>,
+    instructions: Option<String>,
 }
 
 /// Reading a Ready guide's or a running job's change again, off the UI thread, while the guide
@@ -359,6 +376,7 @@ pub fn open(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
         return;
     }
     remember::flush(s);
+    super::reset_view_state(s);
     s.review_ui.real = None;
     if s.review.as_ref().is_some_and(|r| r.real.is_some()) {
         s.review = None;
@@ -369,11 +387,14 @@ pub fn open(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
         runner: runner(s),
         now: tx.clock(),
         snapshot: None,
+        hid: false,
         phase: Phase::Unreadable(String::new()),
         memory: None,
         refresh: None,
         tried: None,
         asked: false,
+        instructions: None,
+        previous: None,
     });
     // Its memory is read now, from the record loaded while it is the PR on show.
     if let Some(home) = home {
@@ -421,17 +442,57 @@ pub fn generate(s: &mut State, tx: &mut Tx) {
 
 /// Regenerate (the dialog) on a Ready real guide: write it again, skipping the cache.
 pub fn regenerate(s: &mut State, tx: &mut Tx) {
-    generate(s, tx);
-}
-
-/// Cancel on the running page: back to the summary card, or to the guide Regenerate was
-/// replacing, the harness stopped. Anything else stays as it is.
-pub fn cancel(s: &mut State) {
+    if runner(s).blocked.is_some() {
+        return;
+    }
+    let new_instructions = s.review.as_ref().map(|r| r.instructions.clone());
+    let existing = s.review.as_ref().and_then(|r| {
+        r.guide.clone().map(|g| {
+            (
+                g,
+                r.cached,
+                r.real.as_ref().map(|real| real.revision.clone()),
+            )
+        })
+    });
     let Some(x) = s.review_ui.real.as_mut() else {
         return;
     };
-    if !matches!(x.phase, Phase::Running(_)) {
+    if !matches!(x.phase, Phase::Idle(_) | Phase::Failed(..) | Phase::Ready(_)) {
         return;
+    }
+    if matches!(x.phase, Phase::Ready(_))
+        && let Some((guide, cached, guide_rev)) = existing
+    {
+        let Phase::Ready(gathered) =
+            std::mem::replace(&mut x.phase, Phase::Unreadable(String::new()))
+        else {
+            unreachable!()
+        };
+        let written_for = guide_rev.filter(|rev| *rev != gathered.revision);
+        x.previous = Some(PreviousGuide {
+            gathered,
+            guide,
+            cached,
+            written_for,
+            snapshot: x.snapshot.clone(),
+            instructions: x.instructions.clone(),
+        });
+    }
+    if let Some(instructions) = new_instructions {
+        x.instructions = Some(instructions);
+    }
+    read(s, true, tx);
+    if let Some(x) = s.review_ui.real.as_mut() {
+        x.asked = true;
+    }
+}
+
+/// Stops a running guide job and records it as cancelled, returning its gathered input.
+fn stop_running(s: &mut State) -> Option<Box<Gathered>> {
+    let x = s.review_ui.real.as_mut()?;
+    if !matches!(x.phase, Phase::Running(_)) {
+        return None;
     }
     let Phase::Running(mut running) =
         std::mem::replace(&mut x.phase, Phase::Unreadable(String::new()))
@@ -439,7 +500,7 @@ pub fn cancel(s: &mut State) {
         unreachable!("checked above")
     };
     running.cancel.store(true, Ordering::Release);
-    let mut gathered = std::mem::replace(&mut running.gathered, Box::new(empty_gathered()));
+    let gathered = std::mem::replace(&mut running.gathered, Box::new(empty_gathered()));
     if let (Some(store), Some(record)) = (store(s), running.record.take()) {
         let cancelled = JobError {
             kind: JobErrorKind::Cancelled,
@@ -447,10 +508,36 @@ pub fn cancel(s: &mut State) {
         };
         headless::close(&store, record, &Err(cancelled));
     }
-    // A cancelled Regenerate goes back to the guide it was writing again.
+    Some(gathered)
+}
+
+/// Cancel on the running page: back to the summary card, or to the guide Regenerate was
+/// replacing, the harness stopped. Anything else stays as it is.
+pub fn cancel(s: &mut State) {
+    let Some(mut gathered) = stop_running(s) else {
+        return;
+    };
+    // A cancelled Regenerate goes back to the guide it was writing again, even if changed
+    // instructions missed the cache.
+    if let Some(prev) = s.review_ui.real.as_mut().and_then(|x| x.previous.take()) {
+        if let Some(x) = s.review_ui.real.as_mut() {
+            x.instructions = prev.instructions;
+            x.snapshot = prev.snapshot;
+        }
+        let now = s.review_ui.real.as_ref().map_or(0.0, |x| x.now);
+        return ready(
+            s,
+            prev.gathered,
+            prev.guide,
+            prev.cached,
+            prev.written_for,
+            now,
+            false,
+        );
+    }
     if let Some(guide) = gathered.cached.take() {
         let now = s.review_ui.real.as_ref().map_or(0.0, |x| x.now);
-        return ready(s, gathered, guide, true, None, now);
+        return ready(s, gathered, guide, true, None, now, false);
     }
     if let Some(x) = s.review_ui.real.as_mut() {
         x.phase = Phase::Idle(gathered);
@@ -464,17 +551,24 @@ pub fn reread(s: &mut State, tx: &mut Tx) {
 
 /// Read the session's change again, where it is shown now; `then_run` starts the job once read.
 fn read(s: &mut State, then_run: bool, tx: &mut Tx) {
-    let Some(target) = s.review_ui.real.as_ref().map(|x| x.target.clone()) else {
+    let Some((target, instructions)) = s
+        .review_ui
+        .real
+        .as_ref()
+        .map(|x| (x.target.clone(), x.instructions.clone()))
+    else {
         return;
     };
     let runner = runner(s);
-    let phase = match begin_gathering(s, &target, &runner) {
+    let phase = match begin_gathering(s, &target, &runner, instructions.as_deref()) {
         Ok(job) => Phase::Gathering(Reading { job, then_run }),
         Err(e) => Phase::Unreadable(e),
     };
     let snapshot = s.local.target.clone();
+    let hid = hides_a_file(s);
     let x = s.review_ui.real.as_mut().expect("checked above");
     x.runner = runner;
+    x.hid = hid;
     x.snapshot = snapshot;
     x.refresh = None;
     x.phase = phase;
@@ -571,8 +665,9 @@ fn start_refresh(s: &mut State, tx: &mut Tx) -> bool {
         return false;
     }
     let target = x.target.clone();
+    let instructions = x.instructions.clone();
     let runner = runner(s);
-    let job = begin_gathering(s, &target, &runner);
+    let job = begin_gathering(s, &target, &runner, instructions.as_deref());
     let snapshot = s.local.target.clone();
     let x = s.review_ui.real.as_mut().expect("checked above");
     match job {
@@ -664,16 +759,18 @@ fn refreshed_change(s: &mut State, refresh: Refresh, tx: &mut Tx) {
         return;
     }
     let mut read = Box::new(read);
-    let chosen = match read.cached.take() {
-        Some(guide) => Some((guide, None)),
-        None => earlier_guide(s, &read).map(|(g, rev)| (g, Some(rev))),
-    };
-    let Some((guide, written_for)) = chosen else {
-        s.review_ui.real.as_mut().expect("checked above").tried = Some(mark);
-        return;
+    let (guide, written_for, reset) = match read.cached.take() {
+        Some(guide) => (guide, None, true),
+        None => match earlier_guide(s, &read) {
+            Some((g, rev)) => (g, Some(rev), false),
+            None => {
+                s.review_ui.real.as_mut().expect("checked above").tried = Some(mark);
+                return;
+            }
+        },
     };
     s.review_ui.real.as_mut().expect("checked above").snapshot = snapshot;
-    ready(s, read, guide, true, written_for, tx.clock());
+    ready(s, read, guide, true, written_for, tx.clock(), reset);
 }
 
 /// The latest guide Slice has for the target, written for an earlier revision (D1): the
@@ -695,9 +792,13 @@ fn earlier_guide(s: &mut State, read: &Gathered) -> Option<(Guide, Revision)> {
     Some((r.guide.clone()?, real.revision.clone()))
 }
 
-/// A running job's change is not the one it was started for: stop it, and read the new one.
+/// A running job's change is not the one it was started for: stop it, and read the new one. A
+/// guide it was replacing is for an older change too, so the card shows instead of it.
 fn cancel_and_read(s: &mut State, tx: &mut Tx) {
-    cancel(s);
+    stop_running(s);
+    if let Some(x) = s.review_ui.real.as_mut() {
+        x.previous = None;
+    }
     read(s, false, tx);
 }
 
@@ -831,7 +932,7 @@ pub(crate) fn read_for_tools(
     target: &ReviewTarget,
 ) -> Result<JoinHandle<Result<crate::ai::Setup, String>>, String> {
     let runner = runner(s);
-    let reading = begin_gathering(s, target, &runner)?;
+    let reading = begin_gathering(s, target, &runner, None)?;
     let tools = this_computer_tools(s);
     let backend = location_of(s, target)
         .map(|l| l.backend())
@@ -895,7 +996,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 return true;
             }
             Phase::Running(_) => {
-                let keep = same_place(s, x) && !hides_a_file(s);
+                let keep = same_place(s, x) && !x.hid && !hides_a_file(s);
                 if keep && start_refresh(s, tx) {
                     return true;
                 }
@@ -908,6 +1009,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 return true;
             }
             _ => {
+                s.review_ui.real.as_mut().expect("checked above").previous = None;
                 read(s, false, tx);
                 return true;
             }
@@ -953,7 +1055,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 };
                 match chosen {
                     Some((guide, written_for)) => {
-                        ready(s, g, guide, true, written_for, tx.clock());
+                        ready(s, g, guide, true, written_for, tx.clock(), true);
                         return true;
                     }
                     None if g.outgoing.files.is_empty() => Phase::Unreadable(ONLY_SKIPPED.into()),
@@ -1039,7 +1141,10 @@ fn finish(s: &mut State, result: Result<JobOutput, JobError>, tx: &mut Tx) {
             if let Some(store) = &store {
                 headless::store_doors(store, &gathered.subject, &guide);
             }
-            ready(s, gathered, guide, false, None, tx.clock());
+            if let Some(x) = s.review_ui.real.as_mut() {
+                x.previous = None;
+            }
+            ready(s, gathered, guide, false, None, tx.clock(), true);
         }
         Err(e) => {
             let message = explain(&e, &runner.place, runner.harness);
@@ -1066,6 +1171,7 @@ fn ready(
     cached: bool,
     written_for: Option<Revision>,
     clock: f64,
+    reset_screen: bool,
 ) {
     let Some(x) = s.review_ui.real.as_ref() else {
         return;
@@ -1136,8 +1242,12 @@ fn ready(
         p.at = clock - unix_now().saturating_sub(p.unix) as f64;
     }
     s.review = Some(r);
-    s.review_ui.frame = Default::default();
-    s.review_ui.shell.active_chapter = 0;
+    if reset_screen {
+        super::reset_guide_screen_state(s);
+    } else {
+        s.review_ui.frame = Default::default();
+        s.review_ui.shell.active_chapter = 0;
+    }
     if let Some(restored) = restored {
         let f = &mut s.review_ui.frame;
         for (j, _) in restored.visited.iter().enumerate().filter(|(_, v)| **v) {

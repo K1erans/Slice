@@ -227,6 +227,10 @@ pub struct Connectors {
     /// How Terminal mode opens a terminal; `None` is the reviewer's own ([`Opener::system`]).
     pub opener: Option<Opener>,
     pub send: Option<Send>,
+    connectors_blocked: bool,
+    log_blocked: bool,
+    /// Entries recorded while the log on disk was blocked or unwritable, merged and persisted once it recovers.
+    pending_log: Vec<Entry>,
 }
 
 impl Connectors {
@@ -240,10 +244,14 @@ impl Connectors {
 
     /// The connectors saved in `dir`.
     pub fn at(dir: PathBuf) -> Connectors {
+        let (list, connectors_blocked) = store::load_connectors(&dir);
+        let (log, log_blocked) = store::load_log(&dir);
         Connectors {
-            list: store::load_connectors(&dir),
-            log: store::load_log(&dir),
+            list,
+            log,
             dir: Some(dir),
+            connectors_blocked,
+            log_blocked,
             ..Default::default()
         }
     }
@@ -254,22 +262,46 @@ impl Connectors {
 
     /// Saves the list. A failure leaves the connectors working until Slice quits.
     pub fn save(&self) -> Result<(), String> {
+        if self.connectors_blocked {
+            return Err(
+                "Slice couldn't read or move aside the existing connectors file, so it wasn't overwritten."
+                    .into(),
+            );
+        }
         match &self.dir {
             Some(dir) => store::save_connectors(dir, &self.list),
             None => Ok(()),
         }
     }
 
-    fn save_log(&self) {
-        if let Some(dir) = &self.dir {
-            let _ = store::save_log(dir, &self.log);
+    fn save_log(&self) -> bool {
+        if self.log_blocked {
+            return false;
+        }
+        match &self.dir {
+            Some(dir) => store::save_log(dir, &self.log).is_ok(),
+            None => true,
         }
     }
 
     /// The log as saved: an automation may have sent something since it was read.
+    /// Keeps the in-memory log when the file on disk is blocked, and merges any pending entries
+    /// recorded while blocked once the file recovers.
     fn reload_log(&mut self) {
         if let Some(dir) = &self.dir {
-            self.log = store::load_log(dir);
+            let (mut log, blocked) = store::load_log(dir);
+            self.log_blocked = blocked;
+            if !blocked {
+                if !self.pending_log.is_empty() {
+                    for entry in &self.pending_log {
+                        log.record(entry.clone());
+                    }
+                    if store::save_log(dir, &log).is_ok() {
+                        self.pending_log.clear();
+                    }
+                }
+                self.log = log;
+            }
         }
     }
 
@@ -348,6 +380,19 @@ pub fn send(s: &mut State) {
     let Some(connector) = x.connector.as_deref().and_then(|id| c.get(id)) else {
         return;
     };
+    if c.log_blocked {
+        let name = connector.name.clone();
+        if let Some(x) = s.connectors.send.as_mut() {
+            x.phase = Phase::Done {
+                name,
+                outcome: Outcome::Failed {
+                    reason: LOG_BLOCKED_ERR.into(),
+                    output: None,
+                },
+            };
+        }
+        return;
+    }
     let already = c.log.already_sent(
         &connector.id,
         &connector.command,
@@ -363,8 +408,31 @@ pub fn send(s: &mut State) {
     start(s);
 }
 
+const LOG_BLOCKED_ERR: &str =
+    "Slice couldn't read or move aside the send log, so nothing was sent.";
+
 /// "Send again", after the dialog said some items were sent there before.
 pub fn send_again(s: &mut State) {
+    s.connectors.reload_log();
+    if s.connectors.log_blocked {
+        let name = s
+            .connectors
+            .send
+            .as_ref()
+            .and_then(|x| x.connector.as_deref())
+            .and_then(|id| s.connectors.get(id))
+            .map_or_else(|| "the connector".to_owned(), |c| c.name.clone());
+        if let Some(x) = s.connectors.send.as_mut() {
+            x.phase = Phase::Done {
+                name,
+                outcome: Outcome::Failed {
+                    reason: LOG_BLOCKED_ERR.into(),
+                    output: None,
+                },
+            };
+        }
+        return;
+    }
     if s.connectors
         .send
         .as_ref()
@@ -471,13 +539,22 @@ pub fn deliver(
 }
 
 /// The send log saved in `dir`, for a send made off the UI thread.
-pub fn load_log(dir: &Path) -> Log {
-    store::load_log(dir)
+/// Returns `Err` when an unreadable log could not be moved aside, so callers stop before delivering.
+pub fn load_log(dir: &Path) -> Result<Log, String> {
+    let (log, blocked) = store::load_log(dir);
+    if blocked {
+        Err(LOG_BLOCKED_ERR.into())
+    } else {
+        Ok(log)
+    }
 }
 
 /// Records a send made off the UI thread (an automation's) in the log saved in `dir`.
 pub fn record_sent(dir: &Path, c: &Connector, feedback: &Feedback, outcome: Outcome) {
-    let mut log = store::load_log(dir);
+    let (mut log, blocked) = store::load_log(dir);
+    if blocked {
+        return;
+    }
     log.record(Entry {
         connector: c.id.clone(),
         command: c.command.clone(),
@@ -539,15 +616,99 @@ pub fn poll(s: &mut State) -> bool {
     let at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    c.log.record(Entry {
+    let entry = Entry {
         connector: id,
         command,
         scope: x.feedback.place.scope(),
         keys: x.feedback.items.iter().map(|i| i.key.clone()).collect(),
         at,
         outcome: outcome.clone(),
-    });
+    };
+    c.log.record(entry.clone());
     x.phase = Phase::Done { name, outcome };
-    c.save_log();
+    if c.save_log() {
+        c.pending_log.clear();
+    } else {
+        c.pending_log.push(entry);
+    }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_send_record_survives_log_blocking_and_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let mut s = State::new();
+        s.connectors = Connectors::at(dir.clone());
+        let conn = Connector {
+            id: "c1".into(),
+            name: "Echo".into(),
+            command: "echo {prompt}".into(),
+            mode: Mode::Background,
+            session: None,
+        };
+        s.connectors.add(conn).unwrap();
+        let feedback = Feedback {
+            title: "Test".into(),
+            target: "Local".into(),
+            items: vec![
+                Item {
+                    key: String::new(),
+                    file: Some("a.rs".into()),
+                    lines: Some((1, 2)),
+                    severity: None,
+                    source: None,
+                    chapter: None,
+                    text: "Fix this".into(),
+                }
+                .keyed(),
+            ],
+            place: Place {
+                location: Location::Local(dir.clone()),
+                branch: "main".into(),
+                pr: None,
+            },
+        };
+        open_send(&mut s, feedback.clone());
+        let (tx, rx) = mpsc::channel();
+        tx.send(Outcome::Sent {
+            output: Output {
+                stdout: String::new(),
+                stderr: String::new(),
+                code: Some(0),
+            },
+        })
+        .unwrap();
+        s.connectors.send.as_mut().unwrap().phase = Phase::Sending {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Block the send log while the send is in flight: malformed log + directory blocking `.bad`.
+        let log_file = store::log_path(&dir);
+        std::fs::create_dir_all(log_file.parent().unwrap()).unwrap();
+        std::fs::write(&log_file, "{bad").unwrap();
+        std::fs::create_dir(log_file.with_extension("json.bad")).unwrap();
+
+        assert!(poll(&mut s));
+        assert!(s.connectors.log_blocked);
+        assert_eq!(s.connectors.pending_log.len(), 1);
+        assert_eq!(std::fs::read_to_string(&log_file).unwrap(), "{bad");
+
+        // Recover the log on disk; the next send must merge the pending record and ask to confirm.
+        std::fs::remove_dir(log_file.with_extension("json.bad")).unwrap();
+        std::fs::remove_file(&log_file).unwrap();
+        open_send(&mut s, feedback);
+        send(&mut s);
+        assert!(matches!(
+            s.connectors.send.as_ref().map(|x| &x.phase),
+            Some(Phase::Confirm { already: 1 })
+        ));
+        assert!(s.connectors.pending_log.is_empty());
+        assert_eq!(load_log(&dir).unwrap().entries.len(), 1);
+    }
 }

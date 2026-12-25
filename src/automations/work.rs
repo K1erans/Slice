@@ -276,11 +276,13 @@ fn send(
     if items.is_empty() {
         return Outcome::Skipped("No findings to send".into());
     }
-    let log = ctx
-        .connectors_dir
-        .as_deref()
-        .map(connectors::load_log)
-        .unwrap_or_default();
+    let log = match ctx.connectors_dir.as_deref() {
+        Some(dir) => match connectors::load_log(dir) {
+            Ok(log) => log,
+            Err(reason) => return Outcome::Failed(reason),
+        },
+        None => connectors::Log::default(),
+    };
     let place = Place {
         location: ctx.repo.location.clone(),
         branch: pr.head_ref.clone(),

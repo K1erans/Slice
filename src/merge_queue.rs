@@ -28,6 +28,8 @@ use std::thread::JoinHandle;
 mod facts;
 mod jev;
 
+#[cfg(test)]
+pub(crate) use facts::read_both_ways;
 use facts::{Cache, Facts, Trust};
 pub(crate) use jev::NO_KEY as JEV_NO_KEY;
 
@@ -233,6 +235,16 @@ impl MergeQueue {
         self.entries.iter().find(|e| e.number == n)
     }
 
+    /// Puts a read in flight whose third pull request makes its worker panic.
+    #[cfg(test)]
+    pub(crate) fn read_that_panics(&mut self) {
+        self.loading = true;
+        self.work.read = Some(std::thread::spawn(|| {
+            facts::spread(&[1, 2, 3, 4, 5], |_, n| assert_ne!(*n, 3));
+            Err("no worker panicked".into())
+        }));
+    }
+
     /// A read, a merge or a personal Jev job is running: the caller polls again soon.
     pub fn busy(&self) -> bool {
         self.reading() || self.work.merge.is_some() || self.work.jev.busy()
@@ -241,6 +253,19 @@ impl MergeQueue {
     /// A queue read is running.
     pub fn reading(&self) -> bool {
         self.work.read.is_some()
+    }
+
+    /// Inbox pull request `pr`'s changed files at its head, as the last read found them. `None`: not read, too many
+    /// for GitHub to list, the pull request was pushed to or retargeted since, or the last read failed.
+    pub(crate) fn files_of(&self, pr: &PullRequest) -> Option<&[github::FilePatch]> {
+        let current = |e: &&Entry| e.number == pr.number && e.snap.base == pr.base;
+        self.entries
+            .iter()
+            .find(current)
+            .filter(|_| self.error.is_none())?;
+        let base = &self.work.beside.get(&pr.number)?.base;
+        let files = self.work.cache.head_files(pr.number, &pr.head_sha, base)?;
+        files.changed.is_some().then_some(&files.patches)
     }
 
     /// Slice is scoring personal Jev statements on pull request `n`.
@@ -707,11 +732,8 @@ fn read(repo: &Repo, cache: &Cache, trust: &Trust) -> github::Result<Read> {
             Err(error) => RulesFile::Broken(error),
         },
     };
-    let mut facts = Facts::default();
     let prs = repo.merge_snapshots()?;
-    for (n, pr) in &prs {
-        facts.read(repo, cache, *n, pr, trust);
-    }
+    let facts = Facts::read_all(repo, cache, &prs, trust);
     Ok(Read {
         rules,
         file,

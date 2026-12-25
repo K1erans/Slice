@@ -1264,6 +1264,31 @@ fn a_head_never_holds_more_scores_than_the_cache_keeps() {
     assert_eq!(rig.jev_calls(), 4);
 }
 
+/// A save that failed is tried again, also when nothing more is bought: here the file's place is blocked until the
+/// second chunk, which Jev gives no score.
+#[test]
+fn a_failed_save_is_tried_again() {
+    let rig = Rig::new();
+    let head = [many(&rig.gh, "a", 2)];
+    let (server, _rx) = rig.start(Some(KEY));
+    let cache = rig.dir.path().join("state/jev-cache.json");
+    std::fs::create_dir_all(&cache).unwrap();
+    let at = cache.clone();
+    rig.gh.route_with("POST", "/v1/systemone", move |req| {
+        if req.json()["state"]["code"].as_str() == Some("fn a0() {}") {
+            return Response::json(200, json!({"answers": {"q0": {"noul": 0.9}}}));
+        }
+        let _ = std::fs::remove_dir(&at);
+        Response::json(422, json!({}))
+    });
+    results(&server, &statements(&["is correct"]), &head);
+    until_idle(&server);
+    assert_eq!(rig.jev_calls(), 2);
+    let text = std::fs::read_to_string(&cache).expect("saved");
+    let scores: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(scores.as_object().map(|o| o.len()), Some(1));
+}
+
 /// Scores are saved while a head is still being scored, so a restart then loses few.
 #[test]
 fn scores_are_saved_before_the_head_is_done() {

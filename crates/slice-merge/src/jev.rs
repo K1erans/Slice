@@ -443,8 +443,7 @@ impl Worker {
                 }
                 // After a failure too: a run of timeouts must not hold back what was bought before it.
                 if unsaved && saved.elapsed() >= SAVE_EVERY {
-                    self.save();
-                    unsaved = false;
+                    unsaved = !self.save();
                     saved = Instant::now();
                 }
             }
@@ -456,12 +455,14 @@ impl Worker {
         news
     }
 
-    /// Saves the cache from a copy, so the poller never waits for the disk.
-    fn save(&self) {
+    /// Saves the cache from a copy, so the poller never waits for the disk. Whether it was saved.
+    fn save(&self) -> bool {
         let cache = lock(&self.shared.cache).clone();
-        if let Err(e) = cache.save(&self.cache_path) {
+        let saved = cache.save(&self.cache_path);
+        if let Err(e) = &saved {
             eprintln!("slice-merge: {e}");
         }
+        saved.is_ok()
     }
 
     /// The chunks of every judged file ([`slice_core::rules::jev::read_chunks`]): a file GitHub has no text for, or a

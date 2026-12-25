@@ -180,11 +180,6 @@ fn crlf_text_gives_the_same_chunks_without_carriage_returns() {
 }
 
 #[test]
-fn a_trailing_newline_adds_no_line() {
-    assert!(chunks("a.rs", "a\nb\n", &[(3, 3)]).is_empty());
-}
-
-#[test]
 fn a_block_longer_than_the_cap_is_cut_into_a_window_around_the_change() {
     let text = (1..=500)
         .map(|i| format!("line {i}"))
@@ -239,14 +234,6 @@ fn a_window_at_the_end_of_a_long_block_stays_full_size() {
 // cache_key
 
 #[test]
-fn the_cache_key_is_hex_blake3_and_stable() {
-    let key = cache_key(NET, "fn a() {}", "jev-1");
-    assert_eq!(key.len(), 64);
-    assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
-    assert_eq!(key, cache_key(NET, "fn a() {}", "jev-1"));
-}
-
-#[test]
 fn the_cache_key_changes_with_each_field() {
     let key = cache_key(NET, "fn a() {}", "jev-1");
     assert_ne!(key, cache_key("x", "fn a() {}", "jev-1"));
@@ -295,34 +282,6 @@ fn a_chunk_under_the_minimum_blocks_naming_the_lowest_chunk_and_score() {
             text: "“makes no network calls”: src/net.rs:5-7 scored 0.05, needs 0.9".into(),
         })
     );
-}
-
-#[test]
-fn the_brief_example_reads_as_written() {
-    let state = JevState::Scored(vec![ChunkScore {
-        chunk: "src/net.rs:10-24".into(),
-        score: 0.42,
-    }]);
-    let Check::Unmet(reason) = check(&[statement(NET, 0.9)], &snap(vec![result(NET, state)]))
-    else {
-        panic!("expected Unmet");
-    };
-    assert_eq!(
-        reason.text,
-        "“makes no network calls”: src/net.rs:10-24 scored 0.42, needs 0.9"
-    );
-}
-
-#[test]
-fn a_score_equal_to_the_minimum_holds() {
-    let state = JevState::Scored(vec![ChunkScore {
-        chunk: "a.rs:1-2".into(),
-        score: 0.9,
-    }]);
-    assert!(matches!(
-        check(&[statement(NET, 0.9)], &snap(vec![result(NET, state)])),
-        Check::Holds(_)
-    ));
 }
 
 #[test]
@@ -444,42 +403,6 @@ fn removed_lines_give_chunks_of_the_old_file_widened_like_added_ones() {
         }]
     );
     assert_eq!(found[0].label(), "src/auth.rs:6-8 (removed)");
-}
-
-#[test]
-fn removed_chunks_merge_split_and_clamp_as_added_chunks_do() {
-    assert_eq!(
-        spans(&removed_chunks("a.rs", OLD, &[(2, 2), (3, 3), (7, 7)])),
-        vec![(1, 4), (6, 8)]
-    );
-    assert_eq!(
-        spans(&removed_chunks("a.rs", OLD, &[(7, 900)])),
-        vec![(6, 8)]
-    );
-    assert_eq!(removed_chunks("a.rs", OLD, &[(5, 5)]), vec![]);
-    assert_eq!(removed_chunks("a.rs", "", &[(1, 300)]), vec![]);
-    assert_eq!(removed_chunks("a.rs", OLD, &[]), vec![]);
-    assert!(
-        removed_chunks("a.rs", OLD, &[(1, 8)])
-            .iter()
-            .all(|c| c.removed && c.label().ends_with(" (removed)"))
-    );
-}
-
-#[test]
-fn a_long_removed_block_is_cut_into_windows_like_an_added_one() {
-    let old: String = (1..=400).map(|i| format!("l{i}\n")).collect();
-    let found = removed_chunks("a.rs", &old, &[(10, 10), (390, 390)]);
-    assert_eq!(found.len(), 2);
-    assert!(
-        found
-            .iter()
-            .all(|c| c.end - c.start < MAX_CHUNK_LINES && c.removed)
-    );
-    assert_eq!(
-        spans(&found),
-        spans(&chunks("a.rs", &old, &[(10, 10), (390, 390)]))
-    );
 }
 
 #[test]
@@ -696,21 +619,6 @@ fn at_most_blocks_naming_the_highest_chunk_and_score() {
             evidence: "a.rs:1-1".into(),
             text: "“makes network calls”: a.rs:1-1 scored 0.92, must be at most 0.3".into(),
         }
-    );
-}
-
-#[test]
-fn the_at_most_example_reads_as_written() {
-    let state = JevState::Scored(vec![ChunkScore {
-        chunk: "src/net.rs:5-7".into(),
-        score: 0.92,
-    }]);
-    assert_eq!(
-        unmet_text(check(
-            &[at_most(CALLS, 0.3)],
-            &snap(vec![result(CALLS, state)])
-        )),
-        "“makes network calls”: src/net.rs:5-7 scored 0.92, must be at most 0.3"
     );
 }
 

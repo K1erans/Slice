@@ -187,6 +187,7 @@ fn time(text: &str) -> i64 {
 
 mod checks;
 mod head_since;
+mod missing;
 mod polling;
 mod pull;
 mod reviews;

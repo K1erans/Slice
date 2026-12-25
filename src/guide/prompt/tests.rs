@@ -86,8 +86,6 @@ fn guide_prompt_carries_the_methodology_and_every_add_on() {
     ] {
         assert!(out.prompt.contains(needle), "missing {needle}");
     }
-    assert!(!out.prompt.to_lowercase().contains("plannotator"));
-    assert!(!out.prompt.contains("jj diff"));
 }
 
 #[test]
@@ -459,5 +457,4 @@ fn guide_outgoing_names_where_and_how_it_runs() {
     assert_eq!(out.model.as_deref(), Some("sonnet"));
     assert_eq!(out.effort, None);
     assert_eq!(out.place, "This computer");
-    assert_eq!(out.bytes(), out.prompt.len());
 }

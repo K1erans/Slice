@@ -578,3 +578,15 @@ pub(crate) fn jev_app(s: &mut State) {
         ],
     );
 }
+
+/// Both statements scored under their minimums.
+#[cfg(test)]
+pub(crate) fn jev_both_fail(s: &mut State) {
+    jev(
+        s,
+        [
+            scored("src/refunds/ledger.rs:41-88", 0.5),
+            scored("src/refunds/api.rs:12-30", 0.41),
+        ],
+    );
+}

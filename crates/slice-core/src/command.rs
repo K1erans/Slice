@@ -157,6 +157,15 @@ fn drain(stream: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Result
 }
 
 pub fn run(path: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Output> {
+    run_with_timeout(path, args, input, Duration::from_secs(120))
+}
+
+pub(super) fn run_with_timeout(
+    path: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Output> {
     let mut cmd = Command::new("git");
     isolate(&mut cmd);
     #[cfg(unix)]
@@ -197,7 +206,7 @@ pub fn run(path: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Output> {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break status;
         }
-        if start.elapsed() > Duration::from_secs(120) {
+        if start.elapsed() > timeout {
             kill_group(child.id());
             let _ = child.kill();
             let _ = child.wait();

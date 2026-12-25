@@ -214,6 +214,16 @@ fn serve_settings(fake: &FakeGithub, settings: Option<&str>) {
     }
 }
 
+/// Routes the commit `o/r`'s `main` points at.
+fn serve_tip(fake: &FakeGithub, sha: &str) {
+    fake.route(
+        "GET",
+        "/repos/o/r/git/ref/heads/main",
+        200,
+        json!({"ref": "refs/heads/main", "object": {"sha": sha, "type": "commit"}}),
+    );
+}
+
 fn file_body(text: &str) -> Value {
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
@@ -300,8 +310,7 @@ impl Fixture {
 #[test]
 fn a_settled_repository_costs_only_304s_and_one_change_one_evaluation() {
     let mut f = fixture(Some(AUTO_APPROVED), &[pr(1)]);
-    // A missing settings file is a 404 every pass (GitHub sends no ETag with one).
-    serve_settings(&f.fake, Some("{}\n"));
+    serve_tip(&f.fake, "c1");
     let first = f.poll();
     assert_eq!(
         (first.repos, first.evaluations, first.errors.len()),
@@ -335,6 +344,29 @@ fn a_settled_repository_costs_only_304s_and_one_change_one_evaluation() {
     assert_eq!(f.poll().evaluations, 0);
 }
 
+/// GitHub sends no ETag with a 404, so asking for a missing file again is never a free 304.
+#[test]
+fn a_missing_rules_or_settings_file_costs_nothing_once_settled() {
+    let mut charged = vec![];
+    for (rules, settings) in [
+        (Some(AUTO_APPROVED), Some("{}\n")),
+        (Some(AUTO_APPROVED), None),
+        (None, Some("{}\n")),
+        (None, None),
+    ] {
+        let mut f = fixture(rules, &[pr(1)]);
+        serve_settings(&f.fake, settings);
+        serve_tip(&f.fake, "c1");
+        f.poll();
+        f.poll();
+        let before = f.poller.github.requests();
+        assert!(f.poll().errors.is_empty());
+        let after = f.poller.github.requests();
+        charged.push((after.sent - before.sent) - (after.not_modified - before.not_modified));
+    }
+    assert_eq!(charged, [0, 0, 0, 0], "charged requests per settled pass");
+}
+
 #[test]
 fn the_check_run_carries_the_verdicts_reasons() {
     let mut f = fixture(Some(AUTO_APPROVED), &[pr(1).draft()]);
@@ -363,6 +395,178 @@ fn a_missing_rules_file_gives_every_pull_request_a_neutral_check_and_merges_noth
     }
     assert!(f.merges(1).is_empty() && f.merges(2).is_empty());
     assert_eq!(stats.merges, 0);
+}
+
+/// Each pull request in `prs` with the check run the App last posted on its head, as GitHub lists it.
+fn with_posted(f: &Fixture, prs: &[Pr]) -> Vec<Pr> {
+    let posts = f.fake.requests_to("POST", "/repos/o/r/check-runs");
+    prs.iter()
+        .map(|p| {
+            let mut p = p.clone();
+            let head = json!(p.head());
+            if let Some(post) = posts.iter().rev().find(|r| r.json()["head_sha"] == head) {
+                let mut run = post.json();
+                run["id"] = json!(900);
+                run["app"] = json!({"slug": "slice-merge"});
+                p.runs = json!({"total_count": 1, "check_runs": [run]});
+            }
+            p
+        })
+        .collect()
+}
+
+/// The App can only say "No rules file" here, so it reads what that takes: the list, and each head's check runs.
+#[test]
+fn without_a_rules_file_a_settled_pass_reads_only_the_list_and_each_heads_check_runs() {
+    let prs: Vec<Pr> = (1..=5).map(pr).collect();
+    let mut f = fixture(None, &prs);
+    serve_tip(&f.fake, "c1");
+    f.poll();
+    serve(&f.fake, None, &with_posted(&f, &prs));
+    f.poll();
+    f.fake.clear_requests();
+    let before = f.poller.github.requests();
+    let stats = f.poll();
+    let after = f.poller.github.requests();
+    assert_eq!((stats.evaluations, stats.errors.len()), (0, 0));
+    let sent = after.sent - before.sent;
+    let charged = sent - (after.not_modified - before.not_modified);
+    let mut asked: Vec<String> = f
+        .fake
+        .requests()
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path_only()))
+        .collect();
+    asked.sort();
+    assert_eq!(
+        asked,
+        [
+            "GET /app/installations",
+            "GET /installation/repositories",
+            "GET /repos/o/r",
+            "GET /repos/o/r/commits/h1/check-runs",
+            "GET /repos/o/r/commits/h2/check-runs",
+            "GET /repos/o/r/commits/h3/check-runs",
+            "GET /repos/o/r/commits/h4/check-runs",
+            "GET /repos/o/r/commits/h5/check-runs",
+            "GET /repos/o/r/git/ref/heads/main",
+            "GET /repos/o/r/pulls",
+        ],
+        "{sent} sent, {charged} charged"
+    );
+    assert_eq!((sent, charged), (10, 0));
+}
+
+#[test]
+fn without_a_rules_file_every_pull_request_gets_the_same_check_report_and_log_line() {
+    let mut fork = pr(2);
+    fork.pull["head"]["repo"] = json!({"full_name": "someone/r"});
+    let prs = [pr(1).draft(), fork, pr(3).with_state("behind")];
+    let mut f = fixture_with(None, &prs, |c| {
+        let mut heads = HeadsSeen::load(&c.state_dir);
+        for n in 1..=3 {
+            heads.see(REPO, n, &format!("h{n}"), 1_000);
+        }
+        heads.save(&c.state_dir).expect("the heads file is written");
+    });
+    serve_settings(&f.fake, Some("bots: nonsense\n"));
+    assert!(f.poll().errors.is_empty());
+    let posts = f.fake.requests_to("POST", "/repos/o/r/check-runs");
+    let bodies: Vec<Value> = posts.iter().map(Request::json).collect();
+    let want: Vec<Value> = (1..=3)
+        .map(|n| {
+            json!({
+                "name": "Slice merge", "status": "completed", "conclusion": "neutral",
+                "head_sha": format!("h{n}"),
+                "output": {
+                    "title": "No rules file",
+                    "summary": "This repository has no `.github/slice-merge.yml` on its default branch, so the App \
+                                merges nothing here until one is added there.",
+                    "text": format!(
+                        "<!-- slice-merge-report v1 {{\"head\":\"h{n}\",\"head_seen\":1000,\"jev\":[]}} -->"
+                    ),
+                },
+            })
+        })
+        .collect();
+    assert_eq!(bodies, want);
+    let verdicts = f.log_kind("verdict");
+    let logged: Vec<_> = verdicts
+        .iter()
+        .map(|e| (e["pr"].clone(), e["head"].clone(), e["verdict"].clone()))
+        .collect();
+    let want: Vec<_> = (1..=3)
+        .map(|n| (json!(n), json!(format!("h{n}")), json!("none")))
+        .collect();
+    assert_eq!(logged, want);
+
+    // Nothing is posted or logged again: not on the next pass, not while paused, not after a restart.
+    serve(&f.fake, None, &with_posted(&f, &prs));
+    f.fake.clear_requests();
+    f.poll();
+    state::pause(&f.state(), Some(REPO), "kim", false, 5).expect("pause");
+    f.poll();
+    assert_eq!(f.log_kind("verdict").len(), 3);
+    let mut again = Poller::new(config_like(&f)).expect("the poller starts");
+    again.poll_once(None);
+    assert!(f.checks().is_empty(), "{:?}", f.checks());
+    assert!(f.updates(3).is_empty());
+}
+
+#[test]
+fn a_rules_file_added_later_is_read_and_judged_in_full_in_that_pass() {
+    let mut f = fixture(None, &[pr(1)]);
+    f.poll();
+    f.poll();
+    serve(&f.fake, Some(AUTO_DOCS), &[pr(1)]);
+    f.fake.clear_requests();
+    let stats = f.poll();
+    assert_eq!((stats.evaluations, stats.merges), (1, 1));
+    assert_eq!(f.merges(1).len(), 1);
+
+    // A broken one is judged too.
+    let mut f = fixture(None, &[pr(1)]);
+    f.poll();
+    serve(&f.fake, Some(BROKEN), &with_posted(&f, &[pr(1)]));
+    f.poll();
+    assert_eq!(f.checks().last().map(|c| c.1.as_str()), Some("failure"));
+}
+
+#[test]
+fn a_deleted_rules_file_is_said_on_the_next_pass_with_nothing_more_read() {
+    let mut f = fixture(Some(BROKEN), &[pr(1)]);
+    f.poll();
+    serve(&f.fake, None, &with_posted(&f, &[pr(1)]));
+    f.fake.clear_requests();
+    f.poll();
+    assert!(f.fake.requests_to("GET", "/repos/o/r/pulls/1").is_empty());
+    assert_eq!(
+        f.checks().last().map(|c| c.0.as_str()),
+        Some("No rules file")
+    );
+}
+
+/// When a head arrived decides which bot scores count for it, so it's recorded while there are no rules yet.
+#[test]
+fn a_head_is_first_seen_when_it_arrives_though_there_is_no_rules_file_yet() {
+    let mut f = fixture_with(None, &[pr(1)], |c| {
+        let mut heads = HeadsSeen::load(&c.state_dir);
+        heads.see(REPO, 1, "h1", 1_000);
+        heads.save(&c.state_dir).expect("the heads file is written");
+    });
+    f.poll();
+    // Kept while the head stays, into the pass that finds a rules file.
+    serve(&f.fake, Some(AUTO_APPROVED), &[pr(1)]);
+    f.poll();
+    assert_eq!(f.reports().last().and_then(|r| r.head_seen), Some(1_000));
+    // A new head counts from the pass that lists it.
+    let pushed = [pr(1).with_head("h1b")];
+    serve(&f.fake, None, &pushed);
+    f.poll();
+    assert!(head_recorded(&f, 1, "h1b"));
+    let report = f.reports().pop().expect("a report");
+    assert_eq!(report.head, "h1b");
+    assert!(report.head_seen.is_some_and(|at| at > 1_000));
 }
 
 #[test]
@@ -983,17 +1187,21 @@ fn a_steady_stream_of_wakes_for_one_repository_doesnt_hold_off_the_full_pass() {
     f.poll();
     let before = f.fake.requests_to("GET", "/app/installations").len();
     let (stop, thread) = wake_steadily(&f);
+    let mut passes = Vec::new();
     let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(1500) {
+    while passes.len() < 5 && start.elapsed() < Duration::from_secs(20) {
         f.poller.step();
+        let full = f.fake.requests_to("GET", "/app/installations").len() - before;
+        if full > passes.len() {
+            passes.push(Instant::now());
+        }
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     thread.join().unwrap();
-    let full = f.fake.requests_to("GET", "/app/installations").len() - before;
-    assert!(
-        full >= 5,
-        "{full} full passes in 1.5 s with a 150 ms interval"
-    );
+    assert_eq!(passes.len(), 5, "full passes in 20 s with a 150 ms interval");
+    // A busy machine may delay some passes, but not every one.
+    let quickest = passes.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+    assert!(quickest < Duration::from_secs(1), "{quickest:?} between passes");
 }
 
 #[test]

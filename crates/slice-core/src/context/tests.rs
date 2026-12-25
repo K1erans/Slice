@@ -129,7 +129,8 @@ fn transcript(branch: &str, first: &str, second: &str) -> String {
         line(json!({"type": "user", "gitBranch": branch, "message": {"content": [{"type": "tool_result", "content": "Your questions have been answered: \"Which storage?\"=\"Server files\". You can now continue with these answers in mind."}]}})),
         line(json!({"type": "user", "gitBranch": branch, "message": {"content": [{"type": "tool_result", "content": "file contents: secret output, not the reviewer"}]}})),
         line(json!({"type": "user", "gitBranch": branch, "message": {"content": [{"type": "text", "text": format!("<system-reminder>harness noise</system-reminder>{second}")}]}})),
-        line(json!({"type": "assistant", "gitBranch": branch, "message": {"content": [{"type": "tool_use", "name": "ExitPlanMode", "input": {"plan": "Plan: store comments per review."}}]}})),
+        line(json!({"type": "assistant", "gitBranch": branch, "message": {"content": [{"type": "tool_use", "id": "toolu_plan", "name": "ExitPlanMode", "input": {"plan": "Plan: store comments per review."}}]}})),
+        line(json!({"type": "user", "gitBranch": branch, "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_plan", "content": "User has approved your plan. You can now start coding."}]}})),
         line(json!({"type": "user", "isSidechain": true, "gitBranch": branch, "message": {"content": "a subagent prompt, not the reviewer"}})),
         "not json".to_string(),
     ]
@@ -965,4 +966,75 @@ fn session_of_a_missing_checkout_is_an_error() {
     let rig = Rig::new();
     assert!(session(&rig.root.join("gone"), "main", Harness::Claude).is_err());
     assert!(session(&rig.root, "main", Harness::Claude).is_ok());
+}
+
+fn plan_with_result(result: serde_json::Value) -> Option<Plan> {
+    use serde_json::json;
+    let rig = Rig::new();
+    let body = [
+        line(json!({"type": "user", "gitBranch": "main", "message": {"content": "Speed up the page load"}})),
+        line(json!({"type": "assistant", "gitBranch": "main", "message": {"content": [{"type": "tool_use", "id": "toolu_1", "name": "ExitPlanMode", "input": {"plan": "Drop the database and use a file."}}]}})),
+        line(json!({"type": "user", "gitBranch": "main", "message": {"content": [result]}})),
+    ]
+    .join("\n");
+    rig.claude("a.jsonl", &body, 1);
+    rig.plan("main")
+}
+
+#[test]
+fn plan_keeps_a_claude_plan_the_reviewer_approved() {
+    let plan = plan_with_result(serde_json::json!({"type": "tool_result", "tool_use_id": "toolu_1", "content": "User has approved your plan. You can now start coding."})).unwrap();
+    assert!(plan.text.contains("(plan) Drop the database"));
+}
+
+#[test]
+fn plan_keeps_an_approved_edited_claude_plan_whose_body_mentions_rejected() {
+    let plan = plan_with_result(serde_json::json!({
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": "User has approved your plan.\nApproved Plan (edited by user):\nLog rejected requests."
+    }))
+    .unwrap();
+    assert!(plan.text.contains("(plan) Log rejected requests."), "{}", plan.text);
+}
+
+#[test]
+fn plan_leaves_out_a_claude_plan_the_reviewer_rejected() {
+    let plan = plan_with_result(serde_json::json!({"type": "tool_result", "tool_use_id": "toolu_1", "is_error": true, "content": "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."})).unwrap();
+    assert_eq!(plan.text, "- Speed up the page load");
+}
+
+#[test]
+fn plan_leaves_out_a_codex_plan_the_reviewer_never_accepted() {
+    use serde_json::json;
+    let rig = Rig::new();
+    let mut body = codex_session(&rig.root, "main", &["Speed up the page load"]);
+    for (role, kind, text) in [
+        ("assistant", "output_text", "<proposed_plan>\nDrop the database and use a file.\n</proposed_plan>"),
+        ("user", "input_text", "No, keep the database"),
+    ] {
+        body.push('\n');
+        body.push_str(&line(json!({"type": "response_item", "payload": {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}})));
+    }
+    rig.codex("rollout-a.jsonl", &body, 1);
+    let plan = rig.plan("main").unwrap();
+    assert!(plan.text.contains("No, keep the database"), "{}", plan.text);
+    assert!(!plan.text.contains("- (plan) Drop the database"), "{}", plan.text);
+}
+
+#[test]
+fn plan_keeps_a_codex_plan_the_reviewer_accepted() {
+    use serde_json::json;
+    let rig = Rig::new();
+    let mut body = codex_session(&rig.root, "main", &["Speed up the page load"]);
+    for (role, kind, text) in [
+        ("assistant", "output_text", "<proposed_plan>\nCache the rendered page.\n</proposed_plan>"),
+        ("user", "input_text", "Go ahead"),
+    ] {
+        body.push('\n');
+        body.push_str(&line(json!({"type": "response_item", "payload": {"type": "message", "role": role, "content": [{"type": kind, "text": text}]}})));
+    }
+    rig.codex("rollout-a.jsonl", &body, 1);
+    let plan = rig.plan("main").unwrap();
+    assert!(plan.text.contains("- (plan) Cache the rendered page."), "{}", plan.text);
 }

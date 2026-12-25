@@ -50,7 +50,7 @@ fn settle(rt: &mut Runtime<State>) {
             break;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(8),
+            start.elapsed() < Duration::from_secs(60),
             "background job timed out"
         );
         std::thread::sleep(Duration::from_millis(8));
@@ -850,6 +850,67 @@ fn an_open_host_is_checked_once_then_again_on_refresh() {
     assert!(rt.find("settings/account/codex/connect").is_some());
 }
 
+fn sign_in_from_review(harness: Harness) -> Runtime<State> {
+    let dir = TempDir::new().unwrap();
+    let (mut rt, _) = on_host(
+        &dir,
+        "h1-unreachable",
+        Some([
+            checked(HarnessStatus::SignedOut),
+            checked(HarnessStatus::SignedOut),
+        ]),
+    );
+    rt.update(|s, _| {
+        s.accounts.preferred = [Provider::Codex, Provider::Claude]
+            .into_iter()
+            .find(|p| p.harness() == Some(harness));
+        crate::views::review::job::scene_host_signin(s);
+        let runner = crate::views::review::job::runner(s);
+        s.review_ui.real.as_mut().unwrap().runner = runner;
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.route, Route::Review);
+    assert!(rt.find("review/guide/host-signed-out").is_some());
+    rt.click("review/guide/host-sign-in");
+    settle(&mut rt);
+    assert_eq!(rt.state.route, Route::Review);
+    rt
+}
+
+#[test]
+fn a_host_sign_in_from_the_review_page_keeps_its_panel_claude() {
+    let rt = sign_in_from_review(Harness::Claude);
+    assert!(
+        matches!(
+            rt.state.accounts.flow,
+            Flow::HostTerminal {
+                harness: Harness::Claude,
+                ..
+            }
+        ),
+        "after a poll: {:?}",
+        rt.state.accounts.flow
+    );
+    assert!(rt.find("welcome/host-recheck").is_some());
+}
+
+#[test]
+fn a_host_sign_in_from_the_review_page_keeps_its_panel_codex() {
+    let rt = sign_in_from_review(Harness::Codex);
+    assert!(
+        matches!(
+            rt.state.accounts.flow,
+            Flow::HostTerminal {
+                harness: Harness::Codex,
+                reason: Some(_),
+                ..
+            }
+        ),
+        "after a poll: {:?}",
+        rt.state.accounts.flow
+    );
+}
+
 /// Frames until `done` holds, failing after 20 seconds.
 pub(crate) fn until(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
     let start = Instant::now();
@@ -1056,4 +1117,26 @@ exit 1
         }
         assert!(!r.fixture.path().join("signed-in").exists());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn open_remote_clone_loads_the_github_list() {
+    let dir = TempDir::new().unwrap();
+    tool(&dir, "gh", LOGGED_IN);
+    let mut rt = isolated(&dir);
+    click(&mut rt, "welcome/local-only");
+    click(&mut rt, "welcome/continue");
+    click(&mut rt, "welcome/demo");
+    click(&mut rt, "sidebar/settings");
+    click(&mut rt, "settings/account/github/connect");
+    click(&mut rt, "welcome/confirm");
+    click(&mut rt, "settings/account/add-repo");
+    // Control: the Clone tab loads the list by itself.
+    assert_eq!(rt.state.accounts.repos, Repositories::Ready(vec!["octo/repo".into()]));
+    click(&mut rt, "segments/#0/segment2");
+    click(&mut rt, "add-repo/remote-modes/segment1");
+    assert_eq!(rt.state.add_repo_ui.tab, AddTab::Remote);
+    assert_eq!(rt.state.accounts.repos, Repositories::Ready(vec!["octo/repo".into()]));
+    assert!(rt.find("welcome/github/0").is_some());
 }

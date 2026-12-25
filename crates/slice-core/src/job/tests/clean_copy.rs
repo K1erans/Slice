@@ -10,7 +10,7 @@ fn copy_policy() -> Policy {
 }
 
 /// The rules for a job in `cwd` kept out of `checkout`, or why it can't start.
-fn denied(checkout: &Path, cwd: &Path) -> Result<Vec<String>, &'static str> {
+fn denied(checkout: &Path, cwd: &Path) -> Result<Vec<String>, String> {
     let mut r = request(Harness::Claude, cwd);
     r.policy = Policy::CleanCopy {
         checkout: checkout.to_owned(),
@@ -19,7 +19,7 @@ fn denied(checkout: &Path, cwd: &Path) -> Result<Vec<String>, &'static str> {
     rules(&r, "--disallowedTools")
 }
 
-fn rules(r: &JobRequest, flag: &str) -> Result<Vec<String>, &'static str> {
+fn rules(r: &JobRequest, flag: &str) -> Result<Vec<String>, String> {
     let args = claude::args(r, |_| None)?;
     let at = args.iter().position(|a| a == flag).unwrap();
     Ok(args[at + 1].split(',').map(String::from).collect())

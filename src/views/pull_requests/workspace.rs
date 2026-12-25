@@ -30,6 +30,8 @@ pub struct Workspace {
     next_tick: Option<f64>,
     /// A write reloaded only its PR: the list alone is read as soon as no job runs.
     list_due: bool,
+    /// The selected PR turned out merged or closed with nothing else listed: the next list read selects its first PR.
+    reselect: bool,
     /// Clock time of the last successful read of the list.
     loaded_at: f64,
     /// Jobs started so far; a tick that sees a job start after it discards its read.
@@ -327,6 +329,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 live.prs.retain(|p| p.number != n);
                 let filter = live.filter;
                 let next = super::listed(s, filter).first().map(|p| p.number);
+                s.github.reselect = next.is_none();
                 select(s, next, tx);
             }
         }
@@ -448,6 +451,13 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 crate::automations::engine::refreshed(s, tx);
                 crate::merge_queue::refreshed(s);
+                if on_page && std::mem::take(&mut s.github.reselect)
+                    && let Some(live) = &s.github.live
+                    && live.selected.is_none()
+                    && let Some(n) = super::listed(s, live.filter).first().map(|p| p.number)
+                {
+                    select(s, Some(n), tx);
+                }
             }
             Err(_) => {
                 s.github.list_due = false;

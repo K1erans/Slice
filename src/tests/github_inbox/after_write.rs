@@ -26,6 +26,11 @@ pair!(
     merged_elsewhere
 );
 pair!(
+    a_write_leaves_a_pr_merged_elsewhere_for_one_just_opened,
+    a_write_leaves_a_pr_merged_elsewhere_for_one_just_opened_on_a_remote_repository,
+    merged_with_a_new_one
+);
+pair!(
     pending_leaves_a_pr_merged_elsewhere,
     pending_leaves_a_pr_merged_elsewhere_on_a_remote_repository,
     merged_while_pending
@@ -331,6 +336,21 @@ fn merged_elsewhere(opened: Opened) {
     assert_eq!(numbers(&rt), [43]);
     let loads = calls().iter().filter(|c| *c == "PullRequest").count();
     assert_eq!(loads, 2, "#42, then #43");
+}
+
+/// #42 was the only PR listed: the one opened since is selected once the list shows it.
+fn merged_with_a_new_one(opened: Opened) {
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    idle(&mut rt);
+    assert_eq!(numbers(&rt), [42]);
+    list_with_43(true);
+    detail(|pr| pr["state"] = json!("MERGED"));
+    resolve(&mut rt);
+    idle(&mut rt);
+    let live = rt.state.github.live.as_ref().unwrap();
+    assert_eq!(live.selected, Some(43));
+    assert_eq!(numbers(&rt), [43]);
 }
 
 /// The same under Pending reviews: nothing else is pending, so nothing stays selected.

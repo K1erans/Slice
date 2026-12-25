@@ -66,6 +66,11 @@ pair!(
     a_base_changed_since_the_reload_waits_for_its_files_on_a_remote_repository,
     base_changed
 );
+pair!(
+    a_base_changed_while_the_page_is_left_refuses_a_merge_on_return,
+    a_base_changed_while_the_page_is_left_refuses_a_merge_on_return_on_a_remote_repository,
+    base_changed_off_the_page
+);
 
 /// The calls since the last [`forget`], without the merge queue's own background reads.
 fn calls() -> Vec<String> {
@@ -551,9 +556,44 @@ fn moved_since(opened: Opened) {
     assert_eq!(lists(), 2);
 }
 
-/// The list shows another base before the files are read against it: the PR keeps the base its files belong to, which
-/// a write is checked against, until both are read.
+/// The list shows another base before the files are read against it: a merge is refused until both are read.
 fn base_changed(opened: Opened) {
+    let mut rt = to_another_base(opened);
+    fs::write("hold-PullRequest", "").unwrap();
+    fs::remove_file("hold-PullRequests").unwrap();
+    let details = || calls().iter().filter(|c| *c == "PullRequest").count();
+    let until = Instant::now() + Duration::from_secs(10);
+    while details() < 3 {
+        assert!(Instant::now() < until, "stuck waiting for the new files");
+        std::thread::sleep(Duration::from_millis(5));
+        rt.frame(0.01);
+    }
+    refused_merge(&mut rt);
+    fs::remove_file("hold-PullRequest").unwrap();
+    rt.update(|s, _| s.github.error = None);
+    rt.frame(REFRESH_SECS + 1.0);
+    idle(&mut rt);
+    assert_eq!(rt.state.github.error, None);
+    let live = rt.state.github.live.as_ref().unwrap();
+    assert_eq!(live.prs[0].base, "release");
+    merge(&mut rt);
+    assert_eq!(rt.state.github.error, None, "both are read");
+    assert_eq!(merges(), 1);
+}
+
+/// The same, with the list landing while another page shows: nothing reads the files again there, so on return they
+/// are still for the old base.
+fn base_changed_off_the_page(opened: Opened) {
+    let mut rt = to_another_base(opened);
+    rt.update(|s, _| s.navigate(crate::state::Route::History));
+    fs::remove_file("hold-PullRequests").unwrap();
+    idle(&mut rt);
+    rt.update(|s, tx| crate::views::pull_requests::filter(s, PrFilter::All, tx));
+    refused_merge(&mut rt);
+}
+
+/// #42 moved to `release` after its files were read, and the list that shows it is held.
+fn to_another_base(opened: Opened) -> Runtime<State> {
     let mut rt = opened.rt;
     connect(&mut rt);
     idle(&mut rt);
@@ -574,19 +614,23 @@ fn base_changed(opened: Opened) {
     let meta = json!({"number": 42, "head": {"sha": "abc"}, "base": {"ref": "release"}, "state": "open"});
     fs::create_dir_all("rest").unwrap();
     fs::write("rest/repos_test_project_pulls_42.json", meta.to_string()).unwrap();
-    fs::write("hold-PullRequest", "").unwrap();
-    fs::remove_file("hold-PullRequests").unwrap();
-    let details = || calls().iter().filter(|c| *c == "PullRequest").count();
-    let until = Instant::now() + Duration::from_secs(10);
-    while details() < 3 {
-        assert!(Instant::now() < until, "stuck waiting for the new files");
-        std::thread::sleep(Duration::from_millis(5));
-        rt.frame(0.01);
-    }
-    let base = |rt: &Runtime<State>| rt.state.github.live.as_ref().unwrap().prs[0].base.clone();
-    assert_eq!(base(&rt), "main");
-    fs::remove_file("hold-PullRequest").unwrap();
-    idle(&mut rt);
-    assert_eq!(base(&rt), "release");
-    assert_eq!(rt.state.github.error, None);
+    rt
+}
+
+fn merge(rt: &mut Runtime<State>) {
+    rt.update(|s, tx| send(s, 42, github::Action::Merge(github::Method::Squash), tx));
+    settle(rt);
+}
+
+/// How many merges GitHub was sent since the last [`forget`].
+fn merges() -> usize {
+    calls().iter().filter(|c| c.contains("/pulls/42/merge")).count()
+}
+
+/// The row shows the new base and the files are for the old one: a merge isn't sent.
+fn refused_merge(rt: &mut Runtime<State>) {
+    merge(rt);
+    let error = rt.state.github.error.as_deref();
+    assert!(error.is_some_and(|e| e.contains("This pull request changed")), "{error:?}");
+    assert_eq!(merges(), 0);
 }

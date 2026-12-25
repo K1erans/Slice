@@ -53,6 +53,9 @@ pub struct Live {
     pub filter: PrFilter,
     pub selected: Option<u32>,
     pub sha: Option<String>,
+    /// The base the detail at `sha` was read against, which writes are checked against: a list read alone may show a
+    /// newer one on the row, over files still from this one.
+    read_base: String,
     demo: PullRequestsUi,
     saved_pending: BTreeSet<u32>,
     pub(super) thread_filter: super::threads::Filter,
@@ -242,7 +245,7 @@ pub fn send(s: &mut State, n: u32, action: Action, tx: &mut Tx) {
         if pr.mine && matches!(sent, Sent::Review) {
             return;
         }
-        (sha, pr.base.clone())
+        (sha, live.read_base.clone())
     };
     s.github.start(SENDING, tx, move || {
         repo.apply(action, n, &sha, &base).map(|created| Reply::Sent(created, sent))
@@ -301,6 +304,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 filter,
                 selected,
                 sha: None,
+                read_base: String::new(),
                 demo,
                 saved_pending,
                 merge,
@@ -530,12 +534,7 @@ fn keep_detail(s: &mut State, mut prs: Vec<PullRequest>, now: f64, on_page: bool
                 row.check_runs = old.check_runs.clone();
                 row.readiness = old.readiness.clone();
                 row.threads = old.threads.clone();
-                let moved = (&row.head_sha, &row.base) != (&old.head_sha, &old.base);
-                if on_page {
-                    // Until the files are read against the new base, a write is refused, not sent for the old ones.
-                    row.base = old.base.clone();
-                }
-                moved
+                (&row.head_sha, &row.base) != (&old.head_sha, &old.base)
             }
             None => {
                 prs.push(old.clone());
@@ -576,6 +575,7 @@ fn apply_detail(s: &mut State, pr: PullRequest, sha: String) {
             s.github.error = Some(e);
         }
         s.prs_ui.revision = Some(sha.clone());
+        l.read_base = pr.base.clone();
         *row = pr;
         l.sha = Some(sha);
     }
@@ -680,6 +680,7 @@ pub fn scene_live(s: &mut State, prs: Vec<PullRequest>, selected: u32) {
             ..Default::default()
         },
     );
+    let read_base = prs.iter().find(|p| p.number == selected).map(|p| p.base.clone()).unwrap_or_default();
     s.github = Workspace {
         live: Some(Live {
             repo,
@@ -687,6 +688,7 @@ pub fn scene_live(s: &mut State, prs: Vec<PullRequest>, selected: u32) {
             filter: PrFilter::All,
             selected: Some(selected),
             sha: Some("abc123".into()),
+            read_base,
             demo,
             saved_pending: BTreeSet::new(),
             thread_filter: Default::default(),

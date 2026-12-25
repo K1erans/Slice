@@ -57,6 +57,7 @@ mod threads;
 #[path = "automations_ui.rs"]
 mod automations_ui;
 #[path = "github_inbox/merge_queue.rs"] mod merge_queue;
+#[path = "github_inbox/editor_files.rs"] mod editor_files;
 #[path = "github_inbox/merge_app_status.rs"] mod merge_app_status;
 #[path = "github_inbox/review_settings.rs"] mod review_settings;
 
@@ -636,4 +637,36 @@ fn local_create_stops_at_confirmation() {
     assert_eq!(rt.state.github.live.as_ref().unwrap().filter, crate::state::PrFilter::Yours);
     assert!(!Path::new("last-request").exists());
     assert_eq!(repo.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn connectors_survive_a_switch_to_the_demo() {
+    variant(module_path!(), "connectors_survive_a_switch_to_the_demo", false, |_| {
+        use crate::state::{Route, SettingsTab};
+        let saved = || -> Vec<String> {
+            let list: Value = serde_json::from_slice(&fs::read("connectors.json").unwrap()).unwrap();
+            list.as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_owned()).collect()
+        };
+        let repo = crate::local::fixture::Repo::new();
+        // A real start (State::new reads the config folder), then a local repository.
+        let mut rt = crate::local::tests::open_local(&repo);
+        rt.update(|s, _| s.navigate(Route::Settings(SettingsTab::Connectors)));
+        settle(&mut rt);
+        rt.click("settings/connectors/template/0");
+        settle(&mut rt);
+        assert_eq!(saved(), ["Claude Code"], "setup: saved");
+        rt.update(|s, tx| crate::local::select(s, 0, tx));
+        settle(&mut rt);
+        assert!(!rt.state.is_local());
+        let shown: Vec<String> = rt.state.connectors.list.iter().map(|c| c.name.clone()).collect();
+        rt.update(|s, _| s.navigate(Route::Settings(SettingsTab::Connectors)));
+        settle(&mut rt);
+        rt.click("settings/connectors/template/1");
+        settle(&mut rt);
+        assert_eq!(
+            (shown, saved()),
+            (vec!["Claude Code".to_owned()], vec!["Claude Code".to_owned(), "Codex".to_owned()]),
+            "in the demo, then on disk after adding Codex there"
+        );
+    });
 }

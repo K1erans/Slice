@@ -852,6 +852,11 @@ fn match_at(text: &[char], start: usize, tokens: &[Token]) -> Option<f64> {
                 if i > 0 && text[i - 1] == '.' && !(i > 1 && text[i - 2].is_alphabetic()) {
                     return None;
                 }
+                // Nor the digits after a decimal comma outside the template: "2,5/5" holds no
+                // score 5, while an explicit comma prefix like "GPT-4,{n}/5" still matches.
+                if i == start && i > 1 && text[i - 1] == ',' && text[i - 2].is_ascii_digit() {
+                    return None;
+                }
                 let end = number_end(text, i)?;
                 number = text[i..end]
                     .iter()

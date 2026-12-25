@@ -57,6 +57,7 @@ mod threads;
 #[path = "automations_ui.rs"]
 mod automations_ui;
 #[path = "github_inbox/merge_queue.rs"] mod merge_queue;
+#[path = "github_inbox/merge_app_status.rs"] mod merge_app_status;
 #[path = "github_inbox/review_settings.rs"] mod review_settings;
 
 fn script(path: &Path, body: &str) {

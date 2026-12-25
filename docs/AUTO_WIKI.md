@@ -1,6 +1,6 @@
 # AutoWiki spec
 
-**Status: accepted on 23 December 2026, partly built.** Pages are saved (WK-03, WK-04, WK-06) and the spikes are done (WK-01, WK-02). Nothing writes pages yet. The three [open decisions](#open-decisions) go with their recommendations until someone changes them.
+**Status: accepted on 23 December 2026, built (WK-01 to WK-23, WK-25).** Saving pages, generating the first wiki, keeping pages current after merges, and custom questions, instructions, project notes, Questions for you, and setup copying/sharing are built. WK-24 (the two-week live run) remains. The three [open decisions](#open-decisions) go with their recommendations until someone changes them.
 
 AutoWiki writes a wiki for a repository and keeps it right as pull requests merge. Every page exists to answer questions. Slice supplies the default questions, you add your own, and each merge is a chance to check whether an answer has changed.
 
@@ -197,7 +197,10 @@ One folder per repository in Slice's config folder, written the way AI job resul
 
 | File | Holds |
 | --- | --- |
-| `setup.yml` | The [setup](#setup-file) |
+| `setup.yml` | This device's [setup](#setup-file) |
+| `repo-setup.yml` | The approved copy of the repository's `.github/slice-wiki.yml`, when you chose to use it |
+| `repo-setup-state.json` | Which hash of `.github/slice-wiki.yml` you approved or kept your device setup over, and the repository's readable name for **Copy setup from…** |
+| `questions.json` | **Questions for you** (waiting, answered and skipped) |
 | `wiki.json` | Default branch, last commit processed, and whether automatic updates are paused |
 | `pages/<id>.json` | Title, group, questions, baseline, sources, reasons (each with its source's words and the lines of the comment it comes from), questions the repository doesn't answer, revisions, pending proposal, rejected changes, and who archived it and why |
 | `offers/<id>.json` | A page AutoWiki suggests adding, or one you turned down, so it isn't suggested again |
@@ -355,7 +358,7 @@ notes:
 You edit it through Slice's screens. An unknown key or a bad pattern gives an error that names its line.
 
 - **Reuse:** **Copy setup from…** brings over questions, instructions and settings from another repository. Notes stay behind, because they're about one project.
-- **Share:** **Share with the repository** saves it as `.github/slice-wiki.yml` through a commit or a PR. As with the merge rules, Slice reads it only from the default branch, and it then wins over the copy on your device. Notes are included only if you tick them.
+- **Share:** **Share with the repository** saves it as `.github/slice-wiki.yml` through a commit or a PR. As with the merge rules, Slice reads it only from the default branch. Because it is someone else's text, Slice shows it for review before first use and again whenever it changes, and it can never raise update limits above the ones on your device. Once approved, it wins over the copy on your device while your own project notes stay active alongside any shared notes, and you can switch back to your device setup at any time. Notes are included when sharing only if you tick them.
 
 ## Open decisions
 

@@ -707,7 +707,7 @@ links; every save is a revision. The model is `slice_core::wiki`. `State::autowi
 folder; the demo workspace keeps its sample pages (`src/mock_autowiki.rs`) in
 memory. It opens from More tools, and from Collaboration, after Automations, while
 the connected inbox is the open repository's. A coding tool can write the first pages (`src/autowiki/first.rs`).
-Code: `views/autowiki.rs` (+ `list`, `markup`, `sources`, `setup`, `progress`,
+Code: `views/autowiki.rs` (+ `list`, `markup`, `sources`, `setup`, `custom`, `progress`,
 `report`, `editor`, `drafts`, `history`, `change`, `freshness`, `proposal`, `updates`
 submodules). Keys are `autowiki/…`.
 - Middle list: "Find a page" filter (/; titles first, then body matches with the
@@ -738,8 +738,8 @@ submodules). Keys are `autowiki/…`.
   from kk, 23 Dec 2026" with what it says. A file row opens its lines in place,
   highlighted, with the cited ones marked, Copy path and Open on GitHub. Pull
   requests and commits open on GitHub. "3 statements have no source" sits right
-  of the heading, muted. What the repository couldn't answer is one muted line
-  above the list.
+  of the heading, muted. What the repository couldn't answer sits above the list,
+  each gap with an inline **Answer this** box that saves a project note.
 - A page AutoWiki wrote says "Current · Managed by AutoWiki · From main at
   a1b2c3d" under its byline; after a person's edit it says "Your page", with "Let
   AutoWiki manage this page" to hand it back. "Current" is only said once Slice has
@@ -766,7 +766,8 @@ submodules). Keys are `autowiki/…`.
   marked one by one, never the whole stretch between the first and the last. With several PRs each change sits
   under its own. Edit suggestion opens the editor with the change made and the caret
   at it. Reject asks "Why
-  not? (optional)" in the buttons' place; Esc brings them back. A proposal to archive says what stays. One
+  not? (optional)" in the buttons' place, with a **Save as a standing
+  instruction** checkbox; Esc brings them back. A proposal to archive says what stays. One
   that no longer fits the text isn't shown, and one that changed while it was on
   screen is refused with a toast. A page AutoWiki would add is a muted row marked
   "New page" in its group; it reads like a page under the same card. Rejected, it
@@ -835,6 +836,32 @@ submodules). Keys are `autowiki/…`.
 - Paused: the strip says "Paused at 5 of 13". The run says why, with Resume (the
   accent) and Dismiss. Another window's run shows its pages without buttons.
   Generate wiki shows a stopped wiki too, instead of proposing pages again.
+- Custom setup (`Mode::Setup`, `views/autowiki/custom.rs`): opens from **Setup**
+  in Updates, **AutoWiki setup** on the empty start screen, or **+ Add a
+  question** / **Instructions and notes** in the first-wiki outline. Four tabs
+  (**Questions**, **Instructions**, **Notes**, **Share**; full-width
+  `SegmentedControl` on wide windows, wrapping small pill buttons when narrow).
+  - **Untrusted repository setup banner:** when `.github/slice-wiki.yml` exists
+    on the default branch and hasn't been approved yet (or changed since
+    approval), a warning-bordered card summarises its sections, instructions,
+    notes and any limit capping, with **Use repository setup** (the accent),
+    **Keep my device setup**, and **Inspect file**. Once approved, a neutral
+    card offers **Switch back to my device setup** and **Inspect file**. A broken
+    or unreadable file shows a danger callout and falls back to the device setup.
+  - **Questions:** shows waiting **Questions for you** (shared with Updates; at
+    most 1 per PR and 3 waiting, with inline **Save as note** and permanent
+    **Skip**), **Add a question** with a live page suggestion (optional attach
+    to an existing page, or custom section and title), custom sections/questions
+    (removing a question proposes removing its answer, or archiving when none
+    remain), and default-question switches.
+  - **Instructions:** add/remove standing instructions (placed after fixed rules
+    and never able to disable checks) and **Rewrite with new instructions**.
+  - **Notes:** add/remove project notes (device notes stay active alongside any
+    shared notes from an approved repository setup).
+  - **Share:** **Copy setup from…** (brings over questions, instructions and
+    settings, leaving project notes behind) and **Share with the repository**
+    (`.github/slice-wiki.yml` through the previewed commit-or-PR save dialog,
+    with **Include project notes** unchecked by default).
 - Scenes: `autowiki`, `autowiki-edit`, `autowiki-preview`, `autowiki-history`,
   `autowiki-new`, `autowiki-empty`, `autowiki-search-empty`,
   `autowiki-missing-link`, `autowiki-overtaken`. Making a wiki: `autowiki-start`,
@@ -852,7 +879,8 @@ submodules). Keys are `autowiki/…`.
   `autowiki-updates-current`, `-not-connected`, `-checking`, `-rebuild-stopped`,
   `-due`, `-waiting`, `-running`, `-over-limit`, `-blocked`,
   `-rewritten`, `-rebuild`, `-paused`, `-stopped`, `-empty`, `-failed`,
-  `-elsewhere`, `-settings`.
+  `-elsewhere`, `-settings`. Custom setup: `autowiki-custom-questions`,
+  `autowiki-custom-instructions`, `autowiki-custom-notes`, `autowiki-custom-asking`.
 
 ### API Bot (Route::ApiBot)
 

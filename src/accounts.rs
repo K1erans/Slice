@@ -655,9 +655,16 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         a.check_host(host);
     }
     let welcome = s.route == Route::Welcome;
+    let host_flow = matches!(a.flow, Flow::HostSignIn { .. } | Flow::HostTerminal { .. });
+    let shows_host_signin = s.route == Route::Review
+        || (matches!(s.route, Route::PullRequests(_))
+            && s.prs_ui.tab == crate::views::pull_requests::PrTab::Tools);
+    let keep_flow = welcome
+        || s.route == Route::Settings(SettingsTab::Account)
+        || (host_flow && shows_host_signin);
     let mut changed = a.copy.poll(now);
     let mut browser_error = None;
-    if !welcome && s.route != Route::Settings(SettingsTab::Account) && a.flow != Flow::Idle {
+    if !keep_flow && a.flow != Flow::Idle {
         a.end_attempt();
         changed = true;
     }

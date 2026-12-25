@@ -273,13 +273,9 @@ pub fn start(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
     // A stack carries over when stepping to one of its layers.
     let stack = save_stack_progress(s).filter(|st| number.is_some_and(|n| st.iter().any(|l| l.number == n)));
     stash_current(s);
-    s.review_ui.frame = Default::default();
-    forget_scroll();
+    reset_view_state(s);
 
     let ui = &mut s.review_ui.shell;
-    ui.kept_drafts.clear();
-    ui.closed_at = None;
-    ui.active_chapter = 0;
     ui.banner_dismissed = false;
     ui.link_error = None;
 
@@ -757,6 +753,49 @@ fn scroll_slot(key: &str) -> String {
 
 fn forget_scroll() {
     SCROLL.with(|m| m.borrow_mut().clear());
+}
+
+/// Reset per-guide screen state when a newly generated or restored guide lands in the frame
+/// (including Regenerate, where chapter/decision/prompt indices may have changed).
+pub(super) fn reset_guide_screen_state(s: &mut State) {
+    s.review_ui.frame = Default::default();
+    s.review_ui.shell.active_chapter = 0;
+    let ch = &mut s.review_ui.chapters;
+    ch.draft = None;
+    ch.draft_text = Default::default();
+    ch.section_draft = None;
+    ch.section_text = Default::default();
+    ch.global_draft = None;
+    ch.global_text = Default::default();
+    ch.highlight = None;
+    ch.seen_reveal = None;
+    ch.scroll_to = None;
+    ch.advance_after_confirm = None;
+    let wb = &mut s.review_ui.whiteboard;
+    wb.open_decision = None;
+    wb.hardest_shown = false;
+    wb.hardest_graded = None;
+    wb.quiz_open = false;
+    wb.quiz_at = 0;
+    wb.misread_confirm = None;
+    wb.revealed = None;
+    wb.reveal_from = None;
+    let deep = &mut s.review_ui.deep;
+    deep.drafts.clear();
+    deep.pending.clear();
+    deep.grading.clear();
+    deep.failed.clear();
+}
+
+/// Reset all per-guide view state when switching to a different target's guide.
+pub(super) fn reset_view_state(s: &mut State) {
+    reset_guide_screen_state(s);
+    s.review_ui.chapters = Default::default();
+    s.review_ui.whiteboard = Default::default();
+    s.review_ui.deep.opened.clear();
+    s.review_ui.shell.kept_drafts.clear();
+    s.review_ui.shell.closed_at = None;
+    forget_scroll();
 }
 
 /// Where the pane keyed `key` was left.

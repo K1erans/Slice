@@ -227,6 +227,8 @@ pub struct Connectors {
     /// How Terminal mode opens a terminal; `None` is the reviewer's own ([`Opener::system`]).
     pub opener: Option<Opener>,
     pub send: Option<Send>,
+    connectors_blocked: bool,
+    log_blocked: bool,
 }
 
 impl Connectors {
@@ -240,10 +242,14 @@ impl Connectors {
 
     /// The connectors saved in `dir`.
     pub fn at(dir: PathBuf) -> Connectors {
+        let (list, connectors_blocked) = store::load_connectors(&dir);
+        let (log, log_blocked) = store::load_log(&dir);
         Connectors {
-            list: store::load_connectors(&dir),
-            log: store::load_log(&dir),
+            list,
+            log,
             dir: Some(dir),
+            connectors_blocked,
+            log_blocked,
             ..Default::default()
         }
     }
@@ -254,6 +260,12 @@ impl Connectors {
 
     /// Saves the list. A failure leaves the connectors working until Slice quits.
     pub fn save(&self) -> Result<(), String> {
+        if self.connectors_blocked {
+            return Err(
+                "Slice couldn't read or move aside the existing connectors file, so it wasn't overwritten."
+                    .into(),
+            );
+        }
         match &self.dir {
             Some(dir) => store::save_connectors(dir, &self.list),
             None => Ok(()),
@@ -261,6 +273,9 @@ impl Connectors {
     }
 
     fn save_log(&self) {
+        if self.log_blocked {
+            return;
+        }
         if let Some(dir) = &self.dir {
             let _ = store::save_log(dir, &self.log);
         }
@@ -269,7 +284,9 @@ impl Connectors {
     /// The log as saved: an automation may have sent something since it was read.
     fn reload_log(&mut self) {
         if let Some(dir) = &self.dir {
-            self.log = store::load_log(dir);
+            let (log, blocked) = store::load_log(dir);
+            self.log = log;
+            self.log_blocked = blocked;
         }
     }
 
@@ -472,12 +489,15 @@ pub fn deliver(
 
 /// The send log saved in `dir`, for a send made off the UI thread.
 pub fn load_log(dir: &Path) -> Log {
-    store::load_log(dir)
+    store::load_log(dir).0
 }
 
 /// Records a send made off the UI thread (an automation's) in the log saved in `dir`.
 pub fn record_sent(dir: &Path, c: &Connector, feedback: &Feedback, outcome: Outcome) {
-    let mut log = store::load_log(dir);
+    let (mut log, blocked) = store::load_log(dir);
+    if blocked {
+        return;
+    }
     log.record(Entry {
         connector: c.id.clone(),
         command: c.command.clone(),

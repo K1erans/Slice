@@ -77,6 +77,8 @@ pub struct Session {
     /// The reviewer asked for a new guide (Generate, Try again, Regenerate) and has none yet:
     /// a read that can't run it shows the card, never an earlier revision's guide.
     asked: bool,
+    /// Instructions typed in the Regenerate dialog for this session, overriding standing instructions.
+    pub(crate) instructions: Option<String>,
 }
 
 /// Reading a Ready guide's change again, off the UI thread, while the guide stays on show.
@@ -356,6 +358,7 @@ pub fn open(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
         return;
     }
     remember::flush(s);
+    super::reset_view_state(s);
     s.review_ui.real = None;
     if s.review.as_ref().is_some_and(|r| r.real.is_some()) {
         s.review = None;
@@ -371,6 +374,7 @@ pub fn open(s: &mut State, target: ReviewTarget, tx: &mut Tx) {
         refresh: None,
         tried: None,
         asked: false,
+        instructions: None,
     });
     // Its memory is read now, from the record loaded while it is the PR on show.
     if let Some(home) = home {
@@ -1065,8 +1069,7 @@ fn ready(
         p.at = clock - unix_now().saturating_sub(p.unix) as f64;
     }
     s.review = Some(r);
-    s.review_ui.frame = Default::default();
-    s.review_ui.shell.active_chapter = 0;
+    super::reset_guide_screen_state(s);
     if let Some(restored) = restored {
         let f = &mut s.review_ui.frame;
         for (j, _) in restored.visited.iter().enumerate().filter(|(_, v)| **v) {

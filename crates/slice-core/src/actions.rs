@@ -206,7 +206,11 @@ fn undo(t: &Target, sha: &str) -> Result<()> {
         )?
         .is_empty()
         {
-            return Err(format!("Fetch {remote} before undoing a commit."));
+            let empty = git(root, &["ls-remote", "--heads", "--tags", "--", remote])
+                .is_ok_and(|out| out.trim().is_empty());
+            if !empty {
+                return Err(format!("Fetch {remote} before undoing a commit."));
+            }
         }
     }
     // Move just the reviewed branch, and only if it still points at this tip.

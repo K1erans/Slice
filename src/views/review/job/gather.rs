@@ -162,11 +162,19 @@ pub(super) fn begin_gathering(
         tip,
         pr: pr.map(PrChange::subject),
         read_plan: s.settings.guide.read_plan,
-        instructions: s.settings.guide.instructions.clone(),
+        instructions: session_instructions(s),
         runner: runner.clone(),
         store,
     };
     Ok(thread::spawn(move || gather(ask)))
+}
+
+fn session_instructions(s: &State) -> String {
+    s.review_ui
+        .real
+        .as_ref()
+        .and_then(|x| x.instructions.clone())
+        .unwrap_or_else(|| s.settings.guide.instructions.clone())
 }
 
 /// What a guide job on pull request `change` will be given, read on this thread: the change
@@ -371,13 +379,13 @@ pub(super) fn content_hash(files: &[FileDiff]) -> String {
 /// the standing instructions changed since.
 pub(super) fn refreshed(s: &State, gathered: &Gathered) -> Option<Gathered> {
     let runner = &s.review_ui.real.as_ref()?.runner;
-    let instructions = &s.settings.guide.instructions;
+    let instructions = session_instructions(s);
     let o = &gathered.outgoing;
     if o.harness == runner.harness
         && o.model == runner.model
         && o.effort == runner.effort
         && o.place == runner.place
-        && gathered.instructions == *instructions
+        && gathered.instructions == instructions
     {
         return None;
     }
@@ -385,7 +393,7 @@ pub(super) fn refreshed(s: &State, gathered: &Gathered) -> Option<Gathered> {
         &gathered.subject,
         &gathered.files,
         &gathered.context,
-        instructions,
+        &instructions,
         runner,
     );
     Some(Gathered {
@@ -393,7 +401,7 @@ pub(super) fn refreshed(s: &State, gathered: &Gathered) -> Option<Gathered> {
         revision: gathered.revision.clone(),
         subject: gathered.subject.clone(),
         context: gathered.context.clone(),
-        instructions: instructions.clone(),
+        instructions,
         read_plan: gathered.read_plan,
         key: key_of(&outgoing),
         outgoing,

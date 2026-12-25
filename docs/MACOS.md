@@ -22,7 +22,7 @@ Open **Settings → Updates** to see the build number and commit. Slice checks o
 
 Only successful pushes to `main` from this repository’s macOS workflow qualify. Slice compares GitHub’s authenticated SHA-256 digest with the download, then checks the app identity, version, commit, architecture, and code signature. Anyone able to change this workflow on `main` can distribute updates. The GitHub CLI handles authentication independently of the pull request inbox.
 
-When offline, keep using the installed version. If the check fails, verify that `gh auth status` shows the right GitHub.com account. Ensure GitHub CLI is in `/opt/homebrew/bin`, `/usr/local/bin`, or `/usr/bin`. Then choose **Check now**. If the latest artifact expired, a new push to `main` produces a new build.
+When offline, keep using the installed version. If the check fails, verify that `gh auth status` shows the right GitHub.com account. Ensure GitHub CLI is in `/opt/homebrew/bin`, `/usr/local/bin`, or `/usr/bin`. Then choose **Check now**. If the latest artifact expired, the next push to `main` that changes more than documentation produces a new build.
 
 ## Recover a previous build
 

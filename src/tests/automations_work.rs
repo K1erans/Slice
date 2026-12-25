@@ -258,6 +258,74 @@ fn guide_stops(opened: Opened) {
     assert!(store.assessed_doors(42, "abc").is_none());
 }
 
+/// Drafts often get their real description just before another rule runs: an automation takes
+/// only a guide written from the same words, a person opening the PR sees either.
+#[test]
+fn an_automatic_guide_is_written_again_for_a_new_description() {
+    variant(
+        module_path!(),
+        "an_automatic_guide_is_written_again_for_a_new_description",
+        false,
+        guide_for_new_words,
+    );
+}
+
+fn guide_for_new_words(opened: Opened) {
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    let fake =
+        crate::tests::guide_engine::Fake::new(&crate::tests::guide_engine::guide(&["test.rs"]));
+    rt.state.review_ui.engine = Some(fake.engine());
+    let was = deselect(&mut rt);
+    let edit = |rt: &mut Runtime<State>, body: &str| {
+        // An automation reads the pull request from GitHub, the page has it from the inbox.
+        let mut detail = detail_reply();
+        detail["data"]["repository"]["pullRequest"]["body"] = json!(body);
+        gql("PullRequest", detail);
+        for pr in &mut rt.state.github.live.as_mut().unwrap().prs {
+            pr.body = body.into();
+        }
+    };
+    let done = Outcome::Done("One-way door".into());
+    edit(&mut rt, "Draft.");
+    assert_eq!(run(&rt, "abc", &run_job(Job::Guide, None)), done);
+    assert_eq!(run(&rt, "abc", &run_job(Job::Guide, None)), done);
+    assert_eq!(fake.runs(), 1, "the same words: nothing runs");
+    edit(&mut rt, "Swaps old for new.");
+    assert_eq!(run(&rt, "abc", &run_job(Job::Guide, None)), done);
+    assert_eq!(fake.runs(), 2, "new words: a new guide");
+    assert_eq!(run(&rt, "abc", &run_job(Job::Guide, None)), done);
+    assert_eq!(fake.runs(), 2);
+
+    // A person opening the PR after another edit gets the automatic guide, with the note.
+    edit(
+        &mut rt,
+        "Swaps old for new.
+
+## Summary by a bot",
+    );
+    reselect(&mut rt, was);
+    rt.update(|s, tx| job::open(s, crate::guide::ReviewTarget::PullRequest(42), tx));
+    wait(&mut rt, "the guide or its card", |rt| {
+        rt.state
+            .review_ui
+            .real
+            .as_ref()
+            .is_some_and(|x| matches!(x.phase, Phase::Idle(_) | Phase::Ready(_)))
+    });
+    assert!(job::ready_shown(&rt.state), "the guide, not the card");
+    assert_eq!(fake.runs(), 2);
+    let source = job::source(&rt.state, rt.state.review_ui.real.as_ref().unwrap());
+    assert!(
+        source.contains(LABEL)
+            && shows(
+                &rt,
+                "This guide was written before the title or description changed."
+            ),
+        "{source}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // AI review, Custom review, Send findings
 

@@ -1170,3 +1170,355 @@ fn whiteboard_and_deep_read_state_stays_with_its_guide() {
         "no unsaved answer carried over"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A guide kept after only the pull request's words changed
+
+macro_rules! on_pr_42 {
+    ($($name:ident => $body:ident),* $(,)?) => {
+        $(#[test]
+        fn $name() {
+            variant(module_path!(), stringify!($name), false, $body);
+        })*
+    };
+}
+
+on_pr_42!(
+    a_description_edit_keeps_the_guide_and_says_so => description_edit,
+    a_title_edit_keeps_the_guide_and_says_so => title_edit,
+    ticks_and_comments_come_back_after_a_description_edit => ticks_after_an_edit,
+    regenerate_after_a_description_edit_writes_a_guide_without_the_note => regenerate_after_an_edit,
+    a_push_after_a_description_edit_shows_the_older_guide => push_after_an_edit,
+    a_push_after_a_cancelled_regenerate_shows_the_older_guide => push_after_a_cancelled_regenerate,
+    a_change_besides_the_words_still_needs_a_new_guide => other_changes_miss,
+    a_record_from_before_change_keys_matches_only_the_same_words => old_guide_record,
+    a_kept_guide_shows_the_door_the_new_description_declares => new_declared_door,
+    a_run_without_a_guide_is_not_kept_after_a_description_edit => no_guide_to_keep,
+);
+
+const NOTE: &str = "This guide was written before the title or description changed.";
+const FIRST_FILES: &[(&str, &str)] = &[("test.rs", TEST_ABC), ("kept.rs", KEPT), ("help.rs", HELP)];
+
+/// What GitHub answers for PR #42 from now on; the inbox reads it when it connects.
+fn on_github(files: &[(&str, &str)], title: &str, body: &str) {
+    pr_files(files);
+    let words = |pr: &mut Value| {
+        pr["title"] = json!(title);
+        pr["body"] = json!(body);
+    };
+    let mut detail: Value =
+        serde_json::from_slice(&fs::read("gql/PullRequest.json").unwrap()).unwrap();
+    words(&mut detail["data"]["repository"]["pullRequest"]);
+    gql("PullRequest", detail);
+    let mut list = list_reply();
+    words(&mut list["data"]["repository"]["pullRequests"]["nodes"][0]);
+    gql("PullRequests", list);
+}
+
+/// PR #42 with its guide written once, from the title "Example" and the body "First words."
+fn guide_written(rt: &mut Runtime<State>) -> Fake {
+    on_github(FIRST_FILES, "Example", "First words.");
+    connect(rt);
+    let fake = Fake::new(&one_way_second(two_chapters(
+        "test.rs",
+        "kept.rs",
+        &["help.rs"],
+    )));
+    rt.state.review_ui.engine = Some(fake.engine());
+    open_pr_guide(rt);
+    assert_eq!(fake.runs(), 1);
+    assert!(!noted(rt), "just written");
+    quiet(rt);
+    fake
+}
+
+/// Slice started again and the PR's guide page opened: whether it shows a guide, not the card.
+fn reopened(rt: &mut Runtime<State>) -> bool {
+    reconnect(rt);
+    rt.update(|s, tx| job::open(s, ReviewTarget::PullRequest(42), tx));
+    wait_for(rt, "the guide or its card", |s| {
+        phase_is(s, |p| matches!(p, Phase::Idle(_) | Phase::Ready(_)))
+    });
+    settle(rt);
+    job::ready_shown(&rt.state)
+}
+
+/// The note under the header.
+fn noted(rt: &Runtime<State>) -> bool {
+    texts_shown(rt, NOTE) == 1
+}
+
+fn description_edit(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = guide_written(&mut rt);
+    assert!(reopened(&mut rt) && !noted(&rt), "nothing edited: no note");
+
+    on_github(
+        FIRST_FILES,
+        "Example",
+        "First words.\n\n## Summary by a bot\n* More.",
+    );
+    reconnect(&mut rt);
+    open_pr_guide(&mut rt);
+    assert_eq!(
+        fake.runs(),
+        1,
+        "AI runs once the reviewer has a guide again"
+    );
+    assert!(noted(&rt));
+    assert!(
+        !job::out_of_date(&rt.state),
+        "no banner: the code is the same"
+    );
+
+    // The words back as they were: the guide fits them again.
+    on_github(FIRST_FILES, "Example", "First words.");
+    assert!(reopened(&mut rt) && !noted(&rt));
+    assert_eq!(fake.runs(), 1);
+}
+
+fn title_edit(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = guide_written(&mut rt);
+    on_github(FIRST_FILES, "Drop the ledger table", "First words.");
+    assert!(reopened(&mut rt), "the guide, not the card");
+    assert_eq!(fake.runs(), 1);
+    assert!(noted(&rt));
+
+    // Whole at the smallest window and wider, in each layout, on a chapter as on the Briefing.
+    let mut whole = 0.0;
+    for size in [(1440.0, 900.0), (1000.0, 700.0), (960.0, 600.0)] {
+        for layout in crate::state::Layout::ALL {
+            for stop in [Stop::Briefing, Stop::Card(1)] {
+                rt.set_viewport(size, 1.0);
+                rt.update(|s, _| {
+                    s.settings.layout = layout;
+                    frame::go(s, stop, 0);
+                });
+                run(&mut rt, 0.3);
+                let drawn = rt.elements();
+                let shown = drawn.iter().find(|e| e.text.as_deref() == Some(NOTE));
+                let r = shown.expect("the note").rect;
+                whole = f32::max(whole, r[2]);
+                assert!(
+                    r[2] == whole && r[3] < 20.0 && r[0] + r[2] <= size.0,
+                    "one whole line at {size:?}, {layout:?}, {stop:?}: {r:?}"
+                );
+            }
+        }
+    }
+}
+
+fn ticks_after_an_edit(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = guide_written(&mut rt);
+    rt.update(|s, _| {
+        chapters::set_reviewed(s, 0, true);
+    });
+    comment(&mut rt, "test.rs", 3, 3, "Mine");
+    quiet(&mut rt);
+    settle(&mut rt);
+
+    on_github(FIRST_FILES, "Example", "Other words.");
+    assert!(reopened(&mut rt));
+    assert_eq!(fake.runs(), 1);
+    let r = review(&rt);
+    assert_eq!(r.reviewed, [true, false]);
+    assert_eq!(r.line_comments.len(), 1);
+    assert_eq!(r.line_comments[0].text, "Mine");
+    assert!(r.changed.is_empty() && r.carry_over.is_empty());
+}
+
+fn regenerate_after_an_edit(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = guide_written(&mut rt);
+    on_github(FIRST_FILES, "Example", "Other words.");
+    assert!(reopened(&mut rt) && noted(&rt));
+    rt.update(job::regenerate);
+    wait_for(&mut rt, "the new guide", |s| {
+        fake.runs() == 2 && job::ready_shown(s)
+    });
+    assert!(!noted(&rt), "written from the new words");
+    assert!(reopened(&mut rt) && !noted(&rt), "and after a restart");
+    assert_eq!(fake.runs(), 2);
+}
+
+/// A new head: the guide for the first one shows over it, out of date, without the note.
+fn older_guide_after_a_push(rt: &mut Runtime<State>, fake: &Fake) {
+    let runs = fake.runs();
+    quiet(rt);
+    settle(rt);
+    on_github(
+        &[("test.rs", TEST_DEF), ("kept.rs", KEPT)],
+        "Example",
+        "Other words.",
+    );
+    fs::write("changed", "").unwrap();
+    assert!(reopened(rt), "the older guide, not the card");
+    assert!(job::out_of_date(&rt.state), "its own banner");
+    assert!(!noted(rt), "the banner says enough");
+    assert_eq!(fake.runs(), runs);
+}
+
+fn push_after_an_edit(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = guide_written(&mut rt);
+    on_github(FIRST_FILES, "Example", "Other words.");
+    assert!(reopened(&mut rt));
+    older_guide_after_a_push(&mut rt, &fake);
+}
+
+fn push_after_a_cancelled_regenerate(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = guide_written(&mut rt);
+    on_github(FIRST_FILES, "Example", "Other words.");
+    assert!(reopened(&mut rt));
+    fake.touch("slow");
+    rt.update(job::regenerate);
+    wait_for(&mut rt, "the second run", |s| {
+        fake.runs() == 2 && phase_is(s, |p| matches!(p, Phase::Running(_)))
+    });
+    rt.update(|s, _| job::cancel(s));
+    settle(&mut rt);
+    assert!(job::ready_shown(&rt.state), "back to the guide");
+    assert!(noted(&rt), "still from the first words");
+    rt.update(|s, _| {
+        chapters::set_reviewed(s, 0, true);
+    });
+    older_guide_after_a_push(&mut rt, &fake);
+}
+
+fn other_changes_miss(opened: Opened) {
+    let mut rt = opened.rt;
+    // A Claude Code session in this checkout, found only once "Read my plan" is on.
+    let root = env::current_dir().unwrap().canonicalize().unwrap();
+    let slug = root
+        .to_str()
+        .unwrap()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let sessions = root.join("home/.claude/projects").join(slug);
+    fs::create_dir_all(&sessions).unwrap();
+    let said = json!({
+        "type": "user", "cwd": root, "gitBranch": "feature",
+        "message": {"content": "Retry twice, then give up and log the failure."},
+    });
+    fs::write(sessions.join("plan.jsonl"), said.to_string()).unwrap();
+    // SAFETY: this test has its process to itself, and nothing reads the variables yet.
+    unsafe {
+        env::set_var("HOME", root.join("home"));
+        env::set_var("CODEX_HOME", root.join("home/.codex"));
+    }
+    let fake = guide_written(&mut rt);
+    // Each on top of a description edit, through what GitHub, the checkout or Settings says.
+    let mut opens = |what: &str, change: &dyn Fn(&mut State)| {
+        on_github(FIRST_FILES, "Example", "Other words.");
+        reconnect(&mut rt);
+        rt.state.settings.guide = Default::default();
+        change(&mut rt.state);
+        rt.update(|s, tx| job::open(s, ReviewTarget::PullRequest(42), tx));
+        wait_for(&mut rt, what, |s| {
+            phase_is(s, |p| matches!(p, Phase::Idle(_) | Phase::Ready(_)))
+        });
+        settle(&mut rt);
+        job::ready_shown(&rt.state)
+    };
+    fn pr(s: &mut State) -> &mut crate::state::PullRequest {
+        let prs = &mut s.github.live.as_mut().unwrap().prs;
+        prs.iter_mut().find(|p| p.number == 42).unwrap()
+    }
+    assert!(opens("only the words", &|_| {}));
+    assert!(!opens("base branch", &|s| pr(s).base = "release".into()));
+    assert!(!opens("patch at the same head", &|s| {
+        pr(s).files[0].unified.push_str("\n+x")
+    }));
+    assert!(!opens("model", &|s| {
+        s.settings.guide.claude.model = Some("opus".into())
+    }));
+    assert!(!opens("effort", &|s| {
+        s.settings.guide.claude.effort = Some("low".into())
+    }));
+    assert!(!opens("instructions", &|s| {
+        s.settings.guide.instructions = "Be brief.".into()
+    }));
+    fs::write("GLOSSARY.md", "Ledger: a book.").unwrap();
+    assert!(!opens("glossary", &|_| {}));
+    fs::remove_file("GLOSSARY.md").unwrap();
+    assert!(!opens("plan", &|s| s.settings.guide.read_plan = true));
+    assert!(opens("only the words again", &|_| {}));
+    assert_eq!(fake.runs(), 1);
+}
+
+fn old_guide_record(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = guide_written(&mut rt);
+    let mut old = 0;
+    for file in fs::read_dir(fake.engine().store).unwrap() {
+        let path = file.unwrap().path();
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        if record
+            .as_object_mut()
+            .unwrap()
+            .remove("change_key")
+            .is_some()
+        {
+            fs::write(&path, record.to_string()).unwrap();
+            old += 1;
+        }
+    }
+    assert_eq!(old, 1, "the guide's record");
+    on_github(FIRST_FILES, "Example", "Other words.");
+    assert!(!reopened(&mut rt), "the card, as before");
+    on_github(FIRST_FILES, "Example", "First words.");
+    assert!(reopened(&mut rt) && !noted(&rt), "the same words");
+    assert_eq!(fake.runs(), 1);
+    assert!(
+        fs::read_dir(fake.engine().store).unwrap().all(|f| f
+            .unwrap()
+            .path()
+            .extension()
+            .is_some_and(|e| e == "json")),
+        "nothing set aside as .bad"
+    );
+}
+
+fn new_declared_door(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = guide_written(&mut rt);
+    let declared = |rt: &Runtime<State>| review(rt).real.as_ref().unwrap().declared;
+    assert_eq!(declared(&rt), None);
+    on_github(
+        FIRST_FILES,
+        "Example",
+        "First words.\n\n## Merge Danger\n**Door:** one-way\n",
+    );
+    assert!(reopened(&mut rt) && noted(&rt));
+    assert_eq!(declared(&rt), Some(crate::guide::DoorKind::OneWay));
+    assert_eq!(fake.runs(), 1);
+}
+
+fn no_guide_to_keep(opened: Opened) {
+    let mut rt = opened.rt;
+    on_github(FIRST_FILES, "Example", "First words.");
+    connect(&mut rt);
+    let fake = Fake::new(&two_chapters("test.rs", "kept.rs", &["help.rs"]));
+    rt.state.review_ui.engine = Some(fake.engine());
+    assert!(!reopened(&mut rt));
+
+    fake.touch("slow");
+    rt.update(job::generate);
+    wait_for(&mut rt, "the run", |s| {
+        fake.runs() == 1 && phase_is(s, |p| matches!(p, Phase::Running(_)))
+    });
+    rt.update(|s, _| job::cancel(s));
+    on_github(FIRST_FILES, "Example", "Other words.");
+    assert!(!reopened(&mut rt), "cancelled: the card");
+
+    fs::remove_file(fake.engine().store.parent().unwrap().join("slow")).unwrap();
+    fake.touch("overload");
+    rt.update(job::generate);
+    wait_for(&mut rt, "the failure", |s| {
+        phase_is(s, |p| matches!(p, Phase::Failed(..)))
+    });
+    on_github(FIRST_FILES, "Example", "Third words.");
+    assert!(!reopened(&mut rt), "failed: the card");
+}

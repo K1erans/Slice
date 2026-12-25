@@ -178,6 +178,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("review-guide-error", views::review::job::scene_error),
     ("review-guide-host-signin", views::review::job::scene_host_signin),
     ("review-guide-pr-ready", views::review::job::scene_pr_ready),
+    ("review-guide-pr-older-words", views::review::job::scene_pr_older_words),
     ("review-guide-settings", views::settings::scene_guide_real),
     ("review-guide-settings-jev", views::settings::scene_guide_jev),
     ("review-guide-doors", views::review::briefing::scene_guide_doors),

@@ -1003,6 +1003,26 @@ pub fn out_of_date_banner(s: &State, k: &Kit) -> Option<El> {
     )
 }
 
+/// A pull request's guide kept after only its title or description changed: said quietly, since
+/// the guide still fits the code. A line of its own: the header cuts its source line, and
+/// drops it in a narrow window.
+pub fn older_words_line(s: &State) -> Option<El> {
+    if !super::job::older_words(s) {
+        return None;
+    }
+    let m = colors();
+    Some(
+        row()
+            .key("review/older-words")
+            .role("status")
+            .w_full()
+            .px(16.0)
+            .py(5.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], m.border)
+            .child(text("This guide was written before the title or description changed.").font(ty::META).color(m.fg_muted)),
+    )
+}
+
 /// The banner's "Next in stack" is the one next step (accented) while nothing
 /// is left to post here. With something new written, the header's follow-up is.
 pub(super) fn banner_next_leads(s: &State, r: &Review) -> bool {

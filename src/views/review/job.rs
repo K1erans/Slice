@@ -136,13 +136,25 @@ pub struct Gathered {
     pub outgoing: Outgoing,
     /// The guide cache key of `outgoing`.
     key: String,
+    /// `key` had the pull request's title and description been blank (`JobRecord::change_key`).
+    change_key: String,
+    /// The key `cached` was written with, kept once `cached` is on show.
+    cached_key: Option<String>,
     /// The checkout root on the machine that runs the job.
     cwd: PathBuf,
-    /// A cached guide for this revision and request, found while gathering.
+    /// A cached guide for this revision and request, found while gathering: a pull request's may
+    /// be from an earlier title or description ([`Gathered::older_words`]).
     cached: Option<Guide>,
     /// Who wrote the guide shown from the cache, when an automation did ("Started by
     /// automation “…”").
     by: Option<String>,
+}
+
+impl Gathered {
+    /// The cached guide was written before the pull request's title or description changed.
+    fn older_words(&self) -> bool {
+        self.cached_key.as_ref().is_some_and(|key| *key != self.key)
+    }
 }
 
 /// [`Subject`] with its own strings.
@@ -607,6 +619,15 @@ pub fn out_of_date(s: &State) -> bool {
             .map(|real| &real.revision);
         moved_on(s, x) || written_for.is_some_and(|w| *w != g.revision)
     })
+}
+
+/// The guide on show fits the pull request's code, but was written from an earlier title or
+/// description. An out-of-date guide has its banner instead.
+pub fn older_words(s: &State) -> bool {
+    let from_cache = s.review.as_ref().is_some_and(|r| r.cached);
+    from_cache
+        && shown(s).is_some_and(|x| matches!(&x.phase, Phase::Ready(g) if g.older_words()))
+        && !out_of_date(s)
 }
 
 /// The checkout and the head a read sees now.
@@ -1139,7 +1160,10 @@ fn ready(
     let restored = match remember::memory_mut(s) {
         Some(m) => {
             if written_for.is_none() {
-                m.guide = Some((gathered.revision.clone(), gathered.key.clone()));
+                // The key its record has. Copied: Cancel on a Regenerate comes back here.
+                let written = gathered.cached_key.as_ref().filter(|_| cached);
+                let key = written.unwrap_or(&gathered.key).clone();
+                m.guide = Some((gathered.revision.clone(), key));
             }
             let restored = m.restore(&mut r, &gathered.revision);
             if !r.carry_over.is_empty()

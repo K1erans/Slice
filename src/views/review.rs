@@ -154,6 +154,9 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             if let Some(banner) = shell_header::out_of_date_banner(s, k) {
                 page = page.child(banner);
             }
+            if let Some(line) = shell_header::older_words_line(s) {
+                page = page.child(line);
+            }
             match &r.status {
                 ReviewStatus::Idle => shell_pages::idle(s, k),
                 ReviewStatus::Fetching { .. } => shell_pages::fetching(s, k),

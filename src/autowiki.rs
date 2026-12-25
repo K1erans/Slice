@@ -17,7 +17,10 @@ mod writer;
 use slice_core::wiki::{Page, PageId, link_name};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use store::{Draft, DraftFile, Processed, Refusal, RunFile, Saved, Store, Trouble, new_id, reason};
+pub use store::{
+    Draft, DraftFile, Processed, Refusal, RepoSetupState, RunFile, Saved, Store, Trouble, new_id,
+    reason,
+};
 pub use writer::Slot;
 
 use crate::views::autowiki::saving::Work;
@@ -166,6 +169,25 @@ impl Wiki {
         pages.extend(hidden.filter(|p| trouble.hides(p.id)));
         self.pages = pages;
         self.trouble.follow(trouble);
+        if matches!(self.repo_setup, custom::RepoSetup::Unread)
+            && let Some((hash, yaml, setup)) = updates.approved_repo.clone()
+        {
+            let branch = updates
+                .processed
+                .as_ref()
+                .map(|p| p.branch.clone())
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| "main".into());
+            self.repo_setup = custom::RepoSetup::Approved {
+                read: crate::github::RulesRead {
+                    branch,
+                    yaml: Some(yaml),
+                    blob: None,
+                },
+                setup,
+                hash,
+            };
+        }
         self.updates.take_in(updates, begun);
         let followed = matches!(self.first, first::First::Elsewhere(_));
         self.look_for_run();

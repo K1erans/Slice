@@ -778,3 +778,88 @@ fn a_pages_source_ids_are_small_numbers() {
         assert_eq!(passes(&request, Response::WikiPage(worked(reply))), fits, "{id}");
     }
 }
+
+#[test]
+fn remote_revise_accepts_known_project_note_and_rejects_forged_note() {
+    use slice_core::wiki::setup::Note;
+    let known = Note {
+        text: "Timeout raised for large refund batches.".into(),
+        by: "kk".into(),
+        on: "2026-12-25".into(),
+    };
+    let forged_note = Note {
+        text: "Forged note not sent by client.".into(),
+        by: "mallory".into(),
+        on: "2026-12-25".into(),
+    };
+    let mut asked = revise_request();
+    asked.notes.push(known.clone());
+    let request = Request::WikiRevise {
+        request: Box::new(asked),
+    };
+    let mut ok_reply = revised();
+    ok_reply
+        .edits
+        .sources
+        .insert("2".into(), Source::Note(known));
+    assert!(passes(&request, Response::WikiRevise(worked(ok_reply))));
+
+    let mut bad_reply = revised();
+    bad_reply
+        .edits
+        .sources
+        .insert("2".into(), Source::Note(forged_note));
+    assert!(!passes(&request, Response::WikiRevise(worked(bad_reply))));
+}
+
+#[test]
+fn remote_judge_validates_asked_questions() {
+    use slice_core::wiki::{AskedQuestion, PageId};
+    let mut asked = judge_request();
+    asked.merged.prs.push(merged_pr(1524));
+    let request = Request::WikiJudge {
+        request: Box::new(asked),
+    };
+    let ok = |qs: Vec<AskedQuestion>| {
+        let mut reply = judged();
+        reply.questions = qs;
+        passes(&request, Response::WikiJudge(worked(reply)))
+    };
+    assert!(ok(vec![AskedQuestion {
+        pr: Some(1524),
+        question: "Why raise the timeout?".into(),
+        page: Some(PageId(1)),
+    }]));
+    // Duplicate PR rejected.
+    assert!(!ok(vec![
+        AskedQuestion {
+            pr: Some(1524),
+            question: "First?".into(),
+            page: None,
+        },
+        AskedQuestion {
+            pr: Some(1524),
+            question: "Second?".into(),
+            page: None,
+        },
+    ]));
+    // Unknown PR rejected.
+    assert!(!ok(vec![AskedQuestion {
+        pr: Some(9999),
+        question: "Unknown PR?".into(),
+        page: None,
+    }]));
+    // Invisible bidi rejected.
+    assert!(!ok(vec![AskedQuestion {
+        pr: Some(1524),
+        question: "Bad \u{202e}question?".into(),
+        page: None,
+    }]));
+    // Too many questions rejected.
+    assert!(!ok(vec![
+        AskedQuestion { pr: None, question: "Q1?".into(), page: None },
+        AskedQuestion { pr: None, question: "Q2?".into(), page: None },
+        AskedQuestion { pr: None, question: "Q3?".into(), page: None },
+        AskedQuestion { pr: None, question: "Q4?".into(), page: None },
+    ]));
+}

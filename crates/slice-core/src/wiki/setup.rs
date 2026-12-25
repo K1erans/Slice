@@ -559,7 +559,8 @@ pub enum PageSuggestion {
 }
 
 /// The effective setup for a repository: when an approved repository file exists, it wins over the device copy,
-/// except limits can never be raised above the device's own limits.
+/// except limits can never be raised above the device's own limits, and the user's own device project notes remain
+/// available alongside any shared notes.
 pub fn effective(device: &Setup, repo: Option<&Setup>) -> Setup {
     let Some(repo) = repo else {
         return device.clone();
@@ -567,6 +568,9 @@ pub fn effective(device: &Setup, repo: Option<&Setup>) -> Setup {
     let mut out = repo.clone();
     out.limits.pages_per_update = repo.limits.pages_per_update.min(device.limits.pages_per_update);
     out.limits.updates_per_day = repo.limits.updates_per_day.min(device.limits.updates_per_day);
+    for note in &device.notes {
+        add_note(&mut out, note.clone());
+    }
     out
 }
 

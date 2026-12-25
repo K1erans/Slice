@@ -256,6 +256,13 @@ pub fn start(s: &State, k: &Kit) -> El {
                     .max_w(420.0),
             ),
     );
+    let setup_btn = Button::new("AutoWiki setup")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .icon(&icons::SETTINGS)
+        .on_press(|s: &mut State| super::custom::open(s, super::custom::CustomTab::Questions))
+        .build(k)
+        .key("autowiki/empty-setup");
     match runner(s) {
         Ok((r, place)) => {
             let go = Button::new("Generate wiki")
@@ -267,14 +274,24 @@ pub fn start(s: &State, k: &Kit) -> El {
                         .w_full()
                         .gap(8.0)
                         .justify_center()
+                        .flex_wrap()
                         .child(ui::primary_when_actionable(go, true, k).key("autowiki/generate"))
                         .child(other),
                 )
+                .child(row().w_full().justify_center().child(setup_btn))
                 .child(steps(&tool(&r), place_name(&place)));
         }
         Err(blocked) => {
             c = c
-                .child(row().w_full().justify_center().child(other))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .justify_center()
+                        .flex_wrap()
+                        .child(other)
+                        .child(setup_btn),
+                )
                 .child(shell_pages::blocked(s, &blocked, &AIM, k));
         }
     }

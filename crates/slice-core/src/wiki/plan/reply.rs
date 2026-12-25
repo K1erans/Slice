@@ -95,37 +95,63 @@ fn pages(
     pages
 }
 
-/// Ensures every custom section/page from the setup is present in the outline with all of its questions.
+/// Ensures every custom section/page from the setup is present in the outline with all of its questions,
+/// sanitized and kept within [`PAGE_LIMIT`] and [`QUESTION_LIMIT`].
 fn ensure_custom(pages: &mut Vec<Planned>, custom: &[Group]) {
+    let mut custom_keys = HashSet::new();
     for group in custom {
-        let group_name = group.name.trim();
+        let group_name = clean(&group.name, GROUP_MAX);
         if group_name.is_empty() {
             continue;
         }
         for own in &group.pages {
-            let key = link_name(&own.title);
-            if key.is_empty() || breaks_links(&own.title) {
+            let title = clean(&own.title, TITLE_MAX);
+            let key = link_name(&title);
+            if key.is_empty() || breaks_links(&title) {
                 continue;
             }
+            let own_qs: Vec<String> = own
+                .questions
+                .iter()
+                .map(|q| clean(q, QUESTION_MAX))
+                .filter(|q| !q.is_empty())
+                .take(QUESTION_LIMIT)
+                .collect();
+            if own_qs.is_empty() {
+                continue;
+            }
+            custom_keys.insert(key.clone());
             if let Some(existing) = pages.iter_mut().find(|p| link_name(&p.title) == key) {
-                existing.group = group_name.to_owned();
-                for q in &own.questions {
+                existing.group = group_name.clone();
+                for q in own_qs {
+                    if existing.questions.len() >= QUESTION_LIMIT {
+                        break;
+                    }
                     if !existing
                         .questions
                         .iter()
-                        .any(|have| have.eq_ignore_ascii_case(q))
+                        .any(|have| have.eq_ignore_ascii_case(&q))
                     {
-                        existing.questions.push(q.clone());
+                        existing.questions.push(q);
                     }
                 }
             } else {
-                pages.push(Planned {
+                let planned = Planned {
                     default: None,
-                    title: own.title.clone(),
-                    group: group_name.to_owned(),
-                    questions: own.questions.clone(),
+                    title,
+                    group: group_name.clone(),
+                    questions: own_qs,
                     start_from: Vec::new(),
-                });
+                };
+                if pages.len() < PAGE_LIMIT {
+                    pages.push(planned);
+                } else if let Some(drop_at) = pages
+                    .iter()
+                    .rposition(|p| !custom_keys.contains(&link_name(&p.title)))
+                {
+                    pages.remove(drop_at);
+                    pages.push(planned);
+                }
             }
         }
     }

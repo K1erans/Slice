@@ -404,7 +404,10 @@ fn repo_setup_banner(s: &State, k: &Kit) -> Option<El> {
             .key("autowiki/custom/repo/inspect");
             let mut actions = row().gap(8.0).flex_wrap().items_center();
             actions = actions
-                .child(ui::primary_when_actionable(approve, true, k).key("autowiki/custom/repo/approve"))
+                .child(
+                    ui::primary_when_actionable(approve, true, k)
+                        .key("autowiki/custom/repo/approve"),
+                )
                 .child(keep)
                 .child(toggle);
             let mut box_col = col()
@@ -416,18 +419,8 @@ fn repo_setup_banner(s: &State, k: &Kit) -> Option<El> {
                 .radius(size::RADIUS_LG)
                 .border(1.0, m.warning)
                 .fill(m.surface)
-                .child(
-                    text(title)
-                        .font(ty::LABEL_SEMIBOLD)
-                        .color(m.fg)
-                        .wrap(),
-                )
-                .child(
-                    text(summary)
-                        .font(ty::LABEL)
-                        .color(m.fg_muted)
-                        .wrap(),
-                );
+                .child(text(title).font(ty::LABEL_SEMIBOLD).color(m.fg).wrap())
+                .child(text(summary).font(ty::LABEL).color(m.fg_muted).wrap());
             if s.autowiki_ui.custom.show_repo_yaml
                 && let Some(yaml) = &read.yaml
             {
@@ -452,15 +445,80 @@ fn repo_setup_banner(s: &State, k: &Kit) -> Option<El> {
             }
             Some(box_col.child(actions))
         }
-        RepoSetup::Approved { read, .. } => Some(
-            Callout::info()
-                .title(format!("Using {WIKI_SETUP_PATH} from {}", read.branch))
-                .description(
-                    "Approved repository setup is active. Update limits stay capped at your device's limits.",
-                )
+        RepoSetup::Approved { read, setup, .. } => {
+            let toggle = Button::new(if s.autowiki_ui.custom.show_repo_yaml {
+                "Hide file"
+            } else {
+                "Inspect file"
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| {
+                s.autowiki_ui.custom.show_repo_yaml = !s.autowiki_ui.custom.show_repo_yaml;
+            })
+            .build(k)
+            .key("autowiki/custom/repo/inspect-approved");
+            let keep = Button::new("Switch back to my device setup")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(custom::dismiss_repo_setup)
                 .build(k)
-                .key("autowiki/custom/repo/approved"),
-        ),
+                .key("autowiki/custom/repo/switch-device");
+            let summary = format!(
+                "{}, {}, {}. Update limits stay capped at your device's limits, and your device notes stay active.",
+                count_word(setup.groups.len(), "custom section", "custom sections"),
+                count_word(setup.instructions.len(), "instruction", "instructions"),
+                count_word(setup.notes.len(), "project note", "project notes"),
+            );
+            let mut box_col = col()
+                .key("autowiki/custom/repo/approved")
+                .w_full()
+                .px(14.0)
+                .py(12.0)
+                .gap(8.0)
+                .radius(size::RADIUS_LG)
+                .border(1.0, m.border)
+                .fill(m.surface)
+                .child(
+                    text(format!("Using {WIKI_SETUP_PATH} from {}", read.branch))
+                        .font(ty::LABEL_SEMIBOLD)
+                        .color(m.fg)
+                        .wrap(),
+                )
+                .child(text(summary).font(ty::LABEL).color(m.fg_muted).wrap());
+            if s.autowiki_ui.custom.show_repo_yaml
+                && let Some(yaml) = &read.yaml
+            {
+                box_col = box_col.child(
+                    col()
+                        .w_full()
+                        .max_h(180.0)
+                        .px(10.0)
+                        .py(10.0)
+                        .radius(size::RADIUS_MD)
+                        .fill(m.pane)
+                        .border(1.0, m.border)
+                        .scroll(ScrollSpec::default())
+                        .child(
+                            text(yaml.clone())
+                                .font(ty::META_MONO)
+                                .color(m.fg)
+                                .wrap()
+                                .selectable(true),
+                        ),
+                );
+            }
+            Some(
+                box_col.child(
+                    row()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .items_center()
+                        .child(keep)
+                        .child(toggle),
+                ),
+            )
+        }
         RepoSetup::Broken { why, .. } => Some(
             Callout::danger()
                 .title(format!("{WIKI_SETUP_PATH} can't be read"))
@@ -470,9 +528,10 @@ fn repo_setup_banner(s: &State, k: &Kit) -> Option<El> {
                 .build(k)
                 .key("autowiki/custom/repo/broken"),
         ),
-        RepoSetup::Unread | RepoSetup::Missing | RepoSetup::Dismissed { .. } | RepoSetup::Error(_) => {
-            None
-        }
+        RepoSetup::Unread
+        | RepoSetup::Missing
+        | RepoSetup::Dismissed { .. }
+        | RepoSetup::Error(_) => None,
     }
 }
 
@@ -577,51 +636,70 @@ fn questions_tab(s: &State, k: &Kit) -> El {
     }
     composer = composer.child(row().child(add_btn));
 
-    let setup = &s.autowiki.updates.device_setup;
+    let active_repo = matches!(s.autowiki.repo_setup, RepoSetup::Approved { .. });
+    let setup = if active_repo {
+        &s.autowiki.updates.setup
+    } else {
+        &s.autowiki.updates.device_setup
+    };
     let mut custom_rows: Vec<El> = Vec::new();
+    if active_repo {
+        custom_rows.push(
+            text(format!(
+                "Active custom questions from {WIKI_SETUP_PATH} (switch back to your device setup above to edit on this device):"
+            ))
+            .key("autowiki/custom/sections-repo-note")
+            .font(ty::META)
+            .color(m.fg_muted)
+            .wrap()
+            .px(14.0)
+            .py(10.0),
+        );
+    }
     for group in &setup.groups {
         for page in &group.pages {
             for (qi, question) in page.questions.iter().enumerate() {
-                let t = page.title.clone();
-                let q = question.clone();
-                let remove = IconButton::new(&icons::X)
-                    .label(format!("Remove question: {question}"))
-                    .variant(IconButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut State, tx: &mut Tx| {
-                        custom::remove_custom_question(s, &t, &q, tx);
-                    })
-                    .build(k)
-                    .key(format!("autowiki/custom/remove-q/{}/{qi}", page.title));
-                custom_rows.push(
-                    row()
-                        .key(format!("autowiki/custom/q-row/{}/{qi}", page.title))
-                        .w_full()
-                        .px(14.0)
-                        .py(10.0)
-                        .gap(10.0)
-                        .items_start()
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0)
-                                .gap(2.0)
-                                .child(
-                                    text(question.clone())
-                                        .font(ty::LABEL_MEDIUM)
-                                        .color(m.fg)
-                                        .wrap(),
-                                )
-                                .child(
-                                    text(format!("{} · {}", group.name, page.title))
-                                        .font(ty::META)
-                                        .color(m.fg_muted)
-                                        .wrap(),
-                                ),
-                        )
-                        .child(remove),
-                );
+                let mut item = row()
+                    .key(format!("autowiki/custom/q-row/{}/{qi}", page.title))
+                    .w_full()
+                    .px(14.0)
+                    .py(10.0)
+                    .gap(10.0)
+                    .items_start()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(question.clone())
+                                    .font(ty::LABEL_MEDIUM)
+                                    .color(m.fg)
+                                    .wrap(),
+                            )
+                            .child(
+                                text(format!("{} · {}", group.name, page.title))
+                                    .font(ty::META)
+                                    .color(m.fg_muted)
+                                    .wrap(),
+                            ),
+                    );
+                if !active_repo {
+                    let t = page.title.clone();
+                    let q = question.clone();
+                    let remove = IconButton::new(&icons::X)
+                        .label(format!("Remove question: {question}"))
+                        .variant(IconButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
+                            custom::remove_custom_question(s, &t, &q, tx);
+                        })
+                        .build(k)
+                        .key(format!("autowiki/custom/remove-q/{}/{qi}", page.title));
+                    item = item.child(remove);
+                }
+                custom_rows.push(item);
             }
         }
     }
@@ -722,11 +800,15 @@ fn submit_custom_question(s: &mut State, tx: &mut Tx) {
     };
     let (default_title, default_group) = match suggestion {
         PageSuggestion::New { title, group } => (title, group),
-        PageSuggestion::Existing(id) => s
+        PageSuggestion::Existing(id) if existing_page.is_some() => s
             .autowiki
             .page(id)
             .map(|p| (p.title().to_owned(), p.group.clone()))
             .unwrap_or_else(|| ("Custom page".into(), GROUPS[1].into())),
+        PageSuggestion::Existing(_) => match setup::suggest_page(&q, &[]) {
+            PageSuggestion::New { title, group } => (title, group),
+            PageSuggestion::Existing(_) => ("Custom page".into(), GROUPS[1].into()),
+        },
     };
     let section = {
         let typed = s.autowiki_ui.custom.section.text.trim();
@@ -811,11 +893,45 @@ fn instructions_tab(s: &State, k: &Kit) -> El {
         )
         .child(add_row);
 
+    let active_repo = matches!(s.autowiki.repo_setup, RepoSetup::Approved { .. });
     let list = &s.autowiki.updates.device_setup.instructions;
-    let mut rows: Vec<El> = list
-        .iter()
-        .enumerate()
-        .map(|(i, item)| {
+    let mut rows: Vec<El> = Vec::new();
+    if active_repo {
+        rows.push(
+            text(format!(
+                "Active instructions from {WIKI_SETUP_PATH} (switch back to your device setup above to use your own list):"
+            ))
+            .key("autowiki/custom/instructions-repo-note")
+            .font(ty::META)
+            .color(m.fg_muted)
+            .wrap()
+            .px(14.0)
+            .py(10.0),
+        );
+        for (i, item) in s.autowiki.updates.setup.instructions.iter().enumerate() {
+            rows.push(
+                text(item.clone())
+                    .key(format!("autowiki/custom/repo-instruction/{i}"))
+                    .font(ty::LABEL)
+                    .color(m.fg)
+                    .wrap()
+                    .selectable(true)
+                    .px(14.0)
+                    .py(10.0),
+            );
+        }
+        if s.autowiki.updates.setup.instructions.is_empty() {
+            rows.push(
+                text(format!("{WIKI_SETUP_PATH} sets no standing instructions."))
+                    .key("autowiki/custom/repo-instruction-empty")
+                    .font(ty::LABEL)
+                    .color(m.fg_muted)
+                    .px(14.0)
+                    .py(10.0),
+            );
+        }
+    } else {
+        rows.extend(list.iter().enumerate().map(|(i, item)| {
             let remove = IconButton::new(&icons::X)
                 .label(format!("Remove instruction: {item}"))
                 .variant(IconButtonVariant::Ghost)
@@ -826,6 +942,7 @@ fn instructions_tab(s: &State, k: &Kit) -> El {
                 .build(k)
                 .key(format!("autowiki/custom/remove-instruction/{i}"));
             row()
+                .key(format!("autowiki/custom/instruction-row/{i}"))
                 .w_full()
                 .px(14.0)
                 .py(10.0)
@@ -842,16 +959,17 @@ fn instructions_tab(s: &State, k: &Kit) -> El {
                         .min_w(0.0),
                 )
                 .child(remove)
-        })
-        .collect();
-    if rows.is_empty() {
-        rows.push(
-            text("No standing instructions yet.")
-                .font(ty::LABEL)
-                .color(m.fg_muted)
-                .px(14.0)
-                .py(12.0),
-        );
+        }));
+        if rows.is_empty() {
+            rows.push(
+                text("No standing instructions yet.")
+                    .key("autowiki/custom/instructions-empty")
+                    .font(ty::LABEL)
+                    .color(m.fg_muted)
+                    .px(14.0)
+                    .py(12.0),
+            );
+        }
     }
 
     let can_rewrite = !s.autowiki.pages.is_empty() && updates::cannot_start(s).is_none();
@@ -951,11 +1069,44 @@ fn notes_tab(s: &State, k: &Kit) -> El {
         )
         .child(add_row);
 
-    let list = &s.autowiki.updates.device_setup.notes;
-    let mut rows: Vec<El> = list
-        .iter()
-        .enumerate()
-        .map(|(i, note)| {
+    let device_notes = &s.autowiki.updates.device_setup.notes;
+    let effective_notes = &s.autowiki.updates.setup.notes;
+    let mut rows: Vec<El> = Vec::new();
+    for (ei, note) in effective_notes.iter().enumerate() {
+        let device_idx = device_notes
+            .iter()
+            .position(|d| d.text.trim() == note.text.trim());
+        let meta = if device_idx.is_some() {
+            format!("Note from {}, {}", note.by, note.on)
+        } else {
+            format!(
+                "Note from {}, {} · from {WIKI_SETUP_PATH}",
+                note.by, note.on
+            )
+        };
+        let mut line = row()
+            .key(format!("autowiki/custom/note-row/{ei}"))
+            .w_full()
+            .px(14.0)
+            .py(10.0)
+            .gap(10.0)
+            .items_start()
+            .child(
+                col()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(note.text.clone())
+                            .font(ty::LABEL)
+                            .color(m.fg)
+                            .wrap()
+                            .selectable(true),
+                    )
+                    .child(text(meta).font(ty::META).color(m.fg_muted)),
+            );
+        if let Some(i) = device_idx {
             let remove = IconButton::new(&icons::X)
                 .label("Remove project note")
                 .variant(IconButtonVariant::Ghost)
@@ -965,37 +1116,14 @@ fn notes_tab(s: &State, k: &Kit) -> El {
                 })
                 .build(k)
                 .key(format!("autowiki/custom/remove-note/{i}"));
-            row()
-                .w_full()
-                .px(14.0)
-                .py(10.0)
-                .gap(10.0)
-                .items_start()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(note.text.clone())
-                                .font(ty::LABEL)
-                                .color(m.fg)
-                                .wrap()
-                                .selectable(true),
-                        )
-                        .child(
-                            text(format!("Note from {}, {}", note.by, note.on))
-                                .font(ty::META)
-                                .color(m.fg_muted),
-                        ),
-                )
-                .child(remove)
-        })
-        .collect();
+            line = line.child(remove);
+        }
+        rows.push(line);
+    }
     if rows.is_empty() {
         rows.push(
             text("No project notes yet.")
+                .key("autowiki/custom/notes-empty")
                 .font(ty::LABEL)
                 .color(m.fg_muted)
                 .px(14.0)

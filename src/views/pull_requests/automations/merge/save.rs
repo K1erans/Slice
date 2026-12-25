@@ -566,6 +566,13 @@ fn conflict_callout(save: &Save, k: &Kit) -> El {
         .key("automations/merge/save/conflict")
 }
 
+/// Shows the save dialog only when an open save targets `path`.
+pub(crate) fn dialog_for_path(s: &State, path: &str, k: &Kit, layer: &mut Vec<El>) {
+    if ui(s).merge.save.as_ref().is_some_and(|save| save.path == path) {
+        dialog(s, k, layer);
+    }
+}
+
 pub(crate) fn dialog(
     s: &State,
     k: &Kit,

@@ -197,6 +197,7 @@ pub fn questions(answer: &Value, found: &Found) -> Vec<AskedQuestion> {
     let request = found.request;
     let valid_prs: HashSet<u32> = request.merged.prs.iter().map(|p| p.number).collect();
     let mut seen_prs: HashSet<u32> = request.asked.iter().filter_map(|q| q.pr).collect();
+    let mut seen_unattributed = false;
     let mut seen_text: HashSet<String> = request
         .asked
         .iter()
@@ -206,25 +207,41 @@ pub fn questions(answer: &Value, found: &Found) -> Vec<AskedQuestion> {
     for one in entries::<AskedIn>(answer, "questions") {
         let question = clean(&one.question, QUESTION_MAX);
         let key = question_key(&question);
-        if key.is_empty() || !seen_text.insert(key) {
+        if key.is_empty() {
             continue;
         }
-        let pr = (one.pr > 0 && valid_prs.contains(&one.pr)).then_some(one.pr);
-        if let Some(n) = pr
-            && !seen_prs.insert(n)
-        {
+        let pr = if one.pr > 0 {
+            if !valid_prs.contains(&one.pr) || seen_prs.contains(&one.pr) {
+                continue;
+            }
+            Some(one.pr)
+        } else if valid_prs.is_empty() {
+            if seen_unattributed {
+                continue;
+            }
+            None
+        } else {
+            // Pull requests merged in this update, so every question must name one of them.
             continue;
+        };
+        if !seen_text.insert(key) {
+            continue;
+        }
+        if let Some(n) = pr {
+            seen_prs.insert(n);
+        } else {
+            seen_unattributed = true;
         }
         let name = one.page.trim().trim_matches('`');
-        let page = (!name.is_empty()).then(|| {
-            request
-                .pages
-                .iter()
-                .find(|p| {
-                    p.id.to_string() == name || link_name(&p.title) == link_name(name)
-                })
-                .map(|p| p.id)
-        }).flatten();
+        let page = (!name.is_empty())
+            .then(|| {
+                request
+                    .pages
+                    .iter()
+                    .find(|p| p.id.to_string() == name || link_name(&p.title) == link_name(name))
+                    .map(|p| p.id)
+            })
+            .flatten();
         out.push(AskedQuestion { pr, question, page });
         if out.len() >= crate::wiki::MAX_WAITING_QUESTIONS {
             break;

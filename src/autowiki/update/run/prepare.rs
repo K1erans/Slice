@@ -136,7 +136,7 @@ impl Run {
             let processed = Processed {
                 branch: record.branch.clone(),
                 commit: from,
-                ..Processed::default()
+                paused: false,
             };
             let texts = texts(&self.pages(), &processed.commit);
             let merged = self.gather(&texts, &processed, &held.copy)?;

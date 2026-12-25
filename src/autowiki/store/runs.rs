@@ -69,6 +69,12 @@ pub struct Processed {
     /// A person paused automatic updates.
     #[serde(default)]
     pub paused: bool,
+}
+
+/// Separate per-repository metadata for `.github/slice-wiki.yml` approval and "Copy setup from…",
+/// stored in `repo-setup-state.json` so it never fabricates or modifies `wiki.json`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoSetupState {
     /// Blake3 hash of the repository `.github/slice-wiki.yml` approved by the user.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_setup: Option<String>,
@@ -121,20 +127,44 @@ impl Store {
         self.dir.join("repo-setup.yml")
     }
 
+    fn repo_setup_state_path(&self) -> PathBuf {
+        self.dir.join("repo-setup-state.json")
+    }
+
     fn questions_path(&self) -> PathBuf {
         self.dir.join("questions.json")
     }
 
-    /// The approved copy of `.github/slice-wiki.yml`, if one was approved and matches its hash in `wiki.json`.
-    pub fn approved_repo_setup(&self) -> Option<Setup> {
-        let approved = self.processed()?.approved_setup?;
-        let yaml = fs::read_to_string(self.repo_setup_path()).ok()?;
-        (setup::hash(&yaml) == approved).then_some(())?;
-        setup::parse(&yaml).ok()
+    /// Approval/dismissal state for `.github/slice-wiki.yml` and the repository's readable name.
+    /// Stored separately from `wiki.json` so reading/saving it never touches update history.
+    pub fn repo_setup_state(&self) -> RepoSetupState {
+        let path = self.repo_setup_state_path();
+        match read::<RepoSetupState>(&path) {
+            Found::Good(state) => state,
+            Found::Damaged => {
+                let _ = self.set_aside(&path, read::<RepoSetupState>);
+                RepoSetupState::default()
+            }
+            _ => RepoSetupState::default(),
+        }
     }
 
-    /// The setup AutoWiki jobs run with: the approved repository setup (with limits clamped to the device's), else the
-    /// device's own `setup.yml`.
+    /// The approved copy of `.github/slice-wiki.yml` (`(hash, yaml, setup)`), if approved and intact on disk.
+    pub fn approved_repo_setup_full(&self) -> Option<(String, String, Setup)> {
+        let approved = self.repo_setup_state().approved_setup?;
+        let yaml = fs::read_to_string(self.repo_setup_path()).ok()?;
+        (setup::hash(&yaml) == approved).then_some(())?;
+        let parsed = setup::parse(&yaml).ok()?;
+        Some((approved, yaml, parsed))
+    }
+
+    /// The approved copy of `.github/slice-wiki.yml`, if one was approved and matches its stored hash.
+    pub fn approved_repo_setup(&self) -> Option<Setup> {
+        self.approved_repo_setup_full().map(|(_, _, setup)| setup)
+    }
+
+    /// The setup AutoWiki jobs run with: the approved repository setup (with limits clamped to the device's and device
+    /// notes preserved), else the device's own `setup.yml`.
     pub fn effective_setup(&self) -> Result<Setup, String> {
         let device = self.setup()?;
         let repo = self.approved_repo_setup();
@@ -145,14 +175,16 @@ impl Store {
     pub fn approve_repo_setup(&self, hash: &str, yaml: &str) -> Result<(), Refusal> {
         setup::parse(yaml).map_err(|e| Refusal::Failed(e.to_string()))?;
         if setup::hash(yaml) != hash {
-            return Err(Refusal::Failed("the repository setup changed before approval".into()));
+            return Err(Refusal::Failed(
+                "the repository setup changed before approval".into(),
+            ));
         }
         let _lock = self.lock()?;
         crate::private_file::write(&self.repo_setup_path(), yaml.as_bytes())
             .map_err(|e| failed(&e))?;
-        self.change_processed(|p| {
-            p.approved_setup = Some(hash.to_owned());
-            p.dismissed_setup = None;
+        self.change_repo_setup_state(|s| {
+            s.approved_setup = Some(hash.to_owned());
+            s.dismissed_setup = None;
         })
     }
 
@@ -161,30 +193,30 @@ impl Store {
     pub fn dismiss_repo_setup(&self, hash: &str) -> Result<(), Refusal> {
         let _lock = self.lock()?;
         let _ = fs::remove_file(self.repo_setup_path());
-        self.change_processed(|p| {
-            p.approved_setup = None;
-            p.dismissed_setup = Some(hash.to_owned());
+        self.change_repo_setup_state(|s| {
+            s.approved_setup = None;
+            s.dismissed_setup = Some(hash.to_owned());
         })
     }
 
-    /// Clears any approved repository setup (for example when `.github/slice-wiki.yml` was removed from the branch).
+    /// Clears any approved repository setup (for example when `.github/slice-wiki.yml` was removed or became invalid).
     pub fn clear_repo_setup(&self) -> Result<(), Refusal> {
         let _lock = self.lock()?;
         let _ = fs::remove_file(self.repo_setup_path());
-        self.change_processed(|p| {
-            p.approved_setup = None;
-            p.dismissed_setup = None;
+        self.change_repo_setup_state(|s| {
+            s.approved_setup = None;
+            s.dismissed_setup = None;
         })
     }
 
-    /// Records the repository's readable name in `wiki.json` for "Copy setup from…".
+    /// Records the repository's readable name in `repo-setup-state.json` for "Copy setup from…".
     pub fn remember_repo_name(&self, name: &str) -> Result<(), Refusal> {
         let name = name.trim();
         if name.is_empty() {
             return Ok(());
         }
         let _lock = self.lock()?;
-        self.change_processed(|p| p.repo_name = Some(name.to_owned()))
+        self.change_repo_setup_state(|s| s.repo_name = Some(name.to_owned()))
     }
 
     /// All Questions for you (waiting, answered and skipped).
@@ -279,15 +311,15 @@ impl Store {
             let Ok(parsed) = setup::parse(&yaml) else {
                 continue;
             };
-            let label = match read::<Processed>(&dir.join("wiki.json")) {
+            let label = match read::<RepoSetupState>(&dir.join("repo-setup-state.json")) {
                 Found::Good(p) if p.repo_name.as_deref().is_some_and(|n| !n.is_empty()) => {
                     p.repo_name.unwrap()
                 }
                 _ => dir
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .map_or("Other repository", |s| &s[..s.len().min(12)])
-                    .to_owned(),
+                    .map(|s| s.chars().take(12).collect::<String>())
+                    .unwrap_or_else(|| "Other repository".into()),
             };
             out.push((label, parsed));
         }
@@ -295,15 +327,23 @@ impl Store {
         out
     }
 
-    fn change_processed(&self, change: impl FnOnce(&mut Processed)) -> Result<(), Refusal> {
-        let mut current = match read::<Processed>(&self.processed_path()) {
+    fn change_repo_setup_state(
+        &self,
+        change: impl FnOnce(&mut RepoSetupState),
+    ) -> Result<(), Refusal> {
+        let path = self.repo_setup_state_path();
+        let mut current = match read::<RepoSetupState>(&path) {
             Found::Good(old) => old,
             Found::Newer => return Err(Refusal::Newer),
             Found::Unread(e) => return Err(failed(&e)),
-            Found::Nothing | Found::Damaged => Processed::default(),
+            Found::Nothing => RepoSetupState::default(),
+            Found::Damaged => {
+                let _ = self.set_aside(&path, read::<RepoSetupState>);
+                RepoSetupState::default()
+            }
         };
         change(&mut current);
-        self.write_processed(&current)
+        write(&path, &current).map_err(|e| failed(&e))
     }
 
     /// The newest first wiki, if any. A damaged one is set aside; one that a newer Slice wrote, or that can't be read now,

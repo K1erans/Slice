@@ -16,7 +16,7 @@ mod work;
 use super::first::run::Stops;
 use super::first::{self, First};
 use super::record::UpdateRecord;
-use super::{Processed, Wiki, now as unix};
+use super::{Processed, RepoSetupState, Wiki, now as unix};
 use crate::github::merged::{Head, Since};
 use crate::state::State;
 use crate::views::review::job::Blocked;
@@ -53,6 +53,8 @@ pub struct Updates {
     pub offers: Vec<NewPage>,
     /// Questions AutoWiki asked a person (waiting, answered and skipped).
     pub questions: Vec<OpenQuestion>,
+    /// Stored approval/dismissal state for `.github/slice-wiki.yml` and repository name.
+    pub repo_setup_state: RepoSetupState,
     pub work: Work,
 }
 
@@ -292,9 +294,14 @@ pub fn pause(s: &mut State, paused: bool, tx: &mut Tx) {
     }
 }
 
-/// Saves the settings into the setup file. What can't be saved is toasted, and the old ones show again.
+/// Saves the device's update settings into `setup.yml` and recomputes effective settings.
+/// What can't be saved is toasted, and the old ones show again.
 pub fn set(s: &mut State, settings: Settings, tx: &mut Tx) {
-    s.autowiki.updates.settings = settings;
+    let device = &mut s.autowiki.updates.device_setup;
+    device.updates = settings.when;
+    device.managed_pages = settings.managed;
+    device.limits = settings.limits;
+    super::custom::recompute_effective(s);
     s.autowiki.change_beside(move |store| {
         store.change_setup(|setup| {
             setup.updates = settings.when;

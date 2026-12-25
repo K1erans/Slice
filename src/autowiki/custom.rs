@@ -2,11 +2,13 @@
 //! project notes, Questions for you, copying setups across repositories, and reading/approving/sharing
 //! `.github/slice-wiki.yml` with untrusted-file approval and hard limit clamping.
 
+use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use rune::Tx;
 use slice_core::harness::Harness;
 use slice_core::wiki::plan::Planned;
+use slice_core::wiki::proposal::{self, Change, Edits};
 use slice_core::wiki::setup::{self, DefaultId, Note, Setup, WIKI_SETUP_PATH};
 use slice_core::wiki::{
     Offered, Origin, Page, PageId, Proposal, Question, QuestionState, Signed, Text, Written,
@@ -71,6 +73,15 @@ pub struct RepoSetupWork {
     /// Optional canned fetch answer in tests/scenes.
     #[cfg(test)]
     pub canned: Option<crate::github::Result<Fetched>>,
+}
+
+#[cfg(test)]
+impl RepoSetupWork {
+    pub fn set_reading_for_test(&mut self, result: crate::github::Result<Fetched>) {
+        let (send, recv) = mpsc::channel();
+        let _ = send.send(result);
+        self.reading = Some(recv);
+    }
 }
 
 /// Formats `unix_secs` as UTC `YYYY-MM-DD`.
@@ -151,18 +162,16 @@ pub fn poll_repo_setup(s: &mut State, now_clock: f64, tx: &mut Tx) -> bool {
 
 /// Applies a fetched `.github/slice-wiki.yml` result, enforcing approval-before-use.
 pub fn apply_fetched_repo_setup(s: &mut State, fetched: crate::github::Result<Fetched>) {
-    let approved = s
-        .autowiki
-        .updates
-        .processed
-        .as_ref()
-        .and_then(|p| p.approved_setup.clone());
-    let dismissed = s
-        .autowiki
-        .updates
-        .processed
-        .as_ref()
-        .and_then(|p| p.dismissed_setup.clone());
+    let approved = s.autowiki.updates.repo_setup_state.approved_setup.clone();
+    let dismissed = s.autowiki.updates.repo_setup_state.dismissed_setup.clone();
+    let was_changed_hash = match &s.autowiki.repo_setup {
+        RepoSetup::Pending {
+            hash,
+            changed: true,
+            ..
+        } => Some(hash.clone()),
+        _ => None,
+    };
 
     match fetched {
         Err(why) => {
@@ -170,6 +179,9 @@ pub fn apply_fetched_repo_setup(s: &mut State, fetched: crate::github::Result<Fe
         }
         Ok(Fetched::Unreadable { read, why }) => {
             s.autowiki.repo_setup = RepoSetup::Broken { read, why };
+            if approved.is_some() {
+                clear_approved(s);
+            }
         }
         Ok(Fetched::Read(read)) => {
             let Some(yaml) = read.yaml.as_deref() else {
@@ -200,8 +212,9 @@ pub fn apply_fetched_repo_setup(s: &mut State, fetched: crate::github::Result<Fe
                     } else if dismissed.as_deref() == Some(hash.as_str()) {
                         s.autowiki.repo_setup = RepoSetup::Dismissed { read, hash };
                     } else {
-                        let changed = approved.is_some();
-                        if changed {
+                        let changed = approved.is_some()
+                            || was_changed_hash.as_deref() == Some(hash.as_str());
+                        if approved.is_some() {
                             // Do not keep using an older approved copy while the changed file waits for review.
                             clear_approved(s);
                         }
@@ -219,9 +232,7 @@ pub fn apply_fetched_repo_setup(s: &mut State, fetched: crate::github::Result<Fe
 }
 
 fn clear_approved(s: &mut State) {
-    if let Some(p) = s.autowiki.updates.processed.as_mut() {
-        p.approved_setup = None;
-    }
+    s.autowiki.updates.repo_setup_state.approved_setup = None;
     s.autowiki.updates.setup = s.autowiki.updates.device_setup.clone();
     s.autowiki.updates.settings = super::update::Settings::of(&s.autowiki.updates.setup);
     if s.autowiki.store().is_some() {
@@ -244,10 +255,8 @@ pub fn approve_repo_setup(s: &mut State, tx: &mut Tx) {
     let eff = setup::effective(&s.autowiki.updates.device_setup, Some(&setup));
     s.autowiki.updates.setup = eff.clone();
     s.autowiki.updates.settings = super::update::Settings::of(&eff);
-    if let Some(p) = s.autowiki.updates.processed.as_mut() {
-        p.approved_setup = Some(hash.clone());
-        p.dismissed_setup = None;
-    }
+    s.autowiki.updates.repo_setup_state.approved_setup = Some(hash.clone());
+    s.autowiki.updates.repo_setup_state.dismissed_setup = None;
     s.autowiki.repo_setup = RepoSetup::Approved {
         read,
         setup,
@@ -265,16 +274,18 @@ pub fn approve_repo_setup(s: &mut State, tx: &mut Tx) {
 }
 
 /// Keeps the device's own setup and ignores this version of `.github/slice-wiki.yml` until it changes.
+/// Works both from a pending review banner and when opting out of an approved repository setup.
 pub fn dismiss_repo_setup(s: &mut State, tx: &mut Tx) {
-    let RepoSetup::Pending { read, hash, .. } = s.autowiki.repo_setup.clone() else {
-        return;
+    let (read, hash) = match s.autowiki.repo_setup.clone() {
+        RepoSetup::Pending { read, hash, .. } | RepoSetup::Approved { read, hash, .. } => {
+            (read, hash)
+        }
+        _ => return,
     };
     s.autowiki.updates.setup = s.autowiki.updates.device_setup.clone();
     s.autowiki.updates.settings = super::update::Settings::of(&s.autowiki.updates.setup);
-    if let Some(p) = s.autowiki.updates.processed.as_mut() {
-        p.approved_setup = None;
-        p.dismissed_setup = Some(hash.clone());
-    }
+    s.autowiki.updates.repo_setup_state.approved_setup = None;
+    s.autowiki.updates.repo_setup_state.dismissed_setup = Some(hash.clone());
     s.autowiki.repo_setup = RepoSetup::Dismissed {
         read,
         hash: hash.clone(),
@@ -311,7 +322,7 @@ fn mutate_device_setup(
     }
 }
 
-fn recompute_effective(s: &mut State) {
+pub(super) fn recompute_effective(s: &mut State) {
     let repo = match &s.autowiki.repo_setup {
         RepoSetup::Approved { setup, .. } => Some(setup),
         _ => None,
@@ -319,6 +330,12 @@ fn recompute_effective(s: &mut State) {
     let eff = setup::effective(&s.autowiki.updates.device_setup, repo);
     s.autowiki.updates.setup = eff.clone();
     s.autowiki.updates.settings = super::update::Settings::of(&eff);
+}
+
+fn active_harness(s: &State) -> Harness {
+    super::first::runner(s)
+        .map(|(r, _)| r.harness)
+        .unwrap_or(Harness::Claude)
 }
 
 /// Toggles a default page id on or off in the device setup.
@@ -600,7 +617,7 @@ pub fn add_custom_question(
         let origin = Origin::AutoWiki(Written {
             prs: Vec::new(),
             commit,
-            tool: Harness::Claude,
+            tool: active_harness(s),
             model: None,
         });
         let text = Text {
@@ -645,6 +662,7 @@ pub fn remove_custom_question(s: &mut State, title: &str, question: &str, tx: &m
         })
         .unwrap_or_default();
     let q_drop = question.trim().to_owned();
+    let tool = active_harness(s);
     let at = now();
     s.autowiki.start(
         Ask::Edit {
@@ -659,20 +677,51 @@ pub fn remove_custom_question(s: &mut State, title: &str, question: &str, tx: &m
                 if page.questions.len() == before {
                     return false;
                 }
-                if page.questions.is_empty() && page.archived.is_none() {
-                    page.proposal = Some(Proposal {
-                        base: page.current().id,
-                        what: Offered::Archive,
-                        reason: "All questions were removed from this page.".into(),
-                        written: Written {
-                            prs: Vec::new(),
-                            commit,
-                            tool: Harness::Claude,
-                            model: None,
-                        },
-                        before: page.baseline.clone(),
-                        at,
-                    });
+                if page.archived.is_none() {
+                    if page.questions.is_empty() {
+                        page.proposal = Some(Proposal {
+                            base: page.current().id,
+                            what: Offered::Archive,
+                            reason: "All questions were removed from this page.".into(),
+                            written: Written {
+                                prs: Vec::new(),
+                                commit,
+                                tool,
+                                model: None,
+                            },
+                            before: page.baseline.clone(),
+                            at,
+                        });
+                    } else if let Some(old_block) = find_answer_block(&page.current().body, &q_drop)
+                    {
+                        let change = Change {
+                            old: old_block,
+                            new: String::new(),
+                            pr: None,
+                            sources: Vec::new(),
+                        };
+                        if proposal::apply(&page.current().body, std::slice::from_ref(&change))
+                            .is_some()
+                        {
+                            page.proposal = Some(Proposal {
+                                base: page.current().id,
+                                what: Offered::Edit(Edits {
+                                    changes: vec![change],
+                                    sources: BTreeMap::new(),
+                                    reasons: page.reasons.clone(),
+                                }),
+                                reason: format!("Removed question: {q_drop}"),
+                                written: Written {
+                                    prs: Vec::new(),
+                                    commit,
+                                    tool,
+                                    model: None,
+                                },
+                                before: page.baseline.clone(),
+                                at,
+                            });
+                        }
+                    }
                 }
                 true
             }),
@@ -681,6 +730,100 @@ pub fn remove_custom_question(s: &mut State, title: &str, question: &str, tx: &m
     );
     s.toast("Removed question", false, tx);
     tx.request_poll();
+}
+
+/// Finds a unique block in `body` answering `question` (placeholder line, matching Markdown heading section, or
+/// single matching paragraph) so removing one question from a multi-question page proposes removing its answer.
+fn find_answer_block(body: &str, question: &str) -> Option<String> {
+    let q = question.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let placeholder_nl = format!("AutoWiki will answer \"{q}\" on the next update.\n");
+    if body.matches(&placeholder_nl).count() == 1 {
+        return Some(placeholder_nl);
+    }
+    let placeholder = format!("AutoWiki will answer \"{q}\" on the next update.");
+    if body.matches(&placeholder).count() == 1 {
+        return Some(placeholder);
+    }
+    let q_norm = norm_words(q);
+    // Check Markdown sections (`## Heading` .. next heading of same or higher level).
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let mut section_matches = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let level = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if level == 0 || level > 6 || !trimmed.as_bytes().get(level).is_some_and(|&b| b == b' ') {
+            continue;
+        }
+        let heading = trimmed[level..].trim();
+        let h_norm = norm_words(heading);
+        if !h_norm.is_empty()
+            && (h_norm == q_norm || h_norm.contains(&q_norm) || q_norm.contains(&h_norm))
+        {
+            let mut end = i + 1;
+            while end < lines.len() {
+                let next = lines[end].trim_start();
+                let next_level = next.bytes().take_while(|&b| b == b'#').count();
+                if next_level > 0
+                    && next_level <= level
+                    && next.as_bytes().get(next_level).is_some_and(|&b| b == b' ')
+                {
+                    break;
+                }
+                end += 1;
+            }
+            section_matches.push(lines[i..end].concat());
+        }
+    }
+    if section_matches.len() == 1 {
+        let block = section_matches.remove(0);
+        if body.matches(&block).count() == 1 {
+            return Some(block);
+        }
+    }
+    // Check individual paragraphs mentioning the question or all of its distinctive words.
+    let q_lower = q.to_lowercase();
+    let words: Vec<String> = q_norm
+        .split_whitespace()
+        .filter(|w| w.len() >= 4)
+        .map(str::to_owned)
+        .collect();
+    let paras: Vec<&str> = body
+        .split("\n\n")
+        .filter(|p| !p.trim().is_empty())
+        .collect();
+    let exact: Vec<&str> = paras
+        .iter()
+        .copied()
+        .filter(|p| p.to_lowercase().contains(&q_lower))
+        .collect();
+    if exact.len() == 1 && body.matches(exact[0]).count() == 1 {
+        return Some(exact[0].to_owned());
+    }
+    if words.len() >= 2 {
+        let by_words: Vec<&str> = paras
+            .iter()
+            .copied()
+            .filter(|p| {
+                let pl = p.to_lowercase();
+                words.iter().all(|w| pl.contains(w.as_str()))
+            })
+            .collect();
+        if by_words.len() == 1 && body.matches(by_words[0]).count() == 1 {
+            return Some(by_words[0].to_owned());
+        }
+    }
+    None
+}
+
+fn norm_words(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 /// Copies questions, instructions and settings from `source` into this repository's setup, leaving project notes behind.
@@ -712,10 +855,27 @@ pub fn share_setup(s: &mut State, include_notes: bool, tx: &mut Tx) -> Result<()
     if !crate::views::pull_requests::has_wiki(s) || s.github.live.is_none() {
         return Err("Connect this repository's GitHub inbox to share the setup.".into());
     }
-    if let RepoSetup::Broken { why, .. } = &s.autowiki.repo_setup {
-        return Err(format!(
-            "Fix {WIKI_SETUP_PATH} on GitHub first ({why}). Slice won't overwrite a file it can't read."
-        ));
+    match &s.autowiki.repo_setup {
+        RepoSetup::Broken { why, .. } => {
+            return Err(format!(
+                "Fix {WIKI_SETUP_PATH} on GitHub first ({why}). Slice won't overwrite a file it can't read."
+            ));
+        }
+        RepoSetup::Unread => {
+            refresh_repo_setup(s, tx);
+            return Err(format!(
+                "Still reading {WIKI_SETUP_PATH} from GitHub. Try again in a moment."
+            ));
+        }
+        RepoSetup::Error(why) => {
+            return Err(format!(
+                "Slice couldn't read {WIKI_SETUP_PATH} from GitHub ({why}). Refresh the inbox first."
+            ));
+        }
+        RepoSetup::Missing
+        | RepoSetup::Pending { .. }
+        | RepoSetup::Approved { .. }
+        | RepoSetup::Dismissed { .. } => {}
     }
     let to_share = setup::for_sharing(&s.autowiki.updates.device_setup, include_notes);
     let yaml = setup::to_yaml(&to_share)
@@ -767,10 +927,8 @@ pub fn shared_saved(s: &mut State, yaml: &str, saved: &Saved, tx: &mut Tx) {
                 let eff = setup::effective(&s.autowiki.updates.device_setup, Some(&parsed));
                 s.autowiki.updates.setup = eff.clone();
                 s.autowiki.updates.settings = super::update::Settings::of(&eff);
-                if let Some(p) = s.autowiki.updates.processed.as_mut() {
-                    p.approved_setup = Some(hash.clone());
-                    p.dismissed_setup = None;
-                }
+                s.autowiki.updates.repo_setup_state.approved_setup = Some(hash.clone());
+                s.autowiki.updates.repo_setup_state.dismissed_setup = None;
                 s.autowiki.repo_setup = RepoSetup::Approved {
                     read,
                     setup: parsed,
@@ -782,9 +940,9 @@ pub fn shared_saved(s: &mut State, yaml: &str, saved: &Saved, tx: &mut Tx) {
                         store.approve_repo_setup(&hash, &yaml_owned)?;
                         Ok(None)
                     });
+                    tx.request_poll();
                 }
             }
-            refresh_repo_setup(s, tx);
         }
         Saved::Opened { number, url } => {
             s.autowiki_ui.shared_pr = Some((*number, url.clone()));

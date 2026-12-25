@@ -611,3 +611,222 @@ fn aw20_copy_leaves_notes_behind_repo_setup_requires_approval_and_clamps_limits(
     );
     let _ = (WIKI_SETUP_PATH, save::open);
 }
+
+#[test]
+fn review_regressions_store_isolation_unreadable_repo_setup_multi_question_removal_and_session_poll()
+ {
+    use crate::autowiki::update;
+    use slice_core::wiki::proposal::Offered;
+
+    // 1. Serious #1 + Minor #5: remember_repo_name / approve_repo_setup must NEVER create or overwrite wiki.json,
+    // and non-ASCII sibling dir names >12 bytes must not panic in other_setups.
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = tmp.path().join("cfg");
+    let loc = Location::Local(tmp.path().join("manual-repo"));
+    let store = Store::new(&cfg, &loc);
+    assert!(store.processed().is_none());
+    store.remember_repo_name("acme/manual").unwrap();
+    assert!(
+        store.processed().is_none(),
+        "remember_repo_name must not fabricate an empty Processed in wiki.json"
+    );
+    // Write a damaged wiki.json and confirm remember_repo_name does NOT overwrite it.
+    let wiki_dir = cfg
+        .join("wiki")
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let damaged_path = wiki_dir.join("wiki.json");
+    std::fs::write(&damaged_path, b"{not json").unwrap();
+    store.remember_repo_name("acme/manual-2").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&damaged_path).unwrap(),
+        "{not json",
+        "repo-setup metadata must never overwrite wiki.json"
+    );
+    // Non-ASCII sibling dir name >12 bytes in other_setups must not panic.
+    let utf8_dir = cfg.join("wiki").join("über-日本語-répo");
+    std::fs::create_dir_all(&utf8_dir).unwrap();
+    std::fs::write(utf8_dir.join("setup.yml"), "version: 1\n").unwrap();
+    let others = store.other_setups();
+    assert!(others.iter().any(|(label, _)| !label.is_empty()));
+
+    // 2. Serious #4 + #5 + Minor #4: answering Questions for you stays effective with approved repo setup,
+    // updating `When` preserves device limits, restart restores RepoSetup::Approved, Unreadable clears approval,
+    // and Pending { changed: true } survives a second identical refresh.
+    let loc2 = Location::Local(tmp.path().join("repo-approved"));
+    let store2 = Store::new(&cfg, &loc2);
+    let mut dev = Setup::default();
+    dev.limits.pages_per_update = 8;
+    dev.limits.updates_per_day = 6;
+    store2.save_setup(&dev).unwrap();
+
+    let mut repo_s = Setup::default();
+    repo_s.limits.pages_per_update = 2;
+    repo_s.limits.updates_per_day = 2;
+    setup::add_instruction(&mut repo_s, "Repo instruction.");
+    let repo_yaml = setup::to_yaml(&repo_s).unwrap();
+    let repo_hash = setup::hash(&repo_yaml);
+    store2.approve_repo_setup(&repo_hash, &repo_yaml).unwrap();
+
+    // Restart: Wiki::open restores RepoSetup::Approved immediately.
+    let fake = Fake::new(&[]);
+    let mut rt = window(&fake, None);
+    rt.update(|s, _| {
+        s.autowiki = Wiki::open(Some(store2.clone()));
+    });
+    assert!(matches!(
+        rt.state.autowiki.repo_setup,
+        RepoSetup::Approved { .. }
+    ));
+    // Answer a waiting question while repo setup (without notes) is active: note must appear in effective_setup!
+    store2
+        .merge_questions(
+            vec![AskedQuestion {
+                pr: Some(15),
+                question: "Why 8s timeout?".into(),
+                page: None,
+            }],
+            1000,
+        )
+        .unwrap();
+    rt.update(|s, _| s.autowiki.reload());
+    let qid = rt.state.autowiki.updates.questions[0].id;
+    rt.update(|s, tx| {
+        assert!(wiki_custom::answer_question(
+            s,
+            qid,
+            "Large refund batches.",
+            "kk",
+            tx
+        ));
+    });
+    wait_idle(&mut rt);
+    assert!(
+        store2
+            .effective_setup()
+            .unwrap()
+            .notes
+            .iter()
+            .any(|n| n.text == "Large refund batches."),
+        "answered question must stay active even when repo setup omits notes"
+    );
+    // Changing `When` must not overwrite device limits (8, 6) with repo limits (2, 2).
+    rt.update(|s, tx| {
+        let mut settings = update::Settings::of(&s.autowiki.updates.device_setup);
+        settings.when = setup::Updates::Daily;
+        update::set(s, settings, tx);
+    });
+    wait_idle(&mut rt);
+    assert_eq!(store2.setup().unwrap().limits.pages_per_update, 8);
+    assert_eq!(store2.setup().unwrap().limits.updates_per_day, 6);
+
+    // Fetched::Unreadable clears previously approved repo setup.
+    rt.update(|s, _| {
+        wiki_custom::apply_fetched_repo_setup(
+            s,
+            Ok(Fetched::Unreadable {
+                read: RulesRead {
+                    branch: "main".into(),
+                    yaml: None,
+                    blob: Some("bad".into()),
+                },
+                why: "file too large".into(),
+            }),
+        );
+    });
+    wait_idle(&mut rt);
+    assert!(matches!(
+        rt.state.autowiki.repo_setup,
+        RepoSetup::Broken { .. }
+    ));
+    assert!(store2.approved_repo_setup().is_none());
+
+    // Re-approve v1, then fetch v2 twice: `changed: true` must persist across the second refresh.
+    store2.approve_repo_setup(&repo_hash, &repo_yaml).unwrap();
+    rt.update(|s, _| s.autowiki.reload());
+    let mut repo_v2 = repo_s.clone();
+    setup::add_instruction(&mut repo_v2, "Second line.");
+    let yaml_v2 = setup::to_yaml(&repo_v2).unwrap();
+    let fetch_v2 = Fetched::Read(RulesRead {
+        branch: "main".into(),
+        yaml: Some(yaml_v2),
+        blob: Some("b2".into()),
+    });
+    rt.update(|s, _| wiki_custom::apply_fetched_repo_setup(s, Ok(fetch_v2.clone())));
+    wait_idle(&mut rt);
+    assert!(matches!(
+        rt.state.autowiki.repo_setup,
+        RepoSetup::Pending { changed: true, .. }
+    ));
+    rt.update(|s, _| wiki_custom::apply_fetched_repo_setup(s, Ok(fetch_v2)));
+    assert!(matches!(
+        rt.state.autowiki.repo_setup,
+        RepoSetup::Pending { changed: true, .. }
+    ));
+
+    // 3. Serious #7: removing 1 of 2 custom questions proposes an Offered::Edit removing its answer section.
+    let by = Signed {
+        name: "kk".into(),
+        initials: "KK".into(),
+        at: 100,
+    };
+    let page = Page {
+        questions: vec![
+            Question::Own("How does retry work?".into()),
+            Question::Own("How does logging work?".into()),
+        ],
+        ..Page::new(
+            PageId(55),
+            "Engineering",
+            0,
+            Text {
+                title: "Operations".into(),
+                body: "## How does retry work?\nIt retries three times.\n\n## How does logging work?\nIt logs to stderr.\n".into(),
+                summary: "init".into(),
+            },
+            by,
+            Origin::Person,
+        )
+    };
+    rt.update(|s, _| {
+        s.autowiki = Wiki::in_memory(vec![page]);
+    });
+    rt.update(|s, tx| {
+        wiki_custom::remove_custom_question(s, "Operations", "How does retry work?", tx);
+    });
+    let p = rt.state.autowiki.find("Operations").unwrap();
+    assert_eq!(p.questions.len(), 1);
+    let prop = p
+        .proposal
+        .as_ref()
+        .expect("removing 1 of 2 questions should propose removing its answer");
+    match &prop.what {
+        Offered::Edit(edits) => {
+            assert_eq!(edits.changes.len(), 1);
+            assert!(edits.changes[0].old.contains("It retries three times."));
+            assert!(edits.changes[0].new.is_empty());
+        }
+        other => panic!("expected Offered::Edit, got {other:?}"),
+    }
+
+    // 4. Serious #8: session-only wiki (store.is_none()) still polls poll_repo_setup.
+    rt.update(|s, _| {
+        s.autowiki = Wiki::in_memory(Vec::new());
+    });
+    rt.update(|s, tx| {
+        s.autowiki.repo_setup = RepoSetup::Unread;
+        s.autowiki
+            .repo_setup_work
+            .set_reading_for_test(Ok(Fetched::Read(RulesRead {
+                branch: "main".into(),
+                yaml: None,
+                blob: None,
+            })));
+        assert!(update::poll(s, 1.0, tx));
+    });
+    assert_eq!(rt.state.autowiki.repo_setup, RepoSetup::Missing);
+}

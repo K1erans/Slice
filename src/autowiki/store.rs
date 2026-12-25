@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::{changed, title_free};
-pub use runs::{Processed, RunFile};
+pub use runs::{Processed, RepoSetupState, RunFile};
 pub use updates::{Attempt, Saved};
 
 /// How long a save waits for another window's. Theirs takes milliseconds, unless that Slice hangs.

@@ -26,6 +26,8 @@ impl Updates {
             setup_trouble,
             offers,
             questions,
+            repo_setup_state,
+            approved_repo: _,
         } = saved;
         let ours = held.is_some() && held == self.work.ours(begun);
         self.elsewhere = held.is_some() && !ours;
@@ -49,6 +51,7 @@ impl Updates {
         self.device_setup = device_setup;
         self.offers = offers;
         self.questions = questions;
+        self.repo_setup_state = repo_setup_state;
         self.work.unasked = unasked;
         self.work.newest = newest;
         self.work.setup_trouble = setup_trouble;

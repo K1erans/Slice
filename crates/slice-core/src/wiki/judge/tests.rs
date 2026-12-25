@@ -926,3 +926,28 @@ fn judge_returns_questions_capped_at_one_per_pr_and_skips_already_asked() {
         "Why raise the timeout to 8 seconds?"
     );
 }
+
+#[test]
+fn judge_rejects_unknown_or_zero_pr_numbers_when_prs_merged() {
+    use crate::wiki::AskedQuestion;
+    let (_repo, mut request) = worked_example();
+    request.asked = vec![AskedQuestion {
+        pr: Some(99),
+        question: "Already asked?".into(),
+        page: None,
+    }];
+    let mut raw = reply(&fine(), &[]);
+    raw.as_mut().unwrap().structured.as_mut().unwrap()["questions"] = json!([
+        {"pr": 99, "question": "Reworded question for already-asked PR 99?", "page": ""},
+        {"pr": 0, "question": "Sneaky zero-PR question one?", "page": ""},
+        {"pr": 0, "question": "Sneaky zero-PR question two?", "page": ""},
+        {"pr": 9999, "question": "Unknown PR number?", "page": ""}
+    ]);
+    let (worked, _) = run(&request, vec![raw]);
+    let judged = worked.result.unwrap();
+    assert!(
+        judged.questions.is_empty(),
+        "unknown/zero PR numbers must be rejected when PRs merged: {:?}",
+        judged.questions
+    );
+}

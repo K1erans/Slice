@@ -443,3 +443,37 @@ fn suggest_page_matches_existing_or_proposes_new_title() {
         }
     );
 }
+
+#[test]
+fn effective_setup_preserves_device_notes_when_repo_setup_omits_notes() {
+    let mut device = Setup::default();
+    device.limits.pages_per_update = 4;
+    device.limits.updates_per_day = 2;
+    add_note(
+        &mut device,
+        Note {
+            text: "My device answer from Questions for you.".into(),
+            by: "kk".into(),
+            on: "2026-12-25".into(),
+        },
+    );
+    let mut repo = Setup::default();
+    repo.limits.pages_per_update = 20;
+    repo.limits.updates_per_day = 12;
+    add_instruction(&mut repo, "Repo style.");
+    add_note(
+        &mut repo,
+        Note {
+            text: "Shared repo note.".into(),
+            by: "team".into(),
+            on: "2026-12-24".into(),
+        },
+    );
+    let eff = effective(&device, Some(&repo));
+    assert_eq!(eff.limits.pages_per_update, 4);
+    assert_eq!(eff.limits.updates_per_day, 2);
+    assert_eq!(eff.instructions, ["Repo style."]);
+    assert_eq!(eff.notes.len(), 2);
+    assert_eq!(eff.notes[0].text, "Shared repo note.");
+    assert_eq!(eff.notes[1].text, "My device answer from Questions for you.");
+}

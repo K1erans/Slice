@@ -525,7 +525,6 @@ pub fn updates(now: u64) -> Updates {
             branch: "main".into(),
             commit: NOW_AT.into(),
             paused: false,
-            ..Processed::default()
         }),
         waiting: Some(merged(&[], now)),
         offers: vec![offer(now)],

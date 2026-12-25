@@ -768,7 +768,12 @@ fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
                 .build(close, k, layer);
         }
     }
-    crate::views::pull_requests::automations::merge::save::dialog(s, k, layer);
+    crate::views::pull_requests::automations::merge::save::dialog_for_path(
+        s,
+        slice_core::wiki::setup::WIKI_SETUP_PATH,
+        k,
+        layer,
+    );
 }
 
 // ---------------------------------------------------------------------------

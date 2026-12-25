@@ -274,14 +274,31 @@ fn open(s: &str) -> bool {
 /// One answer for every page asked about, in the same order.
 fn judged(j: &Judged, asked: &JudgeRequest) -> bool {
     let commit = &asked.copy.commit;
+    let mut seen_prs = HashSet::new();
+    let questions_ok = j.questions.len() <= slice_core::wiki::MAX_WAITING_QUESTIONS
+        && j.questions.iter().all(|q| {
+            prose(&q.question, SENTENCE)
+                && open(&q.question)
+                && q.pr
+                    .is_none_or(|pr| asked.merged.pr(pr).is_some() && seen_prs.insert(pr))
+                && q.page
+                    .is_none_or(|id| asked.pages.iter().any(|p| p.id == id))
+        });
     j.pages.len() == asked.pages.len()
-        && j.pages.iter().zip(&asked.pages).all(|(check, page)| page_check(check, page, commit))
+        && j.pages
+            .iter()
+            .zip(&asked.pages)
+            .all(|(check, page)| page_check(check, page, commit))
         && j.create.len() <= 100
         && j.create.iter().all(|p| {
             planned(&p.plan)
                 && prose(&p.reason, SENTENCE)
-                && [&p.reason, &p.plan.title].into_iter().chain(&p.plan.questions).all(|s| open(s))
+                && [&p.reason, &p.plan.title]
+                    .into_iter()
+                    .chain(&p.plan.questions)
+                    .all(|s| open(s))
         })
+        && questions_ok
 }
 
 /// It may point the page's sources and the comments behind its reasons at other lines, those of the copy at `commit`, and
@@ -362,8 +379,8 @@ fn rests(id: &str, now: &Source, asked: &ReviseRequest) -> bool {
                         asked.merged.pr(*number).is_some() || has.values().any(|s| s == now)
                     }
                     Source::Commit { .. } => true,
-                    // A person writes a note.
-                    Source::Note(_) => false,
+                    // Only a project note that the client sent in this request may be cited.
+                    Source::Note(note) => asked.notes.iter().any(|known| known == note),
                 }
         }
     }

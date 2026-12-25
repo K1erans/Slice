@@ -180,7 +180,6 @@ fn off_the_inbox_a_wiki_asks_for_the_default_branch_alone() {
                 branch: "main".into(),
                 commit: format!("{:040x}", 1),
                 paused: false,
-                ..crate::autowiki::Processed::default()
             });
         });
         refresh(&mut rt, interval);

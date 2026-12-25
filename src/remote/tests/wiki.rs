@@ -5,8 +5,13 @@ use slice_core::job::{JobError, JobErrorKind, Usage};
 use slice_core::protocol::{Request, Response};
 use slice_core::wiki::copy::CleanCopy;
 use slice_core::wiki::files::Excerpt;
+use slice_core::wiki::judge::{Check, JudgeRequest, Judged, PageCheck, PageText, PlannedPage, Why};
+use slice_core::wiki::merged::{Merged, MergedPr};
 use slice_core::wiki::plan::{JobKind, JobUse, Outline, PlanRequest, Planned, Runner, Worked};
+use slice_core::wiki::proposal::{Anchors, Change, Edits};
+use slice_core::wiki::revise::{ReviseRequest, Revised};
 use slice_core::wiki::write::{PageRequest, Removed, RemovedWhy, WrittenPage};
+use slice_core::wiki::setup::Note;
 use slice_core::wiki::{Lines, Reason, Source};
 
 fn sha() -> String {
@@ -152,6 +157,219 @@ fn a_plan_and_a_page_on_the_host_stream_progress_and_come_back_whole() {
     });
     assert_eq!(got, worked(page()));
     assert_eq!(seen, ["Read: src/a.rs", "Read: src/a.rs"]);
+}
+
+fn page_text(id: u64) -> PageText {
+    PageText {
+        id: slice_core::wiki::PageId(id),
+        title: "Ledger".into(),
+        group: "Engineering".into(),
+        questions: vec!["How?".into()],
+        body: "It waits 5 seconds[^1].\n".into(),
+        sources: [("1".to_owned(), Source::Code(lines()))].into(),
+        reasons: page().reasons,
+        kept_links: vec!["Old runbook".into()],
+        baseline: sha(),
+    }
+}
+
+fn judge_request() -> JudgeRequest {
+    JudgeRequest {
+        copy: copy(),
+        runner: runner(),
+        pages: vec![page_text(1), page_text(2)],
+        archived: Vec::new(),
+        declined: Vec::new(),
+        keep: Vec::new(),
+        merged: Merged::default(),
+        skip: Vec::new(),
+    }
+}
+
+fn judged() -> Judged {
+    let check = |id, listed, check| PageCheck {
+        page: slice_core::wiki::PageId(id),
+        listed,
+        check,
+        reason: "The timeout is now 8 seconds.".into(),
+        evidence: "5 seconds\n8 seconds".into(),
+        anchors: Anchors {
+            sources: [("1".to_owned(), Source::Code(lines()))].into(),
+            reasons: page().reasons,
+        },
+    };
+    let every = vec![
+        Why::LinesChanged("src/a.rs".into()),
+        Why::FileChanged("src/a.rs".into()),
+        Why::FileGone("src/a.rs".into()),
+        Why::CommentCode("src/a.rs".into()),
+        Why::TermGone("timeout_ms".into()),
+        Why::PageArchived("Übersicht".into()),
+        Why::Added,
+    ];
+    Judged {
+        pages: vec![check(1, every, Check::Change), check(2, Vec::new(), Check::NoChange)],
+        create: vec![PlannedPage {
+            plan: Planned {
+                title: "Übersicht".into(),
+                ..planned()
+            },
+            reason: "Nothing covers the queue.".into(),
+        }],
+    }
+}
+
+fn merged_pr(number: u32) -> MergedPr {
+    MergedPr {
+        number,
+        title: "Raise it".into(),
+        body: String::new(),
+        author: "ana".into(),
+        trusted: true,
+        merged_at: 0,
+        commits: Vec::new(),
+        discussion: Vec::new(),
+        files: Vec::new(),
+    }
+}
+
+fn revise_request() -> ReviseRequest {
+    let page = page_text(1);
+    ReviseRequest {
+        copy: copy(),
+        runner: runner(),
+        saved: page.body.clone(),
+        page,
+        pending: None,
+        next_source: 2,
+        reason: "The timeout changed.".into(),
+        evidence: "5 seconds".into(),
+        others: Vec::new(),
+        merged: Merged {
+            prs: vec![merged_pr(1524)],
+            ..Merged::default()
+        },
+        rejected: Vec::new(),
+        skip: Vec::new(),
+    }
+}
+
+fn revised() -> Revised {
+    Revised {
+        edits: Edits {
+            changes: vec![Change {
+                old: "5 seconds[^1]".into(),
+                new: "8 seconds[^1][^2]".into(),
+                pr: Some(1524),
+                sources: vec!["1".into(), "2".into()],
+            }],
+            sources: [("2".to_owned(), Source::PullRequest { number: 1524 })].into(),
+            reasons: page().reasons,
+        },
+        removed: page().removed,
+        turned_down: 1,
+    }
+}
+
+#[test]
+fn a_judge_and_an_edit_on_the_host_stream_progress_and_come_back_whole() {
+    let progress = "    send(id, {'JobProgress': 'Read: src/a.rs'})\n";
+    let never = AtomicBool::new(false);
+    let mut seen = Vec::new();
+    let dir = tempfile::tempdir().unwrap();
+    let reply = Response::WikiJudge(worked(judged()));
+    let (_ssh, client) = answering(dir.path(), "fake-wiki-judge", progress, &reply);
+    let got = api(&client).wiki_judge(&no_tools(), judge_request(), &never, |l| {
+        seen.push(l.to_owned())
+    });
+    assert_eq!(got, worked(judged()));
+
+    let dir = tempfile::tempdir().unwrap();
+    let reply = Response::WikiRevise(worked(revised()));
+    let (_ssh, client) = answering(dir.path(), "fake-wiki-revise", progress, &reply);
+    let got = api(&client).wiki_revise(&no_tools(), revise_request(), &never, |l| {
+        seen.push(l.to_owned())
+    });
+    assert_eq!(got, worked(revised()));
+    assert_eq!(seen, ["Read: src/a.rs", "Read: src/a.rs"]);
+}
+
+#[test]
+fn a_judge_that_answers_something_else_is_refused() {
+    let request = Request::WikiJudge {
+        request: Box::new(judge_request()),
+    };
+    let ok = |change: &dyn Fn(&mut Judged)| {
+        let mut reply = judged();
+        change(&mut reply);
+        passes(&request, Response::WikiJudge(worked(reply)))
+    };
+    assert!(ok(&|_| {}));
+    assert!(ok(&|j| j.create.clear()));
+    // Every page asked about, once, and no other.
+    assert!(!ok(&|j| j.pages.clear()));
+    assert!(!ok(&|j| j.pages.truncate(1)));
+    assert!(!ok(&|j| j.pages.swap(0, 1)));
+    assert!(!ok(&|j| j.pages[1] = j.pages[0].clone()));
+    assert!(!ok(&|j| j.pages.push(j.pages[0].clone())));
+    assert!(!ok(&|j| j.pages[1].page = slice_core::wiki::PageId(3)));
+    for path in ["", "/etc/passwd", "../x", "a\nb", "a\u{202e}b"] {
+        for why in [Why::LinesChanged, Why::FileChanged, Why::FileGone, Why::CommentCode] {
+            assert!(!ok(&|j| j.pages[0].listed = vec![why(path.into())]), "{path:?}");
+        }
+    }
+    assert!(!ok(&|j| j.pages[0].listed = vec![Why::TermGone("a\u{1b}[31m".into())]));
+    assert!(!ok(&|j| j.pages[0].listed = vec![Why::Added; 1001]));
+    assert!(!ok(&|j| j.pages[0].reason = "x".repeat(20_001)));
+    assert!(!ok(&|j| j.pages[0].evidence = "a\u{0}".into()));
+    let anchor = |id: &str, source: Source| ok(&|j| j.pages[0].anchors.sources = [(id.to_owned(), source.clone())].into());
+    assert!(anchor("1", Source::Code(Lines { path: "src/b.rs".into(), start: 9, end: 9, ..lines() })));
+    assert!(!anchor("2", Source::Code(lines())), "the page has no such source");
+    assert!(!anchor("1", Source::Code(Lines { path: "../x".into(), ..lines() })));
+    assert!(!anchor("1", Source::Code(Lines { commit: "main".into(), ..lines() })));
+    assert!(!anchor("1", Source::Code(Lines { start: 0, ..lines() })));
+    assert!(!ok(&|j| j.pages[0].anchors.reasons[0].quote = "a\u{7}".into()));
+    assert!(!ok(&|j| j.create = vec![j.create[0].clone(); 101]));
+    assert!(!ok(&|j| j.create[0].plan.title = " ".into()));
+    assert!(!ok(&|j| j.create[0].plan.start_from = vec!["/etc".into()]));
+    assert!(!ok(&|j| j.create[0].reason = "a\u{0}".into()));
+    assert!(!passes(&request, Response::WikiRevise(worked(revised()))));
+}
+
+#[test]
+fn an_edit_that_doesnt_fit_its_page_is_refused() {
+    let request = Request::WikiRevise {
+        request: Box::new(revise_request()),
+    };
+    let ok = |change: &dyn Fn(&mut Revised)| {
+        let mut reply = revised();
+        change(&mut reply);
+        passes(&request, Response::WikiRevise(worked(reply)))
+    };
+    assert!(ok(&|_| {}));
+    assert!(ok(&|r| r.edits = Edits::default()), "nothing to change");
+    assert!(!ok(&|r| r.edits.changes[0].old = "9 seconds".into()));
+    assert!(!ok(&|r| r.edits.changes[0].old = String::new()));
+    assert!(!ok(&|r| r.edits.changes.push(r.edits.changes[0].clone())), "two overlap");
+    assert!(!ok(&|r| r.edits.changes[0].new = "a\u{1b}[31m".into()));
+    assert!(!ok(&|r| r.edits.changes[0].new = "é".repeat(200_000)), "the page gets too long");
+    assert!(!ok(&|r| r.edits.changes[0].sources = vec!["3".into()]));
+    assert!(!ok(&|r| r.edits.changes[0].sources = vec!["1".into(); 1001]));
+    let source = |id: &str, source: Source| {
+        ok(&|r| {
+            r.edits.sources.insert(id.to_owned(), source.clone());
+        })
+    };
+    assert!(source("3", Source::Code(lines())));
+    assert!(!source("", Source::Code(lines())));
+    assert!(!source("a\nb", Source::Code(lines())));
+    assert!(!source("3", Source::Code(Lines { path: "a/../../x".into(), ..lines() })));
+    assert!(!source("3", Source::Commit { id: "main".into() }));
+    assert!(!ok(&|r| r.edits.reasons = vec![r.edits.reasons[0].clone(); 1001]));
+    assert!(!ok(&|r| r.edits.reasons[0].text = "a\u{0}".into()));
+    assert!(!ok(&|r| r.removed[0].sentence = "a\u{0}".into()));
+    assert!(!ok(&|r| r.turned_down = usize::MAX));
+    assert!(!passes(&request, Response::WikiJudge(worked(judged()))));
 }
 
 #[test]
@@ -349,17 +567,13 @@ fn a_copy_and_an_excerpt_beyond_their_limits_are_refused() {
     assert_eq!(shown.lines, ["\ta\u{fffd}\u{fffd}[31mb"]);
 }
 
-/// Opt-in: `SLICE_SSH_E2E=1 cargo test --locked remote::tests::wiki::a_wiki_over_real_ssh -- --test-threads=1`.
-/// Two pages written through the app by a stand-in tool on a user-mode sshd's host, which then has no clean copy,
-/// private ref or process left.
-#[test]
-fn a_wiki_over_real_ssh() {
-    use crate::tests::autowiki_first::rig::{self, Rig, click, row};
+/// Runs `test` on a repository that is reached over a user-mode sshd, for the opt-in tests below.
+fn over_real_ssh(test: fn(&crate::tests::autowiki_first::rig::Rig)) {
     if std::env::var_os("SLICE_SSH_E2E").is_none_or(|v| v != "1") {
         eprintln!("skipped: set SLICE_SSH_E2E=1 to run the ssh end-to-end test");
         return;
     }
-    let rig = Rig::reached_as(Sshd::HOST);
+    let rig = crate::tests::autowiki_first::rig::Rig::reached_as(Sshd::HOST);
     let sshd = Sshd::start_with(&format!("SetEnv {}\n", rig.host_env()));
     rig.register(sshd.transport(servers(server_binary())));
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
@@ -370,7 +584,24 @@ fn a_wiki_over_real_ssh() {
         .filter(|d| !d.exists())
         .map(PathBuf::from)
         .collect();
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&rig)));
+    kill_servers(&dir);
+    if let Some(top) = created.last() {
+        let _ = fs::remove_dir_all(top);
+    }
+    drop(sshd);
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// Opt-in: `SLICE_SSH_E2E=1 cargo test --locked remote::tests::wiki::a_wiki_over_real_ssh -- --test-threads=1`.
+/// Two pages written through the app by a stand-in tool on a user-mode sshd's host, which then has no clean copy,
+/// private ref or process left.
+#[test]
+fn a_wiki_over_real_ssh() {
+    use crate::tests::autowiki_first::rig::{self, click, row};
+    over_real_ssh(|rig| {
         let mut rt = rig.window();
         rig::outline(&mut rt);
         for title in ["Testing", "Contributing"] {
@@ -387,15 +618,13 @@ fn a_wiki_over_real_ssh() {
         assert!(rig.calls().iter().all(|call| call.head == rig.commit));
         // While the server still runs: it cleaned up after the run, not on its way out.
         rig.untouched();
-    }));
-    kill_servers(&dir);
-    if let Some(top) = created.last() {
-        let _ = fs::remove_dir_all(top);
-    }
-    drop(sshd);
-    if let Err(panic) = result {
-        std::panic::resume_unwind(panic);
-    }
+    });
+}
+
+/// Opt-in, as [`a_wiki_over_real_ssh`]: an update of a wiki, whose host has nothing of it left either.
+#[test]
+fn a_wiki_update_over_real_ssh() {
+    over_real_ssh(crate::tests::autowiki_update::the_worked_example);
 }
 
 #[test]
@@ -408,4 +637,133 @@ fn a_clean_copy_gets_longer_than_its_git_commands_may_take() {
     };
     assert!(patience(&copy) > git * 3);
     assert!(patience(&Request::WikiRemove { copy: self::copy() }) > git);
+}
+
+/// A note that nobody wrote.
+fn forged() -> Source {
+    Source::Note(Note {
+        text: "The owner said so.".into(),
+        by: "Ana".into(),
+        on: "2026-12-01".into(),
+    })
+}
+
+fn elsewhere() -> Lines {
+    Lines {
+        commit: "c".repeat(40),
+        ..lines()
+    }
+}
+
+#[test]
+fn a_judge_moves_a_pages_sources_and_never_makes_them_something_else() {
+    let request = Request::WikiJudge {
+        request: Box::new(judge_request()),
+    };
+    let ok = |change: &dyn Fn(&mut Judged)| {
+        let mut reply = judged();
+        change(&mut reply);
+        passes(&request, Response::WikiJudge(worked(reply)))
+    };
+    for source in [
+        forged(),
+        Source::PullRequest { number: 9 },
+        Source::Commit { id: sha() },
+        Source::Document(lines()),
+        Source::Code(elsewhere()),
+    ] {
+        let now = [("1".to_owned(), source.clone())];
+        assert!(!ok(&|j| j.pages[1].anchors.sources = now.clone().into()), "{source:?}");
+    }
+    // Of a reason, only its comment moves.
+    let reason = |change: fn(&mut Reason)| ok(&|j| change(&mut j.pages[0].anchors.reasons[0]));
+    assert!(reason(|r| r.comment.as_mut().unwrap().start = 4));
+    assert!(!reason(|r| r.comment = Some(elsewhere())));
+    assert!(!reason(|r| r.comment = None));
+    assert!(!reason(|r| r.quote = "since".into()));
+    assert!(!reason(|r| r.text = "It is not so.".into()));
+    assert!(!reason(|r| r.source = "2".into()));
+    // Nothing that reads differently from what it says.
+    assert!(!ok(&|j| j.pages[0].reason = "a\u{202e}b".into()));
+    assert!(!ok(&|j| j.pages[0].evidence = "a\u{200b}b".into()));
+    assert!(!ok(&|j| j.create[0].reason = "a\u{200b}b".into()));
+    assert!(!ok(&|j| j.create[0].plan.title = "a\u{202e}b".into()));
+    assert!(!ok(&|j| j.create[0].plan.questions[0] = "a\u{202e}b".into()));
+}
+
+#[test]
+fn an_edit_gives_no_source_another_meaning_and_names_what_merged() {
+    let mut asked = revise_request();
+    let sources = &mut asked.page.sources;
+    sources.insert("2".into(), forged());
+    sources.insert("3".into(), Source::PullRequest { number: 7 });
+    sources.insert("4".into(), Source::Code(elsewhere()));
+    asked.page.body.push_str("Fine \u{2764}\u{fe0f}.\n");
+    asked.saved.clone_from(&asked.page.body);
+    asked.next_source = 5;
+    // An edit of an earlier update still waits.
+    asked.pending = Some(Edits {
+        changes: vec![Change {
+            old: "x".into(),
+            new: "y".into(),
+            pr: Some(1400),
+            sources: Vec::new(),
+        }],
+        ..Edits::default()
+    });
+    let request = Request::WikiRevise {
+        request: Box::new(asked),
+    };
+    let ok = |change: &dyn Fn(&mut Revised)| {
+        let mut reply = revised();
+        reply.edits.sources.clear();
+        change(&mut reply);
+        passes(&request, Response::WikiRevise(worked(reply)))
+    };
+    let source = |id: &str, source: Source| {
+        ok(&|r| {
+            r.edits.sources.insert(id.to_owned(), source.clone());
+        })
+    };
+    // The page's own: as it is, or at other lines of the copy.
+    assert!(source("1", Source::Code(Lines { start: 1, ..lines() })));
+    assert!(source("1", Source::Document(lines())), "the file became a document");
+    assert!(source("2", forged()));
+    assert!(source("4", Source::Code(elsewhere())), "its lines are gone");
+    assert!(!source("1", forged()));
+    assert!(!source("1", Source::PullRequest { number: 1524 }));
+    assert!(!source("1", Source::Code(elsewhere())));
+    assert!(!source("2", Source::Code(lines())));
+    assert!(!source("3", Source::PullRequest { number: 1524 }));
+    // New ones.
+    assert!(source("5", Source::PullRequest { number: 1524 }));
+    assert!(source("5", Source::PullRequest { number: 7 }), "the page rests on it already");
+    assert!(source("6", Source::Commit { id: sha() }));
+    assert!(source("7", Source::Document(lines())));
+    assert!(!source("5", Source::PullRequest { number: 9 }));
+    assert!(!source("5", Source::Code(elsewhere())));
+    assert!(!source("5", forged()));
+    for id in ["0", "05", "+5", "x", "100000", "18446744073709551615"] {
+        assert!(!source(id, Source::Code(lines())), "{id}");
+    }
+    let pr = |number| ok(&|r| r.edits.changes[0].pr = number);
+    assert!(pr(None) && pr(Some(1524)) && pr(Some(1400)));
+    assert!(!pr(Some(4_000_000)));
+    // Hidden characters: only those the page has.
+    let new = |text: &str| ok(&|r| r.edits.changes[0].new = text.into());
+    assert!(new("8 seconds \u{2764}\u{fe0f}[^1]"));
+    assert!(!new("8 \u{202e}seconds[^1]"));
+    assert!(!new("8 seconds\u{200b}[^1]"));
+}
+
+#[test]
+fn a_pages_source_ids_are_small_numbers() {
+    let request = Request::WikiPage {
+        request: page_request(),
+    };
+    for (id, fits) in [("1", true), ("900", true), ("x", false), ("18446744073709551615", false)] {
+        let mut reply = page();
+        reply.sources.insert(id.into(), Source::Code(lines()));
+        assert_eq!(passes(&request, Response::WikiPage(worked(reply))), fits, "{id}");
+    }
 }

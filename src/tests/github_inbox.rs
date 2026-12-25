@@ -49,8 +49,11 @@ mod guide_memory;
 mod guide_paired;
 #[path = "guide_pr.rs"]
 mod guide_pr;
+mod merged;
 mod open;
 mod threads;
+mod wiki;
+mod wiki_update;
 #[path = "automations_work.rs"] mod automations_work;
 #[path = "automations_engine.rs"] mod automations_engine;
 #[path = "github_inbox/merge_save.rs"] mod merge_save;
@@ -228,6 +231,10 @@ if test "$endpoint" = graphql; then
         if test -f "gql/$field.json"; then cat "gql/$field.json"; else echo '{"data":{}}'; fi
     else
         op=$(sed -n 's/.*"query":"query \([A-Za-z]*\).*/\1/p' "$body")
+        # Reads of what merged are logged, and gql/<op>.next/ holds replies for its next calls, each used once.
+        case "$op" in Merged*) printf '%s\n' "$(cat "$body")" >> graphql-merged ;; esac
+        next=$(ls "gql/$op.next" 2>/dev/null | head -n 1)
+        if test -n "$next"; then cat "gql/$op.next/$next"; rm "gql/$op.next/$next"; exit; fi
         if ! test -f "gql/$op.json"; then echo "No fixture reply gql/$op.json" >&2; exit 1; fi
         sed "s/@SHA@/$sha/g" "gql/$op.json"
     fi

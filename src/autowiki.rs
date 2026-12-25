@@ -10,12 +10,13 @@
 pub mod first;
 pub mod record;
 mod store;
+pub mod update;
 mod writer;
 
 use slice_core::wiki::{Page, PageId, link_name};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub use store::{Draft, DraftFile, Processed, Refusal, RunFile, Store, Trouble, new_id, reason};
+pub use store::{Draft, DraftFile, Processed, Refusal, RunFile, Saved, Store, Trouble, new_id, reason};
 pub use writer::Slot;
 
 use crate::views::autowiki::saving::Work;
@@ -26,6 +27,8 @@ pub struct Wiki {
     pub first: first::First,
     /// The threads behind `first`.
     pub first_work: first::Work,
+    /// Keeping it current.
+    pub updates: update::Updates,
     /// In no particular order.
     pub pages: Vec<Page>,
     /// What the screen asked for that hasn't landed. It stays with the wiki when its repository is switched away from.
@@ -41,11 +44,12 @@ pub struct Wiki {
 /// A change to one page.
 pub enum Ask {
     Create(Box<Page>),
-    /// Changes page `id`, last seen at revision `base`.
+    /// Changes page `id`, last seen at revision `base`. `change` says whether the page took it; when it didn't, nothing
+    /// is saved and it is refused as [`Refusal::Changed`].
     Edit {
         id: PageId,
         base: u32,
-        change: Box<dyn FnOnce(&mut Page) + Send>,
+        change: Box<dyn FnOnce(&mut Page) -> bool + Send>,
     },
     /// Deletes page `id`, last seen at revision `base`, with its history.
     Delete { id: PageId, base: u32 },
@@ -74,7 +78,7 @@ impl Ask {
         match self {
             Ask::Create(page) => store.create(&page).map(|()| After::Page(page)),
             Ask::Edit { id, base, change } => store
-                .change(id, base, change)
+                .change_if(id, base, change)
                 .map(|page| After::Page(Box::new(page))),
             Ask::Delete { id, base } => store.delete(id, base).map(|()| After::Gone(id)),
         }
@@ -87,7 +91,7 @@ impl Ask {
             Ask::Create(page) => *page,
             Ask::Edit { id, base, change } => changed(page(id), base, change)?,
             Ask::Delete { id, base } => {
-                return changed(page(id), base, |_| ()).map(|_| After::Gone(id));
+                return changed(page(id), base, |_| true).map(|_| After::Gone(id));
             }
         };
         title_free(pages, &page).map(|()| After::Page(Box::new(page)))
@@ -100,6 +104,7 @@ impl Wiki {
         Wiki {
             first: first::First::None,
             first_work: first::Work::default(),
+            updates: update::Updates::default(),
             pages,
             work: Work::default(),
             store: None,
@@ -130,7 +135,7 @@ impl Wiki {
     /// Reads the pages again, now. One that can't be read stays as last seen, and so does a wiki in memory. Not while
     /// the wiki is [`busy`](Wiki::busy): what is on its way would then land on newer pages.
     pub fn reload(&mut self) {
-        if let Some(look) = self.store.as_ref().map(|store| store.load(Vec::new())) {
+        if let Some(look) = self.store.as_ref().map(Look::at) {
             self.take_in(look);
         }
     }
@@ -144,16 +149,31 @@ impl Wiki {
     }
 
     /// The pages as just read. One that couldn't be stays as last seen.
-    fn take_in(&mut self, (mut pages, trouble): Look) {
+    fn take_in(&mut self, look: Look) {
+        let Look {
+            begun,
+            mut pages,
+            trouble,
+            updates,
+        } = look;
         let hidden = std::mem::take(&mut self.pages).into_iter();
         pages.extend(hidden.filter(|p| trouble.hides(p.id)));
         self.pages = pages;
         self.trouble.follow(trouble);
+        self.updates.take_in(updates, begun);
         let followed = matches!(self.first, first::First::Elsewhere(_));
         self.look_for_run();
         // The other window's run ended just now, perhaps with pages saved after these were read.
         if followed && !matches!(self.first, first::First::Elsewhere(_)) {
             self.refresh();
+        }
+    }
+
+    /// Changes something beside the pages, off the interface thread. What it returns, or why it was refused, is told at
+    /// a later poll.
+    fn change_beside(&mut self, change: impl FnOnce(&Store) -> Result<Option<String>, Refusal> + Send + 'static) {
+        if let Some(writer) = self.writer() {
+            writer.keep(change);
         }
     }
 
@@ -229,6 +249,11 @@ impl Wiki {
                 self.take_in(look);
                 Landed::Other
             }
+            Done::Kept(result, look) => {
+                self.take_in(look);
+                self.updates.work.said.extend(result.transpose());
+                Landed::Other
+            }
             Done::Dropped => Landed::Other,
             Done::Stopped => {
                 // The next job starts another. What the last one did is only on disk.
@@ -268,18 +293,24 @@ impl Wiki {
 
 /// Unix seconds.
 pub fn now() -> u64 {
-    SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .map_or(0, |d| d.as_secs());
+    #[cfg(test)]
+    let now = now + LATER.load(std::sync::atomic::Ordering::Relaxed);
+    now
 }
 
-/// `page` with `change` made, unless it is gone or past revision `base`.
-fn changed(page: Option<Page>, base: u32, change: impl FnOnce(&mut Page)) -> Result<Page, Refusal> {
+/// Seconds that a test moved the clock on. It is the whole process's, so only for a test that has one of its own.
+#[cfg(test)]
+pub(crate) static LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `page` with `change` made, unless it is gone, past revision `base` or doesn't take it.
+fn changed(page: Option<Page>, base: u32, change: impl FnOnce(&mut Page) -> bool) -> Result<Page, Refusal> {
     let mut page = page.ok_or(Refusal::Deleted)?;
-    if page.current().id != base {
+    if page.current().id != base || !change(&mut page) {
         return Err(Refusal::Changed);
     }
-    change(&mut page);
     Ok(page)
 }
 

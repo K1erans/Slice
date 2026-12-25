@@ -14,7 +14,7 @@
 
 use std::ops::Range;
 
-use rune::{El, Link, LinkPaint, Span, Tx, col, row, text};
+use rune::{El, Link, LinkPaint, Span, SpanBox, Tx, col, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit};
 
 use slice_core::wiki::text as wiki_text;
@@ -573,6 +573,19 @@ pub fn render_cited(key: &str, src: &str, links: Links, k: &Kit) -> El {
     c
 }
 
+/// The heading that line `line` of a page stands under, or is. Lines count from 1.
+pub fn section(page: &[String], line: usize) -> Option<String> {
+    let (mut code, mut last) = (false, None);
+    for l in page.iter().take(line).map(|l| l.trim()) {
+        if l.starts_with("```") {
+            code = !code;
+        } else if let (false, Some((_, title))) = (code, heading(l)) {
+            last = Some(title);
+        }
+    }
+    last.map(|title| inline(&without(title, |_| true)).text)
+}
+
 /// Inline Markdown as one wrapping, selectable text with its marks and links.
 pub fn rich(inl: &Inline, font: rune::tok::TextStyle, color: rune::Color, links: Links) -> El {
     let m = colors();
@@ -584,10 +597,14 @@ pub fn rich(inl: &Inline, font: rune::tok::TextStyle, color: rune::Color, links:
         .map(|(r, st)| match st {
             Style::Bold => Span::new(r.start, r.end).weight(600.0).color(m.fg),
             Style::Italic => Span::new(r.start, r.end).italic(),
-            Style::Code => Span::new(r.start, r.end).mono().size((font.size - 1.5).max(11.0)).bg(m.muted, 3.0).color(m.fg),
+            Style::Code => Span::new(r.start, r.end).mono().size((font.size - 1.5).max(11.0)).color(m.fg),
         })
         .collect();
-    let mut e = text(inl.text.clone()).font(font).color(color).wrap().selectable(true);
+    // The chip's sides take room of their own, so it doesn't run into the words around it.
+    let chip = SpanBox::new().bg(m.muted).pad(3.0).radius(4.0);
+    let chips = inl.styles.iter().filter(|(r, st)| *st == Style::Code && r.start < plain_from);
+    let chips = chips.map(|(r, _)| (r.clone(), chip));
+    let mut e = text(inl.text.clone()).font(font).color(color).wrap().selectable(true).span_boxes(chips);
     for (r, target) in inl.links.iter().filter(|(r, _)| r.start < plain_from) {
         let label = &inl.text[r.clone()];
         let link = Link::new(r.clone(), target.id());
@@ -753,10 +770,11 @@ fn code_el(key: &str, tag: &str, lines: &[String], k: &Kit) -> El {
 fn table_el(key: &str, head: &[String], rows: &[Vec<String>], links: Links) -> El {
     let m = colors();
     let n = head.len().max(rows.iter().map(Vec::len).max().unwrap_or(0)).max(1);
-    // Columns share the width by how much they hold, within bounds.
+    // Columns share the width by how much they hold, within bounds and with their own margins: a name in code can't
+    // wrap, and a sentence beside it can.
     let weight = |ci: usize| -> f32 {
         let longest = std::iter::once(head).chain(rows.iter().map(Vec::as_slice)).filter_map(|r| r.get(ci)).map(|c| inline_cited(c, links.cites).text.chars().count()).max().unwrap_or(0);
-        (longest as f32).clamp(8.0, 36.0)
+        (longest as f32).clamp(8.0, 24.0) + 5.0
     };
     let weights: Vec<f32> = (0..n).map(weight).collect();
     let total: f32 = weights.iter().sum();

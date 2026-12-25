@@ -12,7 +12,7 @@ use rune_kit::{
 use slice_core::harness::Harness;
 use slice_core::wiki::plan::Runner;
 
-use super::{Mode, start_new};
+use super::{Mode, report, start_new, updates};
 use crate::autowiki::first::{self, First, Planning, Proposed, Row};
 use crate::icons;
 use crate::state::{Route, State};
@@ -427,7 +427,7 @@ pub fn planning(s: &State, p: &Planning, k: &Kit) -> El {
                         .color(color),
                 )
                 .child(
-                    text(line.clone())
+                    text(report::doing(line))
                         .font(font)
                         .color(color)
                         .truncate()
@@ -501,7 +501,7 @@ fn in_column(content: El) -> El {
         .child(content.w_full().max_w(OUTLINE_W).min_w(0.0))
 }
 
-pub fn outline(s: &State, p: &Proposed, k: &Kit) -> El {
+pub fn outline(s: &State, p: &Proposed, k: &Kit, layer: &mut Vec<El>) -> El {
     let m = colors();
     let wide = s.autowiki_ui.detail_w >= COLUMNS_FROM;
     let read = format!(
@@ -584,19 +584,28 @@ pub fn outline(s: &State, p: &Proposed, k: &Kit) -> El {
     let go = Button::new("Generate wiki")
         .disabled(!can)
         .on_press(generate);
-    let foot = row()
-        .gap(8.0)
+    let current = row()
+        .key("autowiki/setup/current")
+        .gap(10.0)
         .items_center()
         .child(
-            text(note)
-                .key("autowiki/setup/note")
-                .font(ty::LABEL)
-                .color(m.fg_muted)
-                .wrap()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
+            text("Keep it current")
+                .font(ty::LABEL_MEDIUM)
+                .color(m.fg)
+                .nowrap(),
         )
+        .child(updates::settings::when(s, 164.0, k, layer));
+    let note = text(note)
+        .key("autowiki/setup/note")
+        .font(ty::LABEL)
+        .color(m.fg_muted)
+        .wrap()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
+    let buttons = row()
+        .gap(8.0)
+        .items_center()
         .child(
             Button::new("Cancel")
                 .variant(ButtonVariant::Ghost)
@@ -606,6 +615,19 @@ pub fn outline(s: &State, p: &Proposed, k: &Kit) -> El {
                 .key("autowiki/setup/cancel"),
         )
         .child(ui::primary_when_actionable(go, can, k).key("autowiki/setup/generate"));
+    let foot = if wide {
+        row()
+            .gap(20.0)
+            .items_center()
+            .child(current)
+            .child(note)
+            .child(buttons)
+    } else {
+        col()
+            .gap(10.0)
+            .child(current)
+            .child(row().w_full().gap(8.0).items_center().child(note).child(buttons))
+    };
 
     col()
         .key("autowiki/setup")

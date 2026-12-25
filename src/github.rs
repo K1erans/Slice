@@ -12,6 +12,7 @@ mod commits;
 mod graphql;
 mod merge;
 pub(crate) mod merge_app;
+pub mod merged;
 
 pub use merge::{BotPost, Fetched, FilePatch, HeadFiles, PrRead, RULES_PATH, RulesRead, SaveHow, Saved};
 
@@ -231,8 +232,9 @@ pub use slice_core::initials;
 
 impl Repo {
     /// Reads the checkout on its own machine, which also canonicalizes its path there.
-    /// A host whose connection was lost is reconnected first.
-    pub fn connect(location: Location) -> Result<(Self, Vec<PullRequest>)> {
+    /// A host whose connection was lost is reconnected first. With the open PRs and the default branch, as
+    /// [`Repo::list`] gives them.
+    pub fn connect(location: Location) -> Result<(Self, Vec<PullRequest>, Option<merged::Head>)> {
         let backend = location.backend();
         backend.connect()?;
         let checkout = backend.checkout(location.path())?;
@@ -262,24 +264,33 @@ impl Repo {
             base: required(&info, "default_branch")?,
             methods,
         };
-        let prs = repo.list()?;
-        Ok((repo, prs))
+        let (prs, head) = repo.list()?;
+        Ok((repo, prs, head))
     }
 
     /// The open PRs, newest first, with checks and readiness: one GraphQL request per 40
-    /// PRs (up to 1,000), no Git.
-    pub fn list(&self) -> Result<Vec<PullRequest>> {
+    /// PRs (up to 1,000), no Git. And where the default branch was when the read began, if GitHub said.
+    pub fn list(&self) -> Result<(Vec<PullRequest>, Option<merged::Head>)> {
         let mut prs = vec![];
+        let mut head = None;
         let mut vars = self.variables(None);
-        for _ in 0..25 {
+        for page in 0..25 {
             let data = read(graphql::LIST, vars.clone())?;
+            if page == 0 {
+                head = merged::Head::of(&data);
+            }
             prs.extend(graphql::list(&data, &self.login)?);
             match graphql::next_page(&data) {
                 Some(cursor) if vars["after"] != cursor.as_str() => vars["after"] = json!(cursor),
                 _ => break,
             }
         }
-        Ok(prs)
+        Ok((prs, head))
+    }
+
+    /// Where the default branch is, if GitHub says: one small request.
+    pub fn head(&self) -> Result<Option<merged::Head>> {
+        Ok(merged::Head::of(&read(graphql::DEFAULT_BRANCH, self.variables(None))?))
     }
 
     pub fn url(&self, n: u32) -> String {

@@ -9,7 +9,7 @@ pub(super) fn at(scene: fn(&mut State)) -> Runtime<State> {
     sized(scene, (1440.0, 900.0))
 }
 
-fn sized(scene: fn(&mut State), size: (f32, f32)) -> Runtime<State> {
+pub(super) fn sized(scene: fn(&mut State), size: (f32, f32)) -> Runtime<State> {
     let mut rt = App::new(crate::spec()).headless_runtime(size, Env::new(true, 1.0));
     rt.frame(0.0);
     rt.update(|s, _| scene(s));
@@ -247,7 +247,7 @@ fn finished_pages_can_be_read_while_the_rest_are_written() {
     let mut rt = at(progress::scene_writing);
     assert!(says(&rt, "Writing 6 of 13"));
     assert!(
-        says(&rt, "Read: src/idempotency/store.ts"),
+        says(&rt, "Reading src/idempotency/store.ts"),
         "what the job does now"
     );
     let refunds = page_id(&rt.state, "Refunds");

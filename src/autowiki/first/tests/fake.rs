@@ -3,8 +3,11 @@
 use super::super::*;
 use super::planned;
 use slice_core::job::{JobError, JobErrorKind};
+use slice_core::wiki::judge::{Check, JudgeRequest, Judged, PageCheck, PlannedPage, Why};
 use slice_core::wiki::plan::{JobKind, Outline, PlanRequest, Worked};
+use slice_core::wiki::revise::{ReviseRequest, Revised};
 use slice_core::wiki::write::{PageRequest, WrittenPage};
+use slice_core::wiki::{Anchors, Change, Edits};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -27,9 +30,15 @@ pub struct Fake {
     /// The commit copies are made at, unless an older one is asked for and still there.
     pub commit: Mutex<String>,
     pub rewritten: AtomicBool,
+    /// Another branch than `main` that the machine names for a commit it is asked for: what its clone remembers.
+    pub remembered: Mutex<Option<String>>,
     /// Removing a copy waits while this is set.
     pub stuck: AtomicBool,
     pub seen: Mutex<Seen>,
+    /// What the judge says of a page that isn't at the copy's commit yet, by title. It doesn't list the others.
+    pub checks: Mutex<BTreeMap<String, Check>>,
+    /// Titles of the pages the judge wants.
+    pub create: Mutex<Vec<String>>,
 }
 
 #[derive(Default)]
@@ -43,6 +52,8 @@ pub struct Seen {
     pub connects: usize,
     pub asked: Vec<Option<String>>,
     pub copies: Vec<PathBuf>,
+    pub judged: Vec<JudgeRequest>,
+    pub revised: Vec<ReviseRequest>,
 }
 
 pub fn error(kind: JobErrorKind, message: &str) -> JobError {
@@ -77,8 +88,11 @@ impl Fake {
             unreachable: Mutex::default(),
             commit: Mutex::new("c1".into()),
             rewritten: AtomicBool::new(false),
+            remembered: Mutex::default(),
             stuck: AtomicBool::new(false),
             seen: Mutex::default(),
+            checks: Mutex::default(),
+            create: Mutex::default(),
         })
     }
 
@@ -111,6 +125,18 @@ impl Fake {
 
     pub fn copies(&self) -> usize {
         self.seen(|s| s.copies.len())
+    }
+
+    /// One job about `title`: waits while held, then goes as [`Fake::replies`] says.
+    fn answer(&self, title: &str, cancel: &AtomicBool) -> Result<(), JobError> {
+        if !self.job(cancel) {
+            return Err(error(JobErrorKind::Cancelled, "The job was cancelled."));
+        }
+        let mut replies = self.replies.lock().unwrap();
+        match replies.get_mut(title).filter(|errors| !errors.is_empty()) {
+            Some(errors) => Err(errors.remove(0)),
+            None => Ok(()),
+        }
     }
 
     /// One job: waits while held. False when it was cancelled.
@@ -162,6 +188,7 @@ impl Machine for Fake {
     fn copy(&self, at: Option<&str>) -> Result<CleanCopy, String> {
         let old = at.filter(|_| !self.rewritten.load(Ordering::Acquire));
         let commit = old.map_or_else(|| self.commit.lock().unwrap().clone(), str::to_owned);
+        let remembered = self.remembered.lock().unwrap().clone();
         Ok(self.seen(|s| {
             s.asked.push(at.map(str::to_owned));
             let root = PathBuf::from(format!("/copies/{}", s.asked.len()));
@@ -169,7 +196,7 @@ impl Machine for Fake {
             CleanCopy {
                 repo: "/repo".into(),
                 root,
-                branch: "main".into(),
+                branch: remembered.filter(|_| at.is_some()).unwrap_or("main".into()),
                 commit,
             }
         }))
@@ -242,5 +269,78 @@ impl Machine for Fake {
             jobs.push(job_use(JobKind::ReasonCheck, 10, true));
         }
         Worked { result, jobs }
+    }
+
+    fn judge(
+        &self,
+        request: JudgeRequest,
+        cancel: &AtomicBool,
+        _: &mut dyn FnMut(&str),
+    ) -> Worked<Judged> {
+        self.seen(|s| s.judged.push(request.clone()));
+        let answered = self.answer("judge", cancel);
+        let checks = self.checks.lock().unwrap();
+        let result = answered.map(|()| Judged {
+            pages: request
+                .pages
+                .iter()
+                .map(|page| {
+                    let behind = page.baseline != request.copy.commit;
+                    let check = checks.get(&page.title).filter(|_| behind);
+                    PageCheck {
+                        page: page.id,
+                        listed: check.map(|_| Why::Added).into_iter().collect(),
+                        check: check.copied().unwrap_or(Check::NoChange),
+                        reason: check
+                            .map(|_| "It says 5 seconds.".into())
+                            .unwrap_or_default(),
+                        evidence: String::new(),
+                        anchors: Anchors::default(),
+                    }
+                })
+                .collect(),
+            create: (self.create.lock().unwrap().iter())
+                .map(|title| PlannedPage {
+                    plan: planned(title),
+                    reason: "Nothing covers it.".into(),
+                })
+                .collect(),
+        });
+        Worked {
+            jobs: vec![job_use(JobKind::Judge, 5, result.is_ok())],
+            result,
+        }
+    }
+
+    /// Finds the 5 seconds that a page still says, and makes them 8.
+    fn revise(
+        &self,
+        request: ReviseRequest,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(&str),
+    ) -> Worked<Revised> {
+        self.seen(|s| s.revised.push(request.clone()));
+        on_progress(&format!("Editing {}", request.page.title));
+        let changes = match request.saved.contains("5 seconds") {
+            true => vec![Change {
+                old: "5 seconds".into(),
+                new: "8 seconds".into(),
+                pr: request.merged.prs.last().map(|pr| pr.number),
+                sources: Vec::new(),
+            }],
+            false => Vec::new(),
+        };
+        let result = self.answer(&request.page.title, cancel).map(|()| Revised {
+            edits: Edits {
+                changes,
+                ..Edits::default()
+            },
+            removed: Vec::new(),
+            turned_down: 0,
+        });
+        Worked {
+            jobs: vec![job_use(JobKind::Edit, 5, result.is_ok())],
+            result,
+        }
     }
 }

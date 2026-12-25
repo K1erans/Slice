@@ -6,13 +6,33 @@
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
-use super::store::{Draft, DraftFile, Refusal, Store, Trouble};
+use super::store::{Draft, DraftFile, Refusal, Saved, Store, Trouble};
 use super::{After, Ask, reason};
 use slice_core::wiki::Page;
 
-/// The pages as they are on disk, and what couldn't be read.
-pub(super) type Look = (Vec<Page>, Trouble);
+/// The wiki as it is on disk: its pages, what couldn't be read, and its updates.
+pub(super) struct Look {
+    /// It is from this moment or later.
+    pub begun: Instant,
+    pub pages: Vec<Page>,
+    pub trouble: Trouble,
+    pub updates: Saved,
+}
+
+impl Look {
+    pub fn at(store: &Store) -> Look {
+        let begun = Instant::now();
+        let (pages, trouble) = store.load(Vec::new());
+        Look {
+            begun,
+            pages,
+            trouble,
+            updates: store.saved(),
+        }
+    }
+}
 
 type Job = Box<dyn FnOnce(&Store) -> Done + Send>;
 
@@ -23,6 +43,8 @@ pub(super) enum Done {
     /// A draft was written, or why not.
     Draft(Result<(), String>),
     Looked(Look),
+    /// Something beside the pages was changed, with what to say of it, or why not.
+    Kept(Result<Option<String>, Refusal>, Look),
     Dropped,
     /// The thread is gone, and every job it had with it.
     Stopped,
@@ -92,7 +114,7 @@ impl Writer {
             if saved.is_ok() {
                 draft.remove();
             }
-            Done::Change(saved, store.load(Vec::new()))
+            Done::Change(saved, Look::at(store))
         }));
     }
 
@@ -109,8 +131,19 @@ impl Writer {
         }));
     }
 
+    /// Changes something beside the pages: a setting, an offered page.
+    pub fn keep(
+        &mut self,
+        change: impl FnOnce(&Store) -> Result<Option<String>, Refusal> + Send + 'static,
+    ) {
+        self.give(Box::new(move |store| {
+            let kept = change(store);
+            Done::Kept(kept, Look::at(store))
+        }));
+    }
+
     pub fn look(&mut self) {
-        self.give(Box::new(|store| Done::Looked(store.load(Vec::new()))));
+        self.give(Box::new(|store| Done::Looked(Look::at(store))));
     }
 
     /// Makes the disk slow: nothing given from now on starts until what this returns is dropped.

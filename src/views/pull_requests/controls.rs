@@ -89,7 +89,11 @@ pub(super) fn toolbar(s: &State, k: &Kit) -> El {
         .window_drag()
         .child(ui::logo(26.0))
         .child(title);
-    if super::shows_diff(s, live.filter) {
+    let diff = match super::shows_wiki(s) {
+        true => crate::views::autowiki::shows_diff(s),
+        false => super::shows_diff(s, live.filter),
+    };
+    if diff {
         bar = bar.child(crate::views::toolbar::diff_toggle(s, k));
     }
     if let Some(stale) = &s.github.stale {

@@ -5,7 +5,7 @@
 //! typed since: then it stays, as an edit of the revision just saved. A refused change leaves everything as it was.
 
 use rune::Tx;
-use slice_core::wiki::{NEW_GROUP, Origin, Page, PageId, Text};
+use slice_core::wiki::{NEW_GROUP, Origin, Page, PageId, Proposal, Text};
 
 use super::{AutoWikiUi, Confirm, Mode, drafts, overtaken, refused, signed, title_error, title_shape};
 use crate::autowiki::{Ask, Landed, Refusal, Slot, Wiki, new_id};
@@ -13,6 +13,9 @@ use crate::state::State;
 
 /// A change takes this long before the screen says it is waiting: most take a few milliseconds, and would flicker.
 const SLOW: f64 = 0.3;
+
+/// What settling a proposal says when it isn't the one that was on screen any more.
+pub const MOVED_ON: &str = "This page has changed since you opened it. Nothing was saved: look at it again.";
 
 /// What the screen asked of its wiki and still waits for.
 #[derive(Default)]
@@ -41,6 +44,8 @@ enum What {
         sent: [String; 3],
         done: String,
     },
+    /// A change that adds no text of the person's: a proposal settled, a page handed back or restored.
+    Settle { id: PageId, done: String },
     Restore {
         id: PageId,
         /// The place of the revision in the page's history, counted from 1.
@@ -61,6 +66,8 @@ fn shown(ui: &AutoWikiUi) -> Shown {
 pub enum Next {
     /// On this page.
     Edit(PageId),
+    /// On this page, with this proposal's changes made.
+    Proposal(PageId, Box<Proposal>),
     /// On a new page, titled when a link named it.
     New(Option<String>),
 }
@@ -83,6 +90,7 @@ impl Work {
         match p.what {
             // The editor's button says it.
             What::Save { .. } => {}
+            What::Settle { .. } => self.said.push(("Saving…".into(), false)),
             What::Restore { .. } => self.said.push(("Restoring…".into(), false)),
             What::Delete { .. } => self.said.push(("Deleting…".into(), false)),
         }
@@ -118,13 +126,22 @@ pub fn save(s: &mut State, tx: &mut Tx) {
     let (id, ask, done) = match e.page {
         Some(id) => {
             let done = format!("Saved {title}");
+            let proposal = e.proposal.clone();
             let change = move |p: &mut Page| {
                 let summary = match typed {
                     typed if !typed.is_empty() => typed,
+                    _ if let Some(seen) = &proposal => seen.reason.clone(),
                     _ if p.title() != title => format!("Rename to {title}"),
                     _ => format!("Update {title}"),
                 };
-                p.edit(Text { title, body, summary }, by);
+                let text = Text { title, body, summary };
+                match proposal {
+                    Some(seen) => p.accept_edited(&seen, text, by),
+                    None => {
+                        p.edit(text, by);
+                        true
+                    }
+                }
             };
             (id, Ask::Edit { id, base: e.base, change: Box::new(change) }, done)
         }
@@ -141,6 +158,15 @@ pub fn save(s: &mut State, tx: &mut Tx) {
     start(s, ask, slot, What::Save { id, new, sent, done }, tx);
 }
 
+/// Makes `change` to page `id` as it was on screen, at revision `base`. `change` says whether it could be made; when it
+/// couldn't, or the page has moved on, nothing changes and the person is told.
+pub fn settle(s: &mut State, id: PageId, base: u32, done: String, change: impl FnOnce(&mut Page) -> bool + Send + 'static, tx: &mut Tx) {
+    if waits(s, tx) {
+        return;
+    }
+    start(s, Ask::Edit { id, base, change: Box::new(change) }, Slot::default(), What::Settle { id, done }, tx);
+}
+
 /// Save revision `rev`'s text as page `id`'s newest revision.
 pub fn restore(s: &mut State, id: PageId, rev: u32, tx: &mut Tx) {
     let Some(page) = s.autowiki.page(id) else { return };
@@ -149,9 +175,7 @@ pub fn restore(s: &mut State, id: PageId, rev: u32, tx: &mut Tx) {
     if rev == base || waits(s, tx) {
         return;
     }
-    let change = move |p: &mut Page| {
-        p.restore(rev, by);
-    };
+    let change = move |p: &mut Page| p.restore(rev, by);
     let what = What::Restore { id, n: n + 1, shown: shown(&s.autowiki_ui) };
     start(s, Ask::Edit { id, base, change: Box::new(change) }, Slot::default(), what, tx);
 }
@@ -214,6 +238,8 @@ fn draft_landed(ui: &mut AutoWikiUi, result: Result<(), String>) {
 fn change_landed(wiki: &mut Wiki, ui: &mut AutoWikiUi, result: Result<(), Refusal>) {
     let Some(Pending { what, .. }) = wiki.work.change.take() else { return };
     let said = match (what, result) {
+        (What::Settle { done, .. }, Ok(())) => (done, false),
+        (What::Settle { .. }, Err(Refusal::Changed)) => (MOVED_ON.to_owned(), true),
         (What::Save { id, sent, done, .. }, Ok(())) => (saved(wiki, ui, id, &sent, done), false),
         (What::Save { id, new, .. }, Err(refusal)) => {
             // The editor it was saved from needs the person first.
@@ -233,7 +259,7 @@ fn change_landed(wiki: &mut Wiki, ui: &mut AutoWikiUi, result: Result<(), Refusa
             }
             (format!("Deleted {title}"), false)
         }
-        (What::Restore { id, .. } | What::Delete { id, .. }, Err(refusal)) => (refused(wiki, Some(id), &refusal), true),
+        (What::Restore { id, .. } | What::Delete { id, .. } | What::Settle { id, .. }, Err(refusal)) => (refused(wiki, Some(id), &refusal), true),
     };
     wiki.work.said.push(said);
 }

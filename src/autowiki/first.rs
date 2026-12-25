@@ -5,16 +5,16 @@
 //! [`Work`] holds the threads.
 
 mod outline;
-mod run;
+pub(super) mod run;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use super::record::{PageRun, PageState, Record};
 use super::{Wiki, new_id, now};
 use crate::state::State;
 use crate::views::review::job::{self, Blocked};
 use outline::Pace;
-use run::{End, Held, Machine, Made, PlanEvent, Repository, Run};
+use run::{End, Held, Machine, Made, PlanEvent, Repository, Run, Stops};
 use rune::Tx;
 use slice_core::wiki::copy::CleanCopy;
 use slice_core::wiki::plan::{JobUse, Planned, Runner};
@@ -27,13 +27,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// Seconds between looks at this window's threads.
-const SOON: f64 = 0.3;
+pub(super) const SOON: f64 = 0.3;
 /// Seconds between looks at a run in another window.
-const ELSEWHERE_EVERY: f64 = 3.0;
+pub(super) const ELSEWHERE_EVERY: f64 = 3.0;
 /// The tool's newest progress lines that are kept.
 const LINES: usize = 50;
 /// How long quitting waits for the jobs to end and the copy to be removed. What stays is removed at the next start.
-const QUIT_WITHIN: Duration = Duration::from_secs(5);
+pub(super) const QUIT_WITHIN: Duration = Duration::from_secs(5);
 
 /// Where a repository's first wiki stands.
 #[derive(Default)]
@@ -99,7 +99,7 @@ pub struct Work {
     confirming: RefCell<Option<Confirming>>,
     /// The run behind [`First::Paused`].
     paused: Option<u32>,
-    threads: RefCell<Vec<JoinHandle<()>>>,
+    threads: Threads,
     /// When to look at a run in another window again.
     next_look: f64,
     /// Stands in for the repository's machine.
@@ -131,11 +131,29 @@ struct Confirming {
     pace: Option<Pace>,
 }
 
-impl Work {
-    fn spawn(&self, work: impl FnOnce() + Send + 'static) {
-        let mut threads = self.threads.borrow_mut();
+/// Threads that a wiki's work started.
+#[derive(Default)]
+pub(super) struct Threads(RefCell<Vec<JoinHandle<()>>>);
+
+impl Threads {
+    pub fn spawn(&self, work: impl FnOnce() + Send + 'static) {
+        let mut threads = self.0.borrow_mut();
         threads.retain(|t| !t.is_finished());
         threads.push(std::thread::spawn(work));
+    }
+
+    /// Waits for them until `until` at the latest.
+    pub fn join(&self, until: Instant) {
+        let running = || self.0.borrow().iter().any(|t| !t.is_finished());
+        while running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Work {
+    fn spawn(&self, work: impl FnOnce() + Send + 'static) {
+        self.threads.spawn(work);
     }
 
     /// Asks every thread to end, and removes an outline's copy.
@@ -152,7 +170,7 @@ impl Work {
 
     /// Waits for the threads, and for the copies to be removed, until `until` at the latest.
     fn wait(&self, until: Instant) {
-        self.join(until);
+        self.threads.join(until);
         // What a thread handed over and nobody looked at may hold a copy. Its host may take minutes to answer.
         match &self.task {
             Some(Task::Plan { events, .. }) => {
@@ -165,14 +183,7 @@ impl Work {
             }
             Some(Task::Dismiss(_)) | None => return,
         }
-        self.join(until);
-    }
-
-    fn join(&self, until: Instant) {
-        let running = || self.threads.borrow().iter().any(|t| !t.is_finished());
-        while running() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        self.threads.join(until);
     }
 }
 
@@ -226,7 +237,7 @@ impl Wiki {
 }
 
 /// The machine of the open repository. `None` in the demo.
-fn machine(s: &State) -> Option<Arc<dyn Machine>> {
+pub(super) fn machine(s: &State) -> Option<Arc<dyn Machine>> {
     let location = s.local.location()?;
     #[cfg(test)]
     if let Some(machine) = &s.autowiki.first_work.machine {
@@ -291,7 +302,8 @@ pub fn drop_plan(s: &mut State) {
     wiki.first_work.cancel();
     if let Some(Task::Plan { events, .. }) = wiki.first_work.task.take() {
         // An outline may still arrive, with its copy.
-        wiki.first_work.spawn(move || events.into_iter().for_each(drop));
+        wiki.first_work
+            .spawn(move || events.into_iter().for_each(drop));
     }
     wiki.first = First::None;
 }

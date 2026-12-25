@@ -184,7 +184,7 @@ fn search_and_the_rail_treat_a_marker_as_the_text_does() {
         rt.update(|s, _| s.autowiki_ui.search = TextEdit::new(words));
         run(&mut rt, 0.2);
         let page = visible(&rt.state).into_iter().find(|p| p.id == id)?;
-        snippet(&sources::unnumbered(page), words)
+        list::snippet(&sources::unnumbered(page), words)
     };
     assert_eq!(found("[^99]").as_deref(), Some("Notes[^99]"));
     assert_eq!(found("money b").as_deref(), Some("Money back."));

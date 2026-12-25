@@ -17,7 +17,10 @@ impl Wiki {
         base: u32,
         change: impl FnOnce(&mut Page) + Send + 'static,
     ) -> Result<(), Refusal> {
-        let change = Box::new(change);
+        let change = Box::new(|page: &mut Page| {
+            change(page);
+            true
+        });
         self.now(Ask::Edit { id, base, change })
     }
 

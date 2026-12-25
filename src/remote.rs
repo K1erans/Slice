@@ -96,8 +96,8 @@ const SIGN_IN_WAIT: Duration = Duration::from_secs(16 * 60);
 /// How long past its own limit a job's answer may take to arrive: the host stops the tool at
 /// the limit and then answers.
 const JOB_SLACK: Duration = Duration::from_secs(60);
-/// How long a wiki page's answer may take: its page job, its reason check and what that asks once more, each of at
-/// most ten minutes and tried twice.
+/// How long a wiki job's answer may take. A page or a changed page takes the longest: the job that writes it, its reason
+/// check and what that asks once more, each of at most ten minutes and tried twice. A plan and a judge are one such job.
 const WIKI_WAIT: Duration = Duration::from_secs(65 * 60);
 /// How long a clean copy may take. The host asks for the default branch, fetches it and checks it out, each within the
 /// server's Git timeout.
@@ -268,7 +268,10 @@ impl Client {
                 Duration::from_secs(run.limit_secs).saturating_add(JOB_SLACK),
                 "The connector was cancelled.",
             ),
-            Request::WikiPlan { .. } | Request::WikiPage { .. } => (WIKI_WAIT, "The job was cancelled."),
+            Request::WikiPlan { .. }
+            | Request::WikiPage { .. }
+            | Request::WikiJudge { .. }
+            | Request::WikiRevise { .. } => (WIKI_WAIT, "The job was cancelled."),
             _ => (SIGN_IN_WAIT, "Sign-in cancelled."),
         };
         let deadline = Instant::now() + wait;

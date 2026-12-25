@@ -154,6 +154,7 @@ pub fn write(wiki: &mut Wiki, e: &mut Editor) -> bool {
         body: e.body.text.clone(),
         summary: e.summary.text.clone(),
         at: now(),
+        proposal: e.proposal.clone().map(Box::new),
     };
     wiki.write_draft(e.autosave.slot(), draft.clone());
     e.autosave.writing = Some(draft);

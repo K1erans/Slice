@@ -158,7 +158,7 @@ fn page_secs(jobs: &[JobUse]) -> Vec<u64> {
     let (mut writing, mut retry, mut checking) = (0, false, false);
     for job in jobs {
         match job.kind {
-            JobKind::Outline => {}
+            JobKind::Outline | JobKind::Judge | JobKind::Edit => {}
             JobKind::Page => {
                 writing = if retry { writing } else { 0 } + job.secs;
                 retry = !retry && !job.ok;

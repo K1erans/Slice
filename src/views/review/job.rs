@@ -88,6 +88,8 @@ struct PreviousGuide {
     gathered: Box<Gathered>,
     guide: Guide,
     cached: bool,
+    written_for: Option<Revision>,
+    snapshot: Option<Target>,
     instructions: Option<String>,
 }
 
@@ -437,10 +439,15 @@ pub fn regenerate(s: &mut State, tx: &mut Tx) {
         return;
     }
     let new_instructions = s.review.as_ref().map(|r| r.instructions.clone());
-    let existing = s
-        .review
-        .as_ref()
-        .and_then(|r| r.guide.clone().map(|g| (g, r.cached)));
+    let existing = s.review.as_ref().and_then(|r| {
+        r.guide.clone().map(|g| {
+            (
+                g,
+                r.cached,
+                r.real.as_ref().map(|real| real.revision.clone()),
+            )
+        })
+    });
     let Some(x) = s.review_ui.real.as_mut() else {
         return;
     };
@@ -448,17 +455,20 @@ pub fn regenerate(s: &mut State, tx: &mut Tx) {
         return;
     }
     if matches!(x.phase, Phase::Ready(_))
-        && let Some((guide, cached)) = existing
+        && let Some((guide, cached, guide_rev)) = existing
     {
         let Phase::Ready(gathered) =
             std::mem::replace(&mut x.phase, Phase::Unreadable(String::new()))
         else {
             unreachable!()
         };
+        let written_for = guide_rev.filter(|rev| *rev != gathered.revision);
         x.previous = Some(PreviousGuide {
             gathered,
             guide,
             cached,
+            written_for,
+            snapshot: x.snapshot.clone(),
             instructions: x.instructions.clone(),
         });
     }
@@ -499,9 +509,18 @@ pub fn cancel(s: &mut State) {
     if let Some(prev) = s.review_ui.real.as_mut().and_then(|x| x.previous.take()) {
         if let Some(x) = s.review_ui.real.as_mut() {
             x.instructions = prev.instructions;
+            x.snapshot = prev.snapshot;
         }
         let now = s.review_ui.real.as_ref().map_or(0.0, |x| x.now);
-        return ready(s, prev.gathered, prev.guide, prev.cached, None, now, false);
+        return ready(
+            s,
+            prev.gathered,
+            prev.guide,
+            prev.cached,
+            prev.written_for,
+            now,
+            false,
+        );
     }
     if let Some(guide) = gathered.cached.take() {
         let now = s.review_ui.real.as_ref().map_or(0.0, |x| x.now);

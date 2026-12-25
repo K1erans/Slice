@@ -119,6 +119,12 @@ fn connected(opened: Opened) -> (Runtime<State>, Arc<Server>) {
     (rt, server)
 }
 
+/// Whether a History log read is running.
+fn reading_log(rt: &Runtime<State>) -> bool {
+    let mut logs = rt.state.merge_apps.logs.values();
+    logs.any(|r| matches!(r, Reading::Loading | Reading::Read { again: true, .. }))
+}
+
 /// Whether a status read is running.
 fn reading(rt: &Runtime<State>) -> bool {
     matches!(
@@ -131,7 +137,7 @@ fn reading(rt: &Runtime<State>) -> bool {
 fn landed(rt: &mut Runtime<State>) {
     let until = Instant::now() + Duration::from_secs(10);
     run(rt, 0.1);
-    while reading(rt) || rt.state.merge_apps.sending.is_some() {
+    while reading(rt) || reading_log(rt) || rt.state.merge_apps.sending.is_some() {
         assert!(Instant::now() < until, "stuck waiting for the merge App");
         std::thread::sleep(Duration::from_millis(5));
         rt.frame(0.05);

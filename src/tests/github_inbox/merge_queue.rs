@@ -2606,3 +2606,365 @@ fn until_idle(rt: &mut Runtime<State>, each: impl Fn(&Runtime<State>)) {
     }
     each(rt);
 }
+
+// ---------------------------------------------------------------------------
+// After a merge, what GitHub was still working out is asked about once more.
+
+/// Pull request `n` under Backend at its usual head, as GitHub says it can merge: `state` is its `mergeStateStatus`.
+fn row(n: u32, state: &str) -> (u32, Value) {
+    let head = match n {
+        42 => "abc1234",
+        43 => "4343434",
+        _ => "4444444",
+    };
+    let mut p = pr(n, head, "OPEN", &["backend"], "SUCCESS");
+    p["mergeStateStatus"] = json!(state);
+    (n, p)
+}
+
+/// The snapshot reads from now on get these replies, one each, and then `gql/MergeSnapshots.json` again. Each
+/// request is logged ([`snapshot_reads`]).
+fn next_snapshots(replies: &[&[(u32, Value)]]) {
+    let gh = fs::read_to_string("gh").unwrap();
+    script(
+        Path::new("gh"),
+        &gh.replacen("Merged*) ", "Merged*|MergeSnapshots) ", 1),
+    );
+    fs::create_dir_all("gql/MergeSnapshots.next").unwrap();
+    for (i, rows) in replies.iter().enumerate() {
+        let snaps: serde_json::Map<String, Value> = rows
+            .iter()
+            .map(|(n, p)| (format!("pr{n}"), p.clone()))
+            .collect();
+        fs::write(
+            format!("gql/MergeSnapshots.next/{i}"),
+            json!({"data": {"repository": snaps}}).to_string(),
+        )
+        .unwrap();
+    }
+}
+
+/// The pull requests each snapshot read since [`next_snapshots`] asked about, in order of number.
+fn snapshot_reads() -> Vec<Vec<u32>> {
+    fs::read_to_string("graphql-merged")
+        .unwrap_or_default()
+        .lines()
+        .map(|body| {
+            (42..50)
+                .filter(|n| body.contains(&format!("pullRequest(number: {n})")))
+                .collect()
+        })
+        .collect()
+}
+
+/// #42, #43 and #44 Ready on the queue, and GitHub lists only #43 and #44 from now on. `replies` answer the snapshot
+/// reads that follow, first the Merge button's own of #42.
+fn about_to_merge(opened: Opened, replies: &[&[(u32, Value)]]) -> Runtime<State> {
+    fixture(Some(RULES));
+    prs(&[row(42, "CLEAN"), row(43, "CLEAN"), row(44, "CLEAN")]);
+    // When GitHub first showed #43's head: known, so it is asked once.
+    fs::write(
+        "rest/repos_test_project_commits_4343434_check-suites_per_page_100.json",
+        json!({"check_suites": [{"created_at": "2026-12-01T09:00:00Z"}]}).to_string(),
+    )
+    .unwrap();
+    gql(
+        "ForcePushes",
+        json!({"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": []}}}}}),
+    );
+    let rt = open(opened);
+    assert_eq!(q(&rt).counts().ready, 3);
+    prs(&[row(43, "CLEAN"), row(44, "CLEAN")]);
+    next_snapshots(replies);
+    rt
+}
+
+/// Runs until `done`.
+fn until(rt: &mut Runtime<State>, done: impl Fn(&Runtime<State>) -> bool) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while !done(rt) {
+        assert!(Instant::now() < until, "stuck waiting for the merge queue");
+        std::thread::sleep(Duration::from_millis(5));
+        rt.frame(0.001);
+    }
+}
+
+fn settle_after(ms: u64) {
+    merge_queue::SETTLE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Merges #42, after which GitHub is working out #43, and gives how #43 ends up when the second ask gets `second`.
+/// Only #43 is asked about again, once, and nothing else is read for it.
+fn second_ask(opened: Opened, second: (u32, Value)) -> Runtime<State> {
+    let mut rt = about_to_merge(
+        opened,
+        &[
+            &[row(42, "CLEAN")],
+            &[row(43, "UNKNOWN"), row(44, "CLEAN")],
+            &[second],
+        ],
+    );
+    rt.update(|s, _| merge_queue::merge(s, 42));
+    until(&mut rt, |rt| q(rt).settling());
+    // What GitHub had settled shows before the second ask.
+    assert_eq!(statuses(&rt), [(43, Status::Waiting), (44, Status::Ready)]);
+    assert!(!q(&rt).loading);
+    let calls = || fs::read_to_string("fixture-calls").unwrap().lines().count();
+    let before = calls();
+    wait(&mut rt);
+    assert!(calls() <= before + 1, "one request at most");
+    assert_eq!(snapshot_reads(), [vec![42], vec![43, 44], vec![43]]);
+    assert_eq!(q(&rt).error, None);
+    assert_eq!(q(&rt).entry(44).unwrap().status(), Status::Ready);
+    rt
+}
+
+one!(
+    after_a_merge_a_pull_request_github_was_still_checking_turns_ready_without_a_refresh,
+    settles_after_merge
+);
+
+fn settles_after_merge(opened: Opened) {
+    let rt = second_ask(opened, row(43, "CLEAN"));
+    assert_eq!(button(&rt, 43), MergeButton::Ready);
+    let snap = &q(&rt).entry(43).unwrap().snap;
+    assert_eq!(snap.files.as_ref().unwrap()[0].path, "test.rs");
+    assert_eq!(snap.viewer.as_ref().unwrap().unread_files, Some(1));
+}
+
+one!(
+    a_pull_request_github_never_settles_is_asked_about_once_more_and_no_refresh_asks_twice,
+    never_settles
+);
+
+fn never_settles(opened: Opened) {
+    let mut rt = second_ask(opened, row(43, "UNKNOWN"));
+    assert_eq!(statuses(&rt)[0], (43, Status::Waiting));
+    prs(&[row(43, "UNKNOWN"), row(44, "CLEAN")]);
+    tick(&mut rt);
+    tick(&mut rt);
+    assert_eq!(snapshot_reads()[3..], [[43, 44], [43, 44]]);
+}
+
+one!(
+    a_second_ask_that_finds_conflicts_blocks,
+    settles_to_conflicts
+);
+
+fn settles_to_conflicts(opened: Opened) {
+    let rt = second_ask(opened, row(43, "DIRTY"));
+    assert_eq!(statuses(&rt)[0], (43, Status::Blocked));
+}
+
+one!(
+    a_second_ask_about_another_head_is_dropped,
+    settles_on_another_head
+);
+
+fn settles_on_another_head(opened: Opened) {
+    let moved = pr(43, "9999999", "OPEN", &["backend"], "SUCCESS");
+    let rt = second_ask(opened, (43, moved));
+    assert_eq!(statuses(&rt)[0], (43, Status::Waiting));
+    assert_eq!(q(&rt).entry(43).unwrap().snap.head, "4343434");
+}
+
+one!(
+    a_second_ask_after_the_base_moved_is_dropped,
+    settles_on_another_base
+);
+
+fn settles_on_another_base(opened: Opened) {
+    let (n, moved) = row(43, "CLEAN");
+    let rt = second_ask(opened, (n, on_base(moved, "ba5e222")));
+    assert_eq!(statuses(&rt)[0], (43, Status::Waiting));
+}
+
+one!(
+    a_second_ask_after_a_retarget_is_dropped,
+    settles_after_retarget
+);
+
+fn settles_after_retarget(opened: Opened) {
+    let (n, mut moved) = row(43, "CLEAN");
+    moved["baseRefName"] = json!("release");
+    let rt = second_ask(opened, (n, moved));
+    assert_eq!(statuses(&rt)[0], (43, Status::Waiting));
+    assert_eq!(q(&rt).entry(43).unwrap().snap.base, "main");
+}
+
+one!(a_failed_second_ask_changes_nothing, second_ask_fails);
+
+/// The rows and the page stay as they were, and the next refresh is an ordinary one.
+fn second_ask_fails(opened: Opened) {
+    let mut rt = about_to_merge(
+        opened,
+        &[&[row(42, "CLEAN")], &[row(43, "UNKNOWN"), row(44, "CLEAN")]],
+    );
+    fs::write(
+        "gql/MergeSnapshots.next/2",
+        r#"{"errors": [{"message": "Something went wrong"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(merge(&mut rt, 42), MergeState::Merged);
+    assert_eq!(q(&rt).error, None);
+    assert_eq!(statuses(&rt), [(43, Status::Waiting), (44, Status::Ready)]);
+    prs(&[row(43, "UNKNOWN"), row(44, "CLEAN")]);
+    tick(&mut rt);
+    assert_eq!(snapshot_reads()[2..], [vec![43], vec![43, 44]]);
+}
+
+one!(
+    the_second_ask_waits_for_a_good_read_when_the_one_after_the_merge_fails,
+    read_after_merge_fails
+);
+
+/// The next good read asks again, once: the merge's second ask is neither lost nor kept.
+fn read_after_merge_fails(opened: Opened) {
+    let mut rt = about_to_merge(opened, &[&[row(42, "CLEAN")]]);
+    let numbers = "gql/MergeQueueNumbers.json";
+    let good = fs::read_to_string(numbers).unwrap();
+    fs::write(
+        numbers,
+        r#"{"errors": [{"message": "Something went wrong"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(merge(&mut rt, 42), MergeState::Merged);
+    assert!(q(&rt).error.is_some());
+    assert_eq!(snapshot_reads(), [[42]]);
+    fs::write(numbers, good).unwrap();
+    prs(&[row(43, "UNKNOWN"), row(44, "CLEAN")]);
+    tick(&mut rt);
+    assert_eq!(q(&rt).error, None);
+    assert_eq!(snapshot_reads()[1..], [vec![43, 44], vec![43]]);
+    tick(&mut rt);
+    assert_eq!(snapshot_reads()[3..], [[43, 44]], "an ordinary refresh");
+}
+
+one!(
+    a_merge_while_the_queue_is_being_read_still_gets_its_second_ask,
+    merge_during_read
+);
+
+/// The read that was running started before the merge, so it doesn't use up the second ask: the one after it does.
+fn merge_during_read(opened: Opened) {
+    let unsettled = [row(43, "UNKNOWN"), row(44, "CLEAN")];
+    let mut rt = about_to_merge(
+        opened,
+        &[
+            &[row(42, "CLEAN")],
+            &unsettled,
+            &unsettled,
+            &[row(43, "CLEAN")],
+        ],
+    );
+    fs::write("hold-MergeQueueNumbers", "").unwrap();
+    rt.update(|s, _| {
+        merge_queue::refreshed(s);
+        merge_queue::merge(s, 42);
+    });
+    until(&mut rt, |rt| {
+        q(rt).merging.as_ref().unwrap().state == MergeState::Merged
+    });
+    assert!(q(&rt).reading());
+    fs::remove_file("hold-MergeQueueNumbers").unwrap();
+    wait(&mut rt);
+    assert_eq!(
+        snapshot_reads(),
+        [vec![42], vec![43, 44], vec![43, 44], vec![43]]
+    );
+    assert_eq!(statuses(&rt), [(43, Status::Ready), (44, Status::Ready)]);
+}
+
+one!(
+    refresh_during_the_wait_reads_at_once_and_keeps_the_second_ask,
+    refresh_during_wait
+);
+
+fn refresh_during_wait(opened: Opened) {
+    let unsettled = [row(43, "UNKNOWN"), row(44, "CLEAN")];
+    let mut rt = about_to_merge(
+        opened,
+        &[
+            &[row(42, "CLEAN")],
+            &unsettled,
+            &unsettled,
+            &[row(43, "CLEAN")],
+        ],
+    );
+    // Longer than `wait` allows.
+    settle_after(600_000);
+    rt.update(|s, _| merge_queue::merge(s, 42));
+    until(&mut rt, |rt| q(rt).settling());
+    settle_after(50);
+    rt.update(|s, _| merge_queue::refreshed(s));
+    assert!(q(&rt).reading() && !q(&rt).settling());
+    wait(&mut rt);
+    assert_eq!(
+        snapshot_reads(),
+        [vec![42], vec![43, 44], vec![43, 44], vec![43]]
+    );
+    assert_eq!(statuses(&rt), [(43, Status::Ready), (44, Status::Ready)]);
+}
+
+one!(
+    disconnecting_ends_the_wait_and_the_second_ask,
+    disconnect_during_wait
+);
+
+/// Disconnecting works at once and nothing more is asked; connecting again starts with an ordinary read.
+fn disconnect_during_wait(opened: Opened) {
+    let unsettled = [row(43, "UNKNOWN"), row(44, "CLEAN")];
+    let mut rt = about_to_merge(opened, &[&[row(42, "CLEAN")], &unsettled]);
+    settle_after(500);
+    rt.update(|s, _| merge_queue::merge(s, 42));
+    until(&mut rt, |rt| q(rt).settling());
+    rt.click("prs/disconnect");
+    assert!(rt.state.github.live.is_none());
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(snapshot_reads(), [vec![42], vec![43, 44]]);
+    prs(&[row(42, "CLEAN"), row(43, "UNKNOWN"), row(44, "CLEAN")]);
+    settle_after(50);
+    connect(&mut rt);
+    wait(&mut rt);
+    assert_eq!(snapshot_reads()[2..], [[42, 43, 44]]);
+}
+
+one!(
+    a_second_ask_is_judged_on_the_merge_apps_newest_report,
+    settles_with_new_report
+);
+
+/// The App wrote a new report between the two asks: the old report's passing score can't turn Merge on beside
+/// GitHub's new answer.
+fn settles_with_new_report(opened: Opened) {
+    fixture(Some(JEV_RULES));
+    let run = |state: &str, id: u32, score: f64| {
+        let (n, p) = row(43, state);
+        let mut p = with_app_run(p, "slice-merge-kk", &report("4343434", score, None));
+        let nodes =
+            &mut p["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"];
+        nodes[1]["databaseId"] = json!(id);
+        fs::rename(
+            "rest/repos_test_project_check-runs_777.json",
+            format!("rest/repos_test_project_check-runs_{id}.json"),
+        )
+        .unwrap();
+        (n, p)
+    };
+    let (first, second) = (run("UNKNOWN", 801, 0.95), run("CLEAN", 802, 0.2));
+    let p = with_app_run(
+        row(42, "CLEAN").1,
+        "slice-merge-kk",
+        &report("abc1234", 0.95, None),
+    );
+    prs(&[(42, p.clone())]);
+    let mut rt = open(opened);
+    assert_eq!(button(&rt, 42), MergeButton::Ready);
+    prs(std::slice::from_ref(&second));
+    next_snapshots(&[&[(42, p)], &[first], &[second]]);
+    assert_eq!(merge(&mut rt, 42), MergeState::Merged);
+    assert_eq!(snapshot_reads(), [[42], [43], [43]]);
+    let entry = q(&rt).entry(43).unwrap();
+    assert_eq!(entry.snap.mergeable, rules::Mergeable::Clean);
+    assert_eq!(entry.status(), Status::Blocked, "{:?}", reasons(&rt, 43));
+}

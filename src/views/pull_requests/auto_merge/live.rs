@@ -214,12 +214,14 @@ fn summary(e: &Entry) -> El {
         }
         // The callout above the list carries the error; each row only says why it's blocked.
         Status::Blocked if e.decision.shared.as_ref().is_some_and(|o| o.rule.is_none()) => {
-            lines = lines.child(
-                text("Blocked until the rules file is fixed")
-                    .font(ty::LABEL)
-                    .color(m.fg)
-                    .wrap(),
-            );
+            let rules_broken = all.iter().any(|r| r.id == Id::RulesFile);
+            let settings_broken = all.iter().any(|r| r.id == Id::SettingsFile);
+            let msg = match (rules_broken, settings_broken) {
+                (true, true) => "Blocked until the rules and review settings files are fixed",
+                (false, true) => "Blocked until the review settings file is fixed",
+                _ => "Blocked until the rules file is fixed",
+            };
+            lines = lines.child(text(msg).font(ty::LABEL).color(m.fg).wrap());
         }
         Status::Waiting | Status::Blocked => {
             if let Some(first) = all.first() {
@@ -554,46 +556,56 @@ fn jev_step(q: &MergeQueue, e: &Entry, step: &Step, jev: &[JevStatement], k: &Ki
         let app = q.app_scores(e, &s.statement);
         slices |= !app;
         let quoted = format!("“{}”", s.statement);
-        let unmet = step
-            .verdict
-            .reasons()
-            .iter()
-            .find(|r| about(r, s, e))
-            .map(|r| r.text.clone());
+        let too_many_files = e.snap.files.is_none() && e.snap.too_many_files;
+        let unmet = if too_many_files {
+            Some("Too many changed files to read".to_owned())
+        } else {
+            slice_core::rules::jev::statement_unmet(s, &e.snap).map(|r| r.text)
+        };
         let (icon, color, words): (Option<&'static rune::Icon>, rune::Color, String) =
-            match jev_state(e, &s.statement) {
-                Some(JevState::Pending) | None => (None, m.fg_muted, format!("{quoted}: Slice is asking Jev")),
-                Some(JevState::Unavailable(why)) => {
-                    if why == merge_queue::JEV_NO_KEY {
-                        connect = Some("Connect Jev in Settings");
-                    } else if why == crate::jev::REFUSED {
-                        connect = Some("Connect Jev again in Settings");
-                    }
-                    (Some(&icons::HISTORY), m.warning, format!("{quoted}: {why}"))
-                }
-                Some(JevState::Scored(scores)) => match (unmet, deciding(scores, s.bound)) {
-                    (Some(text), _) => (Some(&icons::CIRCLE_X), m.danger, text),
-                    (None, Some(c)) => (
-                        Some(&icons::CIRCLE_CHECK),
-                        m.success,
-                        match s.bound {
-                            Bound::AtLeast(n) => format!(
-                                "{quoted}: lowest chunk {} scored {:.2}, needs {}",
-                                c.chunk, c.score, n.0
-                            ),
-                            Bound::AtMost(n) => format!(
-                                "{quoted}: highest chunk {} scored {:.2}, must be at most {}",
-                                c.chunk, c.score, n.0
-                            ),
-                        },
-                    ),
-                    (None, None) => (Some(&icons::CIRCLE_CHECK), m.success, quoted.clone()),
-                },
-                Some(JevState::Unreadable(label)) => (
+            if too_many_files {
+                (
                     Some(&icons::CIRCLE_X),
                     m.danger,
-                    unmet.unwrap_or_else(|| format!("{quoted}: Jev can't read {label}")),
-                ),
+                    format!("{quoted}: Too many changed files to read"),
+                )
+            } else {
+                match jev_state(e, &s.statement) {
+                    Some(JevState::Pending) | None => {
+                        (None, m.fg_muted, format!("{quoted}: Slice is asking Jev"))
+                    }
+                    Some(JevState::Unavailable(why)) => {
+                        if why == merge_queue::JEV_NO_KEY {
+                            connect = Some("Connect Jev in Settings");
+                        } else if why == crate::jev::REFUSED {
+                            connect = Some("Connect Jev again in Settings");
+                        }
+                        (Some(&icons::HISTORY), m.warning, format!("{quoted}: {why}"))
+                    }
+                    Some(JevState::Scored(scores)) => match (unmet, deciding(scores, s.bound)) {
+                        (Some(text), _) => (Some(&icons::CIRCLE_X), m.danger, text),
+                        (None, Some(c)) => (
+                            Some(&icons::CIRCLE_CHECK),
+                            m.success,
+                            match s.bound {
+                                Bound::AtLeast(n) => format!(
+                                    "{quoted}: lowest chunk {} scored {:.2}, needs {}",
+                                    c.chunk, c.score, n.0
+                                ),
+                                Bound::AtMost(n) => format!(
+                                    "{quoted}: highest chunk {} scored {:.2}, must be at most {}",
+                                    c.chunk, c.score, n.0
+                                ),
+                            },
+                        ),
+                        (None, None) => (Some(&icons::CIRCLE_CHECK), m.success, quoted.clone()),
+                    },
+                    Some(JevState::Unreadable(label)) => (
+                        Some(&icons::CIRCLE_X),
+                        m.danger,
+                        unmet.unwrap_or_else(|| format!("{quoted}: Jev can't read {label}")),
+                    ),
+                }
             };
         // Until the App reports, the line already says it's the App's.
         let mark = app
@@ -650,8 +662,8 @@ fn rules_button(key: &str, primary: bool, k: &Kit) -> El {
     ui::primary_when_actionable(b, primary, k).key(key.to_owned())
 }
 
-/// `https://github.com/<repo>/blob/<default branch>/.github/slice-merge.yml`.
-fn file_url(s: &State) -> Option<String> {
+/// `https://github.com/<repo>/blob/<default branch>/<path>`.
+fn repo_file_url(s: &State, path: &str) -> Option<String> {
     let live = s.github.live.as_ref()?;
     let branch = live
         .merge
@@ -659,9 +671,8 @@ fn file_url(s: &State) -> Option<String> {
         .as_ref()
         .map_or(live.repo.base.as_str(), |r| r.branch.as_str());
     Some(format!(
-        "https://github.com/{}/blob/{branch}/{}",
+        "https://github.com/{}/blob/{branch}/{path}",
         live.repo.name,
-        crate::github::RULES_PATH
     ))
 }
 
@@ -671,7 +682,9 @@ fn callouts(q: &MergeQueue, k: &Kit) -> Vec<El> {
         let open = Button::new("Open the file on GitHub")
             .icon(&icons::EXTERNAL_LINK)
             .on_press(|s: &mut State, tx: &mut Tx| {
-                let Some(url) = file_url(s) else { return };
+                let Some(url) = repo_file_url(s, crate::github::RULES_PATH) else {
+                    return;
+                };
                 if tx.open_url(&url).is_err() {
                     s.toast(
                         "Slice couldn’t open the link. Copy it into your browser.",
@@ -689,6 +702,32 @@ fn callouts(q: &MergeQueue, k: &Kit) -> Vec<El> {
                 .action(open)
                 .build(k)
                 .key("queue/broken"),
+        );
+    }
+    if let Some(slice_core::rules::SettingsFile::Broken(error)) = &q.settings {
+        let open = Button::new("Open the file on GitHub")
+            .icon(&icons::EXTERNAL_LINK)
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                let Some(url) = repo_file_url(s, slice_core::rules::SETTINGS_PATH) else {
+                    return;
+                };
+                if tx.open_url(&url).is_err() {
+                    s.toast(
+                        "Slice couldn’t open the link. Copy it into your browser.",
+                        true,
+                        tx,
+                    );
+                }
+            })
+            .build(k)
+            .key("queue/settings-file");
+        out.push(
+            Callout::danger()
+                .title("The review settings file can't be read, so every pull request is blocked")
+                .description(error.to_string())
+                .action(open)
+                .build(k)
+                .key("queue/settings-broken"),
         );
     }
     if let Some(error) = &q.error {

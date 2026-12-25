@@ -238,7 +238,11 @@ fn list(s: &State, vis: &[usize], k: &Kit) -> El {
         .py(6.0)
         .gap(2.0)
         .scroll(ScrollSpec::default())
-        .children(vis.iter().map(|&i| rows::view(s, &s.commits[i], Some(i) == sel, k)))
+        .children(vis.iter().map(|&i| {
+            let (c, selected) = (&s.commits[i], Some(i) == sel);
+            // Kept between frames, so typing in the search field doesn't build every row again.
+            rune::memo(row_key(&c.sha), rows::version(s, c, selected), || rows::view(s, c, selected, k))
+        }))
 }
 
 /// Empty search result state in the list.

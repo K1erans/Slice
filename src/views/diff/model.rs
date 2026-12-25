@@ -48,7 +48,7 @@ pub struct Gap {
 
 /// How much of a gap is on show: lines at its top (under the hunk above) and at its
 /// bottom (over the hunk below).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Revealed {
     pub top: u32,
     pub bottom: u32,

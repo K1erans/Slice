@@ -140,6 +140,8 @@ struct Seen {
     refused: Option<(String, String)>,
     /// When a refused merge may be sent again though nothing changed.
     retry: Option<Instant>,
+    /// It was read again before a merge in this pass ([`read::recheck`]).
+    rechecked: bool,
 }
 
 /// Everything a verdict and its actions depend on: equal keys, nothing to do.
@@ -535,6 +537,9 @@ impl Poller {
             } else {
                 seen.key = None;
             }
+            if std::mem::take(&mut seen.rechecked) {
+                self.reader.forget(repo, number);
+            }
         }
         self.prs.insert(id, seen);
         tried
@@ -801,6 +806,7 @@ impl Judging<'_> {
         if let Some(why) = p.paused_now(repo, false) {
             return cancel(why);
         }
+        self.seen.rechecked = true;
         let again = read::recheck(
             &p.github,
             self.token,

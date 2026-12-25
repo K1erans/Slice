@@ -17,6 +17,8 @@ const RULE_MAX_CHARS: usize = 2_000;
 pub struct Rules {
     path: Option<PathBuf>,
     list: Vec<String>,
+    /// True when an existing file could neither be read nor moved aside to `.bad`.
+    blocked: bool,
 }
 
 impl Rules {
@@ -34,10 +36,11 @@ impl Rules {
 
     /// The rules stored in `path`.
     pub fn at(path: PathBuf) -> Rules {
-        let list = read(&path);
+        let (list, blocked) = read(&path);
         Rules {
             path: Some(path),
             list,
+            blocked,
         }
     }
 
@@ -47,6 +50,12 @@ impl Rules {
 
     /// Replaces the rules: each trimmed, empty and repeated ones left out. Saved when there is a file.
     pub fn set(&mut self, rules: &[String]) -> io::Result<()> {
+        if self.blocked {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Existing custom review rules file could not be read or moved aside.",
+            ));
+        }
         self.list = clean(rules);
         match &self.path {
             Some(path) => crate::private_file::write(path, &serde_json::to_vec(&self.list)?),
@@ -89,15 +98,43 @@ pub(super) fn reviewer(rule: &str) -> String {
     format!("Rule: {first}")
 }
 
-fn read(path: &Path) -> Vec<String> {
-    match fs::read(path) {
-        Ok(bytes) => match serde_json::from_slice::<Vec<String>>(&bytes) {
-            Ok(list) => clean(&list),
-            Err(_) => {
-                let _ = fs::rename(path, path.with_extension("json.bad"));
-                Vec::new()
-            }
-        },
-        Err(_) => Vec::new(),
+fn read(path: &Path) -> (Vec<String>, bool) {
+    let parsed = match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice::<Vec<String>>(&bytes).map_err(io::Error::from),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (Vec::new(), false),
+        Err(e) => Err(e),
+    };
+    match parsed {
+        Ok(list) => (clean(&list), false),
+        Err(_) => {
+            let blocked = fs::rename(path, path.with_extension("json.bad")).is_err();
+            (Vec::new(), blocked)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_rules_file_is_moved_aside_not_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rules.json");
+        fs::write(&path, r#"["Keep SQL parameterized"]"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut rules = Rules::at(path.clone());
+        assert!(rules.list().is_empty());
+        let bad = path.with_extension("json.bad");
+        assert!(bad.exists(), "unreadable file moved to .bad");
+        fs::set_permissions(&bad, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&bad).unwrap(),
+            r#"["Keep SQL parameterized"]"#
+        );
+        rules.set(&["New rule".into()]).unwrap();
+        assert_eq!(Rules::at(path).list(), ["New rule"]);
     }
 }

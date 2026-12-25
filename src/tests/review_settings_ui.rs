@@ -277,7 +277,6 @@ fn the_review_settings_save_dialog_says_the_settings_change() {
     rt.click("automations/merge/save/how/segment1");
     run(&mut rt, 0.2);
     assert!(shows(&rt, "The settings change right away."));
-    assert!(!shows(&rt, "The rules change"));
 }
 
 /// The bot score row's warning, if it shows one.

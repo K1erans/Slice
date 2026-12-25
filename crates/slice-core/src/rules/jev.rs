@@ -375,7 +375,7 @@ pub(super) fn check(statements: &[JevStatement], snap: &Snapshot) -> Check {
 }
 
 /// Why one statement isn't met, or `None` when every chunk meets it. The last result for the statement counts.
-fn statement_unmet(statement: &JevStatement, snap: &Snapshot) -> Option<Reason> {
+pub fn statement_unmet(statement: &JevStatement, snap: &Snapshot) -> Option<Reason> {
     let text = &statement.statement;
     let state = snap
         .jev

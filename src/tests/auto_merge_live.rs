@@ -504,3 +504,48 @@ fn the_collaboration_row_shows_auto_merge_when_connected() {
     click(&mut rt, "sidebar/prs");
     assert_eq!(rt.state.route, Route::PullRequests(PrFilter::All));
 }
+
+#[test]
+fn a_second_failing_jev_statement_is_marked_failed_too() {
+    let rt = open(scenes::jev_both_fail);
+    let all = rt.elements();
+    let mark = |statement: &str| {
+        let i = all
+            .iter()
+            .position(|e| {
+                !e.exiting
+                    && e.text
+                        .as_deref()
+                        .is_some_and(|t| t.starts_with(&format!("“{statement}”:")))
+            })
+            .unwrap_or_else(|| panic!("no line for {statement}"));
+        let icon = &all[i - 1];
+        assert_eq!(icon.parent, all[i].parent, "the icon is the line's sibling");
+        (icon.text_color, icon.fill)
+    };
+    let first = mark("keeps card numbers out of logs");
+    let second = mark("retries a failed refund at most once");
+    assert_eq!(first, second, "both failing statements use the danger icon");
+}
+
+#[test]
+fn a_broken_review_settings_file_isnt_blamed_on_the_rules_file() {
+    use slice_core::rules::{self, SettingsFile};
+    let mut rt = open(scenes::mix);
+    let error = rules::parse_settings("version: 1\nsensitve: []\n").expect_err("a typo is refused");
+    rt.update(move |s, _| {
+        let q = &mut s.github.live.as_mut().unwrap().merge;
+        let settings = SettingsFile::Broken(error).or_device(Vec::new());
+        let file = q.file.clone().unwrap();
+        assert!(matches!(file, rules::RulesFile::Rules(_)));
+        for e in &mut q.entries {
+            e.decision = rules::decide(&file, &settings, &[], &e.snap);
+        }
+        q.settings = Some(settings);
+    });
+    run(&mut rt, 0.3);
+    assert!(entries(&rt).iter().all(|e| e.status() == Status::Blocked));
+    assert!(!shows(&rt, "Blocked until the rules file is fixed"));
+    assert!(shows(&rt, "Blocked until the review settings file is fixed"));
+    assert!(rt.find("queue/settings-broken").is_some());
+}

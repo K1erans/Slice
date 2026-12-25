@@ -288,11 +288,14 @@ pub(super) fn field_problem(s: &State, ed: &Editor, i: usize) -> Option<String> 
 }
 
 /// Why the shared rules file would refuse `c` (a bad glob, a template without one `{n}`, a minimum out of range),
-/// in slice-core's words. `None` for conditions the file can't spell: they are checked elsewhere.
+/// in slice-core's words. `None` for conditions the file can't spell or whose values need no glob/syntax check here.
 pub(super) fn refused(c: &Condition) -> Option<String> {
     let spelled = matches!(
         c,
-        Condition::LabelAbsent(_)
+        Condition::BaseBranch(_)
+            | Condition::BranchPattern(_)
+            | Condition::ChangedPaths(_)
+            | Condition::LabelAbsent(_)
             | Condition::OnlyTouches(_)
             | Condition::NeverTouches(_)
             | Condition::FilesAtMost(_)

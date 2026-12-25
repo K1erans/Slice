@@ -100,6 +100,7 @@ pub(super) fn begin_gathering(
     s: &State,
     target: &ReviewTarget,
     runner: &Runner,
+    instructions: Option<&str>,
 ) -> Result<JoinHandle<Result<Gathered, String>>, String> {
     let location = super::location_of(s, target).ok_or("Open a repository to write a guide.")?;
     let snapshot = s.local.target.clone();
@@ -162,7 +163,9 @@ pub(super) fn begin_gathering(
         tip,
         pr: pr.map(PrChange::subject),
         read_plan: s.settings.guide.read_plan,
-        instructions: s.settings.guide.instructions.clone(),
+        instructions: instructions
+            .map(str::to_owned)
+            .unwrap_or_else(|| s.settings.guide.instructions.clone()),
         runner: runner.clone(),
         store,
     };
@@ -370,14 +373,18 @@ pub(super) fn content_hash(files: &[FileDiff]) -> String {
 /// `gathered` prepared again when the card no longer says what would be sent: the runner or
 /// the standing instructions changed since.
 pub(super) fn refreshed(s: &State, gathered: &Gathered) -> Option<Gathered> {
-    let runner = &s.review_ui.real.as_ref()?.runner;
-    let instructions = &s.settings.guide.instructions;
+    let session = s.review_ui.real.as_ref()?;
+    let runner = &session.runner;
+    let instructions = session
+        .instructions
+        .as_deref()
+        .unwrap_or(&s.settings.guide.instructions);
     let o = &gathered.outgoing;
     if o.harness == runner.harness
         && o.model == runner.model
         && o.effort == runner.effort
         && o.place == runner.place
-        && gathered.instructions == *instructions
+        && gathered.instructions == instructions
     {
         return None;
     }
@@ -393,7 +400,7 @@ pub(super) fn refreshed(s: &State, gathered: &Gathered) -> Option<Gathered> {
         revision: gathered.revision.clone(),
         subject: gathered.subject.clone(),
         context: gathered.context.clone(),
-        instructions: instructions.clone(),
+        instructions: instructions.to_owned(),
         read_plan: gathered.read_plan,
         key: key_of(&outgoing),
         outgoing,

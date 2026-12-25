@@ -382,7 +382,7 @@ A chunk is a changed range widened to the block between blank lines around it, a
 - a chunk longer than 24,000 characters, naming the chunk;
 - a statement with nothing to read: "Jev has nothing to read for “…”";
 - more changed files than GitHub lists: "Too many changed files to read". Jev isn't asked;
-- on the App, more scores for one head than its Jev cache keeps (20,000, statements times chunks): "Jev can't read this much changed code at once (2100 chunks for 12 statements): leave it out with jev.skip in .github/slice-review.yml". Jev isn't asked, since each poll would buy the scores the last one pushed out.
+- on the App, more scores for one head than its Jev cache keeps (20,000, statements times chunks): "Jev can't read this much changed code at once (2100 chunks for 12 statements): leave it out with jev.skip in .github/slice-review.yml". Jev isn't asked, since a restart would buy again the scores the cache couldn't keep.
 
 Every Jev call asks the model `jev-1.16.0`, TypeSafe's long-term support release: the App, Slice's personal rules, and guided review. Scores are cached by statement, chunk text and model, so a new model asks again.
 

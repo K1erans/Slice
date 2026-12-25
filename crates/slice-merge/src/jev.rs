@@ -5,7 +5,8 @@
 //!
 //! [`JevServer::results`] never waits on Jev: scores already in the cache come back at once, the rest go to a worker
 //! thread and read as Pending until it finishes and wakes the poller. Scores are cached by
-//! [`slice_core::rules::jev::cache_key`] in `jev-cache.json`, so a restart doesn't pay for them again. Without a
+//! [`slice_core::rules::jev::cache_key`] in `jev-cache.json`, so a restart doesn't pay for them again. The worker also
+//! keeps each head's scores beside its chunks, so other heads filling the cache can't make it buy them twice. Without a
 //! usable key file every statement is Unavailable with [`NOT_SET_UP`]. A changed file Jev can't read (no diff, a diff
 //! that doesn't parse, no text from GitHub) that `jev.skip` doesn't leave out makes every statement Unreadable, with
 //! its path; so does a chunk longer than Jev reads ([`MAX_CODE`]), with its label. Files are picked and cut in
@@ -13,7 +14,7 @@
 //! for personal rules.
 //!
 //! A head whose statements × chunks are more scores than the cache keeps ([`cache::MAX_ENTRIES`]) is never scored:
-//! each pass would buy the scores evicted by the last. Its statements are Unreadable, saying how many of each.
+//! a restart would buy again the scores the cache dropped. Its statements are Unreadable, saying how many of each.
 //!
 //! A chunk Jev gave no score for (any failure but a refused key) isn't asked about again for [`RETRY_AFTER`]: its
 //! statement reads as Pending meanwhile, so a lasting failure costs one Jev call per ten minutes, not one per poll.
@@ -60,6 +61,8 @@ const MAX_REPLY: u64 = 1 << 20;
 const KEPT_HEADS: usize = 256;
 /// How long a chunk Jev gave no score for waits before it is asked about again.
 const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
+/// How often the cache is saved while one head's scores are being bought.
+const SAVE_EVERY: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 30 });
 
 /// One pull request's Jev work.
 #[derive(Clone, Copy, Debug)]
@@ -125,11 +128,16 @@ impl Shared {
 /// again.
 type HeadId = (String, String, String);
 
+/// One head's scores: statement -> each chunk's score, in the chunks' order; `None` for one not scored.
+type Scores = HashMap<String, Vec<Option<f64>>>;
+
 /// Each head's chunks once the worker has read its files, or the path of a file Jev can't read. Oldest dropped past
 /// [`KEPT_HEADS`].
 #[derive(Default)]
 struct Heads {
     chunks: HashMap<HeadId, Result<Vec<Chunk>, String>>,
+    /// What the worker scored or found in the cache for the heads in `chunks`.
+    scores: HashMap<HeadId, Scores>,
     order: VecDeque<HeadId>,
 }
 
@@ -239,8 +247,9 @@ impl JevServer {
             job.head.to_string(),
             format!("{}\0{}", job.base, paths.join("\0")),
         );
-        let known = lock(&running.shared.heads).chunks.get(&id).cloned();
-        // Whether a missing score is worth asking Jev for now.
+        let (known, held) = lock(&running.shared.heads).get(&id);
+        // Whether the worker has something to do: a missing score worth asking Jev for now, or a cached one to keep
+        // beside the head.
         let mut ask = false;
         let results = match known {
             None => {
@@ -260,18 +269,20 @@ impl JevServer {
                     .iter()
                     .map(|statement| {
                         let mut scores = Some(Vec::new());
-                        for c in &chunks {
-                            let key = cache_key(statement, &c.text, MODEL);
-                            match (cache.get(&key), scores.as_mut()) {
+                        for (i, c) in chunks.iter().enumerate() {
+                            let score = held.get(statement).and_then(|s| s[i]).or_else(|| {
+                                let key = cache_key(statement, &c.text, MODEL);
+                                let cached = cache.get(&key);
+                                ask |= cached.is_some() || !running.shared.failed_lately(&key);
+                                cached
+                            });
+                            match (score, scores.as_mut()) {
                                 (Some(score), Some(scores)) => scores.push(ChunkScore {
                                     chunk: c.label(),
                                     score,
                                 }),
                                 (Some(_), None) => {}
-                                (None, _) => {
-                                    scores = None;
-                                    ask |= !running.shared.failed_lately(&key);
-                                }
+                                (None, _) => scores = None,
                             }
                         }
                         JevResult {
@@ -340,13 +351,14 @@ impl Worker {
         }
     }
 
-    /// Reads the head's files if they aren't known yet and scores every chunk not in the cache. True when something
-    /// changed that the poller should look at: files read, new scores, or the key refused. Never true for failures
-    /// alone, so a failing Jev doesn't wake the poller into asking again in a loop.
+    /// Reads the head's files if they aren't known yet, scores every chunk neither held for the head nor in the cache,
+    /// and keeps the head's scores beside its chunks. True when something changed that the poller should look at: files
+    /// read, new scores, or the key refused. Never true for failures alone, so a failing Jev doesn't wake the poller
+    /// into asking again in a loop.
     fn work(&self, work: &Work) -> bool {
         let id = work.id.clone();
         let repo = &work.id.0;
-        let known = lock(&self.shared.heads).chunks.get(&id).cloned();
+        let (known, mut held) = lock(&self.shared.heads).get(&id);
         let mut news = false;
         let chunks = match known {
             Some(Ok(chunks)) => chunks,
@@ -360,7 +372,7 @@ impl Worker {
                     }
                     Read::Lasting(result) => result,
                 };
-                lock(&self.shared.heads).keep(id, chunks.clone());
+                lock(&self.shared.heads).keep(id.clone(), chunks.clone());
                 news = true;
                 match chunks {
                     Ok(chunks) => chunks,
@@ -368,21 +380,42 @@ impl Worker {
                 }
             }
         };
-        // The cache can't hold every score this head needs, so scoring it would buy evicted scores again each pass.
+        // The cache can't hold every score this head needs, so a restart would buy the evicted ones again.
         if beyond_cache(work.statements.len(), chunks.len()) {
             return news;
         }
+        for statement in &work.statements {
+            held.entry(statement.clone())
+                .or_insert_with(|| vec![None; chunks.len()]);
+        }
+        // Statements no longer asked about go once the head would hold more scores than the cache.
+        if beyond_cache(held.len(), chunks.len()) {
+            held.retain(|statement, _| work.statements.contains(statement));
+        }
         let mut scored = false;
+        let mut saved = Instant::now();
         'all: for statement in &work.statements {
-            for chunk in &chunks {
+            let Some(scores) = held.get_mut(statement) else {
+                continue;
+            };
+            for (chunk, kept) in chunks.iter().zip(scores) {
+                if kept.is_some() {
+                    continue;
+                }
                 let key = cache_key(statement, &chunk.text, MODEL);
-                if lock(&self.shared.cache).get(&key).is_some() || self.shared.failed_lately(&key) {
+                *kept = lock(&self.shared.cache).get(&key);
+                if kept.is_some() || self.shared.failed_lately(&key) {
                     continue;
                 }
                 match self.score(statement, &chunk.text) {
                     Ok(score) => {
+                        *kept = Some(score);
                         lock(&self.shared.cache).insert(key, score);
                         scored = true;
+                        if saved.elapsed() >= SAVE_EVERY {
+                            self.save();
+                            saved = Instant::now();
+                        }
                     }
                     Err(Failure::Refused) => {
                         eprintln!("slice-merge: {REFUSED}; Jev conditions wait until a restart");
@@ -401,13 +434,20 @@ impl Worker {
                 }
             }
         }
+        lock(&self.shared.heads).scores.insert(id, held);
         if scored {
-            if let Err(e) = lock(&self.shared.cache).save(&self.cache_path) {
-                eprintln!("slice-merge: {e}");
-            }
+            self.save();
             news = true;
         }
         news
+    }
+
+    /// Saves the cache from a copy, so the poller never waits for the disk.
+    fn save(&self) {
+        let cache = lock(&self.shared.cache).clone();
+        if let Err(e) = cache.save(&self.cache_path) {
+            eprintln!("slice-merge: {e}");
+        }
     }
 
     /// The chunks of every judged file ([`slice_core::rules::jev::read_chunks`]): a file GitHub has no text for, or a
@@ -476,6 +516,12 @@ impl Worker {
 }
 
 impl Heads {
+    /// What was read for `id`, and the scores kept for it.
+    fn get(&self, id: &HeadId) -> (Option<Result<Vec<Chunk>, String>>, Scores) {
+        let scores = self.scores.get(id).cloned().unwrap_or_default();
+        (self.chunks.get(id).cloned(), scores)
+    }
+
     fn keep(&mut self, id: HeadId, chunks: Result<Vec<Chunk>, String>) {
         if self.chunks.insert(id.clone(), chunks).is_none() {
             self.order.push_back(id);
@@ -483,6 +529,7 @@ impl Heads {
         while self.order.len() > KEPT_HEADS {
             if let Some(old) = self.order.pop_front() {
                 self.chunks.remove(&old);
+                self.scores.remove(&old);
             }
         }
     }

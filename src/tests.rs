@@ -490,14 +490,18 @@ mod review_settings_ui;
 mod automations_share;
 mod scenes;
 mod changes_diff;
+mod pr_diff;
 pub(crate) mod guide_engine;
 mod guide_frame;
+mod guide_lines;
 mod ai_tools;
 mod ai_rereview;
 pub(crate) mod ai_ui;
 mod history_ui;
 mod history_list;
 mod automations_conditions;
+pub(crate) mod autowiki_first;
+pub(crate) mod autowiki_update;
 
 #[test]
 fn history_rows_open_a_diff_focused_commit_that_steps_and_returns() {

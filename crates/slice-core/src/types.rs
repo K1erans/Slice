@@ -100,6 +100,9 @@ pub struct FileDiff {
     /// Blob for this side of a GitHub file change, when supplied.
     pub blob: Option<String>,
     pub path: String,
+    /// Old path before a rename, when Git or GitHub reported one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
     pub unified: String,
     /// The whole file after the change, when known: lets a diff expand the unchanged
     /// lines around its hunks (the text before the change is derived from it and the
@@ -112,6 +115,7 @@ impl FileDiff {
         Self {
             blob: None,
             path: path.into(),
+            previous: None,
             unified: unified.into(),
             head: None,
         }

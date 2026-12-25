@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 mod host_requests;
+mod wiki;
 
 const MAC: Platform = Platform {
     os: servers::Os::MacOs,

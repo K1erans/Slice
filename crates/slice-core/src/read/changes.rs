@@ -48,7 +48,7 @@ pub(super) fn status(root: &Path, stamp: &mut blake3::Hasher) -> Result<Status> 
             if denied {
                 unreadable.insert(path.to_owned());
             }
-            let diff = patches::added(path, content.as_deref(), &mut budget);
+            let diff = patches::added(path, content, &mut budget);
             // A staged deletion followed by recreating the file is reported
             // as two records but names just one path in the UI.
             if let Some(&i) = tracked.get(path) {
@@ -142,8 +142,11 @@ pub(super) fn digest_file(
     stamp: &mut blake3::Hasher,
     budget: usize,
 ) -> Result<Option<Vec<u8>>> {
-    Ok(digest_entry(root, path, stamp, budget, false)?.0)
+    Ok(digest_entry(root, path, stamp, budget, false)?.0.map(|(bytes, _)| bytes))
 }
+
+/// What was read of a file, and whether it was cut there.
+pub(super) type Content = (Vec<u8>, bool);
 
 // Worktree entries that this user cannot read (such as files a container wrote as root)
 // still participate in the freshness check by size and timestamps instead of blocking load.
@@ -152,7 +155,7 @@ fn digest_worktree_file(
     path: &str,
     stamp: &mut blake3::Hasher,
     budget: usize,
-) -> Result<(Option<Vec<u8>>, bool)> {
+) -> Result<(Option<Content>, bool)> {
     digest_entry(root, path, stamp, budget, true)
 }
 
@@ -162,7 +165,7 @@ fn digest_entry(
     stamp: &mut blake3::Hasher,
     budget: usize,
     allow_unreadable: bool,
-) -> Result<(Option<Vec<u8>>, bool)> {
+) -> Result<(Option<Content>, bool)> {
     let file = root.join(path);
     let error = |e| format!("Cannot inspect {path}. {e}");
     let metadata = match fs::symlink_metadata(&file) {
@@ -187,14 +190,19 @@ fn digest_entry(
         let link = fs::read_link(&file).map_err(error)?;
         let bytes = link.as_os_str().as_encoded_bytes();
         stamp.update(blake3::hash(bytes).as_bytes());
-        return Ok((Some(bytes.to_owned()), false));
+        return Ok((Some((bytes.to_owned(), false)), false));
     }
     if !metadata.is_file() {
         stamp.update(b"non-regular");
         return Ok((None, false));
     }
     let mut reader = match fs::File::open(file) {
-        Ok(reader) => reader,
+        Ok(reader) => {
+            // BLAKE3 hashes 64 KiB pieces much faster than the 8 KiB that `copy` reads by itself.
+            // Smaller files go without: with musl, allocating a buffer can cost more than it saves.
+            let large = metadata.len() > patches::FILE_BYTES as u64;
+            std::io::BufReader::with_capacity(if large { 64 * 1024 } else { 0 }, reader)
+        }
         Err(e) if allow_unreadable && e.kind() == std::io::ErrorKind::PermissionDenied => {
             let modified = metadata.modified().map_err(error)?;
             stamp.update(format!("unreadable {} {modified:?}", metadata.len()).as_bytes());
@@ -218,7 +226,7 @@ fn digest_entry(
             .map_err(error)?;
         digest.update(&bytes);
     }
-    std::io::copy(&mut reader, &mut digest).map_err(error)?;
+    let cut = std::io::copy(&mut reader, &mut digest).map_err(error)? > 0;
     stamp.update(digest.finalize().as_bytes());
-    Ok(((budget != 0).then_some(bytes), false))
+    Ok(((budget != 0).then_some((bytes, cut)), false))
 }

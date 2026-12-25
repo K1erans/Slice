@@ -128,6 +128,7 @@ fn work(
             &o.prompt,
             SCHEMA_VERSION,
         ),
+        change_key: String::new(),
         result: None,
     };
     let outcome = setup

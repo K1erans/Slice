@@ -2,7 +2,7 @@
 //! separate GitHub workspace with its own selected PR and action handlers.
 pub(crate) mod auto_merge;
 pub mod automations;
-mod controls;
+pub(crate) mod controls;
 mod file_list;
 pub(crate) mod memory_store;
 pub mod guided;
@@ -11,6 +11,7 @@ pub(crate) mod pending;
 mod progress;
 mod threads;
 mod tools;
+mod wiki_line;
 mod workspace;
 
 /// Review tools on the review page of local changes and a branch.
@@ -29,10 +30,11 @@ pub use tools::history::{scene_real_commits, scene_real_stack};
 pub(crate) use tools::history;
 pub(crate) use tools::scenes as tools_scenes;
 pub use open::{scene_checkout_warning, scene_merged, scene_open_row};
+pub use wiki_line::scene_wiki_line;
 #[cfg(test)]
 pub(crate) use workspace::send;
 #[cfg(test)]
-pub(crate) use workspace::REFRESH_SECS;
+pub(crate) use workspace::{Dialog, REFRESH_SECS, open};
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Kit, RadioGroup, RadioItem, TextArea, TextInput};
@@ -464,8 +466,7 @@ fn check_out(s: &mut State, number: u32, tx: &mut Tx) {
 // ---------------------------------------------------------------------------
 // View
 
-pub fn view(s: &State, filter: PrFilter, k: &Kit, layer: &mut Vec<El>) -> El {
-    controls::dialogs(s, k, layer);
+pub fn view(s: &State, filter: PrFilter, k: &Kit, _layer: &mut Vec<El>) -> El {
     let list = listed(s, filter);
     let current = shown(s, &list);
     let live = s.github.live.as_ref();
@@ -540,6 +541,31 @@ pub fn view(s: &State, filter: PrFilter, k: &Kit, layer: &mut Vec<El>) -> El {
 fn shown_for(s: &State, filter: PrFilter) -> Option<&PullRequest> {
     let list = listed(s, filter);
     shown(s, &list)
+}
+
+/// Whether the connected inbox is the open repository's. Slice holds the open repository's wiki, so another one's
+/// inbox has none to show.
+pub fn has_wiki(s: &State) -> bool {
+    let live = s.github.live.as_ref();
+    live.is_some_and(|live| s.local.location() == Some(&live.repo.location))
+}
+
+/// AutoWiki has the connected inbox's place.
+pub fn shows_wiki(s: &State) -> bool {
+    s.route == Route::AutoWiki && has_wiki(s)
+}
+
+/// AutoWiki below the connected inbox's toolbar and tabs.
+pub fn wiki(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
+    let error = s.github.error.as_ref().filter(|_| s.github.dialog.is_none());
+    col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(controls::toolbar(s, k))
+        .child(crate::views::sidebar::collaboration_tabs(s))
+        .children(error.map(|e| col().w_full().px(18.0).py(8.0).child(controls::error(e))))
+        .child(row().w_full().grow(1.0).min_h(0.0).min_w(0.0).child(crate::views::autowiki::view(s, k, layer)))
 }
 
 /// Keep sync neutral when a review action already has the accent.
@@ -995,6 +1021,7 @@ fn header(s: &State, p: &PullRequest, k: &Kit) -> El {
                 .child(status)
                 .child(actions),
         )
+        .children(wiki_line::view(s, p, k))
 }
 
 // ----- Conversation
@@ -1184,15 +1211,19 @@ fn files(s: &State, p: &PullRequest, k: &Kit) -> El {
 }
 
 /// One file of the PR, via the shared renderer, framed as a card. Its line numbers
-/// select lines to comment on; the composer opens under the range.
+/// select lines to comment on; the composer opens under the range. The lines are kept
+/// between frames, except in the file being commented on.
 fn file_diff(s: &State, number: u32, i: usize, f: &FileDiff, k: &Kit) -> El {
     use std::rc::Rc;
     let m = colors();
     let path = f.path.clone();
+    let scope = format!("prs/{number}/{path}");
     let draft = s.prs_ui.line_draft.as_ref().filter(|d| d.number == number && d.file == f.path);
+    // Lines being dragged over in this file.
+    let drag = s.diff_ui.drag.as_ref().filter(|d| d.scope == scope).map(|d| (d.side == crate::guide::Side::Additions, d.range()));
     let (open_path, pick_path) = (path.clone(), path.clone());
     let comments = super::diff::Comments {
-        scope: format!("prs/{number}/{path}"),
+        scope,
         open: Rc::new(move |s: &State| {
             s.prs_ui
                 .line_draft
@@ -1204,21 +1235,31 @@ fn file_diff(s: &State, number: u32, i: usize, f: &FileDiff, k: &Kit) -> El {
         composer: draft.map(|d| line_composer(s, d, k)),
     };
     let comments = progress::pr(s, number).is_none_or(|p| writable(s, p)).then_some(comments);
+    let key = format!("prs/{number}/file/{i}");
+    let body = format!("{key}/body");
+    let lines = if draft.is_some() {
+        super::diff::hunks_with(s, &body, f, s.diff_mode, comments, k)
+    } else {
+        // Kept, so typing a line comment doesn't build every other file again. The version
+        // must hold everything the lines show and every value their handlers capture.
+        let version = (super::diff::hunks_version(s, f, s.diff_mode), comments.is_some(), drag);
+        rune::memo::region_with(body.clone(), version, || super::diff::hunks_with(s, &body, f, s.diff_mode, comments, k))
+    };
     col()
-        .key(format!("prs/{number}/file/{i}/card"))
+        .key(format!("{key}/card"))
         .w_full()
         .min_w(0.0)
         .radius(size::RADIUS_LG)
         .border(1.0, m.border)
         .clip_rounded(size::RADIUS_LG)
-        .child(super::diff::file_diff_with(
-            s,
-            &format!("prs/{number}/file/{i}"),
-            f,
-            s.diff_mode,
-            comments,
-            k,
-        ))
+        .child(
+            col()
+                .key(key.clone())
+                .w_full()
+                .min_w(0.0)
+                .child(super::diff::file_header(&format!("{key}/header"), f, k))
+                .child(lines),
+        )
 }
 
 /// The composer under picked lines: which lines, the field, Cancel / Comment.

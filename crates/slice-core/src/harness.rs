@@ -9,7 +9,7 @@ use std::path::Path;
 use std::{sync::atomic::AtomicBool, time::Duration};
 
 mod process;
-pub use process::{FAILED, run, run_opening_browser, spawn};
+pub use process::{FAILED, fallback_bin_dirs, run, run_opening_browser, spawn};
 
 /// How long a status check may take.
 pub const CHECK: Duration = Duration::from_secs(20);
@@ -18,6 +18,7 @@ pub const SIGN_IN: Duration = Duration::from_secs(15 * 60);
 const CLAUDE_ERROR: &str =
     "Cannot verify Claude Code. Run claude auth status in a terminal, then try again.";
 
+/// Wiki pages on disk name these: adding or renaming one needs a new [`crate::wiki::VERSION`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Harness {
     Codex,

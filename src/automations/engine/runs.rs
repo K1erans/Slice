@@ -1,12 +1,12 @@
 //! The run queue: each run is one rule's actions on one pull request head, executed in order on its own worker
-//! thread. At most [`MAX_RUNNING`] run at once; the rest wait in order. Dropping [`Runs`] (Slice quitting) cancels
-//! every running action.
+//! thread. A run takes a place from [`Slots`]; the rest wait in order, and the next free place is theirs. Dropping
+//! [`Runs`] (Slice quitting) cancels every running action.
 
-use super::MAX_RUNNING;
 use crate::automations::store::Outcome;
 use crate::automations::work::{self, Ctx, Target};
 use crate::automations::{Action, Event, Rule};
 use crate::jobs::Trigger;
+use crate::slots::{Slot, Slots};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -44,8 +44,8 @@ struct Active {
     cancel: Arc<AtomicBool>,
     /// (action index, outcome) as the worker reports them.
     updates: mpsc::Receiver<(usize, Outcome)>,
-    /// Cancelled from here: its entries are already final and late updates are ignored. It still holds its slot
-    /// until its thread returns.
+    /// Cancelled from here: its entries are already final and late updates are ignored. Its thread holds its
+    /// slot until it returns.
     stopped: bool,
 }
 
@@ -104,9 +104,9 @@ impl Runs {
         gone
     }
 
-    /// Outcomes reported since the last poll, then starts queued runs while slots are free. Returns the updates and
-    /// whether a run finished.
-    pub fn poll(&mut self, worker: &Worker) -> (Vec<Update>, bool) {
+    /// Outcomes reported since the last poll, then starts queued runs while `slots` has a place for them. Returns
+    /// the updates and whether a run finished.
+    pub fn poll(&mut self, worker: &Worker, slots: &Slots) -> (Vec<Update>, bool) {
         let mut updates = Vec::new();
         let mut finished = false;
         self.active.retain(|a| {
@@ -126,10 +126,15 @@ impl Runs {
                 }
             }
         });
-        while self.active.len() < MAX_RUNNING
-            && let Some(run) = self.queue.pop_front()
-        {
-            self.active.push(start(run, worker.clone()));
+        while let Some(run) = self.queue.pop_front() {
+            let Some(slot) = slots.first() else {
+                self.queue.push_front(run);
+                break;
+            };
+            self.active.push(start(run, slot, worker.clone()));
+        }
+        if self.queue.is_empty() {
+            slots.first_done();
         }
         (updates, finished)
     }
@@ -147,7 +152,7 @@ fn clone(run: &Run) -> Run {
 }
 
 /// Runs the actions in order on a new thread. A failed action skips the rest; a cancelled one cancels the rest.
-fn start(run: Run, worker: Worker) -> Active {
+fn start(run: Run, slot: Slot, worker: Worker) -> Active {
     let cancel = Arc::new(AtomicBool::new(false));
     let (send, updates) = mpsc::channel();
     let (flag, ctx, target) = (cancel.clone(), run.ctx.clone(), run.target.clone());
@@ -157,6 +162,9 @@ fn start(run: Run, worker: Worker) -> Active {
         name: run.rule.name.clone(),
     };
     thread::spawn(move || {
+        let send = send;
+        // Declared after `send`, so the place is free before the run is seen to have ended.
+        let _slot = slot;
         let mut rest: Option<Outcome> = None;
         for (i, action) in actions.iter().enumerate() {
             if flag.load(Ordering::Acquire) {

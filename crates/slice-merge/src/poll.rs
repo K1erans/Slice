@@ -1,9 +1,9 @@
 //! AM-22 to AM-27: the poll-evaluate-act loop.
 //!
-//! Each pass lists the App's installations and their repositories, reads each repository ([`Reader::repo`], all
-//! conditional), and judges each open pull request again only when its evaluation key changed: its snapshot (with
-//! Jev's results), the rules file, the review settings file, or the repository's pause state. Unchanged pull requests
-//! cost nothing but 304s.
+//! Each pass lists the App's installations and their repositories, reads each repository that isn't archived
+//! ([`Reader::repo`], all conditional), and judges each open pull request again only when its evaluation key changed:
+//! its snapshot (with Jev's results), the rules file, the review settings file, or the repository's pause state.
+//! Unchanged pull requests cost nothing but 304s.
 //!
 //! Judging a pull request: [`decide`] -> post or update the `Slice merge` check run -> log the verdict when it changed
 //! -> when an automatic rule makes it Ready, read the pause file again, read the pull request again ([`read::recheck`])
@@ -70,6 +70,8 @@ const WAKE_GAP: Duration = Duration::from_secs(2);
 const UNKNOWN_RETRIES: usize = 3;
 /// How long a merge GitHub refused waits before it is sent again with nothing changed.
 const RETRY_REFUSED: Duration = Duration::from_secs(10 * 60);
+/// What Jev's results say on a pull request from a fork.
+const JEV_FORK: &str = "Jev doesn't score pull requests from forks";
 /// What Jev's results say when the pull request changes more files than GitHub lists.
 const TOO_MANY_FILES: &str = "more changed files than GitHub lists";
 
@@ -96,8 +98,11 @@ pub struct Poller {
     polled: HashMap<String, Instant>,
     /// Repositories polled again early because a merge cancelled others.
     cancelled: HashMap<String, Cancelled>,
-    /// `owner/name` -> installation, from the last full pass.
+    /// `owner/name` -> installation, from the last full pass; archived repositories are in `archived` instead.
     installations: HashMap<String, u64>,
+    /// `owner/name` -> installation of each archived repository. GitHub makes them read-only, so they aren't polled
+    /// and wakes for them are dropped until a full pass lists them unarchived.
+    archived: HashMap<String, u64>,
     /// (`owner/name`, number) -> what was last judged and done.
     prs: HashMap<(String, u64), Seen>,
     /// Where the last pass failed (a repository, or [`EVERY_REPO`]) -> the error text, logged once per change.
@@ -206,6 +211,7 @@ impl Poller {
             _sender: sender,
             _listener: listener,
             installations: HashMap::new(),
+            archived: HashMap::new(),
             prs: HashMap::new(),
             errors: HashMap::new(),
             limited: HashMap::new(),
@@ -214,7 +220,7 @@ impl Poller {
         })
     }
 
-    /// One pass over every installed repository, or only `only` (`owner/name`).
+    /// One pass over every installed repository that isn't archived, or only `only` (`owner/name`).
     pub fn poll_once(&mut self, only: Option<&str>) -> PollStats {
         let now = crate::now();
         let mut stats = PollStats::default();
@@ -312,6 +318,7 @@ impl Poller {
                 for wake in std::iter::once(first).chain(self.wake.try_iter()) {
                     let repo = match wake {
                         Wake::Repo(r) if self.installations.contains_key(&r) => r,
+                        Wake::Repo(r) if self.archived.contains_key(&r) => continue,
                         Wake::Repo(_) | Wake::All => EVERY_REPO.to_string(),
                     };
                     self.woken.insert(repo);
@@ -320,9 +327,10 @@ impl Poller {
         }
     }
 
-    /// Lists every installation's repositories into `self.installations`, forgetting repositories no longer installed.
-    /// An installation that can't be listed keeps the repositories it had, and when the App first saw heads is
-    /// forgotten only after a pass that listed every installation.
+    /// Lists every installation's repositories into `self.installations` and `self.archived`, forgetting what is
+    /// remembered about repositories no longer installed or archived since. An installation that can't be listed
+    /// keeps the repositories it had, and when the App first saw heads is forgotten only after a pass that listed
+    /// every installation.
     fn list_repos(&mut self, now: i64, stats: &mut PollStats) {
         let installations = match self.apps.installations(now) {
             Ok(i) => i,
@@ -336,6 +344,7 @@ impl Poller {
             }
         };
         let mut listed = HashMap::new();
+        let mut archived = HashMap::new();
         let mut trouble = vec![];
         let mut every_listed = true;
         for installation in &installations {
@@ -345,7 +354,13 @@ impl Poller {
             };
             match repos {
                 Ok(repos) => {
-                    listed.extend(repos.into_iter().map(|r| (r, installation.id)));
+                    for repo in repos {
+                        let to = match repo.archived {
+                            true => &mut archived,
+                            false => &mut listed,
+                        };
+                        to.insert(repo.full_name, installation.id);
+                    }
                 }
                 Err(e) => {
                     every_listed = false;
@@ -362,12 +377,16 @@ impl Poller {
                             installation.account
                         ));
                     }
-                    listed.extend(
-                        self.installations
-                            .iter()
-                            .filter(|(_, i)| **i == installation.id)
-                            .map(|(r, i)| (r.clone(), *i)),
-                    );
+                    for (from, to) in [
+                        (&self.installations, &mut listed),
+                        (&self.archived, &mut archived),
+                    ] {
+                        to.extend(
+                            from.iter()
+                                .filter(|(_, i)| **i == installation.id)
+                                .map(|(r, i)| (r.clone(), *i)),
+                        );
+                    }
                 }
             }
         }
@@ -379,11 +398,14 @@ impl Poller {
         // The heads file outlives a restart, `self.installations` doesn't: an installation that can't be listed
         // just after one would take its repositories' records with it.
         if every_listed {
-            self.heads.retain(|r, _| listed.contains_key(r));
+            // An archived repository's heads can't move, so its records still hold once it's unarchived.
+            self.heads
+                .retain(|r, _| listed.contains_key(r) || archived.contains_key(r));
         }
         self.errors
             .retain(|r, _| r == EVERY_REPO || r == HEADS_PLACE || listed.contains_key(r));
         self.installations = listed;
+        self.archived = archived;
     }
 
     fn poll_repo(&mut self, repo: &str, installation: u64, now: i64, stats: &mut PollStats) {
@@ -547,7 +569,8 @@ impl Poller {
 
     /// Jev's results for the statements of every shared rule that applies and asks Jev; none when no rule asks.
     /// Files the review settings skip are left out. `patches` are the head's changed files and `base` the commit
-    /// their diff starts from. Jev isn't asked while the changed files aren't all known: each statement is Pending,
+    /// their diff starts from. Jev isn't asked about a pull request from a fork, which no rule can merge: each
+    /// statement is Unavailable. Nor is it asked while the changed files aren't all known: each statement is Pending,
     /// or Unreadable when there are more than GitHub lists.
     fn jev_results(
         &self,
@@ -583,8 +606,9 @@ impl Poller {
         if statements.is_empty() {
             return vec![];
         }
-        if snap.files.is_none() {
+        if snap.fork || snap.files.is_none() {
             let state = match snap.too_many_files {
+                _ if snap.fork => JevState::Unavailable(JEV_FORK.into()),
                 true => JevState::Unreadable(TOO_MANY_FILES.into()),
                 false => JevState::Pending,
             };

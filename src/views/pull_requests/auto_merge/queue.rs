@@ -231,8 +231,7 @@ fn item(e: &Entry, expanded: bool, preview: bool, k: &Kit) -> El {
     block
 }
 
-pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    prs::controls::dialogs(s, k, layer);
+pub(crate) fn view(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
     let m = colors();
     let queue = &s.prs_ui.auto_merge.queue;
     let default = Rules::default();

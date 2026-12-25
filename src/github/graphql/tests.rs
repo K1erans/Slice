@@ -283,6 +283,26 @@ fn request_bodies_are_one_line_with_the_fragment() {
     assert!(!m["query"].as_str().unwrap().contains("fragment"));
 }
 
+/// GitHub works `mergeStateStatus` out per pull request, which makes the list slow.
+#[test]
+fn only_the_detail_asks_for_the_merge_state() {
+    let asks = |query, field: &str| {
+        let b = body(query, json!({}));
+        b["query"].as_str().unwrap().split(' ').any(|w| w == field)
+    };
+    assert!(asks(LIST, "mergeable") && !asks(LIST, "mergeStateStatus"));
+    assert!(asks(DETAIL, "mergeable") && asks(DETAIL, "mergeStateStatus"));
+    // So a row never says it can merge.
+    for (mergeable, status) in [
+        ("MERGEABLE", MergeStatus::Unknown),
+        ("UNKNOWN", MergeStatus::Unknown),
+        ("CONFLICTING", MergeStatus::Dirty),
+    ] {
+        let row = listed(json!({"mergeable": mergeable}));
+        assert_eq!(row.readiness.unwrap().status, status, "{mergeable}");
+    }
+}
+
 #[test]
 fn a_list_page_names_the_next_one_only_when_there_is_one() {
     let page =

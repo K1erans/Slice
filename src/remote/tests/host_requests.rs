@@ -424,6 +424,7 @@ fn replies_to_the_new_requests_beyond_their_limits_end_the_connection() {
         Response::Answer(slice_core::job::JobOutput {
             structured: None,
             text: "x".into(),
+            usage: None,
         }),
     );
 

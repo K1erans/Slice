@@ -58,6 +58,10 @@ pub struct JobRecord {
     pub finished: Option<u64>,
     /// `cache_key` of the request that produced `result`.
     pub key: String,
+    /// A pull request's guide: `key` had the title and description been blank. Empty for anything else, and in
+    /// records from before it.
+    #[serde(default)]
+    pub change_key: String,
     pub result: Option<serde_json::Value>,
 }
 
@@ -119,6 +123,19 @@ impl Store {
             return None;
         }
         serde_json::from_value(record.result?).ok()
+    }
+
+    /// The guide of a finished run whose request differed at most in the pull request's title and description, and
+    /// the key it was written with.
+    pub fn cached_change(&self, revision: &Revision, change_key: &str) -> Option<(Guide, String)> {
+        let record = self.get(revision, JobKind::Guide)?;
+        if change_key.is_empty()
+            || record.status != JobStatus::Done
+            || record.change_key != change_key
+        {
+            return None;
+        }
+        Some((serde_json::from_value(record.result?).ok()?, record.key))
     }
 
     pub fn set_doors(

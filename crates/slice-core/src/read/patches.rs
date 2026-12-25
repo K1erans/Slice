@@ -16,6 +16,7 @@ pub(super) const TOTAL_BYTES: usize = 2 * 1024 * 1024;
 const _: () = assert!(6 * TOTAL_BYTES + 4 * 1024 * 1024 <= crate::protocol::MAX_FRAME);
 const LARGE: &str = "Patch exceeds the preview limit. Inspect this change in Git.";
 const BINARY: &str = "Binary or non-UTF-8 file. No text preview.";
+const EMPTY: &str = "Empty file.";
 
 pub fn patch(root: &Path, sha: &str) -> Result<Vec<FileDiff>> {
     actions::commit_id(sha)?;
@@ -216,6 +217,7 @@ fn read(root: &Path, command: &[&str], tail: &[&str]) -> Result<Vec<FileDiff>> {
         }
         files.push(FileDiff {
             path: path.into(),
+            previous: status.starts_with('R').then(|| first.into()),
             unified,
             blob: None,
             head: None,
@@ -259,6 +261,8 @@ fn hunks(section: &str) -> &str {
         BINARY
     } else if let Some(start) = section.find("\nold mode ") {
         section[start + 1..].trim_end()
+    } else if section.contains("\nnew file mode ") {
+        EMPTY
     } else {
         "No text changes to display."
     }
@@ -295,23 +299,33 @@ fn fits(text: &str, budget: usize) -> bool {
         && text.lines().all(|line| line.len() <= 16 * 1024)
 }
 
-pub(super) fn added(path: &str, bytes: Option<&[u8]>, budget: &mut usize) -> FileDiff {
-    let Some(bytes) = bytes else {
+/// An untracked file's diff, reading as [`read`] gives it once the file is staged: staging alone
+/// must not look like an edit. A read cut by the preview limit stops one byte
+/// past the budget.
+pub(super) fn added(path: &str, content: Option<super::changes::Content>, budget: &mut usize) -> FileDiff {
+    let Some((bytes, cut)) = content else {
         return FileDiff::new(path, "Preview unavailable for this file.");
     };
-    let Ok(text) = std::str::from_utf8(bytes) else {
+    // First: a preview cut inside a character would hide it.
+    if bytes.contains(&0) {
         return FileDiff::new(path, BINARY);
+    }
+    let text = match std::str::from_utf8(&bytes) {
+        Ok(text) => text,
+        // Cut inside a character, not a file that isn't UTF-8.
+        Err(e) if cut && e.error_len().is_none() => {
+            return FileDiff::new(path, LARGE);
+        }
+        Err(_) => return FileDiff::new(path, BINARY),
     };
-    if text.contains('\0') {
-        return FileDiff::new(path, BINARY);
-    }
     if text.is_empty() {
-        return FileDiff::new(path, "Empty file.");
+        return FileDiff::new(path, EMPTY);
     }
-    if !fits(text, *budget) {
-        return FileDiff::new(path, LARGE);
-    }
-    let mut unified = format!("@@ -0,0 +1,{} @@\n", text.lines().count());
+    // Git leaves out a count of one.
+    let mut unified = match text.lines().count() {
+        1 => "@@ -0,0 +1 @@\n".to_owned(),
+        n => format!("@@ -0,0 +1,{n} @@\n"),
+    };
     for line in text.split_inclusive('\n') {
         unified.push('+');
         unified.push_str(line);
@@ -319,13 +333,13 @@ pub(super) fn added(path: &str, bytes: Option<&[u8]>, budget: &mut usize) -> Fil
     if !text.ends_with('\n') {
         unified.push_str("\n\\ No newline at end of file\n");
     }
-    let size = json_len(&unified);
-    if size > FILE_BYTES.min(*budget) {
+    if !fits(&unified, *budget) {
         return FileDiff::new(path, LARGE);
     }
-    *budget -= size;
+    *budget -= json_len(&unified);
     FileDiff {
         path: path.into(),
+        previous: None,
         unified,
         blob: None,
         head: None,

@@ -329,6 +329,8 @@ fn save(s: &mut State, tx: &mut Tx) {
         Err(e) => {
             if let Some(ed) = ui_mut(s).editor.as_mut() {
                 ed.error = Some(e);
+            } else {
+                s.toast(e, true, tx);
             }
         }
     }

@@ -7,6 +7,7 @@
 mod accounts;
 mod ai;
 mod automations;
+mod autowiki;
 mod app;
 mod connectors;
 mod github;
@@ -24,6 +25,7 @@ mod mock_guide;
 mod mock_autowiki;
 mod private_file;
 mod remote;
+mod slots;
 mod state;
 mod theme;
 mod ui;
@@ -96,6 +98,7 @@ fn main() {
     // ssh to use this one as a repository host. No GUI starts.
     if std::env::args_os().skip(1).eq(["--slice-server-stdio"]) {
         use slice_core::{harness::Tools, protocol::serve_stdio};
+        slice_core::wiki::copy::sweep_in_background();
         if let Err(e) = serve_stdio(Tools::system()) {
             eprintln!("slice: {e}");
             std::process::exit(1);
@@ -106,9 +109,13 @@ fn main() {
     if updates::start() { return; }
     rune::set_app_id(APP_ID);
     let scene = cfg!(debug_assertions) && std::env::args_os().any(|arg| arg == "--scene");
+    if !scene { slice_core::wiki::copy::sweep_in_background(); }
     rune::App::new(if scene { spec() } else { startup_spec() }).chrome(chrome()).on_quit(|s, _| {
         // The guide's memory first: a pull request's lives in its inbox record, which the inbox flush writes.
         views::review::job::remember::flush(s);
         views::pull_requests::flush(s);
+        views::autowiki::drafts::flush(s);
+        autowiki::first::quit(s);
+        autowiki::update::quit(s);
     }).run();
 }

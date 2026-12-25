@@ -12,6 +12,7 @@ mod commits;
 mod graphql;
 mod merge;
 pub(crate) mod merge_app;
+pub mod merged;
 
 pub use merge::{BotPost, Fetched, FilePatch, HeadFiles, PrRead, RULES_PATH, RulesRead, SaveHow, Saved};
 
@@ -141,8 +142,65 @@ fn run(mut cmd: Command, input: Option<Value>) -> Result<String> {
     String::from_utf8(out.stdout).map_err(|e| e.to_string())
 }
 
+fn gh_command() -> Command {
+    gh_command_with(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// Resolves `gh` on `path_env` first, then the standard user and Homebrew folders Finder omits
+/// (`slice_core::harness::fallback_bin_dirs`), and passes the extended `PATH` without clearing
+/// the rest of the environment.
+fn gh_command_with(
+    path_env: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Command {
+    use std::path::PathBuf;
+    let home = home.map(PathBuf::from);
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for dir in std::env::split_paths(path_env.unwrap_or_default())
+        .chain(slice_core::harness::fallback_bin_dirs(home.as_deref()))
+    {
+        if !dir.is_absolute() || paths.contains(&dir) {
+            continue;
+        }
+        paths.push(dir);
+    }
+    let exe = paths.iter().map(|dir| dir.join("gh")).find(|p| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            if !p.metadata().is_ok_and(|m| m.is_file()) {
+                return false;
+            }
+            let Ok(c_path) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+                return false;
+            };
+            unsafe extern "C" {
+                fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            const X_OK: std::ffi::c_int = 1;
+            // SAFETY: `c_path` is a NUL-terminated path and `access` only queries permissions.
+            unsafe { access(c_path.as_ptr(), X_OK) == 0 }
+        }
+        #[cfg(not(unix))]
+        {
+            p.is_file()
+        }
+    });
+    let mut cmd = match exe {
+        Some(path) => Command::new(path),
+        None => Command::new("gh"),
+    };
+    if let Ok(joined) = std::env::join_paths(&paths) {
+        cmd.env("PATH", joined);
+    }
+    cmd
+}
+
 fn api(method: &str, endpoint: &str, body: Option<Value>, pages: bool) -> Result<Value> {
-    let mut cmd = Command::new("gh");
+    let mut cmd = gh_command();
     cmd.args(["api", "--hostname", "github.com", "--method", method, endpoint]);
     if pages {
         cmd.args(["--paginate", "--slurp"]);
@@ -186,6 +244,7 @@ fn files(endpoint: &str) -> Result<Vec<FileDiff>> {
         .map(|f| {
             let mut file = FileDiff::new(&required(f, "filename")?, f["patch"].as_str().unwrap_or(""));
             file.blob = f["sha"].as_str().map(str::to_owned);
+            file.previous = f["previous_filename"].as_str().map(str::to_owned);
             Ok(file)
         })
         .collect()
@@ -206,7 +265,33 @@ fn together<A: Send, B: Send, C: Send>(
     })
 }
 
-fn slug(url: &str) -> Result<String> {
+/// [`Repo::detail`]'s reads put together, with errors in that order. `meta` gives the REST pull request as it was after
+/// the files were read: the last check that they are of the head and base GraphQL named.
+fn whole(
+    n: u32,
+    (mut pr, sha, changed): (PullRequest, String, Option<u64>),
+    files: Result<Vec<FileDiff>>,
+    comments: Result<Vec<Value>>,
+    reviews: Result<Vec<Value>>,
+    meta: impl FnOnce() -> Result<Value>,
+) -> Result<(PullRequest, String)> {
+    pr.files = files?;
+    if changed.is_some_and(|count| count != pr.files.len() as u64) {
+        return Err("GitHub returned an incomplete file list. Review this PR on GitHub.".into());
+    }
+    // Inline review comments live in `threads`; the timeline keeps the rest.
+    let mut feed = comments?;
+    feed.extend(reviews?);
+    feed.sort_by(|a, b| timestamp(a).cmp(timestamp(b)));
+    pr.comments = feed.iter().filter_map(comment).collect();
+    let meta = meta()?;
+    if number(&meta)? != n || meta["head"]["sha"] != sha.as_str() || meta["base"]["ref"] != pr.base.as_str() {
+        return Err("This pull request changed while loading. Refresh to load the latest version.".into());
+    }
+    Ok((pr, sha))
+}
+
+pub(crate) fn slug(url: &str) -> Result<String> {
     let error = "Choose a Git checkout with a github.com origin (HTTPS or SSH).";
     let rest = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
         .into_iter()
@@ -242,18 +327,52 @@ fn number(v: &Value) -> Result<u32> {
 fn login() -> Result<String> {
     required(&get("user")?, "login")
 }
+
+/// The GraphQL variables naming repository `name` (`owner/name`).
+fn variables(name: &str) -> Value {
+    let (owner, name) = name.split_once('/').unwrap_or((name, ""));
+    json!({"owner":owner,"name":name})
+}
+
+/// Every page of repository `name`'s open PRs, as GitHub sent them.
+fn list_pages(name: &str) -> Result<Vec<Value>> {
+    let mut pages = vec![];
+    let mut vars = variables(name);
+    for _ in 0..25 {
+        let data = read(graphql::LIST, vars.clone())?;
+        let next = graphql::next_page(&data);
+        pages.push(data);
+        match next {
+            Some(cursor) if vars["after"] != cursor.as_str() => vars["after"] = json!(cursor),
+            _ => break,
+        }
+    }
+    Ok(pages)
+}
+
+/// The PRs in `pages`, in order, as `login` sees them.
+fn listed(pages: &[Value], login: &str) -> Result<Vec<PullRequest>> {
+    let mut prs = vec![];
+    for page in pages {
+        prs.extend(graphql::list(page, login)?);
+    }
+    Ok(prs)
+}
 pub use slice_core::initials;
 
 impl Repo {
     /// Reads the checkout on its own machine, which also canonicalizes its path there.
-    /// A host whose connection was lost is reconnected first.
-    pub fn connect(location: Location) -> Result<(Self, Vec<PullRequest>)> {
+    /// A host whose connection was lost is reconnected first. With the open PRs and the default branch, as
+    /// [`Repo::list`] gives them.
+    pub fn connect(location: Location) -> Result<(Self, Vec<PullRequest>, Option<merged::Head>)> {
         let backend = location.backend();
         backend.connect()?;
         let checkout = backend.checkout(location.path())?;
         let name = slug(&checkout.origin)?;
-        let login = login()?;
-        let info = get(&format!("repos/{name}"))?;
+        // Together, not in turn. Errors are taken in this order, whichever read ends first.
+        let endpoint = format!("repos/{name}");
+        let (login, info, pages) = together(login, || get(&endpoint), || list_pages(&name));
+        let (login, info) = (login?, info?);
         if !required(&info, "full_name")?.eq_ignore_ascii_case(&name) {
             return Err("The repository moved. Update origin first.".into());
         }
@@ -277,24 +396,26 @@ impl Repo {
             base: required(&info, "default_branch")?,
             methods,
         };
-        let prs = repo.list()?;
-        Ok((repo, prs))
+        let pages = pages?;
+        let head = pages.first().and_then(merged::Head::of);
+        let prs = listed(&pages, &repo.login)?;
+        Ok((repo, prs, head))
     }
 
-    /// The open PRs, newest first, with checks and readiness: one GraphQL request per 40
-    /// PRs (up to 1,000), no Git.
-    pub fn list(&self) -> Result<Vec<PullRequest>> {
-        let mut prs = vec![];
-        let mut vars = self.variables(None);
-        for _ in 0..25 {
-            let data = read(graphql::LIST, vars.clone())?;
-            prs.extend(graphql::list(&data, &self.login)?);
-            match graphql::next_page(&data) {
-                Some(cursor) if vars["after"] != cursor.as_str() => vars["after"] = json!(cursor),
-                _ => break,
-            }
-        }
-        Ok(prs)
+    /// The open PRs, newest first, with checks: one GraphQL request per 40 PRs (up to 1,000), no Git. Whether each can
+    /// merge comes with its detail. And where the default branch was when the read began, if GitHub said.
+    pub fn list(&self) -> Result<(Vec<PullRequest>, Option<merged::Head>)> {
+        let pages = list_pages(&self.name)?;
+        let head = pages.first().and_then(merged::Head::of);
+        Ok((listed(&pages, &self.login)?, head))
+    }
+
+    /// Where the default branch is, if GitHub says: one small request.
+    pub fn head(&self) -> Result<Option<merged::Head>> {
+        Ok(merged::Head::of(&read(
+            graphql::DEFAULT_BRANCH,
+            self.variables(None),
+        )?))
     }
 
     pub fn url(&self, n: u32) -> String {
@@ -302,8 +423,7 @@ impl Repo {
     }
 
     fn variables(&self, n: Option<u32>) -> Value {
-        let (owner, name) = self.name.split_once('/').unwrap_or((&self.name, ""));
-        let mut vars = json!({"owner":owner,"name":name});
+        let mut vars = variables(&self.name);
         if let Some(n) = n {
             vars["n"] = json!(n);
         }
@@ -314,9 +434,8 @@ impl Repo {
     /// from GraphQL; files, top-level comments and review verdicts from REST. Fails if the
     /// head moved while reading.
     pub fn detail(&self, n: u32) -> Result<(PullRequest, String)> {
-        let data = read(graphql::DETAIL, self.variables(Some(n)))?;
-        let (mut pr, sha, changed) = graphql::detail(&data, &self.login, n)?;
         let endpoint = format!("repos/{}/pulls/{n}", self.name);
+        let first = self.summary_of(n)?;
         // Together, not in turn: the head check below covers all three, so it stays last. Errors
         // are taken in this order, whichever read ends first.
         let (files, comments, reviews) = together(
@@ -324,20 +443,36 @@ impl Repo {
             || list(&format!("repos/{}/issues/{n}/comments", self.name)),
             || list(&format!("{endpoint}/reviews")),
         );
-        pr.files = files?;
-        if changed.is_some_and(|count| count != pr.files.len() as u64) {
-            return Err("GitHub returned an incomplete file list. Review this PR on GitHub.".into());
+        whole(n, first, files, comments, reviews, || get(&endpoint))
+    }
+
+    /// [`Repo::detail`] for a PR whose list row named `head` and `base` before this call: all reads start at once.
+    /// The files belong to them because GitHub named the same two before the files (the row) and after them (the
+    /// check, which starts when the files end). GraphQL can answer on either side of the files, so when it names others
+    /// the files are read again, and checked again, as `detail` does.
+    pub fn detail_listed(&self, n: u32, head: &str, base: &str) -> Result<(PullRequest, String)> {
+        let endpoint = format!("repos/{}/pulls/{n}", self.name);
+        let ((first, checked), comments, reviews) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| self.summary_of(n));
+            let (checked, comments, reviews) = together(
+                || files(&endpoint).map(|files| (files, get(&endpoint))),
+                || list(&format!("repos/{}/issues/{n}/comments", self.name)),
+                || list(&format!("{endpoint}/reviews")),
+            );
+            let first = first.join().unwrap_or_else(|_| Err("GitHub worker stopped.".into()));
+            ((first, checked), comments, reviews)
+        });
+        let first = first?;
+        if first.1 != head || first.0.base != base {
+            return whole(n, first, files(&endpoint), comments, reviews, || get(&endpoint));
         }
-        // Inline review comments live in `threads`; the timeline keeps the rest.
-        let mut feed = comments?;
-        feed.extend(reviews?);
-        feed.sort_by(|a, b| timestamp(a).cmp(timestamp(b)));
-        pr.comments = feed.iter().filter_map(comment).collect();
-        let meta = get(&endpoint)?;
-        if number(&meta)? != n || meta["head"]["sha"] != sha.as_str() || meta["base"]["ref"] != pr.base.as_str() {
-            return Err("This pull request changed while loading. Refresh to load the latest version.".into());
-        }
-        Ok((pr, sha))
+        let (files, meta) = checked?;
+        whole(n, first, Ok(files), comments, reviews, || meta)
+    }
+
+    /// What GraphQL gives of PR `n`, its head sha and how many files it changes.
+    pub fn summary_of(&self, n: u32) -> Result<(PullRequest, String, Option<u64>)> {
+        graphql::detail(&read(graphql::DETAIL, self.variables(Some(n)))?, &self.login, n)
     }
 
     /// PR `n`'s changed files with their patches, as [`Repo::detail`] reads them, at head commit `head`. REST GETs
@@ -838,5 +973,52 @@ mod tests {
             body,
             json!({"body":"@file\ntext","path":"a b.rs","commit_id":"a1","line":6,"side":"LEFT","start_line":4,"start_side":"LEFT"})
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_falls_back_to_user_and_homebrew_paths_after_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let local_bin = home.join(".local/bin");
+        let path_bin = tmp.path().join("path-bin");
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&path_bin).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let make_gh = |dir: &std::path::Path| {
+            let p = dir.join("gh");
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let fallback_gh = make_gh(&local_bin);
+        let cmd = gh_command_with(Some(empty.as_os_str()), Some(home.as_os_str()));
+        assert_eq!(cmd.get_program(), fallback_gh.as_os_str());
+        let env_path = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .and_then(|(_, v)| v)
+            .expect("extended PATH");
+        let dirs: Vec<std::path::PathBuf> = std::env::split_paths(env_path).collect();
+        assert!(dirs.contains(&local_bin));
+        assert!(dirs.contains(&std::path::PathBuf::from("/opt/homebrew/bin")));
+        let path_gh = make_gh(&path_bin);
+        let cmd = gh_command_with(Some(path_bin.as_os_str()), Some(home.as_os_str()));
+        assert_eq!(cmd.get_program(), path_gh.as_os_str(), "PATH wins over fallback");
+        // A file with no execute bits is unconditionally rejected in favor of fallback_gh.
+        std::fs::set_permissions(&path_gh, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let cmd = gh_command_with(Some(path_bin.as_os_str()), Some(home.as_os_str()));
+        assert_eq!(cmd.get_program(), fallback_gh.as_os_str());
+        // A file executable only by others (0641) is skipped whenever the OS refuses execution.
+        std::fs::set_permissions(&path_gh, std::fs::Permissions::from_mode(0o641)).unwrap();
+        let can_exec = Command::new(&path_gh).output().is_ok();
+        let cmd = gh_command_with(Some(path_bin.as_os_str()), Some(home.as_os_str()));
+        if can_exec {
+            assert_eq!(cmd.get_program(), path_gh.as_os_str());
+        } else {
+            assert_eq!(cmd.get_program(), fallback_gh.as_os_str());
+        }
     }
 }

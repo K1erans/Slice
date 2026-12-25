@@ -304,7 +304,7 @@ fn info_installations_and_repos_follow_every_page() {
         "GET",
         "/installation/repositories?per_page=100&page=2",
         200,
-        json!({"total_count": 2, "repositories": [{"full_name": "acme/two"}]}),
+        json!({"total_count": 2, "repositories": [{"full_name": "acme/two", "archived": true}]}),
     );
     let apps = apps(&fake);
     assert_eq!(
@@ -327,7 +327,15 @@ fn info_installations_and_repos_follow_every_page() {
             }
         ]
     );
-    assert_eq!(apps.repos(1, NOW).unwrap(), vec!["acme/one", "acme/two"]);
+    let repo = |name: &str, archived| Repo {
+        full_name: name.into(),
+        archived,
+    };
+    assert_eq!(
+        apps.repos(1, NOW).unwrap(),
+        vec![repo("acme/one", false), repo("acme/two", true)],
+        "a listing that doesn't say isn't archived"
+    );
     let repo_reads = fake.requests_to("GET", "/installation/repositories");
     assert_eq!(repo_reads[0].header("authorization"), Some("token ghs_a"));
 }
@@ -363,7 +371,9 @@ fn check_fake() -> FakeGithub {
     token_route(&fake, 2, "ghs_b", "2025-12-17T20:33:20Z");
     fake.route_with("GET", "/installation/repositories", |req| {
         let repos = match req.header("authorization") {
-            Some("token ghs_a") => json!([{"full_name": "acme/one"}, {"full_name": "acme/two"}]),
+            Some("token ghs_a") => {
+                json!([{"full_name": "acme/one"}, {"full_name": "acme/two", "archived": true}])
+            }
             _ => json!([]),
         };
         Response::json(200, json!({"repositories": repos}))
@@ -372,7 +382,7 @@ fn check_fake() -> FakeGithub {
 }
 
 #[test]
-fn check_lists_each_installation_and_its_repositories() {
+fn check_lists_each_installation_and_its_repositories_archived_ones_too() {
     let fake = check_fake();
     let dir = tempfile::tempdir().unwrap();
     let text = check(&config(dir.path(), &fake.url), NOW).unwrap();

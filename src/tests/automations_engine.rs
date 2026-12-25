@@ -2,13 +2,14 @@
 //! run queue and its cap, cancel on new commits, door waits, the files cache and the off-page refresh. Actions run on
 //! a fake worker (`Runtime.worker`), so no harness starts.
 use super::*;
-use crate::automations::engine::{self, MAX_RUNNING};
+use crate::automations::engine;
 use crate::automations::eval::Verdict;
 use crate::automations::store::{Outcome, Rules};
 use crate::automations::work::Target;
 use crate::automations::{Action, Condition, Event, Job, Rule};
 use crate::guide::DoorKind;
 use crate::jobs::Trigger;
+use crate::slots::MAX_RUNNING;
 use crate::state::Route;
 use crate::views::pull_requests::REFRESH_SECS;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -284,6 +285,85 @@ fn pushed(opened: Opened) {
     assert!(fake.calls().is_empty(), "a restart remembers what ran");
     assert_eq!(done(&rt.state), 1);
     fs::remove_file("changed").unwrap();
+}
+
+one!(
+    a_review_asked_for_again_starts_its_event,
+    asked_again_before_the_list
+);
+one!(
+    a_review_asked_for_again_after_a_failed_reload_starts_its_event,
+    asked_again_after_the_list
+);
+
+/// PR #42 without a review request, as GitHub returns it once the review is in.
+fn reviewed(op: &str) {
+    let mut reply = match op {
+        "PullRequest" => detail_reply(),
+        _ => list_reply(),
+    };
+    let repo = &mut reply["data"]["repository"];
+    let pr = match op {
+        "PullRequest" => &mut repo["pullRequest"],
+        _ => &mut repo["pullRequests"]["nodes"][0],
+    };
+    pr["reviewRequests"] = json!({"nodes": []});
+    gql(op, reply);
+}
+
+/// Connects with a ReviewRequested rule on, PR #42 already asking.
+fn asked(rt: &mut Runtime<State>) -> Fake {
+    let fake = Fake::install(rt);
+    connect(rt);
+    save(rt, vec![rule("asked", Event::ReviewRequested, vec![])]);
+    tick(rt);
+    assert!(fake.calls().is_empty(), "a baseline");
+    fake
+}
+
+fn submit_review(rt: &mut Runtime<State>) {
+    let review = github::Action::Review {
+        event: "COMMENT",
+        body: "Review".into(),
+        comments: vec![],
+    };
+    rt.update(|s, tx| crate::views::pull_requests::send(s, 42, review, tx));
+    settle(rt);
+}
+
+/// The review answers its request, and another comes before the list is read: the reload saw the first one gone, so
+/// the rule runs, without waiting for a refresh interval. A new pull request in that list starts its event too.
+fn asked_again_before_the_list(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = asked(&mut rt);
+    reviewed("PullRequest");
+    list(vec![row(8, "s8", |_| {})]);
+    submit_review(&mut rt);
+    wait(&mut rt, "both review requests", |s| done(s) == 2);
+    let mut heads = fake.heads();
+    heads.sort();
+    assert_eq!(heads, [(8, "s8".into()), (42, "abc".into())]);
+}
+
+/// The reload fails, so only the list read after it sees the request gone: one made before the next tick still counts.
+fn asked_again_after_the_list(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = asked(&mut rt);
+    fs::remove_file("gql/PullRequest.json").unwrap();
+    reviewed("PullRequests");
+    submit_review(&mut rt);
+    let until = Instant::now() + Duration::from_secs(10);
+    while rt.state.github.refreshing() {
+        assert!(Instant::now() < until, "stuck waiting for the list");
+        std::thread::sleep(Duration::from_millis(5));
+        rt.frame(0.01);
+    }
+    assert!(fake.calls().is_empty());
+    gql("PullRequest", detail_reply());
+    list(vec![]);
+    tick(&mut rt);
+    wait(&mut rt, "the review request", |s| done(s) == 1);
+    assert_eq!(fake.heads(), [(42, "abc".into())]);
 }
 
 one!(list_changes_start_their_events, list_events);
@@ -583,6 +663,20 @@ fn off_page(opened: Opened) {
         refreshes(&mut rt),
         "an enabled rule keeps the refresh running"
     );
+}
+
+one!(a_push_runs_a_rule_while_the_window_is_hidden, hidden_push);
+
+/// The refresh pauses in a hidden window only without an enabled rule, so a push still starts one there.
+fn hidden_push(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = Fake::install(&mut rt);
+    connect(&mut rt);
+    save(&mut rt, vec![rule("push", Event::Pushed, vec![])]);
+    rt.set_live_visible(false);
+    push(&mut rt);
+    wait(&mut rt, "the push to run its rule", |s| done(s) == 1);
+    assert_eq!(fake.heads(), [(42, "def".into())]);
 }
 
 one!(preview_and_saved_rules, preview);
@@ -1231,4 +1325,140 @@ fn merged_while_waiting(opened: Opened) {
     assert!(fake.calls().is_empty(), "{:?}", fake.heads());
     assert_eq!(done(&rt.state), 0);
     fs::remove_file("changed").unwrap();
+}
+
+one!(a_queued_run_goes_before_a_wiki_page, before_wiki);
+
+/// Both places are taken by wiki pages: the run queues, and gets the next free place before a page that waited longer.
+fn before_wiki(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = Fake::held(&mut rt);
+    connect(&mut rt);
+    save(&mut rt, vec![rule("push", Event::Pushed, vec![])]);
+    let slots = rt.state.local.slots.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (one, two) = (slots.wait(&cancel).unwrap(), slots.wait(&cancel).unwrap());
+    let (send, page) = std::sync::mpsc::channel();
+    let flag = cancel.clone();
+    std::thread::spawn(move || send.send(slots.wait(&flag)));
+    push(&mut rt);
+    assert_eq!(count(&rt.state, &Outcome::Queued), 1);
+    drop(one);
+    wait(&mut rt, "the run", |s| count(s, &Outcome::Running) == 1);
+    assert!(page.try_recv().is_err(), "the page still waits");
+    drop(two);
+    assert!(page.recv_timeout(Duration::from_secs(10)).unwrap().is_some());
+    fake.release();
+    wait(&mut rt, "the run to finish", |s| done(s) == 1);
+    fs::remove_file("changed").unwrap();
+}
+
+one!(old_paths_of_renamed_files_count, old_paths);
+
+fn old_paths(opened: Opened) {
+    use crate::automations::risk::Tier;
+    let mut rt = opened.rt;
+    let fake = Fake::install(&mut rt);
+    let files = "rest/repos_test_project_pulls_42_files_per_page_100.json";
+    fs::create_dir_all("rest").unwrap();
+    // Control: the file edited in place.
+    fs::write(
+        files,
+        r#"[[{"filename":"src/auth/a.rs","status":"modified","patch":"@@ -1 +1 @@\n-old\n+new"}]]"#,
+    )
+    .unwrap();
+    connect(&mut rt);
+    let never = || vec![Condition::NeverTouches(vec!["src/auth/**".into()])];
+    rt.update(|s, _| {
+        let rules = vec![rule("never", Event::Pushed, never())];
+        let sensitive = vec!["**/auth/**".into()];
+        engine::save_rules(
+            s,
+            Rules {
+                rules,
+                sensitive,
+                merge: Vec::new(),
+                shares: Vec::new(),
+            },
+        )
+        .unwrap()
+    });
+    tick(&mut rt);
+    let verdicts = |rt: &mut Runtime<State>| {
+        rt.update(engine::want_files);
+        wait(rt, "changed files", |s| {
+            let head = &s
+                .github
+                .live
+                .as_ref()
+                .unwrap()
+                .prs
+                .iter()
+                .find(|p| p.number == 42)
+                .unwrap()
+                .head_sha;
+            engine::files_for_test(s, 42, head).is_some()
+        });
+        [
+            never(),
+            vec![Condition::ChangedPaths(vec!["src/auth/**".into()])],
+            vec![Condition::RiskTier(vec![Tier::Full])],
+        ]
+        .map(|c| {
+            matches!(
+                engine::preview(&rt.state, &rule("p", Event::Opened, c))[..],
+                [(42, Verdict::Match(_))]
+            )
+        })
+    };
+    assert_eq!(verdicts(&mut rt), [false, true, true], "control: in place");
+    // The push moves the same file out of src/auth.
+    fs::write(
+        files,
+        r#"[[{"filename":"src/util/a.rs","previous_filename":"src/auth/a.rs","status":"renamed","patch":"@@ -1 +1 @@\n-old\n+new"}]]"#,
+    )
+    .unwrap();
+    push(&mut rt);
+    run(&mut rt, 0.5);
+    let got = verdicts(&mut rt);
+    let ran = fake.calls().len();
+    fs::remove_file("changed").unwrap();
+    assert_eq!(
+        (got, ran),
+        ([false, true, true], 0),
+        "[never touches, changed paths, tier Full] match, and runs of the Never touches rule"
+    );
+}
+
+one!(unreadable_automations_files_are_never_overwritten, unreadable_store_files);
+
+fn unreadable_store_files(opened: Opened) {
+    let mut rt = opened.rt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    rt.state.automations.dir = Some(dir.clone());
+    let repo_dir = crate::automations::store::repo_dir(&dir, "test/project");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let rules_path = repo_dir.join("rules.json");
+    let ledger_path = repo_dir.join("ledger.json");
+    // Directories at the file paths produce deterministic I/O errors regardless of process privileges.
+    fs::create_dir(&rules_path).unwrap();
+    fs::create_dir(&ledger_path).unwrap();
+
+    connect(&mut rt);
+    tick(&mut rt);
+    let mut err = Ok(());
+    rt.update(|s, _| err = engine::save_rules(s, Rules::default()));
+    assert!(err.is_err(), "save_rules refuses to overwrite unreadable rules.json");
+    assert!(rules_path.is_dir(), "rules.json stays untouched");
+    assert!(ledger_path.is_dir(), "ledger.json stays untouched");
+    assert!(!repo_dir.join("rules.json.bad").exists());
+    assert!(!repo_dir.join("ledger.json.bad").exists());
+
+    // Once the user moves/removes the unreadable rules.json, saving resumes without reconnecting.
+    fs::remove_dir(&rules_path).unwrap();
+    let mut ok = Err(String::new());
+    rt.update(|s, _| ok = engine::save_rules(s, Rules::default()));
+    assert!(ok.is_ok(), "save_rules resumes after rules.json is cleared: {ok:?}");
+    assert!(rules_path.is_file());
 }

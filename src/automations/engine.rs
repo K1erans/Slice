@@ -1,5 +1,5 @@
 //! Runs automations for the connected inbox: detects events on each refresh, evaluates rules, queues and runs their
-//! actions (at most `MAX_RUNNING` jobs at once), and keeps the ledger and run log.
+//! actions (in the places of [`crate::slots`]), and keeps the ledger and run log.
 //!
 //! The connected repository's rules and ledger load when its inbox connects. After every inbox list is applied,
 //! [`refreshed`] diffs it against the ledger's `seen`, cancels runs on heads that moved, and evaluates each enabled
@@ -25,9 +25,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use runs::Worker;
 
-/// Automatic jobs running at once across repositories; the rest wait in order.
-pub const MAX_RUNNING: usize = 2;
-
 /// Seconds between checks of the job store for doors that waiting rules need.
 const DOORS_EVERY: f64 = 2.0;
 /// Seconds between looks at running jobs.
@@ -41,8 +38,8 @@ pub struct Runtime {
     rules: store::Rules,
     /// The connected repository's ledger. `None` while no inbox is connected.
     repo: Option<Repo>,
-    /// Changed files per (pull request, head). An entry without files is being read.
-    files: HashMap<(u32, String), Option<Vec<Changed>>>,
+    /// Changed files and renamed old paths per (pull request, head). `None` while being read.
+    files: HashMap<(u32, String), Option<(Vec<Changed>, Vec<String>)>>,
     reads: Vec<mpsc::Receiver<FilesRead>>,
     runs: runs::Runs,
     /// When waiting rules next look for doors in the job store.
@@ -63,10 +60,14 @@ struct Repo {
     /// `None`: no config folder, nothing persists.
     dir: Option<PathBuf>,
     ledger: Ledger,
+    /// Non-`None` when `rules.json` couldn't be read on load; refuses saves so good rules aren't overwritten.
+    rules_blocked: Option<String>,
+    /// Non-`None` when `ledger.json` couldn't be read on load; skips saves so the ledger isn't overwritten.
+    ledger_blocked: Option<String>,
 }
 
-/// The changed files of one pull request at one head, or why they couldn't be read.
-type FilesRead = (u32, String, Result<Vec<Changed>, String>);
+/// The changed files and renamed old paths of one pull request at one head, or why they couldn't be read.
+type FilesRead = (u32, String, Result<(Vec<Changed>, Vec<String>), String>);
 
 impl Runtime {
     fn folder(&self) -> Option<PathBuf> {
@@ -85,11 +86,12 @@ impl Runtime {
         runs::real()
     }
 
-    /// Writes the ledger if it changed.
+    /// Writes the ledger if it changed and its file on disk was readable when loaded.
     fn save(&mut self) {
         if let Some(Repo {
             dir: Some(dir),
             ledger,
+            ledger_blocked: None,
             ..
         }) = &self.repo
             && std::mem::take(&mut self.dirty)
@@ -212,6 +214,30 @@ pub fn save_rules(s: &mut State, rules: store::Rules) -> Result<(), String> {
     sync(s);
     let rt = &mut s.automations;
     let repo = rt.repo.as_mut().ok_or("Connect the pull request inbox.")?;
+    if repo.rules_blocked.is_some()
+        && let Some(dir) = &repo.dir
+    {
+        match store::try_load_rules(dir) {
+            Err(e) => {
+                repo.rules_blocked = Some(e.to_string());
+                return Err(format!(
+                    "Couldn't read the saved automations ({e}). Fix or move rules.json before saving."
+                ));
+            }
+            Ok(disk) if disk != store::Rules::default() => {
+                rt.rules = disk;
+                repo.rules_blocked = None;
+                crate::views::pull_requests::automations::close_editor(s);
+                return Err(
+                    "Reloaded the saved automations from rules.json. Review them and save again."
+                        .into(),
+                );
+            }
+            Ok(_) => {
+                repo.rules_blocked = None;
+            }
+        }
+    }
     if let Some(dir) = &repo.dir {
         store::save_rules(dir, &rules)
             .map_err(|e| format!("Couldn't save the automations. {e}"))?;
@@ -281,7 +307,9 @@ pub fn want_files(s: &mut State, tx: &mut Tx) {
             && let Some(files) = live.merge.files_of(pr)
         {
             let diff = |f: &FilePatch| FileDiff::new(&f.path, f.patch.as_deref().unwrap_or(""));
-            slot.insert(Some(files.iter().map(|f| changed(&diff(f))).collect()));
+            let changed = files.iter().map(|f| changed(&diff(f))).collect();
+            let moved_from = files.iter().filter_map(|f| f.previous.clone()).collect();
+            slot.insert(Some((changed, moved_from)));
         }
     }
     let wanted = live
@@ -296,7 +324,7 @@ pub fn want_files(s: &mut State, tx: &mut Tx) {
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     sync(s);
     let arrived = s.automations.drain_reads();
-    let (updates, finished) = s.automations.runs.poll(&s.automations.worker());
+    let (updates, finished) = s.automations.runs.poll(&s.automations.worker(), &s.local.slots);
     let changed = !arrived.is_empty() || !updates.is_empty();
     for u in updates {
         let moved = u.outcome == Outcome::Cancelled(NEW_COMMITS.into());
@@ -438,9 +466,20 @@ fn sync(s: &mut State) {
         return;
     };
     let dir = rt.folder().map(|d| store::repo_dir(&d, &name));
-    let (rules, mut ledger) = dir.as_deref().map_or_else(Default::default, |d| {
-        (store::load_rules(d), store::load_ledger(d))
-    });
+    let (rules, rules_blocked, mut ledger, ledger_blocked) = match dir.as_deref() {
+        None => (Default::default(), None, Default::default(), None),
+        Some(d) => {
+            let (rules, rules_blocked) = match store::try_load_rules(d) {
+                Ok(r) => (r, None),
+                Err(e) => (Default::default(), Some(e.to_string())),
+            };
+            let (ledger, ledger_blocked) = match store::try_load_ledger(d) {
+                Ok(l) => (l, None),
+                Err(e) => (Default::default(), Some(e.to_string())),
+            };
+            (rules, rules_blocked, ledger, ledger_blocked)
+        }
+    };
     let owned = rt.runs.owned(&name);
     for e in ledger.log.iter_mut() {
         if matches!(e.outcome, Outcome::Queued | Outcome::Running) && !owned.contains(&e.id) {
@@ -450,7 +489,13 @@ fn sync(s: &mut State) {
         }
     }
     rt.rules = rules;
-    rt.repo = Some(Repo { name, dir, ledger });
+    rt.repo = Some(Repo {
+        name,
+        dir,
+        ledger,
+        rules_blocked,
+        ledger_blocked,
+    });
     rt.save();
 }
 
@@ -562,15 +607,18 @@ impl Runtime {
         store: Option<&Store>,
         sensitive: &[String],
     ) -> Verdict {
-        let files = self
+        let entry = self
             .files
             .get(&(pr.number, pr.head_sha.clone()))
-            .and_then(|f| f.as_deref());
+            .and_then(|f| f.as_ref());
+        let files = entry.map(|(files, _)| files.as_slice());
+        let moved_from = entry.map_or(&[][..], |(_, moved)| moved.as_slice());
         let assessed = store.and_then(|st| st.assessed_doors(pr.number, &pr.head_sha));
         let facts = Facts {
             pr,
             me,
             files,
+            moved_from,
             assessed: assessed.as_deref(),
             sensitive,
         };
@@ -590,9 +638,14 @@ impl Runtime {
         let repo = repo.clone();
         std::thread::spawn(move || {
             for (n, head) in wanted {
-                let files = repo
-                    .files_at(n, &head)
-                    .map(|files| files.iter().map(changed).collect());
+                let files = repo.files_at(n, &head).map(|files| {
+                    let changed = files.iter().map(changed).collect();
+                    let moved_from = files
+                        .iter()
+                        .filter_map(|f| f.previous.clone())
+                        .collect();
+                    (changed, moved_from)
+                });
                 if send.send((n, head, files)).is_err() {
                     return;
                 }
@@ -686,8 +739,9 @@ impl Runtime {
                 self.dirty = true;
             }
             _ => {
-                if let Some(dir) = self.folder().map(|d| store::repo_dir(&d, repo)) {
-                    let mut ledger = store::load_ledger(&dir);
+                if let Some(dir) = self.folder().map(|d| store::repo_dir(&d, repo))
+                    && let Ok(mut ledger) = store::try_load_ledger(&dir)
+                {
                     set(&mut ledger);
                     let _ = store::save_ledger(&dir, &ledger);
                 }
@@ -742,7 +796,7 @@ pub fn queue_for_test(s: &mut State, rule: &Rule, n: u32, event: Event) {
 /// The changed files known for pull request `n` at `head`, as (path, added, removed).
 #[cfg(test)]
 pub fn files_for_test(s: &State, n: u32, head: &str) -> Option<Vec<(String, usize, usize)>> {
-    let files = s.automations.files.get(&(n, head.to_owned()))?.as_ref()?;
+    let (files, _) = s.automations.files.get(&(n, head.to_owned()))?.as_ref()?;
     Some(
         files
             .iter()

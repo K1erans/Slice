@@ -753,8 +753,7 @@ fn callouts(q: &MergeQueue, k: &Kit) -> Vec<El> {
     out
 }
 
-pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    prs::controls::dialogs(s, k, layer);
+pub(crate) fn view(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
     let m = colors();
     let live = s
         .github

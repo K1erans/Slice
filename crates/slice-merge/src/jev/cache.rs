@@ -14,10 +14,22 @@ use std::path::Path;
 pub const MAX_ENTRIES: usize = 20_000;
 
 /// Scores in memory, with the order they arrived in.
-#[derive(Default)]
+#[derive(Clone)]
 pub struct Cache {
     scores: HashMap<String, f64>,
     order: VecDeque<String>,
+    /// [`MAX_ENTRIES`]; tests cut it down.
+    pub(super) limit: usize,
+}
+
+impl Default for Cache {
+    fn default() -> Cache {
+        Cache {
+            scores: HashMap::new(),
+            order: VecDeque::new(),
+            limit: MAX_ENTRIES,
+        }
+    }
 }
 
 impl Cache {
@@ -49,12 +61,12 @@ impl Cache {
         self.scores.get(key).copied()
     }
 
-    /// Keeps `score` under `key`, dropping the oldest entries past [`MAX_ENTRIES`].
+    /// Keeps `score` under `key`, dropping the oldest entries past the limit.
     pub fn insert(&mut self, key: String, score: f64) {
         if self.scores.insert(key.clone(), score).is_none() {
             self.order.push_back(key);
         }
-        while self.order.len() > MAX_ENTRIES {
+        while self.order.len() > self.limit {
             if let Some(old) = self.order.pop_front() {
                 self.scores.remove(&old);
             }

@@ -106,9 +106,10 @@ placeholder and show unavailable settings disabled with a **Coming later**
 badge. People can find planned controls and see what works today.
 <!-- 2026-12-13: "Add these back please" about the API Bot page and inactive settings. -->
 
-**More tools** includes AutoWiki and API Bot. Each local checkout has its own
-AutoWiki pages and drafts for this session. Closing Slice clears them. API Bot
-remains a placeholder. **Auto-merge** shows the live merge queue while a
+**More tools** includes AutoWiki and API Bot. AutoWiki also stands under
+Collaboration while the open repository's GitHub inbox is connected. Each repository has its own
+AutoWiki pages and drafts, saved on this device. They come back when Slice
+reopens. API Bot remains a placeholder. **Auto-merge** shows the live merge queue while a
 GitHub inbox is connected. With a local repository open it previews rules
 against sample pull requests, and updating the preview never merges a PR.
 **Demo PR** switches to the demo workspace to open a sample review.
@@ -221,7 +222,9 @@ rsvg-convert -s <(echo '#apricot { display: none !important } #blue-hour { displ
   short. Leave Changes, History, Branches and any active Conflicts visible.
   More tools expands to Stashes, Tags, AutoWiki and API Bot.
   <!-- 2026-12-13: "I feel llike hte left sidebar is a bit too full" and "I like grouped better" -->
-  Collaboration keeps Pull requests and Auto-merge visible. All, Requests,
+  Collaboration keeps Pull requests and Auto-merge visible. With a connected inbox
+  it adds Automations, and AutoWiki after it when that inbox is the open
+  repository's, because the wiki updates after merges. All, Requests,
   Mine and Pending filter the PR list above search. The sidebar count shows
   review requests and uses the accent when a request is unread.
   The icon rail and icon-only tabs mark unread with a small accent dot, so only the
@@ -394,7 +397,8 @@ the diff gets nearly the whole window.
   **Resume**). A failed upgrade or send shows in coral under the line. With no App for the repository's
   owner the line reads "No merge App runs for acme, so automatic rules don't
   merge yet." with a Ghost **Set up merge App** that opens Settings → Merge
-  App. The line refreshes with every inbox refresh.
+  App. The line refreshes when the page opens and with every inbox refresh
+  while it shows.
 - **The paused banner** is a warning Callout above the queue's other callouts:
   "Auto-merge is paused for acme/slice" or "… for every repository", then
   "kk paused it 5 min ago." on the server's clock, then "The merge App doesn't
@@ -472,12 +476,18 @@ the diff gets nearly the whole window.
 - While Pull requests shows, the connected inbox re-reads the open list and the
   selected PR every 60 seconds on a worker thread. On other pages it keeps
   refreshing on the same schedule while the connected repository has an
-  enabled automation, so rules see new pushes and review requests. A refresh never shows
+  enabled automation, so rules see new pushes and review requests. While the
+  window is hidden (minimised, on another workspace or fully covered, where the
+  system reports it) and no automation is enabled, the refresh pauses, except the
+  small check that keeps the open repository's wiki current; if one is
+  due when the window shows again, it runs straight away. A refresh never shows
   progress or moves the selection, tab, scroll or drafts, and never changes the
   head under an open confirmation. A push that leaves an open line comment's
   lines alone keeps the composer; one that changes them keeps the text and
   suggestion and asks to select the lines again. A failed refresh shows a muted **Last
-  updated N min ago** beside Refresh until a later read succeeds.
+  updated N min ago** beside Refresh until a later read succeeds. When a PR
+  opens while GitHub is still working out whether it can merge, its merge state
+  and checks are read once more after about 2 seconds.
 - **Review threads** group inline discussion in Conversation, in time order
   with the timeline's comments and review verdicts. Open threads show the code
   lines, the comments, Resolve and a Reply box that posts at once. Resolved and
@@ -699,14 +709,21 @@ sample data. The connected inbox has no prototype controls.
 
 ### AutoWiki (Route::AutoWiki)
 The repository's wiki, GitHub-wiki style. Pages are Markdown with `[[Page]]`
-links; every save is a revision (`State::autowiki`, mock data in
-`src/mock_autowiki.rs`). Code: `views/autowiki.rs` (+ `markup`, `editor`,
-`history` submodules). Keys are `autowiki/…`.
+links; every save is a revision. The model is `slice_core::wiki`. `State::autowiki`
+(`src/autowiki.rs`) holds the pages and saves a real repository's to the config
+folder; the demo workspace keeps its sample pages (`src/mock_autowiki.rs`) in
+memory. It opens from More tools, and from Collaboration, after Automations, while
+the connected inbox is the open repository's. A coding tool can write the first pages (`src/autowiki/first.rs`).
+Code: `views/autowiki.rs` (+ `list`, `markup`, `sources`, `setup`, `custom`, `progress`,
+`report`, `editor`, `drafts`, `history`, `change`, `freshness`, `proposal`, `updates`
+submodules). Keys are `autowiki/…`.
 - Middle list: "Find a page" filter (/; titles first, then body matches with the
   matching line under the title) and a neutral "New page" button. Pages are
   grouped by section (Start here, Engineering, Process, Operations; new pages
   land in "Other pages"); the open page is highlighted. No match → "Create
-  “query”".
+  “query”". Muted notes above the pages say what isn't among them: pages made by
+  a newer Slice, a damaged file that was set aside, a folder that can't be read,
+  or "Session only" when Slice has no config folder.
 - Read: section eyebrow, title, "Last edited by X · age · N revisions",
   Edit (E) / History (H) / Delete… (confirm). The body renders headings,
   lists, **bold**, *italic*, `code`, quotes, tables and fenced code
@@ -714,19 +731,163 @@ links; every save is a revision (`State::autowiki`, mock data in
   exist are underlined fg. Links to missing pages are amber; clicking one asks
   "Create “X”?" and opens the editor with that title. An "On this page" rail
   of headings shows when the detail is 860px wide or more.
+- Sources: a `[^id]` marker in a page's text draws as a small raised number,
+  numbered in the order they first appear, in lists and tables too. It is
+  `fg_muted`, and the lines keep their height. Pressing it scrolls to its row
+  under the page and marks the row briefly. A marker without a source stays as
+  typed. The rail, search and its lines treat markers the same way: gone with a
+  source, as typed without one. `[[links]]` never show one, and the editor's
+  Preview draws them as the page does. A page with more than 500 numbers, or a
+  word with more than 24 links and styles, is plain from there: drawing it must
+  not hold up the app.
+- The Sources list ends the page, under a rule: number, kind icon, then the mono
+  path and lines with the short commit, "#123", a commit's short id, or "Note
+  from kk, 23 Dec 2026" with what it says. A file row opens its lines in place,
+  highlighted, with the cited ones marked, Copy path and Open on GitHub. Pull
+  requests and commits open on GitHub. "3 statements have no source" sits right
+  of the heading, muted. What the repository couldn't answer sits above the list,
+  each gap with an inline **Answer this** box that saves a project note.
+- A page AutoWiki wrote says "Current · Managed by AutoWiki · From main at
+  a1b2c3d" under its byline; after a person's edit it says "Your page", with "Let
+  AutoWiki manage this page" to hand it back. "Current" is only said once Slice has
+  read what merged: never without the connected inbox, nor before the first look.
+  AutoWiki's mark is the
+  wiki icon in an outlined square, never initials in a circle, so it doesn't look
+  like a person in the byline or in History.
+- How current a page is: one mark takes the age's place in its row, an icon and a
+  word so it never rests on colour. The most urgent wins: Updating, Failed
+  (danger), Proposal or New page (`fg`), Behind (warning). A page that isn't current has a
+  hairline box under its title: "2 merged changes touch this page's sources" with
+  the PRs and Update now (commits pushed without a pull request are named too), or
+  why the last update failed with Try again, or what
+  the running update is doing.
+- A proposal is a card with a stronger border, under the page's own buttons and
+  their rule, so the two never read as one: what, why in one sentence, the source
+  PR, the change, then Accept (the accent), Edit suggestion (E) and Reject. That row
+  stays in view at the bottom of the pane while the card is on screen. The page's
+  own Edit is left out meanwhile: one button edits, and it never drops the
+  suggestion.
+  The change shows without a click and wraps, because it is prose. Hiding it hides
+  Accept too, so nothing is accepted unseen. Each part of the change says which
+  section it is in and has one unchanged line around it. The words that changed are
+  marked one by one, never the whole stretch between the first and the last. With several PRs each change sits
+  under its own. Edit suggestion opens the editor with the change made and the caret
+  at it. Reject asks "Why
+  not? (optional)" in the buttons' place, with a **Save as a standing
+  instruction** checkbox; Esc brings them back. A proposal to archive says what stays. One
+  that no longer fits the text isn't shown, and one that changed while it was on
+  screen is refused with a toast. A page AutoWiki would add is a muted row marked
+  "New page" in its group; it reads like a page under the same card. Rejected, it
+  stays on screen until the person goes on, and says who turned it down and why.
+- Archived pages sit in a folded "Archived" group at the end of the list. One opens
+  with who archived it and why, and Restore (the accent). It can't be edited.
+- Updates: the row at the foot of the list, with where things stand in a word or
+  two ("In 8 min", "2 merges waiting", "2 to review", "Paused", "Not connected").
+  It opens in the detail, so the pages stay beside it. On top is one card with the
+  state now and the one thing to do: Update now, Update 12 pages or Rebuild… (the accent; Rebuild asks first and
+  says how many AI jobs), Stop, Try again, Resume. Once everything is checked it says
+  how many suggestions wait, with Review (the accent); in any other state that is a
+  row under the card. "The wiki is current" is only said when Slice has looked and
+  nothing waits. Without the inbox it says "Not connected to GitHub", with Connect
+  GitHub, and before the first look "Checking what merged". A rebuild that ended half
+  way says how far it is and waits for Go on (the accent). Nothing promises an
+  automatic update while updates are paused or manual. Below are the past updates,
+  newest first and open. Each page row says what came of it, why, and why it was
+  looked at, and opens the page. Then the sentences the checks removed, with Copy,
+  and what the jobs used. The first wiki's report is the last row.
+- Update settings stand right of the list from 820px of detail, and open above the
+  list from a Settings button with less: when, what managed pages do, the two
+  limits, pause. "Pages a person edited: AutoWiki always asks first" is a fact, not a
+  control. The outline of a first wiki asks "Keep it current" with the same choice.
+- History names the PR beside each revision AutoWiki made for one.
+- A merged PR that an update covered has one quiet line under its header, "Wiki: 1
+  page updated, 1 proposal", which opens that update.
 - Editor (edit and new page): title field, Write | Preview tabs, a mono
   Markdown textarea, and a bottom bar with the edit summary, Cancel (Esc; asks
   before discarding changes) and Save page / Create page (Ctrl+S).
   Use the accent only when there is something to save. Single-letter keys are
   ignored while typing.
+- What is typed is kept as a draft about a second later. After a restart the
+  editor is open on it again, without taking the keyboard. "New page" over an
+  open edit keeps that draft for when its page is edited next; it asks before
+  discarding where nothing is saved, and stays put when the draft can't be
+  written.
+- A save that fails, or a page that another window changed or deleted, never
+  closes the editor. A row above the bottom bar says why, with the danger icon.
+  Save stays off while the page has moved on, so newer text is never replaced.
 - History: revisions newest first (avatar, summary, author · age · revision n,
-  +/−). The picked revision's change shows in the shared `diff::file_diff`
-  (Split | Unified in the toolbar). "Restore this revision" saves the old text
-  as a new revision. Esc goes back to the page.
-- Empty wiki: "This AutoWiki is empty" with "Create the first page".
+  +/−). The picked revision's change shows whole paragraphs, as a proposal does, or
+  in the shared `diff::file_diff` when split (Split | Unified in the toolbar). "Restore this revision" saves the old text
+  as a new revision. Esc goes back to the page, as it does from Updates.
+- Empty wiki: "This AutoWiki is empty". A real repository offers Generate wiki
+  (the accent) beside "Create the first page", over three numbered steps that say
+  which tool runs, that it reads the default branch, and that it proposes before
+  it writes. Without a tool, a warning says what is missing, with Open Settings.
+  The demo workspace has only "Create the first page".
+- A wiki with pages and no run has a quiet row at the foot of the list, "Generate
+  a wiki…". After a run the row is "How this wiki was written", until no page
+  AutoWiki wrote is left. Once updates keep the wiki, Updates takes its place.
+- Planning: the tool's latest steps in a mono card, in words ("Reading README.md",
+  "Searching for retries"), as every page being written says them, with Cancel. A failure says
+  why, with Try again. The list pane is hidden while an empty wiki is planned.
+- Proposed pages: one size line (pages, AI jobs, tool, time), then rows by group:
+  checkbox, name, questions, pencil. A name of 34 characters fits where the row
+  has two columns. A page left out is unchecked and says why.
+  The pencil opens the name and questions in place. A problem shows in red under
+  its row and turns Generate wiki off. The header and the footer stay while the
+  rows scroll. Nothing else is asked here.
+- Writing: a strip above the list says "Writing 6 of 13" with a thin bar and
+  Stop, on any page. Pressing it opens the run: a row for each page, the
+  sentences the checks removed in full with why and Copy, and what the jobs used.
+  Pages open from the list as they finish.
+- Paused: the strip says "Paused at 5 of 13". The run says why, with Resume (the
+  accent) and Dismiss. Another window's run shows its pages without buttons.
+  Generate wiki shows a stopped wiki too, instead of proposing pages again.
+- Custom setup (`Mode::Setup`, `views/autowiki/custom.rs`): opens from **Setup**
+  in Updates, **AutoWiki setup** on the empty start screen, or **+ Add a
+  question** / **Instructions and notes** in the first-wiki outline. Four tabs
+  (**Questions**, **Instructions**, **Notes**, **Share**; full-width
+  `SegmentedControl` on wide windows, wrapping small pill buttons when narrow).
+  - **Untrusted repository setup banner:** when `.github/slice-wiki.yml` exists
+    on the default branch and hasn't been approved yet (or changed since
+    approval), a warning-bordered card summarises its sections, instructions,
+    notes and any limit capping, with **Use repository setup** (the accent),
+    **Keep my device setup**, and **Inspect file**. Once approved, a neutral
+    card offers **Switch back to my device setup** and **Inspect file**. A broken
+    or unreadable file shows a danger callout and falls back to the device setup.
+  - **Questions:** shows waiting **Questions for you** (shared with Updates; at
+    most 1 per PR and 3 waiting, with inline **Save as note** and permanent
+    **Skip**), **Add a question** with a live page suggestion (optional attach
+    to an existing page, or custom section and title), custom sections/questions
+    (removing a question proposes removing its answer, or archiving when none
+    remain), and default-question switches.
+  - **Instructions:** add/remove standing instructions (placed after fixed rules
+    and never able to disable checks) and **Rewrite with new instructions**.
+  - **Notes:** add/remove project notes (device notes stay active alongside any
+    shared notes from an approved repository setup).
+  - **Share:** **Copy setup from…** (brings over questions, instructions and
+    settings, leaving project notes behind) and **Share with the repository**
+    (`.github/slice-wiki.yml` through the previewed commit-or-PR save dialog,
+    with **Include project notes** unchecked by default).
 - Scenes: `autowiki`, `autowiki-edit`, `autowiki-preview`, `autowiki-history`,
   `autowiki-new`, `autowiki-empty`, `autowiki-search-empty`,
-  `autowiki-missing-link`.
+  `autowiki-missing-link`, `autowiki-overtaken`. Making a wiki: `autowiki-start`,
+  `autowiki-no-tool`, `autowiki-by-hand`, `autowiki-planning`,
+  `autowiki-no-plan`, `autowiki-setup`, `autowiki-setup-edit`,
+  `autowiki-setup-problem`, `autowiki-writing-first`, `autowiki-writing`,
+  `autowiki-writing-read`, `autowiki-paused`, `autowiki-elsewhere`,
+  `autowiki-finished`. Its pages: `autowiki-page`, `autowiki-sources`,
+  `autowiki-written-history`. Kept current: `autowiki-current`, `autowiki-behind`,
+  `autowiki-behind-direct`, `autowiki-failed`, `autowiki-updating`, `autowiki-many`, `autowiki-archived`,
+  `autowiki-update-history`, `prs-live-wiki`. Proposals: `autowiki-proposal`,
+  `autowiki-proposal-several`, `autowiki-proposal-long`, `autowiki-proposal-reject`,
+  `autowiki-proposal-edit`, `autowiki-proposal-archive`,
+  `autowiki-proposed-page`, `autowiki-proposed-page-rejected`. The list: `autowiki-updates`, and
+  `autowiki-updates-current`, `-tried`, `-not-connected`, `-checking`, `-rebuild-stopped`,
+  `-due`, `-waiting`, `-running`, `-over-limit`, `-blocked`,
+  `-rewritten`, `-rebuild`, `-paused`, `-stopped`, `-empty`, `-failed`,
+  `-elsewhere`, `-settings`. Custom setup: `autowiki-custom-questions`,
+  `autowiki-custom-instructions`, `autowiki-custom-notes`, `autowiki-custom-asking`.
 
 ### API Bot (Route::ApiBot)
 

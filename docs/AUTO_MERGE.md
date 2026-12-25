@@ -341,7 +341,7 @@ A new binary crate reads its config: App ID, key path, state folder and polling 
 - Done when: `slice-merge check` prints the installations and repositories it can see, with no key material in logs or error messages.
 
 **AM-22 · Poller**
-Every polling interval (30 s by default), list each installed repository's open PRs, rules file, reviews, checks, statuses and comments. Use conditional requests, and only re-evaluate PRs whose state changed. In a repository without a rules file, read only the open PRs and their check runs.
+Every polling interval (30 s by default), list each installed repository's open PRs, rules file, reviews, checks, statuses and comments. Skip archived repositories, which GitHub makes read-only. Use conditional requests, and only re-evaluate PRs whose state changed. In a repository without a rules file, read only the open PRs and their check runs.
 - Done when: a fixture GitHub test shows one evaluation per change, and an unchanged repository costs only "not modified" responses.
 - Depends on AM-21 and AM-03.
 
@@ -377,7 +377,7 @@ Append every verdict change and merge attempt to a log in the state folder. `sli
 - Depends on AM-25.
 
 **AM-29 · Jev on the server**
-Read the App's Typesafe key from a file only the service user can read, and run AM-12 on the server for shared rules. Cache results across restarts. The App reads a PR's changed files up to 3,000; past that, Jev isn't asked and the condition is Blocked. In Slice, a shared rule's Jev statement is met once the App's `Slice merge` check run reports scores for the current head. Until then, or when the report is for another head or from an App Slice doesn't trust, it waits with "Checked by the merge App". Slice trusts the merge App it set up for the owner, or any App but GitHub Actions when it set up none.
+Read the App's Typesafe key from a file only the service user can read, and run AM-12 on the server for shared rules. Cache results across restarts. The App reads a PR's changed files up to 3,000; past that, Jev isn't asked and the condition is Blocked. Jev isn't asked about a PR from a fork either, because the [floor](#floor) blocks it under every rule: up to 3,000 files, the condition waits with "Jev doesn't score pull requests from forks", with or without a key. In Slice, a shared rule's Jev statement is met once the App's `Slice merge` check run reports scores for the current head. Until then, or when the report is for another head or from an App Slice doesn't trust, it waits with "Checked by the merge App". Slice trusts the merge App it set up for the owner, or any App but GitHub Actions when it set up none.
 - Done when: the server stand-in test passes, and a missing key turns every Jev condition Waiting with "Jev isn't set up on the server".
 - Depends on AM-12 and AM-22.
 

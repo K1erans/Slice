@@ -164,6 +164,15 @@ pub struct Installation {
     pub account: String,
 }
 
+/// One repository an installation can access.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Repo {
+    /// `owner/name`.
+    pub full_name: String,
+    /// GitHub makes an archived repository read-only. False when the listing doesn't say.
+    pub archived: bool,
+}
+
 /// The App's credentials and a cache of installation tokens.
 pub struct Apps {
     app_id: u64,
@@ -250,8 +259,8 @@ impl Apps {
         Ok(token)
     }
 
-    /// `GET /installation/repositories` as `installation`, every page: `owner/name` each.
-    pub fn repos(&self, installation: u64, now: i64) -> Result<Vec<String>, Error> {
+    /// `GET /installation/repositories` as `installation`, every page, archived repositories included.
+    pub fn repos(&self, installation: u64, now: i64) -> Result<Vec<Repo>, Error> {
         let token = self.token(installation, now)?;
         let (items, _) = self.github.get_all(
             Auth::Token(&token),
@@ -259,7 +268,12 @@ impl Apps {
         )?;
         items
             .iter()
-            .map(|r| text(&r["full_name"], "a repository's full_name"))
+            .map(|r| {
+                Ok(Repo {
+                    full_name: text(&r["full_name"], "a repository's full_name")?,
+                    archived: r["archived"].as_bool().unwrap_or(false),
+                })
+            })
             .collect()
     }
 
@@ -301,7 +315,7 @@ pub fn check(config: &Config, now: i64) -> Result<String, String> {
             out.push_str("  (no repositories)\n");
         }
         for repo in repos {
-            out.push_str(&format!("  {repo}\n"));
+            out.push_str(&format!("  {}\n", repo.full_name));
         }
     }
     Ok(out)

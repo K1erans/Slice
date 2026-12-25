@@ -214,6 +214,16 @@ fn serve_settings(fake: &FakeGithub, settings: Option<&str>) {
     }
 }
 
+/// Routes the commit `o/r`'s `main` points at.
+fn serve_tip(fake: &FakeGithub, sha: &str) {
+    fake.route(
+        "GET",
+        "/repos/o/r/git/ref/heads/main",
+        200,
+        json!({"ref": "refs/heads/main", "object": {"sha": sha, "type": "commit"}}),
+    );
+}
+
 fn file_body(text: &str) -> Value {
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
@@ -300,8 +310,7 @@ impl Fixture {
 #[test]
 fn a_settled_repository_costs_only_304s_and_one_change_one_evaluation() {
     let mut f = fixture(Some(AUTO_APPROVED), &[pr(1)]);
-    // A missing settings file is a 404 every pass (GitHub sends no ETag with one).
-    serve_settings(&f.fake, Some("{}\n"));
+    serve_tip(&f.fake, "c1");
     let first = f.poll();
     assert_eq!(
         (first.repos, first.evaluations, first.errors.len()),
@@ -333,6 +342,29 @@ fn a_settled_repository_costs_only_304s_and_one_change_one_evaluation() {
     );
     assert_eq!(f.poll().evaluations, 1);
     assert_eq!(f.poll().evaluations, 0);
+}
+
+/// GitHub sends no ETag with a 404, so asking for a missing file again is never a free 304.
+#[test]
+fn a_missing_rules_or_settings_file_costs_nothing_once_settled() {
+    let mut charged = vec![];
+    for (rules, settings) in [
+        (Some(AUTO_APPROVED), Some("{}\n")),
+        (Some(AUTO_APPROVED), None),
+        (None, Some("{}\n")),
+        (None, None),
+    ] {
+        let mut f = fixture(rules, &[pr(1)]);
+        serve_settings(&f.fake, settings);
+        serve_tip(&f.fake, "c1");
+        f.poll();
+        f.poll();
+        let before = f.poller.github.requests();
+        assert!(f.poll().errors.is_empty());
+        let after = f.poller.github.requests();
+        charged.push((after.sent - before.sent) - (after.not_modified - before.not_modified));
+    }
+    assert_eq!(charged, [0, 0, 0, 0], "charged requests per settled pass");
 }
 
 #[test]
@@ -983,17 +1015,21 @@ fn a_steady_stream_of_wakes_for_one_repository_doesnt_hold_off_the_full_pass() {
     f.poll();
     let before = f.fake.requests_to("GET", "/app/installations").len();
     let (stop, thread) = wake_steadily(&f);
+    let mut passes = Vec::new();
     let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(1500) {
+    while passes.len() < 5 && start.elapsed() < Duration::from_secs(20) {
         f.poller.step();
+        let full = f.fake.requests_to("GET", "/app/installations").len() - before;
+        if full > passes.len() {
+            passes.push(Instant::now());
+        }
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     thread.join().unwrap();
-    let full = f.fake.requests_to("GET", "/app/installations").len() - before;
-    assert!(
-        full >= 5,
-        "{full} full passes in 1.5 s with a 150 ms interval"
-    );
+    assert_eq!(passes.len(), 5, "full passes in 20 s with a 150 ms interval");
+    // A busy machine may delay some passes, but not every one.
+    let quickest = passes.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+    assert!(quickest < Duration::from_secs(1), "{quickest:?} between passes");
 }
 
 #[test]

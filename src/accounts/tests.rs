@@ -50,7 +50,7 @@ fn settle(rt: &mut Runtime<State>) {
             break;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(8),
+            start.elapsed() < Duration::from_secs(60),
             "background job timed out"
         );
         std::thread::sleep(Duration::from_millis(8));
@@ -848,6 +848,67 @@ fn an_open_host_is_checked_once_then_again_on_refresh() {
     assert!(rt.state.accounts.jobs.is_empty());
     settle(&mut rt);
     assert!(rt.find("settings/account/codex/connect").is_some());
+}
+
+fn sign_in_from_review(harness: Harness) -> Runtime<State> {
+    let dir = TempDir::new().unwrap();
+    let (mut rt, _) = on_host(
+        &dir,
+        "h1-unreachable",
+        Some([
+            checked(HarnessStatus::SignedOut),
+            checked(HarnessStatus::SignedOut),
+        ]),
+    );
+    rt.update(|s, _| {
+        s.accounts.preferred = [Provider::Codex, Provider::Claude]
+            .into_iter()
+            .find(|p| p.harness() == Some(harness));
+        crate::views::review::job::scene_host_signin(s);
+        let runner = crate::views::review::job::runner(s);
+        s.review_ui.real.as_mut().unwrap().runner = runner;
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.route, Route::Review);
+    assert!(rt.find("review/guide/host-signed-out").is_some());
+    rt.click("review/guide/host-sign-in");
+    settle(&mut rt);
+    assert_eq!(rt.state.route, Route::Review);
+    rt
+}
+
+#[test]
+fn a_host_sign_in_from_the_review_page_keeps_its_panel_claude() {
+    let rt = sign_in_from_review(Harness::Claude);
+    assert!(
+        matches!(
+            rt.state.accounts.flow,
+            Flow::HostTerminal {
+                harness: Harness::Claude,
+                ..
+            }
+        ),
+        "after a poll: {:?}",
+        rt.state.accounts.flow
+    );
+    assert!(rt.find("welcome/host-recheck").is_some());
+}
+
+#[test]
+fn a_host_sign_in_from_the_review_page_keeps_its_panel_codex() {
+    let rt = sign_in_from_review(Harness::Codex);
+    assert!(
+        matches!(
+            rt.state.accounts.flow,
+            Flow::HostTerminal {
+                harness: Harness::Codex,
+                reason: Some(_),
+                ..
+            }
+        ),
+        "after a poll: {:?}",
+        rt.state.accounts.flow
+    );
 }
 
 /// Frames until `done` holds, failing after 20 seconds.

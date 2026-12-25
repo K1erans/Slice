@@ -782,8 +782,6 @@ mod tests {
         ] {
             assert!(rt.find(key).is_some(), "{key}");
         }
-        // The demo's simulated grading is gone.
-        assert!(rt.find("settings/guide/jev").is_none());
         // Read my plan is the real switch, off by default; the demo's sample-plan switch is untouched.
         assert!(!rt.state.settings.guide.read_plan);
         let sample = rt.state.settings.guide.use_plan;

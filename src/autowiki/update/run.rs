@@ -667,6 +667,9 @@ impl Run {
             baseline: before.clone(),
             ..PageText::of(&page, &self.pages(), &shared.processed)
         };
+        // Until this job lands, nobody has looked: one that fails or is stopped is tried again.
+        let looks_anew = self.store.revisit(id, |page| page.tried.clear());
+        looks_anew.map_err(|e| failure(not_saved(e)))?;
         let request = |copy: CleanCopy| ReviseRequest {
             copy,
             runner: self.runner(),

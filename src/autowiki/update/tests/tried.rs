@@ -130,6 +130,34 @@ fn an_edit_that_failed_or_was_stopped_is_tried_again() {
 }
 
 #[test]
+fn asking_again_and_getting_no_result_leaves_the_question_to_the_next_update() {
+    for stopped in [false, true] {
+        let rig = waiting();
+        let mut rt = rig.open();
+        merges(&rig, &mut rt);
+        assert!(!rig.page("One").untried());
+        if stopped {
+            rig.fake.hold(true);
+            rt.update(now);
+            settled("the edit", || rig.edited().len() == 2);
+            rt.update(|s, _| stop(s));
+            over(&mut rt);
+            rig.fake.hold(false);
+        } else {
+            let failure = error(JobErrorKind::InvalidOutput, "No usable answer.");
+            rig.fake.fail("One", vec![failure]);
+            rt.update(now);
+            over(&mut rt);
+        }
+        assert_eq!((rig.edited().len(), waits(&rig).len()), (2, 1));
+        for _ in 0..2 {
+            merges(&rig, &mut rt);
+            assert_eq!(rig.edited().len(), 3, "stopped: {stopped}");
+        }
+    }
+}
+
+#[test]
 fn a_question_added_during_the_edit_is_asked_by_the_next_update() {
     let rig = waiting();
     rig.fake.hold(true);

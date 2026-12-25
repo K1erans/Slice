@@ -393,6 +393,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         } else {
             views::pull_requests::view(s, live.filter, &k, &mut layer)
         };
+        views::pull_requests::controls::dialogs(s, &k, &mut layer);
         layer.push(views::overlays::toasts(s, &k));
         return rune_kit::root(col().key("shell").w_full().h_full().fill(m.bg).child(page), layer);
     }
@@ -440,6 +441,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     views::add_repo::overlays(s, &k, &mut layer);
     crate::local::overlays(s,&k,&mut layer);
+    views::pull_requests::controls::dialogs(s, &k, &mut layer);
     layer.push(views::overlays::toasts(s, &k));
     rune_kit::root(shell, layer)
 }

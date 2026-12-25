@@ -74,6 +74,7 @@ impl Known {
             pr: &self.pr,
             me: &self.me,
             files: self.files.as_deref(),
+            moved_from: &[],
             assessed: self.assessed.as_deref(),
             sensitive: &self.sensitive,
         };

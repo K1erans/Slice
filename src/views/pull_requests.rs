@@ -2,7 +2,7 @@
 //! separate GitHub workspace with its own selected PR and action handlers.
 pub(crate) mod auto_merge;
 pub mod automations;
-mod controls;
+pub(crate) mod controls;
 mod file_list;
 pub(crate) mod memory_store;
 pub mod guided;
@@ -466,8 +466,7 @@ fn check_out(s: &mut State, number: u32, tx: &mut Tx) {
 // ---------------------------------------------------------------------------
 // View
 
-pub fn view(s: &State, filter: PrFilter, k: &Kit, layer: &mut Vec<El>) -> El {
-    controls::dialogs(s, k, layer);
+pub fn view(s: &State, filter: PrFilter, k: &Kit, _layer: &mut Vec<El>) -> El {
     let list = listed(s, filter);
     let current = shown(s, &list);
     let live = s.github.live.as_ref();
@@ -558,7 +557,6 @@ pub fn shows_wiki(s: &State) -> bool {
 
 /// AutoWiki below the connected inbox's toolbar and tabs.
 pub fn wiki(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
-    controls::dialogs(s, k, layer);
     let error = s.github.error.as_ref().filter(|_| s.github.dialog.is_none());
     col()
         .w_full()

@@ -745,3 +745,34 @@ fn a_lost_connection_is_reported_once_after_a_failed_write() {
     assert_eq!(rt.state.local.error.as_deref(), Some("Lost connection to fake-lost-once."));
     assert!(rt.state.is_local(), "the last snapshot stays");
 }
+
+#[test]
+fn corrupt_repositories_file_is_moved_aside_not_silently_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repositories.json");
+    fs::write(&path, "{ not json").unwrap();
+    let (paths, blocked) = super::load_repositories(&path);
+    assert!(paths.is_empty());
+    assert!(!blocked);
+    assert!(!path.exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("repositories.json.bad")).unwrap(),
+        "{ not json"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_repositories_file_blocks_writes_and_stays_intact() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repositories.json");
+    fs::write(&path, r#"["/tmp/a"]"#).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let (paths, blocked) = super::load_repositories(&path);
+    assert!(paths.is_empty());
+    assert!(blocked);
+    assert!(!dir.path().join("repositories.json.bad").exists());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), r#"["/tmp/a"]"#);
+}

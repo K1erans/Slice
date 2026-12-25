@@ -1,3 +1,4 @@
+use super::command::git_slow;
 use super::{Action, Result, Target, git, read};
 use std::collections::HashSet;
 use std::{
@@ -169,7 +170,7 @@ pub fn apply(t: &Target, op: &Action) -> Result<()> {
             git(path, &args)?;
         }
         Action::Commit(message) => {
-            git(path, &["commit", "-m", message])?;
+            git_slow(path, &["commit", "-m", message])?;
         }
         Action::Identity(name, email) => {
             if name.trim().is_empty()
@@ -257,7 +258,7 @@ pub fn apply(t: &Target, op: &Action) -> Result<()> {
             }
             match op {
                 Action::Fetch => {
-                    git(
+                    git_slow(
                         path,
                         &[
                             "fetch",
@@ -274,7 +275,7 @@ pub fn apply(t: &Target, op: &Action) -> Result<()> {
                         .upstream
                         .as_deref()
                         .ok_or("Publish this branch before pulling.")?;
-                    git(
+                    git_slow(
                         path,
                         &[
                             "fetch",
@@ -323,7 +324,7 @@ pub fn apply(t: &Target, op: &Action) -> Result<()> {
                         args.push("--set-upstream");
                     }
                     args.extend(["--", remote, &spec]);
-                    git(path, &args)?;
+                    git_slow(path, &args)?;
                 }
             }
         }
@@ -433,7 +434,7 @@ impl Open {
         match self {
             Self::Clone { url, .. } => {
                 let destination = name.to_str().ok_or("Invalid clone destination.")?;
-                git(parent, &["clone", "--", &url, destination])?;
+                git_slow(parent, &["clone", "--", &url, destination])?;
             }
             Self::Create {
                 branch,
@@ -488,7 +489,7 @@ impl Open {
                         )
                         .is_ok()
                     {
-                        git(dest, &["commit", "-m", "Initial commit"]).map_err(|e| {
+                        git_slow(dest, &["commit", "-m", "Initial commit"]).map_err(|e| {
                             format!("{KEPT} Open it locally to retry the first commit. {e}")
                         })?;
                     }

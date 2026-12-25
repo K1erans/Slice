@@ -86,6 +86,9 @@ impl From<Host> for String {
 
 /// How long a request may take: longer than the server's 120-second Git timeout.
 const REQUEST: Duration = Duration::from_secs(150);
+/// How long a slow Git operation (clone, fetch, pull, push, commit hooks) may take: longer
+/// than the server's 30-minute slow Git timeout.
+const SLOW_REQUEST: Duration = Duration::from_secs(30 * 60 + 30);
 /// How long the server may take to say hello, ssh's own connect included.
 const HELLO: Duration = Duration::from_secs(60);
 /// How long the Slice app on a Mac may take to say hello. A real server mode answers at once;
@@ -170,8 +173,24 @@ fn registry() -> MutexGuard<'static, HashMap<Host, Arc<Client>>> {
 
 /// How long the answer to `request` may take.
 fn patience(request: &Request) -> Duration {
+    use slice_core::{Action, worktree::Open};
     match request {
         Request::WikiCopy { .. } => COPY_WAIT,
+        Request::Prepare {
+            open: Open::Clone { .. } | Open::Create { .. },
+        }
+        | Request::Apply {
+            action:
+                Action::Commit(_)
+                | Action::Fetch
+                | Action::Pull
+                | Action::Push
+                | Action::Publish
+                | Action::PushTag(_),
+            ..
+        }
+        | Request::Push { .. }
+        | Request::CheckOutPr { .. } => SLOW_REQUEST,
         _ => REQUEST,
     }
 }

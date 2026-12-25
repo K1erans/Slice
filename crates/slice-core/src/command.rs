@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const LIMIT: usize = 16 * 1024 * 1024;
+const READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// Long-running Git operations (clone, fetch, pull, push, commit hooks).
+pub(crate) const SLOW_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub(super) const TOO_LARGE: &str = "Git output exceeds the preview limit.";
 
 /// Set at run time by `fixture::isolate_git`, never by Slice itself, so a release
@@ -162,10 +165,10 @@ fn drain(stream: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Result
 }
 
 pub fn run(path: &Path, args: &[&str], input: Option<&[u8]>) -> Result<Output> {
-    run_with_timeout(path, args, input, Duration::from_secs(120))
+    run_with_timeout(path, args, input, READ_TIMEOUT)
 }
 
-pub(super) fn run_with_timeout(
+pub(crate) fn run_with_timeout(
     path: &Path,
     args: &[&str],
     input: Option<&[u8]>,
@@ -247,7 +250,15 @@ pub(super) fn run_with_timeout(
 }
 
 pub fn git(path: &Path, args: &[&str]) -> Result<String> {
-    let result = run(path, args, None)?;
+    git_with_timeout(path, args, READ_TIMEOUT)
+}
+
+pub(crate) fn git_slow(path: &Path, args: &[&str]) -> Result<String> {
+    git_with_timeout(path, args, SLOW_TIMEOUT)
+}
+
+fn git_with_timeout(path: &Path, args: &[&str], timeout: Duration) -> Result<String> {
+    let result = run_with_timeout(path, args, None, timeout)?;
     if !result.status.success() {
         return Err(failure(&result));
     }
@@ -321,5 +332,26 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(10));
         // The group is gone now: killing it again is no error and says nothing.
         kill_group(child.id());
+    }
+
+    #[test]
+    fn run_with_timeout_honors_custom_limit() {
+        let dir = std::env::temp_dir();
+        let err = run_with_timeout(
+            &dir,
+            &["-c", "alias.wait=!sleep 1", "wait"],
+            None,
+            Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        let out = run_with_timeout(
+            &dir,
+            &["-c", "alias.wait=!sleep 0.2", "wait"],
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(out.status.success());
     }
 }

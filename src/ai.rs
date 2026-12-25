@@ -327,9 +327,18 @@ pub fn specialists(tier: Tier) -> Vec<Specialist> {
 }
 
 /// The specialists for what `setup` sends: the risk tier of the files sent (noise and generated files are not)
-/// against the repository's sensitive paths.
+/// against the repository's sensitive paths, including the old paths of renamed files.
 fn review_specialists(setup: &Setup, outgoing: &Outgoing) -> Vec<Specialist> {
-    specialists(risk::tier(&outgoing.files, &setup.sensitive))
+    let moved_from: Vec<String> = setup
+        .files
+        .iter()
+        .filter_map(|f| f.previous.clone())
+        .collect();
+    specialists(risk::tier_with_renames(
+        &outgoing.files,
+        &moved_from,
+        &setup.sensitive,
+    ))
 }
 
 /// The next round's findings from the last round's and this round's. Pure.
@@ -478,5 +487,53 @@ mod severity {
         let word = String::deserialize(d)?;
         super::parse::severity(&word)
             .ok_or_else(|| serde::de::Error::custom(format!("unknown severity {word:?}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renaming_a_file_out_of_a_sensitive_path_runs_all_four_specialists() {
+        let mut file = FileDiff::new("src/util/a.rs", "@@ -1 +1 @@\n-old\n+new");
+        file.previous = Some("src/auth/a.rs".into());
+        let setup = Setup {
+            backend: Backend::Local,
+            tools: harness::Tools::system(),
+            cwd: PathBuf::from("/tmp/repo"),
+            subject: Subject::LocalChanges {
+                branch: "topic".into(),
+            },
+            revision: Revision::LocalChanges {
+                hash: "abc".into(),
+            },
+            files: vec![file],
+            context: RepoContext {
+                glossary: None,
+                generated: Vec::new(),
+                plan: None,
+            },
+            instructions: String::new(),
+            runner: Runner {
+                harness: Harness::Claude,
+                model: None,
+                effort: None,
+                place: "This computer".into(),
+            },
+            store: None,
+            sensitive: crate::automations::risk::defaults(),
+        };
+        let plan = prepare(&setup, Tool::Review, &[]);
+        assert_eq!(
+            plan.passes,
+            vec![
+                "Code quality",
+                "Security",
+                "Performance",
+                "Documentation",
+                prompt::JUDGE,
+            ]
+        );
     }
 }

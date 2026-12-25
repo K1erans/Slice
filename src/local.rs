@@ -41,6 +41,8 @@ pub struct Workspace {
     drafts: HashMap<Location, Drafts>,
     patch: Option<(String, Result<()>)>,
     startup: Option<PathBuf>,
+    /// True when an unreadable or corrupt `repositories.json` could not be moved aside to `.bad`.
+    repos_blocked: bool,
     /// Slice's config folder, where each repository's wiki is saved. `None` (no home folder, and app tests that
     /// don't pass one) keeps wikis in memory.
     pub config: Option<PathBuf>,
@@ -128,10 +130,10 @@ impl Workspace {
         if let Some(dir) = this.config.clone() {
             this.separate =
                 std::fs::read_to_string(dir.join("staging")).is_ok_and(|v| v.trim() == "separate");
-            if let Ok(bytes) = std::fs::read(dir.join("repositories.json")) {
-                for location in backend::parse_repositories(&bytes) {
-                    this.register(repos, &location);
-                }
+            let (locations, blocked) = load_repositories(&dir.join("repositories.json"));
+            this.repos_blocked = blocked;
+            for location in locations {
+                this.register(repos, &location);
             }
             this.startup = std::env::var_os("SLICE_OPEN_REPO").map(PathBuf::from);
         }
@@ -355,11 +357,15 @@ fn activate(s: &mut State, location: Location, tx: &mut Tx) {
         fresh.autowiki = Wiki::open(local.config.as_deref().map(|config| Store::new(config, &location)));
     }
     views::autowiki::drafts::resume(&mut fresh);
-    if let Some(dir) = crate::theme::store::config_dir() {
+    let mut save_error = None;
+    if !local.repos_blocked
+        && let Some(dir) = crate::theme::store::config_dir()
+    {
         let paths = (0..fresh.repos.len()).filter_map(|i| local.paths.get(&i));
-        if let Ok(data) = backend::repositories_json(paths) {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(dir.join("repositories.json"), data);
+        if let Ok(data) = backend::repositories_json(paths)
+            && let Err(e) = crate::private_file::write(&dir.join("repositories.json"), &data)
+        {
+            save_error = Some(format!("Slice couldn't save the repository list. {e}"));
         }
     }
     local.location = Some(location);
@@ -371,6 +377,9 @@ fn activate(s: &mut State, location: Location, tx: &mut Tx) {
     }
     s.local = local;
     if let Some(warning) = unsafe_draft {
+        s.toast(warning, true, tx);
+    }
+    if let Some(warning) = save_error {
         s.toast(warning, true, tx);
     }
 }
@@ -727,4 +736,21 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         return true;
     }
     false
+}
+
+/// Reads `repositories.json`. Missing returns empty and unblocked; corrupt JSON is moved aside
+/// to `repositories.json.bad` (blocking saves if the rename fails); any other I/O error leaves
+/// the file untouched and blocks future saves so saved repositories are never overwritten.
+fn load_repositories(path: &Path) -> (Vec<Location>, bool) {
+    match std::fs::read(path) {
+        Ok(bytes) => match backend::parse_repositories_strict(&bytes) {
+            Ok(locations) => (locations, false),
+            Err(_) => {
+                let blocked = std::fs::rename(path, path.with_extension("json.bad")).is_err();
+                (Vec::new(), blocked)
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
+        Err(_) => (Vec::new(), true),
+    }
 }

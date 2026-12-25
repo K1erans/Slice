@@ -2441,6 +2441,115 @@ fn a_refused_merge_is_sent_again_after_ten_minutes_and_logged_once() {
     );
 }
 
+/// Merges docs changes on its own once every review thread is resolved.
+const RESOLVED_DOCS: &str = "version: 1\nrules:\n  - name: Docs\n    mode: automatic\n    merge_method: squash\n    approvals: 0\n    when:\n      only_touches: [\"docs/**\"]\n      no_unresolved_threads: true\n";
+
+/// Five polls of pr(1), Ready under RESOLVED_DOCS, while bob's review with an unresolved thread arrives between the first
+/// poll's read and the read right before the merge, whose GraphQL query answers `recheck`. Per poll: the pull
+/// request's check run afterwards, the merges logged so far as `outcome`, and the GraphQL queries sent so far.
+fn polls_with_a_late_thread(recheck: u16, outcome: &str) -> Vec<(String, usize, usize)> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let mut f = fixture(Some(RESOLVED_DOCS), &[pr(1)]);
+    let arrived = Arc::new(AtomicBool::new(false));
+    // The check run is posted between the two reads.
+    let flag = arrived.clone();
+    f.fake
+        .route_with("POST", "/repos/o/r/check-runs", move |_| {
+            flag.store(true, SeqCst);
+            Response::json(201, json!({"id": 900}))
+        });
+    // With an ETag, as GitHub: without one every read would look changed, and GraphQL be asked each time anyway.
+    let flag = arrived.clone();
+    f.fake
+        .route_with("GET", "/repos/o/r/pulls/1/reviews", move |req| {
+            let (tag, body) = match flag.load(SeqCst) {
+                false => ("\"none\"", json!([])),
+                true => (
+                    "\"bob\"",
+                    json!([{"id": 1, "user": {"login": "bob"}, "state": "COMMENTED", "body": "",
+                        "commit_id": "h1", "submitted_at": "2026-12-19T00:02:00Z"}]),
+                ),
+            };
+            let mut response = Response::json(200, body);
+            if req.header("if-none-match") == Some(tag) {
+                (response.status, response.body) = (304, String::new());
+            }
+            response.with_header("ETag", tag)
+        });
+    let queries = AtomicUsize::new(0);
+    f.fake.route_with("POST", "/graphql", move |_| {
+        let threads = match arrived.load(SeqCst) {
+            false => json!([]),
+            true => json!([{"isResolved": false}]),
+        };
+        let status = match queries.fetch_add(1, SeqCst) {
+            1 => recheck,
+            _ => 200,
+        };
+        Response::json(
+            status,
+            json!({"data": {"repository": {
+                "pullRequest": {
+                    "reviewDecision": null,
+                    "reviewThreads": {"nodes": threads, "pageInfo": {"hasNextPage": false}},
+                    "reviews": {"nodes": []},
+                    "timelineItems": {"nodes": []},
+                },
+                "object": {"statusCheckRollup": null},
+            }}}),
+        )
+    });
+    let polls = (0..5)
+        .map(|_| {
+            f.poll();
+            let merges = f.log_kind("merge");
+            (
+                f.checks().last().expect("a check run").0.clone(),
+                merges.iter().filter(|e| e["outcome"] == outcome).count(),
+                f.fake.requests_to("POST", "/graphql").len(),
+            )
+        })
+        .collect();
+    assert!(f.merges(1).is_empty(), "no merge was sent");
+    polls
+}
+
+/// The read right before the merge takes the changed replies, so the next poll gets only 304s: it must still judge the
+/// pull request as it is now, not on the GraphQL facts from before.
+#[test]
+fn the_poll_after_a_called_off_merge_judges_what_called_it_off() {
+    // The merge is called off by what that read saw, or because the read failed.
+    for (recheck, outcome) in [(200, "cancelled"), (502, "failed")] {
+        let blocked = "Blocked: 1 unresolved review thread";
+        let expected = [
+            ("Ready: merging with rule Docs", 1, 2),
+            (blocked, 1, 3),
+            (blocked, 1, 3),
+            (blocked, 1, 3),
+            (blocked, 1, 3),
+        ]
+        .map(|(title, logged, queries)| (title.to_string(), logged, queries));
+        assert_eq!(
+            polls_with_a_late_thread(recheck, outcome),
+            expected,
+            "{outcome}: (check run, merges logged, GraphQL queries) after each poll"
+        );
+    }
+}
+
+/// Reading GraphQL again after a refused merge finds nothing new, so it isn't a reason to send the merge again.
+#[test]
+fn a_refused_merge_costs_one_more_graphql_read_and_still_waits() {
+    let mut f = refusing(BASE_MOVED);
+    let mut asked = vec![];
+    for _ in 0..4 {
+        f.poll();
+        asked.push(f.fake.requests_to("POST", "/graphql").len());
+        assert_eq!(f.merges(1).len(), 1);
+    }
+    assert_eq!(asked, [2, 3, 3, 3]);
+}
+
 // ---- branch updates ----
 
 #[test]

@@ -237,6 +237,19 @@ fn a_page_with_only_a_persons_edits_needs_no_other_fields() {
 }
 
 #[test]
+fn a_waiting_question_from_before_tries_were_kept_is_untried() {
+    let mut page = managed();
+    page.unanswered = vec!["Why 5 s?".into()];
+    let json = serde_json::to_string(&page).unwrap();
+    assert!(!json.contains("tried"), "{json}");
+    let mut page: Page = serde_json::from_str(&json).unwrap();
+    assert!(page.untried());
+    page.tried = vec!["WHY 5 S?".into()];
+    let page: Page = serde_json::from_str(&serde_json::to_string(&page).unwrap()).unwrap();
+    assert!(!page.untried());
+}
+
+#[test]
 fn a_page_without_usable_revisions_is_refused() {
     let mut page = managed();
     page.edit(text("Two"), by("kk", 2));

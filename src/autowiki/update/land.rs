@@ -107,6 +107,7 @@ impl Landing<'_> {
             if now.pending().is_some() {
                 now.proposal = None;
             }
+            mark_tried(now, self.read, self.reason);
             return Ok(match turned_down {
                 0 => Outcome::Unchanged,
                 _ => Outcome::TurnedDown,
@@ -126,10 +127,12 @@ impl Landing<'_> {
             clear_answered(now, &self.read.unanswered);
             return Ok(saved(now, removed));
         }
-        let answered = self.read.unanswered.clone();
+        let (read, reason) = (self.read, self.reason);
         let outcome = self.propose(now, Offered::Edit(edits), before, removed);
         if matches!(outcome, Outcome::Proposed { .. }) {
-            clear_answered(now, &answered);
+            clear_answered(now, &read.unanswered);
+        } else {
+            mark_tried(now, read, reason);
         }
         Ok(outcome)
     }
@@ -209,8 +212,19 @@ fn clear_answered(page: &mut Page, answered: &[String]) {
     if answered.is_empty() {
         return;
     }
-    page.unanswered
-        .retain(|q| !answered.iter().any(|done| done.eq_ignore_ascii_case(q)));
+    let waits = |q: &String| !answered.iter().any(|done| done.eq_ignore_ascii_case(q));
+    page.unanswered.retain(waits);
+    page.tried.retain(waits);
+}
+
+/// An edit job changed nothing, so its questions go on waiting. Only those it was asked about, by `reason`: one added
+/// since is still to be looked at.
+fn mark_tried(page: &mut Page, read: &Page, reason: &str) {
+    let asked = |q: &&String| {
+        let read = read.unanswered.iter().any(|old| old.eq_ignore_ascii_case(q));
+        read && reason.contains(q.as_str())
+    };
+    page.tried = page.unanswered.iter().filter(asked).cloned().collect();
 }
 
 fn saved(page: &Page, removed: Vec<Removed>) -> Outcome {

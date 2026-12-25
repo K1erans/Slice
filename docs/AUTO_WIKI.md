@@ -297,6 +297,8 @@ A custom question is permanent. AutoWiki answers it once, then checks the answer
 - What prevents an unsafe PR from merging?
 - What is stored on this device, and what is sent elsewhere?
 
+If AutoWiki looks for an answer and changes nothing, the question keeps waiting. Updates that start by themselves don't look again until the page's sources change or you add another question to the page. **Update now** always looks again.
+
 Adding one takes a sentence. AutoWiki suggests a page for it, either an existing one or a new one, and you can change that. You can also create your own sections and put questions under them.
 
 Removing a question proposes removing its answer. If a page has no questions left, AutoWiki proposes archiving it.

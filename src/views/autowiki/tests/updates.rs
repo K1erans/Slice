@@ -131,7 +131,7 @@ fn an_update_says_what_it_did_to_each_page_and_why() {
 #[test]
 fn the_card_says_where_things_stand_and_what_to_do() {
     type Scene = fn(&mut State);
-    let cases: [(Scene, &str, &[&str]); 14] = [
+    let cases: [(Scene, &str, &[&str]); 15] = [
         (screens::scene_due, "Updates in 8 min", &["now"]),
         (screens::scene_waiting, "2 pull requests merged", &["now"]),
         (screens::scene_running, "Updating pages: 2 of 4", &["stop"]),
@@ -167,6 +167,7 @@ fn the_card_says_where_things_stand_and_what_to_do() {
             &["review"],
         ),
         (screens::scene_nothing_waits, "The wiki is current", &[]),
+        (screens::scene_tried, "1 page waiting for answers", &["now"]),
         (
             screens::scene_not_connected,
             "Not connected to GitHub",
@@ -380,6 +381,20 @@ fn nothing_promises_an_update_that_waits_for_a_person() {
             run(&mut rt, 0.3);
             assert!(!says(&rt, promise), "{promise}");
         }
+    }
+}
+
+#[test]
+fn a_tried_question_fits_the_smallest_window() {
+    let rt = sized(screens::scene_tried, (960.0, 600.0));
+    assert!(says(&rt, "AutoWiki looked and changed nothing.") && !says(&rt, "is current"));
+    let card = rect(&rt, "autowiki/updates/standing");
+    for key in ["autowiki/updates/title", "autowiki/updates/now"] {
+        let e = rect(&rt, key);
+        assert!(
+            e[0] >= card[0] && e[0] + e[2] <= card[0] + card[2] && e[1] + e[3] <= 600.0,
+            "{key} {e:?} leaves {card:?}"
+        );
     }
 }
 

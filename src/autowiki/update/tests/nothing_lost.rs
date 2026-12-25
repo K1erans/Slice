@@ -8,7 +8,7 @@ fn no_answer() -> Vec<slice_core::job::JobError> {
     vec![error(JobErrorKind::InvalidOutput, "No usable answer.")]
 }
 
-fn limit(rig: &Rig, pages: u32) {
+pub(super) fn limit(rig: &Rig, pages: u32) {
     let limits = Limits {
         pages_per_update: pages,
         ..Limits::default()

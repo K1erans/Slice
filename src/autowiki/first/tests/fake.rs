@@ -6,7 +6,7 @@ use slice_core::job::{JobError, JobErrorKind};
 use slice_core::wiki::judge::{Check, JudgeRequest, Judged, PageCheck, PlannedPage, Why};
 use slice_core::wiki::plan::{JobKind, Outline, PlanRequest, Worked};
 use slice_core::wiki::revise::{ReviseRequest, Revised};
-use slice_core::wiki::write::{PageRequest, WrittenPage};
+use slice_core::wiki::write::{PageRequest, Removed, WrittenPage};
 use slice_core::wiki::{Anchors, Change, Edits};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -41,6 +41,12 @@ pub struct Fake {
     pub create: Mutex<Vec<String>>,
     /// Questions the judge wants to ask a person.
     pub ask_questions: Mutex<Vec<slice_core::wiki::AskedQuestion>>,
+    /// What an edit job makes of "5 seconds".
+    pub instead: Mutex<String>,
+    /// Sentences the checks take out of each edit.
+    pub removed: Mutex<Vec<Removed>>,
+    /// How many changes of each edit a person turned down before.
+    pub turned_down: Mutex<usize>,
 }
 
 #[derive(Default)]
@@ -96,6 +102,9 @@ impl Fake {
             checks: Mutex::default(),
             create: Mutex::default(),
             ask_questions: Mutex::default(),
+            instead: Mutex::new("8 seconds".into()),
+            removed: Mutex::default(),
+            turned_down: Mutex::default(),
         })
     }
 
@@ -316,7 +325,7 @@ impl Machine for Fake {
         }
     }
 
-    /// Finds the 5 seconds that a page still says, and makes them 8.
+    /// Finds the 5 seconds that a page still says, and makes them [`Fake::instead`], 8 unless a test says otherwise.
     fn revise(
         &self,
         request: ReviseRequest,
@@ -328,7 +337,7 @@ impl Machine for Fake {
         let changes = match request.saved.contains("5 seconds") {
             true => vec![Change {
                 old: "5 seconds".into(),
-                new: "8 seconds".into(),
+                new: self.instead.lock().unwrap().clone(),
                 pr: request.merged.prs.last().map(|pr| pr.number),
                 sources: Vec::new(),
             }],
@@ -339,8 +348,8 @@ impl Machine for Fake {
                 changes,
                 ..Edits::default()
             },
-            removed: Vec::new(),
-            turned_down: 0,
+            removed: self.removed.lock().unwrap().clone(),
+            turned_down: *self.turned_down.lock().unwrap(),
         });
         Worked {
             jobs: vec![job_use(JobKind::Edit, 5, result.is_ok())],

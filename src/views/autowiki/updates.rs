@@ -12,7 +12,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner};
 use slice_core::wiki::judge::Check;
 use slice_core::wiki::merged::Merged;
 use slice_core::wiki::setup::Updates as When;
-use slice_core::wiki::{PageId, age};
+use slice_core::wiki::{Page, PageId, age};
 
 pub use runs::{open_update, outcome_words};
 pub use scenes::*;
@@ -98,6 +98,12 @@ fn suggestions(s: &State) -> Vec<PageId> {
     let pages = ordered(s).into_iter().filter(|p| pending(p).is_some());
     let pages = pages.map(|p| p.id);
     pages.chain(offers(s).map(|offer| offer.id)).collect()
+}
+
+/// The pages with a custom question that waits for an answer.
+fn unanswered(s: &State) -> impl Iterator<Item = &Page> {
+    let pages = s.autowiki.pages.iter();
+    pages.filter(|p| p.archived.is_none() && !p.unanswered.is_empty())
 }
 
 /// What merged and isn't in the wiki yet.
@@ -274,8 +280,11 @@ pub fn foot(s: &State, k: &Kit) -> Option<El> {
         Standing::Waiting => (merges_waiting(u), m.fg_muted),
         Standing::Current => {
             let waiting = custom::waiting_count(s);
+            let unanswered = unanswered(s).count();
             if waiting > 0 {
                 (counted(waiting, "question"), m.fg)
+            } else if unanswered > 0 {
+                (format!("{} waiting", counted(unanswered, "page")), m.fg_muted)
             } else {
                 ("Current".to_owned(), m.fg_muted)
             }
@@ -685,12 +694,7 @@ fn card(s: &State, k: &Kit) -> El {
             )
         }
         Standing::Current => {
-            let unanswered_pages = s
-                .autowiki
-                .pages
-                .iter()
-                .filter(|p| p.archived.is_none() && !p.unanswered.is_empty())
-                .count();
+            let unanswered_pages = unanswered(s).count();
             if unanswered_pages > 0 {
                 (
                     icon(&icons::HISTORY, m.fg_muted),
@@ -698,7 +702,11 @@ fn card(s: &State, k: &Kit) -> El {
                         "{unanswered_pages} {} waiting for answers",
                         if unanswered_pages == 1 { "page" } else { "pages" }
                     ),
-                    "New custom questions were added since the last update.".to_owned(),
+                    if unanswered(s).any(Page::untried) {
+                        "New custom questions were added since the last update.".to_owned()
+                    } else {
+                        "AutoWiki looked and changed nothing. The answers may already be in the wiki, or the repository may not have them.".to_owned()
+                    },
                     Some(update("Update now")),
                 )
             } else {

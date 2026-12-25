@@ -3,6 +3,7 @@
 
 mod interleaved;
 mod nothing_lost;
+mod tried;
 mod trouble;
 
 use super::*;

@@ -277,6 +277,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("autowiki-written-history", views::autowiki::sources::scene_history),
     ("autowiki-updates", views::autowiki::updates::scene_list),
     ("autowiki-updates-current", views::autowiki::updates::scene_nothing_waits),
+    ("autowiki-updates-tried", views::autowiki::updates::scene_tried),
     ("autowiki-updates-not-connected", views::autowiki::updates::scene_not_connected),
     ("autowiki-updates-checking", views::autowiki::updates::scene_checking),
     ("autowiki-updates-rebuild-stopped", views::autowiki::updates::scene_rebuild_stopped),

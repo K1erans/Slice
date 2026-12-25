@@ -1,0 +1,284 @@
+[
+ {
+  "name": "llm-release",
+  "body": "## Publishing the stable docs\n\nRead the Docs builds from `.readthedocs.yaml`. It uses Sphinx with `docs/conf.py`, and it also produces PDF and EPUB. It installs `docs/requirements.txt` and then the package itself with pip (`path: .`).[^7] The requirements file pins Sphinx, Furo and the MyST, copybutton and markdown-builder extensions, and adds `cogapp`.[^15] The docs config sets `markdown_http_base` to `https://llm.datasette.io/en/stable`.[^13]\n\nRead the Docs builds the stable version from a git branch called `stable`. The workflow `.github/workflows/stable-docs.yml` keeps that branch up to date. It runs when a release is `published` and on every push to `main`.[^3] The workflow checks out the full history (`fetch-depth: 0`) because it needs all commits to find changes under `docs/`.[^3] It has three steps:\n\n- **Create the branch if missing.** If `origin` has no `stable` branch yet, the workflow creates one. If any tags exist, it replaces `docs/` with the copy from the newest tag (`git tag | sort -Vr | head -n1`). Then it pushes the branch.[^4]\n- **On a release.** If the release is not a prerelease, `stable` is hard-reset to the release tag and force-pushed.[^5][^14]\n- **On a push to `main`.** If the head commit message contains `!stable-docs`, the workflow takes every file under `docs/` that the commit changed and copies it onto `stable`. It then commits with the message `Doc changes from <sha>` and pushes. If no files under `docs/` changed, it exits without doing anything.[^6]\n\nSo a documentation fix can go live on the stable docs before the next release. Put `!stable-docs` in the commit message.[^6] Prereleases do not change the stable docs.[^5]\n\nTo build the docs locally, see [[Contributing]]. For the test suite that `publish.yml` runs, see [[Testing]].\n",
+  "ids": [
+   3,
+   4,
+   5,
+   6,
+   7,
+   13,
+   14,
+   15
+  ],
+  "checked": [
+   {
+    "sentence": "So a documentation fix can go live on the stable docs before the next release.",
+    "quote": "",
+    "path": "",
+    "verdict": "not_stated",
+    "instead": ""
+   }
+  ]
+ },
+ {
+  "name": "node-server-project-map",
+  "body": "## Fixtures and static assets\n\n- `test/fixtures/keys/` holds `agent1-key.pem` and `agent1-cert.pem`. Server tests read them for TLS and HTTP/2 servers.[^8]\n- `test/assets/` is the `root` used by `test/serve-static.test.ts`, given as `'./test/assets'`.[^9] It includes:\n  - `static/` with example files such as `index.html` and `data.json`.\n  - `.static/` for the dotfile cases.[^9]\n  - `static-with-precompressed/` with `.br` and `.zst` variants.\n  - `secret.txt` outside `static/`, which the traversal tests try to reach.\n  - `favicon.ico` for the single-file `path` option.[^9]\n\nSee [[Testing and benchmarks]] for how to run the suite.\n",
+  "ids": [
+   8,
+   9
+  ],
+  "checked": [
+   {
+    "sentence": "- `.static/` for the dotfile cases.[^9]",
+    "quote": "",
+    "path": "",
+    "verdict": "not_stated",
+    "instead": ""
+   }
+  ]
+ },
+ {
+  "name": "slice-local-git",
+  "body": "## How a write runs\n\nA real checkout has one outstanding job at a time. Git owns the index and refs[^28]. A view calls `local::dispatch` with an `Action`. The worker applies it through the backend, then reloads the repository and shows the new snapshot. While a merge is in progress, only `Resolve`, `Abort`, `Continue` and `Identity` are allowed[^21]. Risky actions first go through `local::confirm`, which opens a \"Confirm Git operation\" dialog. Stage, Unstage, Push, Publish and PushTag use a neutral tone; all other actions use a danger tone[^23].\n\n```text\nview -> local::dispatch -> backend.apply(target, action)\n     -> worktree::apply -> actions::apply -> git\n     -> reload -> replace the window's state\n```\n\n## When to use terminal Git\n\n- A detached HEAD for commit, push, pull or publish[^5].\n- A file that changed between file and directory[^6].\n- A remote with several push URLs[^14].\n- A pull that cannot fast-forward[^13].\n- Finishing a cherry-pick[^20].\n- Conflicts in symlinked, binary or very large files[^25].\n",
+  "ids": [
+   5,
+   6,
+   13,
+   14,
+   20,
+   21,
+   23,
+   25,
+   28
+  ],
+  "checked": [
+   {
+    "sentence": "Risky actions first go through `local::confirm`, which opens a \"Confirm Git operation\" dialog.",
+    "quote": "",
+    "path": "",
+    "verdict": "not_stated",
+    "instead": "Actions first go through `local::confirm`, which opens a \"Confirm Git operation\" dialog."
+   },
+   {
+    "sentence": "- A detached HEAD for commit, push, pull or publish[^5].",
+    "quote": "",
+    "path": "",
+    "verdict": "not_stated",
+    "instead": ""
+   },
+   {
+    "sentence": "- A pull that cannot fast-forward[^13].",
+    "quote": "",
+    "path": "",
+    "verdict": "not_stated",
+    "instead": ""
+   }
+  ]
+ },
+ {
+  "name": "slice-troubleshooting",
+  "body": "## SSH problems with remote repositories\n\nSlice runs `ssh` with `BatchMode=yes` and `StrictHostKeyChecking=yes`. It never shows a prompt and never accepts an unknown key itself.[^13] So the host must work from Terminal first. `ssh <host>` must log you in without a password prompt.[^4]\n\n| Message from Slice | What to do |\n| --- | --- |\n| \"Connect to <host> once in Terminal with `ssh <host>` to trust it\" | Run `ssh <host>` and confirm the host key fingerprint.[^5][^4] |\n| \"The host key of <host> has changed…\" | Check with whoever runs the host before you edit `~/.ssh/known_hosts`. Slice gives this its own message because a changed key can mean someone is intercepting the connection.[^5][^4] |\n| \"<host> didn't accept your SSH key…\" | If the key has a passphrase, add it to the agent, for example with `ssh-add --apple-use-keychain ~/.ssh/id_ed25519`. Slice cannot type a passphrase for you.[^5][^4] |\n| \"Slice can't find the host…\" | Check the name or your SSH config.[^5] |\n| \"…refused the connection\" or \"…timed out\" | Check that the SSH server runs and the host is online and reachable.[^5] |\n\nSlice has no host key dialog yet, so you trust a host key in Terminal.[^7]\n\n### Unsupported hosts\n\nA host must run Linux on x86_64 or aarch64, or macOS on Apple silicon. An Intel Mac gets its own message. Any other system gets a message that names what the host runs.[^6]\n\n### Install folder and dropped connections\n\nIf the Slice server install fails, the message names the cause. Examples are a `~/.local/share/slice` folder that another user owns or others can write, a cut-off upload, or a `HOME` that isn't a full path.[^15] If the connection drops, Slice shows \"Lost connection to <host>.\" If the host stops answering, Slice shows \"<host> didn't answer in time.\" Use Refresh to reconnect in both cases.[^8] See [[Remote repositories]] for the full connection flow.\n",
+  "ids": [
+   4,
+   5,
+   6,
+   7,
+   8,
+   13,
+   15
+  ],
+  "checked": [
+   {
+    "sentence": "| \"The host key of <host> has changed…\" | Check with whoever runs the host before you edit `~/.ssh/known_hosts`. Slice gives this its own message because a changed key can mean someone is intercepting the connection.[^5][^4] |",
+    "quote": "",
+    "path": "",
+    "verdict": "not_stated",
+    "instead": "| \"The host key of <host> has changed…\" | Check with whoever runs the host before you edit `~/.ssh/known_hosts`. |"
+   }
+  ]
+ },
+ {
+  "name": "topgrade-contributing",
+  "body": "## PR descriptions\n\nEvery PR must use the template in `.github/PULL_REQUEST_TEMPLATE.md`. It has these parts:\n\n- **What does this PR do?** Describe the change and link related issues. If the PR solves an issue, use a keyword like `closes`.[^5]\n- **Standards checklist.** Confirm that you have read `CONTRIBUTING.md` and that new user-facing messages are translated. You can also tick that the title is a good commit message and that you tested the change yourself. If you tested it, add Topgrade's output for the relevant steps. It must be a real run, not a dry run.[^3]\n- **AI involvement.** Say how much AI was used. A short line such as \"I did not use AI at all\" is enough. AI agents acting on their own must say so.[^6]\n- **For new steps.** Optionally confirm that the step is skipped where needed and that `--yes` works. If you can't test the change yourself, tag the person you wrote it for.[^6]\n\nThe template ends with a \"magic marker\" comment. Do not edit or remove it.[^6] The `Check PR template was used` workflow runs when a PR is opened. If the marker is missing, it posts a comment and closes the PR. PRs from admins, maintainers and bot accounts are not checked.[^7]\n",
+  "ids": [
+   3,
+   5,
+   6,
+   7
+  ],
+  "checked": [
+   {
+    "sentence": "A short line such as \"I did not use AI at all\" is enough.",
+    "quote": "You don't have to list everything in detail, just something like \"I did not use AI at all\", ... is enough.",
+    "path": ".github/PULL_REQUEST_TEMPLATE.md",
+    "verdict": "stated",
+    "instead": ""
+   },
+   {
+    "sentence": "If you can't test the change yourself, tag the person you wrote it for.[^6]",
+    "quote": "If you developed a feature or a bug fix for someone else and you do not have the means to test it, please tag this person here.",
+    "path": ".github/PULL_REQUEST_TEMPLATE.md",
+    "verdict": "stated",
+    "instead": ""
+   },
+   {
+    "sentence": "Do not edit or remove it.[^6]",
+    "quote": "Magic marker that you used the PR template; DO NOT EDIT OR REMOVE THIS COMMENT!",
+    "path": ".github/PULL_REQUEST_TEMPLATE.md",
+    "verdict": "stated",
+    "instead": ""
+   }
+  ]
+ },
+ {
+  "name": "topgrade-os-upgrades",
+  "body": "## The os_release fixtures\n\n`src/steps/os/os_release/` holds sample `/etc/os-release` files, one per distribution or edition. The `omarchy` file is one example. It sets `ID=omarchy` and `ID_LIKE=arch`.[^14] The tests in `linux.rs` load each file with `include_str!`. The helper `test_template` parses it with `Distribution::parse_os_release` and checks that the result is the expected variant.[^13]\n\nExisting distributions are wired up in these places, all in `linux.rs` except the fixture:\n\n1. a variant in `enum Distribution`[^23]\n2. an `ID` match arm (or an `ID_LIKE` rule) in `parse_os_release`[^4][^5]\n3. an arm in `Distribution::upgrade` pointing to an upgrade function[^7]\n4. a fixture file and a `#[test]` that calls `test_template`.[^13]\n\nA distribution whose `ID_LIKE` already matches a family, such as `ubuntu`, needs no new variant. The `ubuntu` and `mint` fixtures, for example, are tested against `Distribution::Debian`.[^5][^13]\n",
+  "ids": [
+   4,
+   5,
+   7,
+   13,
+   14,
+   23
+  ],
+  "checked": [
+   {
+    "sentence": "A distribution whose `ID_LIKE` already matches a family, such as `ubuntu`, needs no new variant.",
+    "quote": "",
+    "path": "",
+    "verdict": "not_stated",
+    "instead": ""
+   }
+  ]
+ },
+ {
+  "name": "llm-plugins",
+  "body": "## Writing a model plugin\n\nA plugin is a package with an `llm` entry point in `pyproject.toml`:[^8]\n\n```toml\n[project.entry-points.llm]\nmarkov = \"llm_markov\"\n```\n\nInstall it in editable mode with `llm install -e .`.[^8] The tutorial's example plugin, `docs/plugins/llm-markov/llm_markov.py`, shows the minimum. It has a `register_models` hook that calls `register(Markov())`. `Markov` subclasses `llm.Model` and sets `model_id` and `can_stream = True`. Its inner `Options(llm.Options)` class is a Pydantic model with validators. Its `execute()` generator yields text chunks.[^9]\n\n`execute(self, prompt, stream, response, conversation)` receives the `Prompt`, a streaming flag, the `Response` being built and the `Conversation` (or `None`). You can assign a dict to `response.response_json` and it is logged.[^10] Models that need an API key subclass `llm.KeyModel`, set `needs_key` (and optionally `key_env_var`) and accept an extra `key=` argument. Async versions subclass `llm.AsyncModel` and implement `async def execute()`.[^11] `docs/plugins/advanced-model-plugins.md` covers schemas, tools, attachments, stream events and usage tracking.\n",
+  "ids": [
+   8,
+   9,
+   10,
+   11
+  ],
+  "checked": [
+   {
+    "sentence": "The tutorial's example plugin, `docs/plugins/llm-markov/llm_markov.py`, shows the minimum.",
+    "quote": "",
+    "path": "",
+    "verdict": "not_stated",
+    "instead": ""
+   }
+  ]
+ },
+ {
+  "name": "node-server-architecture",
+  "body": "## Response → ServerResponse\n\nThe lightweight `Response` class stores body and init in private fields. For string, `Uint8Array`, `Blob`, stream or null bodies, it also keeps a `[status, body, headers]` tuple under `cacheKey`[^9]. A real `Response` is only created when you touch something outside that tuple[^9]. `Response.json()` and `Response.redirect()` are overridden to return the lightweight class, so the listener's `cacheKey` fast path is hit instead of reading a `ReadableStream`[^10].\n\nWhen the callback returns a cacheable response synchronously, `responseViaCache` writes it right away. String and byte bodies get a `Content-Length` header, and streams are piped[^5][^18]. If the handler did not read a request body, the listener drains it after the response is flushed, so the socket is freed gracefully and a TCP RST (or HTTP/2 RST_STREAM) does not race the response[^5]. Other responses go through `responseViaResponseObject`. It awaits promises and converts headers with `buildOutgoingHttpHeaders`, which keeps multiple `set-cookie` values as an array[^12][^19]. It then tries a couple of non-blocking reads so it can set `content-length` for small bodies, and streams the rest[^12].\n",
+  "ids": [
+   5,
+   9,
+   10,
+   12,
+   18,
+   19
+  ],
+  "checked": [
+   {
+    "sentence": "It then tries a couple of non-blocking reads so it can set `content-length` for small bodies, and streams the rest[^12].",
+    "quote": "",
+    "path": "",
+    "verdict": "not_stated",
+    "instead": "It then tries a couple of non-blocking reads and streams the rest."
+   }
+  ]
+ },
+ {
+  "name": "node-server-contributing",
+  "body": "## What CI checks\n\nThe `ci` workflow runs on every push to `main` and on pull requests against any branch. It has read-only access to repository contents[^8]. It has three jobs:\n\n```text\nci            ubuntu-latest, Node 20.x / 22.x / 24.x\n              bun install -> format -> lint -> test\nci-build      ubuntu-latest, Node 24.x\n              bun install -> build\nci-windows    windows-latest, Node 22.x\n              bun install -> test\n```\n\n- **`ci`** runs on Ubuntu with a Node.js matrix of `20.x`, `22.x` and `24.x`. Each entry installs Bun and dependencies, then runs `bun run format`, `bun run lint` and `bun run test` in that order[^9].\n- **`ci-build`** runs `bun run build` on Ubuntu with Node.js `24.x`[^10]. The `build` script runs `tsdown`, and `postbuild` runs `publint` after it[^5]. See [[Build and release]] for what these do.\n- **`ci-windows`** runs `bun run test` on Windows with Node.js `22.x`[^11].\n\nA pull request therefore needs clean Prettier formatting, no ESLint errors, passing tests on Linux and Windows, and a successful build[^9][^10][^11]. For how the test suite works, see [[Testing and benchmarks]].\n",
+  "ids": [
+   5,
+   8,
+   9,
+   10,
+   11
+  ],
+  "checked": [
+   {
+    "sentence": "A pull request therefore needs clean Prettier formatting, no ESLint errors, passing tests on Linux and Windows, and a successful build[^9][^10][^11].",
+    "quote": "",
+    "path": "",
+    "verdict": "not_stated",
+    "instead": ""
+   }
+  ]
+ },
+ {
+  "name": "node-server-getting-started",
+  "body": "## Install\n\nInstall the package from npm with `npm` or `yarn`. You also need `hono` itself, because your app is a Hono app.[^1]\n\n```sh\nnpm install @hono/node-server\n```\n\n```sh\nyarn add @hono/node-server\n```\n\n## Raw Node.js objects through `c.env`\n\nThe request listener calls your `fetch` with the `Request` and an env object of `{ incoming, outgoing }`.[^17] In Hono, this env object is `c.env`. To type it, declare the bindings on your app:[^18]\n\n```ts\nimport { serve } from '@hono/node-server'\nimport type { HttpBindings } from '@hono/node-server'\nimport { Hono } from 'hono'\n\nconst app = new Hono<{ Bindings: HttpBindings }>()\n\napp.get('/', (c) => {\n  return c.json({\n    remoteAddress: c.env.incoming.socket.remoteAddress,\n  })\n})\n\nserve(app)\n```\n\nThe package exports two binding types:[^19]\n\n| Type | `incoming` | `outgoing` |\n|---|---|---|\n| `HttpBindings` | `IncomingMessage` | `ServerResponse` (from `node:http`) |\n| `Http2Bindings` | `Http2ServerRequest` | `Http2ServerResponse` |\n\nUse `Http2Bindings` when you serve with a `node:http2` factory.[^8] You can also write to `c.env.outgoing` yourself and return `RESPONSE_ALREADY_SENT`. [[Architecture: from IncomingMessage to Response]] covers this.[^20]\n",
+  "ids": [
+   1,
+   8,
+   17,
+   18,
+   19,
+   20
+  ],
+  "checked": [
+   {
+    "sentence": "You also need `hono` itself, because your app is a Hono app.[^1]",
+    "quote": "",
+    "path": "",
+    "verdict": "not_stated",
+    "instead": ""
+   },
+   {
+    "sentence": "Use `Http2Bindings` when you serve with a `node:http2` factory.[^8]",
+    "quote": "",
+    "path": "",
+    "verdict": "not_stated",
+    "instead": ""
+   }
+  ]
+ },
+ {
+  "name": "node-server-release",
+  "body": "## Publishing from CI\n\nPublishing is done by the `release` workflow. It runs on a push of any tag.[^10]\n\n```text\ngit push (tag)  ->  release workflow  ->  publish-to-npm job\n                                          checkout\n                                          setup-node 24.x (npm registry)\n                                          setup-bun\n                                          npm install -g npm@<pinned>\n                                          bun install --frozen-lockfile\n                                          bun run build   (+ publint)\n                                          npm stage publish --provenance --access public\n```\n\nThe workflow's default permissions are `contents: read`. The `npm` job also gets `id-token: write`.[^10][^11] That permission lets the job request a GitHub OIDC token. npm trusted publishing uses that token, so no npm access token secret is needed. This setup came in with the commit \"publish to npm from CI with OIDC trusted publishing\".[^12]\n\nThe job sets up Node.js with `registry-url` set to `https://registry.npmjs.org`. It installs a pinned npm version globally. Then it installs dependencies with a frozen lockfile and builds.[^11]\n\nThe final step runs `npm stage publish --provenance --access public`.[^11] This is npm's staged publishing. It replaced a direct publish in the commit \"use npm Staged publishing\".[^13] `--provenance` attaches provenance metadata to the published package. `package.json` also sets `publishConfig` to the public npm registry with public access.[^14]\n\nAll third-party actions in both workflows are pinned to full commit SHAs, with the major version in a comment.[^11]\n",
+  "ids": [
+   10,
+   11,
+   12,
+   13,
+   14
+  ],
+  "checked": [
+   {
+    "sentence": "npm trusted publishing uses that token, so no npm access token secret is needed.",
+    "quote": "",
+    "path": "",
+    "verdict": "not_stated",
+    "instead": "npm trusted publishing uses that token."
+   }
+  ]
+ },
+ {
+  "name": "slice-5-new-1",
+  "body": "## Shared by Slice and the merge App\n\n`crates/slice-core/src/merge_app.rs` holds the App's setup and control surface, shared by Slice and the `slice-merge` server.[^22] The App writes an `AppReport` into its `Slice merge` check run, and Slice reads it back. The report holds the App's Jev results and when the App first saw the head.[^23]\n\nTwo integration tests keep the readers in step:\n\n- `tests/parity.rs` runs the `tests/parity/` fixture through `decide` and compares the result with `expected.txt`. The fixture is one rules file, one settings file and one pull request that every reader must agree on. Other folders cover snapshot shapes that the two snapshot builders read differently.[^24][^25]\n- `tests/rules_design_doc.rs` pulls the YAML blocks under \"Rules file\" out of `docs/AUTO_MERGE.md` itself. It parses them and judges example PRs through the public interface only.[^26]\n\nSee [[Testing]] for how to run them.\n",
+  "ids": [
+   22,
+   23,
+   24,
+   25,
+   26
+  ],
+  "checked": [
+   {
+    "sentence": "Two integration tests keep the readers in step:",
+    "quote": "",
+    "path": "",
+    "verdict": "not_stated",
+    "instead": ""
+   }
+  ]
+ }
+]

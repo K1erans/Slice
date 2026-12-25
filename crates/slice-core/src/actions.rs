@@ -111,14 +111,18 @@ pub fn apply(t: &Target, action: &Action) -> Result<()> {
             super::worktree::push_destination(root, remote)?;
             let tag = format!("refs/tags/{name}");
             execute(&["check-ref-format", &tag])?;
-            execute(&[
-                "push",
-                "--no-follow-tags",
-                "--recurse-submodules=no",
-                "--",
-                remote,
-                &format!("{tag}:{tag}"),
-            ])
+            super::command::git_slow(
+                root,
+                &[
+                    "push",
+                    "--no-follow-tags",
+                    "--recurse-submodules=no",
+                    "--",
+                    remote,
+                    &format!("{tag}:{tag}"),
+                ],
+            )
+            .map(|_| ())
         }
         Action::DeleteTag(name) => execute(&["tag", "-d", "--", name]),
         Action::Resolve(file) => resolution::stage(root, file),
@@ -206,7 +210,16 @@ fn undo(t: &Target, sha: &str) -> Result<()> {
         )?
         .is_empty()
         {
-            return Err(format!("Fetch {remote} before undoing a commit."));
+            let empty = crate::command::run_with_timeout(
+                root,
+                &["ls-remote", "--heads", "--tags", "--", remote],
+                None,
+                std::time::Duration::from_secs(5),
+            )
+            .is_ok_and(|out| out.status.success() && out.stdout.iter().all(u8::is_ascii_whitespace));
+            if !empty {
+                return Err(format!("Fetch {remote} before undoing a commit."));
+            }
         }
     }
     // Move just the reviewed branch, and only if it still points at this tip.

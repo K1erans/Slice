@@ -13,6 +13,10 @@
 //! ([`jev`]). The Merge button re-reads its pull request
 //! at the latest head, judges it again, and merges with that head pinned.
 //!
+//! A merge moves the base branch, and GitHub then works out again whether the other pull requests can merge. The first
+//! good read after a merge made here shows at once, and the pull requests GitHub was still working out are asked about
+//! once more, [`SETTLE_MS`] later ([`MergeQueue::settle`]).
+//!
 //! Tests never reach GitHub: under `cfg(test)` no read or merge starts outside the inbox fixture.
 
 use crate::github::{self, Fetched, PrRead, Repo, RulesRead};
@@ -23,13 +27,22 @@ use slice_core::rules::{
     Verdict,
 };
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 mod facts;
 mod jev;
 
+#[cfg(test)]
+pub(crate) use facts::read_both_ways;
 use facts::{Cache, Facts, Trust};
 pub(crate) use jev::NO_KEY as JEV_NO_KEY;
+
+/// How long GitHub gets to work out whether pull requests can merge after a merge, before they are asked about again.
+/// Tests wait less, and set their own.
+pub(crate) static SETTLE_MS: AtomicU64 = AtomicU64::new(if cfg!(test) { 50 } else { 2000 });
 
 /// The queue's state, at `Live.merge` (views/pull_requests/workspace.rs).
 #[derive(Default)]
@@ -66,6 +79,11 @@ pub(crate) struct Work {
     read: Option<JoinHandle<github::Result<Read>>>,
     /// A refresh came while a read ran: read again when it lands.
     again: bool,
+    /// A merge from here went through: the next good read that starts after it asks again about what GitHub was still
+    /// working out.
+    settle: bool,
+    /// That second ask. Dropping it ends its wait, and nothing is asked.
+    settling: Option<(Sender<()>, JoinHandle<Settled>)>,
     merge: Option<JoinHandle<Step>>,
     cache: Cache,
     /// What the last read found beside each pull request's snapshot.
@@ -103,6 +121,10 @@ struct Read {
     prs: Vec<(u32, PrRead)>,
     facts: Facts,
 }
+
+/// What a second ask found: the pull requests still at the head and base they were asked about at, and the facts beside
+/// them.
+type Settled = (Vec<(u32, PrRead)>, Facts);
 
 /// A merge's background steps.
 enum Step {
@@ -233,14 +255,42 @@ impl MergeQueue {
         self.entries.iter().find(|e| e.number == n)
     }
 
-    /// A read, a merge or a personal Jev job is running: the caller polls again soon.
+    /// Puts a read in flight whose third pull request makes its worker panic.
+    #[cfg(test)]
+    pub(crate) fn read_that_panics(&mut self) {
+        self.loading = true;
+        self.work.read = Some(std::thread::spawn(|| {
+            facts::spread(&[1, 2, 3, 4, 5], |_, n| assert_ne!(*n, 3));
+            Err("no worker panicked".into())
+        }));
+    }
+
+    /// A read, a second ask, a merge or a personal Jev job is running: the caller polls again soon.
     pub fn busy(&self) -> bool {
-        self.reading() || self.work.merge.is_some() || self.work.jev.busy()
+        self.reading() || self.settling() || self.work.merge.is_some() || self.work.jev.busy()
+    }
+
+    /// A second ask is waiting or running.
+    pub(crate) fn settling(&self) -> bool {
+        self.work.settling.is_some()
     }
 
     /// A queue read is running.
     pub fn reading(&self) -> bool {
         self.work.read.is_some()
+    }
+
+    /// Inbox pull request `pr`'s changed files at its head, as the last read found them. `None`: not read, too many
+    /// for GitHub to list, the pull request was pushed to or retargeted since, or the last read failed.
+    pub(crate) fn files_of(&self, pr: &PullRequest) -> Option<&[github::FilePatch]> {
+        let current = |e: &&Entry| e.number == pr.number && e.snap.base == pr.base;
+        self.entries
+            .iter()
+            .find(current)
+            .filter(|_| self.error.is_none())?;
+        let base = &self.work.beside.get(&pr.number)?.base;
+        let files = self.work.cache.head_files(pr.number, &pr.head_sha, base)?;
+        files.changed.is_some().then_some(&files.patches)
     }
 
     /// Slice is scoring personal Jev statements on pull request `n`.
@@ -258,8 +308,70 @@ impl MergeQueue {
             return;
         }
         self.loading = true;
+        // This read replaces a second ask, and makes its own once it lands.
+        self.work.settle |= self.work.settling.take().is_some();
         let (repo, cache) = (repo.clone(), self.work.cache.clone());
         self.work.read = Some(std::thread::spawn(move || read(&repo, &cache, &trust)));
+    }
+
+    /// Asks once more, after [`SETTLE_MS`], about the pull requests GitHub was still working out in the read that just
+    /// landed. An answer about another head or base is left for the next refresh, and so is a failed ask.
+    fn settle(&mut self, repo: &Repo, trust: Trust) {
+        let asked: HashMap<u32, (String, String)> = self
+            .entries
+            .iter()
+            .filter(|e| e.snap.mergeable == rules::Mergeable::Unknown)
+            .filter_map(|e| Some((e.number, self.work.read_at(e)?)))
+            .collect();
+        if asked.is_empty() {
+            return;
+        }
+        let (repo, cache) = (repo.clone(), self.work.cache.clone());
+        let (stop, stopped) = channel();
+        let wait = Duration::from_millis(SETTLE_MS.load(Ordering::Relaxed));
+        let job = std::thread::spawn(move || {
+            if stopped.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+                return Settled::default();
+            }
+            let numbers: Vec<u32> = asked.keys().copied().collect();
+            let mut prs = repo.snapshots_of(&numbers).unwrap_or_default();
+            prs.retain(|(n, pr)| asked[n] == (pr.snap.head.clone(), facts::base_key(pr)));
+            // The cache holds their files, merge base and head time. This reads what goes by the new answer (the merge
+            // App's report when it was rewritten, a new `Slice / door` poster's role) and what couldn't be read before.
+            let facts = Facts::read_all(&repo, &cache, &prs, &trust);
+            (prs, facts)
+        });
+        self.work.settling = Some((stop, job));
+    }
+
+    /// Takes what a second ask found, for the caller to judge. A row that changed since it was asked about keeps what
+    /// it has.
+    fn settled(&mut self, (prs, facts): Settled, login: &str) {
+        self.work.cache.keep(&facts);
+        for (n, pr) in prs {
+            let base = facts::base_key(&pr);
+            let Some(e) = self.entries.iter_mut().find(|e| e.number == n) else {
+                continue;
+            };
+            if e.snap.mergeable != rules::Mergeable::Unknown
+                || self.work.read_at(e) != Some((pr.snap.head.clone(), base.clone()))
+            {
+                continue;
+            }
+            let beside = beside(n, &pr, &facts, &self.work.cache);
+            e.snap = self.work.cache.fill(n, pr.snap, &base, &facts, login);
+            self.work.beside.insert(n, beside);
+        }
+    }
+}
+
+impl Work {
+    /// The head and [`facts::base_key`] `e` was read at.
+    fn read_at(&self, e: &Entry) -> Option<(String, String)> {
+        Some((
+            e.snap.head.clone(),
+            self.beside.get(&e.number)?.base.clone(),
+        ))
     }
 }
 
@@ -286,7 +398,13 @@ pub fn refreshed(s: &mut State) {
 /// Takes finished reads and merges. True when something changed.
 pub fn poll(s: &mut State) -> bool {
     if !queue(s).is_some_and(|q| {
-        landed(&q.work.read) || landed(&q.work.merge) || q.work.jev.landed()
+        landed(&q.work.read)
+            || q.work
+                .settling
+                .as_ref()
+                .is_some_and(|(_, job)| job.is_finished())
+            || landed(&q.work.merge)
+            || q.work.jev.landed()
     }) {
         return false;
     }
@@ -354,7 +472,13 @@ pub fn poll(s: &mut State) -> bool {
         }
         if std::mem::take(&mut q.work.again) {
             q.start(&live.repo, trust.clone());
+        } else if read_ok && std::mem::take(&mut q.work.settle) {
+            q.settle(&live.repo, trust.clone());
         }
+        changed = true;
+    }
+    if let Some((_, job)) = q.work.settling.take_if(|(_, job)| job.is_finished()) {
+        q.settled(job.join().unwrap_or_default(), &live.repo.login);
         changed = true;
     }
     if landed(&q.work.merge) {
@@ -383,6 +507,7 @@ pub fn poll(s: &mut State) -> bool {
             Step::Checked(_, Err(e)) | Step::Sent(Err(e)) => fail(q, e),
             Step::Sent(Ok(())) => {
                 set(q, MergeState::Merged);
+                q.work.settle = true;
                 q.start(&live.repo, trust);
             }
         }
@@ -708,11 +833,8 @@ fn read(repo: &Repo, cache: &Cache, trust: &Trust) -> github::Result<Read> {
             Err(error) => RulesFile::Broken(error),
         },
     };
-    let mut facts = Facts::default();
     let prs = repo.merge_snapshots()?;
-    for (n, pr) in &prs {
-        facts.read(repo, cache, *n, pr, trust);
-    }
+    let facts = Facts::read_all(repo, cache, &prs, trust);
     Ok(Read {
         rules,
         file,

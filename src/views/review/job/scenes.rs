@@ -38,6 +38,8 @@ fn scene_gathered(s: &State, runner: &Runner) -> Gathered {
             hash: content_hash(&files),
         },
         key: key_of(&outgoing),
+        change_key: String::new(),
+        cached_key: None,
         files,
         subject,
         context,
@@ -60,11 +62,14 @@ fn scene(s: &mut State, runner: Runner, phase: impl FnOnce(&State, &Runner) -> P
         runner,
         now: 0.0,
         snapshot: None,
+        hid: false,
         phase,
         memory: None,
         refresh: None,
         tried: None,
         asked: false,
+        instructions: None,
+        previous: None,
     });
 }
 
@@ -192,12 +197,27 @@ pub fn scene_pr_ready(s: &mut State) {
         runner,
         now: 0.0,
         snapshot: None,
+        hid: false,
         phase: Phase::Ready(Box::new(gathered)),
         memory: None,
         refresh: None,
         tried: None,
         asked: false,
+        instructions: None,
+        previous: None,
     });
+}
+
+/// [`scene_pr_ready`] with its guide reopened after the pull request's title or description
+/// changed.
+pub fn scene_pr_older_words(s: &mut State) {
+    scene_pr_ready(s);
+    if let Some(r) = s.review.as_mut() {
+        r.cached = true;
+    }
+    if let Some(Phase::Ready(g)) = s.review_ui.real.as_mut().map(|x| &mut x.phase) {
+        g.cached_key = Some("earlier words".into());
+    }
 }
 
 /// A real guide reopened on a new revision: the first chapter's file changed since it was

@@ -1,0 +1,49 @@
+{
+ "type": "object",
+ "properties": {
+  "checked": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "properties": {
+     "n": {
+      "type": "integer"
+     },
+     "claim": {
+      "type": "string"
+     },
+     "quote": {
+      "type": "string"
+     },
+     "path": {
+      "type": "string"
+     },
+     "verdict": {
+      "type": "string",
+      "enum": [
+       "behaviour",
+       "stated",
+       "not_stated"
+      ]
+     },
+     "instead": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "n",
+     "claim",
+     "quote",
+     "path",
+     "verdict",
+     "instead"
+    ],
+    "additionalProperties": false
+   }
+  }
+ },
+ "required": [
+  "checked"
+ ],
+ "additionalProperties": false
+}

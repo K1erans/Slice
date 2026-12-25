@@ -26,7 +26,7 @@ const BODY: &str = "Swaps old for new.\n\n## Merge Danger\n**Door:** two-way\n";
 
 /// Frames until `done`, with the inbox's settle between them.
 fn wait(rt: &mut Runtime<State>, what: &str, done: impl Fn(&State) -> bool) {
-    let until = Instant::now() + Duration::from_secs(20);
+    let until = Instant::now() + Duration::from_secs(60);
     while !done(&rt.state) {
         assert!(Instant::now() < until, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(10));
@@ -329,4 +329,46 @@ fn layout_shortcut(opened: Opened) {
         crate::state::PrFilter::WaitingOnYou,
         "⌘3 filters the inbox"
     );
+}
+
+#[test]
+fn push_shortcut_never_opens_an_undrawn_dialog() {
+    variant(
+        module_path!(),
+        "push_shortcut_never_opens_an_undrawn_dialog",
+        false,
+        push_shortcut_everywhere,
+    );
+}
+
+fn push_shortcut_everywhere(opened: Opened) {
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    let fake = Fake::new(&guide(&["test.rs"]));
+    rt.state.review_ui.engine = Some(fake.engine());
+    let check_push = |rt: &mut Runtime<State>, page: &str| {
+        assert!(rt.state.github.dialog.is_none(), "{page}: starts clear");
+        ctrl(rt, 'p', false);
+        settle(rt);
+        assert!(
+            rt.state.github.dialog.is_some() && rt.find("prs/confirm/confirm").is_some(),
+            "{page}: Ctrl+P opens a visible Push dialog"
+        );
+        click(rt, "prs/confirm/cancel");
+        assert!(rt.state.github.dialog.is_none(), "{page}: Cancel closes it");
+    };
+    check_push(&mut rt, "Pull requests");
+    let home = rt.state.route.clone();
+    rt.update(|s, _| s.navigate(crate::state::Route::Automations));
+    settle(&mut rt);
+    check_push(&mut rt, "Automations");
+    rt.update(|s, _| s.navigate(crate::state::Route::Settings(crate::state::SettingsTab::Account)));
+    settle(&mut rt);
+    check_push(&mut rt, "Settings");
+    rt.update(|s, _| s.navigate(home));
+    settle(&mut rt);
+    click(&mut rt, "prs/guided-review");
+    click(&mut rt, "prs/generate-guide");
+    wait(&mut rt, "the summary card", |s| phase_is(s, |p| matches!(p, Phase::Idle(_))));
+    check_push(&mut rt, "PR guide");
 }

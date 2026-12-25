@@ -1,13 +1,19 @@
 use super::patches;
 use crate::{Entry, Result, git};
 use crate::{FileDiff, FileStatus};
-use std::{collections::HashMap, fs, io::Read, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    io::Read,
+    path::Path,
+};
 
 pub(super) struct Status {
     pub head: String,
     pub branch: String,
     pub detached: bool,
     pub entries: Vec<Entry>,
+    pub unreadable: HashSet<String>,
 }
 
 pub(super) fn status(root: &Path, stamp: &mut blake3::Hasher) -> Result<Status> {
@@ -30,6 +36,7 @@ pub(super) fn status(root: &Path, stamp: &mut blake3::Hasher) -> Result<Status> 
     let (mut head, mut branch) = (None, None);
     let mut entries: Vec<Entry> = Vec::new();
     let mut tracked = HashMap::new();
+    let mut unreadable = HashSet::new();
     let mut budget = patches::TOTAL_BYTES;
     while let Some(record) = records.next() {
         if let Some(id) = record.strip_prefix("# branch.oid ") {
@@ -37,8 +44,11 @@ pub(super) fn status(root: &Path, stamp: &mut blake3::Hasher) -> Result<Status> 
         } else if let Some(name) = record.strip_prefix("# branch.head ") {
             branch = Some(name);
         } else if let Some(path) = record.strip_prefix("? ") {
-            let content = digest_file(root, path, stamp, budget)?;
-            let diff = patches::added(path, content.as_deref(), &mut budget);
+            let (content, denied) = digest_worktree_file(root, path, stamp, budget)?;
+            if denied {
+                unreadable.insert(path.to_owned());
+            }
+            let diff = patches::added(path, content, &mut budget);
             // A staged deletion followed by recreating the file is reported
             // as two records but names just one path in the UI.
             if let Some(&i) = tracked.get(path) {
@@ -77,14 +87,20 @@ pub(super) fn status(root: &Path, stamp: &mut blake3::Hasher) -> Result<Status> 
                 b'R' => FileStatus::Renamed,
                 _ => FileStatus::Modified,
             };
+            let mut denied = false;
             if conflict || !matches!(work, b'.' | b'D') {
-                digest_file(root, path, stamp, 0)?;
+                denied = digest_worktree_file(root, path, stamp, 0)?.1;
+                if denied {
+                    unreadable.insert(path.to_owned());
+                }
             }
-            let placeholder = || {
+            let placeholder = |unstaged: bool| {
                 FileDiff::new(
                     path,
                     if conflict {
                         "Resolve this conflict in the conflicts view."
+                    } else if unstaged && denied {
+                        "Preview unavailable for this file."
                     } else {
                         "No text changes to display."
                     },
@@ -96,8 +112,8 @@ pub(super) fn status(root: &Path, stamp: &mut blake3::Hasher) -> Result<Status> 
                 status,
                 original,
                 conflict,
-                staged: (!conflict && index != b'.').then(placeholder),
-                unstaged: (conflict || work != b'.').then(placeholder),
+                staged: (!conflict && index != b'.').then(|| placeholder(false)),
+                unstaged: (conflict || work != b'.').then(|| placeholder(true)),
             });
         }
     }
@@ -114,6 +130,7 @@ pub(super) fn status(root: &Path, stamp: &mut blake3::Hasher) -> Result<Status> 
         branch,
         detached,
         entries,
+        unreadable,
     })
 }
 
@@ -125,6 +142,30 @@ pub(super) fn digest_file(
     stamp: &mut blake3::Hasher,
     budget: usize,
 ) -> Result<Option<Vec<u8>>> {
+    Ok(digest_entry(root, path, stamp, budget, false)?.0.map(|(bytes, _)| bytes))
+}
+
+/// What was read of a file, and whether it was cut there.
+pub(super) type Content = (Vec<u8>, bool);
+
+// Worktree entries that this user cannot read (such as files a container wrote as root)
+// still participate in the freshness check by size and timestamps instead of blocking load.
+fn digest_worktree_file(
+    root: &Path,
+    path: &str,
+    stamp: &mut blake3::Hasher,
+    budget: usize,
+) -> Result<(Option<Content>, bool)> {
+    digest_entry(root, path, stamp, budget, true)
+}
+
+fn digest_entry(
+    root: &Path,
+    path: &str,
+    stamp: &mut blake3::Hasher,
+    budget: usize,
+    allow_unreadable: bool,
+) -> Result<(Option<Content>, bool)> {
     let file = root.join(path);
     let error = |e| format!("Cannot inspect {path}. {e}");
     let metadata = match fs::symlink_metadata(&file) {
@@ -136,7 +177,7 @@ pub(super) fn digest_file(
             ) =>
         {
             stamp.update(b"missing");
-            return Ok(None);
+            return Ok((None, false));
         }
         Err(e) => return Err(error(e)),
     };
@@ -149,13 +190,32 @@ pub(super) fn digest_file(
         let link = fs::read_link(&file).map_err(error)?;
         let bytes = link.as_os_str().as_encoded_bytes();
         stamp.update(blake3::hash(bytes).as_bytes());
-        return Ok(Some(bytes.to_owned()));
+        return Ok((Some((bytes.to_owned(), false)), false));
     }
     if !metadata.is_file() {
         stamp.update(b"non-regular");
-        return Ok(None);
+        return Ok((None, false));
     }
-    let mut reader = fs::File::open(file).map_err(error)?;
+    let mut reader = match fs::File::open(file) {
+        Ok(reader) => {
+            // BLAKE3 hashes 64 KiB pieces much faster than the 8 KiB that `copy` reads by itself.
+            // Smaller files go without: with musl, allocating a buffer can cost more than it saves.
+            let large = metadata.len() > patches::FILE_BYTES as u64;
+            std::io::BufReader::with_capacity(if large { 64 * 1024 } else { 0 }, reader)
+        }
+        Err(e) if allow_unreadable && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let modified = metadata.modified().map_err(error)?;
+            stamp.update(format!("unreadable {} {modified:?}", metadata.len()).as_bytes());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                stamp.update(&metadata.ctime().to_le_bytes());
+                stamp.update(&metadata.ctime_nsec().to_le_bytes());
+            }
+            return Ok((None, true));
+        }
+        Err(e) => return Err(error(e)),
+    };
     let mut digest = blake3::Hasher::new();
     let mut bytes = Vec::new();
     if budget != 0 {
@@ -166,7 +226,7 @@ pub(super) fn digest_file(
             .map_err(error)?;
         digest.update(&bytes);
     }
-    std::io::copy(&mut reader, &mut digest).map_err(error)?;
+    let cut = std::io::copy(&mut reader, &mut digest).map_err(error)? > 0;
     stamp.update(digest.finalize().as_bytes());
-    Ok((budget != 0).then_some(bytes))
+    Ok(((budget != 0).then_some((bytes, cut)), false))
 }

@@ -217,6 +217,8 @@ fn claude_words(
     let mut words = Words::default();
     let mut on_branch = false;
     let mut cwd = None;
+    let mut pending_plans: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for line in transcript {
         let Ok(record) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -238,7 +240,23 @@ fn claude_words(
                 for part in content.as_array().into_iter().flatten() {
                     match part["type"].as_str() {
                         Some("text") => words.reviewer(part["text"].as_str().unwrap_or_default()),
-                        Some("tool_result") => words.tool_result(&tool_text(&part["content"])),
+                        Some("tool_result") => {
+                            let result_text = tool_text(&part["content"]);
+                            if let Some(plan) = part["tool_use_id"]
+                                .as_str()
+                                .and_then(|id| pending_plans.remove(id))
+                            {
+                                if part["is_error"].as_bool() != Some(true)
+                                    && claude_plan_approved(&result_text)
+                                {
+                                    let approved =
+                                        claude_edited_plan(&result_text).unwrap_or(plan.as_str());
+                                    words.plan(approved);
+                                }
+                            } else {
+                                words.tool_result(&result_text);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -250,9 +268,10 @@ fn claude_words(
                     }
                     if part["type"] == "tool_use"
                         && part["name"] == "ExitPlanMode"
+                        && let Some(id) = part["id"].as_str()
                         && let Some(plan) = part["input"]["plan"].as_str()
                     {
-                        words.plan(plan);
+                        pending_plans.insert(id.to_owned(), plan.to_owned());
                     }
                 }
             }
@@ -260,6 +279,25 @@ fn claude_words(
         }
     }
     (words, on_branch, cwd)
+}
+
+const EDITED_PLAN_MARKER: &str = "Approved Plan (edited by user):";
+
+fn claude_plan_approved(result: &str) -> bool {
+    let (header, has_edited) = match result.split_once(EDITED_PLAN_MARKER) {
+        Some((head, _)) => (head, true),
+        None => (result, false),
+    };
+    let lower = header.to_ascii_lowercase();
+    !lower.contains("doesn't want to proceed")
+        && !lower.contains("rejected")
+        && (has_edited || lower.contains("approved") || lower.contains("start coding"))
+}
+
+fn claude_edited_plan(result: &str) -> Option<&str> {
+    let (_, rest) = result.split_once(EDITED_PLAN_MARKER)?;
+    let edited = rest.trim();
+    (!edited.is_empty()).then_some(edited)
 }
 
 fn tool_text(content: &Value) -> String {
@@ -331,6 +369,7 @@ fn ran_in(meta: &Value, root: &Path, real_root: Option<&Path>) -> bool {
 
 fn codex_words(rollout: impl Iterator<Item = String>) -> Words {
     let mut words = Words::default();
+    let mut pending_plan: Option<String> = None;
     for line in rollout {
         let Ok(record) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -343,7 +382,13 @@ fn codex_words(rollout: impl Iterator<Item = String>) -> Words {
         match payload["role"].as_str() {
             Some("user") => {
                 for part in parts.filter(|p| p["type"] == "input_text") {
-                    words.reviewer(part["text"].as_str().unwrap_or_default());
+                    let text = part["text"].as_str().unwrap_or_default();
+                    if let Some(plan) = pending_plan.take()
+                        && codex_plan_accepted(text)
+                    {
+                        words.plan(&plan);
+                    }
+                    words.reviewer(text);
                 }
             }
             Some("assistant") => {
@@ -352,9 +397,9 @@ fn codex_words(rollout: impl Iterator<Item = String>) -> Words {
                     .filter_map(|p| p["text"].as_str())
                 {
                     words.agent(text);
-                    // Plan mode ends its turn with the plan for the reviewer to accept.
+                    // Hold a proposed plan until the reviewer's next message accepts it.
                     if let Some(plan) = between(text, "<proposed_plan>", "</proposed_plan>") {
-                        words.plan(plan.trim());
+                        pending_plan = Some(plan.trim().to_owned());
                     }
                 }
             }
@@ -362,6 +407,39 @@ fn codex_words(rollout: impl Iterator<Item = String>) -> Words {
         }
     }
     words
+}
+
+fn codex_plan_accepted(reply: &str) -> bool {
+    let lower = reply.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.starts_with("please implement this plan") {
+        return true;
+    }
+    let trimmed = lower.trim_end_matches(['.', '!', ' ']);
+    matches!(
+        trimmed,
+        "yes"
+            | "yep"
+            | "yeah"
+            | "y"
+            | "ok"
+            | "okay"
+            | "sure"
+            | "go ahead"
+            | "proceed"
+            | "approved"
+            | "approve"
+            | "looks good"
+            | "lgtm"
+            | "sounds good"
+            | "do it"
+            | "let's do it"
+            | "implement"
+            | "implement it"
+            | "implement the plan"
+    )
 }
 
 fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {

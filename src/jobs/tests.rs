@@ -25,6 +25,7 @@ fn record(
         started: 100,
         finished: Some(160),
         key: key.into(),
+        change_key: String::new(),
         result,
     }
 }
@@ -204,6 +205,32 @@ fn cached_guide_needs_done_and_the_same_key() {
         .put(&record(rev.clone(), JobStatus::Done, "k1", None))
         .unwrap();
     assert!(store.cached_guide(&rev, "k1").is_none());
+}
+
+#[test]
+fn cached_change_needs_done_and_the_same_change_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().to_path_buf());
+    let rev = pr(7, "abc");
+    let put = |status: JobStatus, change_key: &str| {
+        let done = record(rev.clone(), status, "k1", Some(guide_json("Cached")));
+        store
+            .put(&JobRecord {
+                change_key: change_key.into(),
+                ..done
+            })
+            .unwrap();
+    };
+    put(JobStatus::Done, "c1");
+    let (guide, key) = store.cached_change(&rev, "c1").unwrap();
+    assert_eq!((guide.title.as_str(), key.as_str()), ("Cached", "k1"));
+    assert!(store.cached_change(&rev, "c2").is_none());
+    assert!(store.cached_change(&pr(7, "other"), "c1").is_none());
+    put(JobStatus::Cancelled, "c1");
+    assert!(store.cached_change(&rev, "c1").is_none());
+    // Local changes, branches and older records have none: they never match each other.
+    put(JobStatus::Done, "");
+    assert!(store.cached_change(&rev, "").is_none());
 }
 
 #[test]

@@ -243,6 +243,37 @@ fn large_files_do_not_hide_paths_or_late_edits() {
 }
 
 #[test]
+fn a_file_is_hashed_whole_whatever_part_of_it_is_previewed() {
+    let repo = Repo::new();
+    let file = repo.root.join("file");
+    let sizes = [8 * 1024, 64 * 1024, patches::FILE_BYTES]
+        .into_iter()
+        .flat_map(|size| [size - 1, size, size + 1]);
+    for size in [0, 1, 2 * patches::FILE_BYTES + 1].into_iter().chain(sizes) {
+        // The pattern doesn't line up with any read size, so a lost or repeated piece shows.
+        let content: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        fs::write(&file, &content).unwrap();
+        let mut expected = blake3::Hasher::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&file).unwrap().permissions().mode();
+            expected.update(&mode.to_le_bytes());
+        }
+        expected.update(blake3::hash(&content).as_bytes());
+        for budget in [0, 1, 100, 64 * 1024 - 1, 64 * 1024, patches::TOTAL_BYTES] {
+            let mut stamp = blake3::Hasher::new();
+            let preview = changes::digest_file(&repo.root, "file", &mut stamp, budget).unwrap();
+            assert_eq!(stamp.finalize(), expected.finalize(), "{size} {budget}");
+            // One byte over the limit tells a cut preview from a whole one.
+            let end = size.min(patches::FILE_BYTES.min(budget) + 1);
+            let shown = (budget != 0).then_some(&content[..end]);
+            assert!(preview.as_deref() == shown, "{size} {budget}");
+        }
+    }
+}
+
+#[test]
 fn branch_divergence_and_destination_changes_are_visible_from_a_subfolder() {
     let repo = Repo::new();
     repo.git(&["commit", "--allow-empty", "-m", "base"]);
@@ -661,4 +692,76 @@ fn commits_base_is_never_an_option() {
         assert!(crate::read::commits(&repo.root, base).is_err(), "{base:?}");
     }
     assert!(!repo.root.join("written").exists());
+}
+
+#[test]
+fn an_untracked_file_reads_as_it_does_once_staged() {
+    let long = |n: usize| vec![b'x'; n];
+    let cases: [(&str, Vec<u8>); 12] = [
+        ("one line", b"one\n".into()),
+        ("two lines", b"one\ntwo\n".into()),
+        ("no newline at the end", b"one".into()),
+        ("empty", Vec::new()),
+        ("CRLF", b"one\r\ntwo\r\n".into()),
+        ("binary", b"a\0b\n".into()),
+        ("5000 lines", b"x\n".repeat(5000)),
+        ("line under the limit", long(16 * 1024 - 1)),
+        ("line at the limit", long(16 * 1024)),
+        ("cut inside a character", ["abc", &"\u{65e5}\n".repeat(200_000)].concat().into()),
+        ("NUL, and cut inside a character", ["a\0b", &"\u{65e5}\n".repeat(200_000)].concat().into()),
+        ("ends inside a character, one past the limit", [b"x\n".repeat(patches::FILE_BYTES / 2), vec![0xe6]].concat()),
+    ];
+    for (what, bytes) in cases {
+        let repo = Repo::new();
+        fs::write(repo.root.join("new"), bytes).unwrap();
+        let untracked = snapshot(&repo.root).unwrap().changes.remove(0).unstaged.unwrap();
+        repo.git(&["add", "new"]);
+        let staged = snapshot(&repo.root).unwrap().changes.remove(0).staged.unwrap();
+        assert!(untracked.unified == staged.unified, "{what}: {:.60} / {:.60}", untracked.unified, staged.unified);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_untracked_file_leaves_the_repository_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new();
+    r.git(&["commit", "--allow-empty", "-m", "base"]);
+    std::fs::write(r.root.join("other"), "fine\n").unwrap();
+    let secret = r.root.join("secret");
+    std::fs::write(&secret, "x\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(std::fs::File::open(&secret).is_err(), "setup: not run as root");
+    assert_eq!(
+        r.git(&["status", "--porcelain=v2", "--untracked-files=all"]),
+        "? other\n? secret"
+    );
+    assert_eq!(target(&r.root).map(|_| ()), Ok(()));
+    let paths = snapshot(&r.root).map(|s| s.changes.into_iter().map(|e| e.path).collect::<Vec<_>>());
+    assert_eq!(paths, Ok(vec!["other".into(), "secret".into()]));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_tracked_file_leaves_the_repository_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new();
+    std::fs::write(r.root.join("other"), "base\n").unwrap();
+    let secret = r.root.join("secret");
+    std::fs::write(&secret, "base\n").unwrap();
+    r.git(&["add", "other", "secret"]);
+    r.git(&["commit", "-m", "base"]);
+    std::fs::write(r.root.join("other"), "changed\n").unwrap();
+    std::fs::write(&secret, "changed\n").unwrap();
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(std::fs::File::open(&secret).is_err(), "setup: not run as root");
+
+    assert_eq!(target(&r.root).map(|_| ()), Ok(()));
+    let snap = snapshot(&r.root).unwrap();
+    let paths: Vec<_> = snap.changes.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, vec!["other", "secret"]);
+    let other_diff = snap.changes[0].unstaged.as_ref().unwrap();
+    assert!(other_diff.unified.contains("+changed"), "{}", other_diff.unified);
+    let secret_diff = snap.changes[1].unstaged.as_ref().unwrap();
+    assert_eq!(secret_diff.unified, "Preview unavailable for this file.");
 }

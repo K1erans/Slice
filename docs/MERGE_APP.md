@@ -6,7 +6,7 @@ The App runs as the `slice-merge` program, one user service per App. Slice creat
 
 What the App does on each poll, every 30 seconds by default:
 
-- It reads the rules file and the review settings file from the default branch of every repository it is installed on.
+- It reads the rules file and the review settings file from the default branch of every repository it is installed on, except archived ones. GitHub makes those read-only, so the App skips them until a poll finds them unarchived.
 - It posts a `Slice merge` check run on each pull request's head commit with the verdict and its reasons.
 - It merges a Ready pull request under an automatic rule, with the head commit pinned, then comments on the pull request with what the rule checked. Right before the merge it reads the pull request again and judges it again. It merges only when the same rule is still Ready on the same head and base. Otherwise it logs the merge as cancelled, and the next poll judges the pull request again. What remains is the moment between that last read and GitHub handling the merge. In that moment the pinned head covers a push, and GitHub's branch protection covers required checks and required reviews. Another change in that moment, such as a new label, isn't seen. The rules and review settings files are read once per poll, so a change to them applies from the next poll. When GitHub refuses the merge, the App sends it again after 10 minutes, or as soon as the head, the pull request or the base commit changes.
 - It asks GitHub to update a branch that is behind its base, but only under an automatic rule that needs zero approvals, and only when being behind is the one thing the verdict waits for.
@@ -104,7 +104,7 @@ The merge queue (**Collaboration → Auto-merge**) shows the App that serves the
 - "Merge App on devbox is stopped."
 - "Merge App on devbox hasn't polled for 6 min: `<the last error>`."
 
-Slice reads the status again on every inbox refresh. Without an App for the owner, the line says that automatic rules don't merge yet, with **Set up merge App**.
+Slice reads the status when this page opens and again on every inbox refresh while it shows. Without an App for the owner, the line says that automatic rules don't merge yet, with **Set up merge App**.
 
 On the server, the same sentence comes from:
 
@@ -382,13 +382,13 @@ A chunk is a changed range widened to the block between blank lines around it, a
 - a chunk longer than 24,000 characters, naming the chunk;
 - a statement with nothing to read: "Jev has nothing to read for “…”";
 - more changed files than GitHub lists: "Too many changed files to read". Jev isn't asked;
-- on the App, more scores for one head than its Jev cache keeps (20,000, statements times chunks): "Jev can't read this much changed code at once (2100 chunks for 12 statements): leave it out with jev.skip in .github/slice-review.yml". Jev isn't asked, since each poll would buy the scores the last one pushed out.
+- on the App, more scores for one head than its Jev cache keeps (20,000, statements times chunks): "Jev can't read this much changed code at once (2100 chunks for 12 statements): leave it out with jev.skip in .github/slice-review.yml". Jev isn't asked, since a restart would buy again the scores the cache couldn't keep.
 
 Every Jev call asks the model `jev-1.16.0`, TypeSafe's long-term support release: the App, Slice's personal rules, and guided review. Scores are cached by statement, chunk text and model, so a new model asks again.
 
 Who asks Jev depends on the rule:
 
-- **Shared rules:** the App asks, with its own Typesafe key from `jev_key_path`. Without a key, every Jev condition waits with "Jev isn't set up on the server". Slice shows the App's result from its `Slice merge` check run for the current head. Until that report arrives, or when it is for another head or from an App Slice doesn't trust, the statement waits with "Checked by the merge App". Slice trusts the merge App it set up for the owner, or any GitHub App except GitHub Actions when it set up none.
+- **Shared rules:** the App asks, with its own Typesafe key from `jev_key_path`. Without a key, every Jev condition waits with "Jev isn't set up on the server". The App never asks about a pull request from a fork, because no rule can merge one: its Jev conditions wait with "Jev doesn't score pull requests from forks", with or without a key, or say "Too many changed files to read" past GitHub's limit. Slice shows the App's result from its `Slice merge` check run for the current head. Until that report arrives, or when it is for another head or from an App Slice doesn't trust, the statement waits with "Checked by the merge App". Slice trusts the merge App it set up for the owner, or any GitHub App except GitHub Actions when it set up none.
 - **Personal rules:** Slice asks, with the key connected in **Settings → Guided review → Connect Jev**. It asks only for pull requests where that personal rule is one of your steps, each time one gets a new head, and reads every head's files again when the review settings change which files Jev skips. Scores are cached on this device in `jev-scores.json` in Slice's config folder (mode 0600), so reopening a pull request or restarting Slice asks nothing again. The step shows each statement with the chunk that decides it and its score. A statement a shared rule that applies to the pull request also names is the App's to score; its line is marked "Scored by the merge App". **Re-run** shows when Slice scores at least one of the step's statements, and asks again for the current head without the cache. After a run that failed partway, it keeps the scores that run got and asks only for the rest. Without a key, the step waits with a link to Settings. A refused key says so. A rate limit or another error waits until **Re-run** or a new head. If GitHub won't give the pull request's merge base, the step says Slice couldn't read where the pull request branches from, and tries again on the next refresh or **Re-run**.
 
 ### When the rules file is broken

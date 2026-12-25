@@ -81,7 +81,7 @@ impl PrFilter {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DiffMode {
     Unified,
     Split,
@@ -194,6 +194,7 @@ pub enum MergeStatus {
 /// What GitHub says about merging a live PR.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Readiness {
+    /// Detail only; Dirty or Unknown in the list.
     pub status: MergeStatus,
     /// None: the repository requires no review.
     pub decision: Option<ReviewDecision>,
@@ -288,45 +289,6 @@ pub struct Account {
     pub initials: String,
     pub host: String,
 }
-
-/// One saved version of an AutoWiki page: its title and Markdown body at that point.
-#[derive(Clone, Debug)]
-pub struct AutoWikiRevision {
-    /// Unique across the AutoWiki; grows with every save.
-    pub id: u32,
-    pub title: String,
-    /// Markdown with `[[Page name]]` links between pages.
-    pub body: String,
-    pub author: String,
-    pub author_initials: String,
-    pub age: String,
-    /// The edit summary ("" when none was given).
-    pub summary: String,
-}
-
-/// A page of the repository's AutoWiki. `revisions` run oldest first; the last is the page.
-#[derive(Clone, Debug)]
-pub struct AutoWikiPage {
-    pub id: u32,
-    /// Page-list group ("Start here", "Engineering", …) and position within it.
-    pub section: String,
-    pub order: u32,
-    pub revisions: Vec<AutoWikiRevision>,
-}
-
-impl AutoWikiPage {
-    /// The current revision.
-    pub fn current(&self) -> &AutoWikiRevision {
-        self.revisions.last().expect("an AutoWiki page has at least one revision")
-    }
-    pub fn title(&self) -> &str {
-        &self.current().title
-    }
-    pub fn body(&self) -> &str {
-        &self.current().body
-    }
-}
-
 
 /// User preferences (Settings page).
 #[derive(Clone, Debug)]
@@ -518,8 +480,8 @@ pub struct State {
     pub review: Option<crate::guide::Review>,
     pub stashes: Vec<Stash>,
     pub tags: Vec<Tag>,
-    /// Pages of the repository's AutoWiki (Route::AutoWiki), in no particular order.
-    pub autowiki: Vec<AutoWikiPage>,
+    /// The repository's AutoWiki (Route::AutoWiki).
+    pub autowiki: crate::autowiki::Wiki,
     /// Set while a merge has stopped on conflicts.
     pub merge: Option<MergeInProgress>,
     /// The merge Apps this Slice set up, their status, logs and Set up merge App.
@@ -578,7 +540,7 @@ impl State {
             review: None,
             stashes: crate::mock::stashes(),
             tags: crate::mock::tags(),
-            autowiki: crate::mock_autowiki::pages(),
+            autowiki: crate::autowiki::Wiki::in_memory(crate::mock_autowiki::pages(crate::autowiki::now())),
             merge: None,
             merge_apps: crate::merge_app::MergeApps::load(),
             settings: {
@@ -772,12 +734,16 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= views::pull_requests::automations::poll(s, now, tx);
     changed |= views::review::poll(s, now, tx);
     changed |= views::tags::poll(s, now, tx);
+    changed |= views::autowiki::drafts::poll(s, now, tx);
+    changed |= crate::autowiki::first::poll(s, now, tx);
+    changed |= crate::autowiki::update::poll(s, now, tx);
+    changed |= views::autowiki::poll(s, now, tx);
     changed |= views::review::dialogs::poll(s, now, tx);
     changed |= views::review::deep_read::poll(s, now, tx);
     changed |= crate::accounts::poll(s, now, tx);
     changed |= views::add_repo::poll(s, now, tx);
     changed |= views::settings::poll(s, now, tx);
-    changed |= crate::merge_app::poll(s);
+    changed |= crate::merge_app::poll(s, now, tx);
     if let Some((op, due)) = s.op.clone() {
         if now >= due {
             s.op = None;

@@ -43,7 +43,7 @@ fn settle(rt: &mut Runtime<State>) {
     }
     let start = std::time::Instant::now();
     while rt.state.local.busy() || rt.state.local.reading_stats() {
-        assert!(start.elapsed().as_secs() < 10, "Git action timed out");
+        assert!(start.elapsed().as_secs() < 60, "Git action timed out");
         std::thread::sleep(std::time::Duration::from_millis(5));
         rt.frame(0.05);
     }

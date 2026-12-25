@@ -1,0 +1,106 @@
+{
+ "type": "object",
+ "properties": {
+  "replacements": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "properties": {
+     "old": {
+      "type": "string"
+     },
+     "new": {
+      "type": "string"
+     },
+     "pr": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "old",
+     "new",
+     "pr"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "sources": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "integer"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "code",
+       "document",
+       "pr",
+       "commit",
+       "note"
+      ]
+     },
+     "path": {
+      "type": "string"
+     },
+     "start": {
+      "type": "integer"
+     },
+     "end": {
+      "type": "integer"
+     },
+     "ref": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "id",
+     "kind",
+     "path",
+     "start",
+     "end",
+     "ref"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "reasons": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "properties": {
+     "text": {
+      "type": "string"
+     },
+     "source": {
+      "type": "integer"
+     },
+     "quote": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "text",
+     "source",
+     "quote"
+    ],
+    "additionalProperties": false
+   }
+  },
+  "changed": {
+   "type": "array",
+   "items": {
+    "type": "string"
+   }
+  }
+ },
+ "required": [
+  "replacements",
+  "sources",
+  "reasons",
+  "changed"
+ ],
+ "additionalProperties": false
+}

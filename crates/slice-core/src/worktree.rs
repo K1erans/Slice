@@ -1,3 +1,4 @@
+use super::command::git_slow;
 use super::{Action, Result, Target, git, read};
 use std::collections::HashSet;
 use std::{
@@ -8,7 +9,18 @@ use std::{
 
 // Even literal Git pathspecs select descendants when the path is a directory.
 // Reject file/directory swaps so that selecting one row cannot stage another.
-fn exact_files(t: &Target, files: &[String]) -> Result<()> {
+// Submodule gitlinks (mode 160000) are single entries with no tracked descendants:
+// staging allows a directory only when the index holds it as a gitlink and it is
+// still a submodule checkout on disk; unstaging allows index or HEAD gitlinks;
+// discard and ignore refuse submodules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirRule {
+    Forbid,
+    StageGitlink,
+    UnstageGitlink,
+}
+
+fn exact_files(t: &Target, files: &[String], rule: DirRule) -> Result<()> {
     let selected: HashSet<_> = files.iter().map(String::as_str).collect();
     let parents: HashSet<_> = files
         .iter()
@@ -20,12 +32,43 @@ fn exact_files(t: &Target, files: &[String]) -> Result<()> {
                 .match_indices('/')
                 .any(|(i, _)| selected.contains(&file[..i]))
     };
-    let directory =
-        |file: &String| fs::symlink_metadata(t.root.join(file)).is_ok_and(|m| m.is_dir());
-    if files.iter().any(directory)
-        || git(&t.root, &["ls-files", "-z"])?
-            .split_terminator('\0')
-            .any(overlaps)
+    let dirs: Vec<&str> = files
+        .iter()
+        .map(String::as_str)
+        .filter(|file| fs::symlink_metadata(t.root.join(file)).is_ok_and(|m| m.is_dir()))
+        .collect();
+    if !dirs.is_empty() {
+        let index_links = index_gitlinks(t)?;
+        let allowed = match rule {
+            DirRule::StageGitlink => dirs
+                .iter()
+                .all(|dir| index_links.contains(*dir) && t.root.join(dir).join(".git").exists()),
+            DirRule::UnstageGitlink => {
+                let head_links = head_gitlinks(t)?;
+                dirs.iter()
+                    .all(|dir| index_links.contains(*dir) || head_links.contains(*dir))
+            }
+            DirRule::Forbid => {
+                let head_links = head_gitlinks(t)?;
+                if dirs
+                    .iter()
+                    .all(|dir| index_links.contains(*dir) || head_links.contains(*dir))
+                {
+                    return Err(
+                        "Submodules cannot be discarded or ignored here. Update them in Git, then refresh."
+                            .into(),
+                    );
+                }
+                false
+            }
+        };
+        if !allowed {
+            return Err("This path is a directory in one version. Resolve the file and directory change in Git, then refresh.".into());
+        }
+    }
+    if git(&t.root, &["ls-files", "-z"])?
+        .split_terminator('\0')
+        .any(overlaps)
         || !t.head.is_empty()
             && git(&t.root, &["ls-tree", "-r", "--name-only", "-z", &t.head])?
                 .split_terminator('\0')
@@ -34,6 +77,32 @@ fn exact_files(t: &Target, files: &[String]) -> Result<()> {
         return Err("This path is a directory in one version. Resolve the file and directory change in Git, then refresh.".into());
     }
     Ok(())
+}
+
+fn index_gitlinks(t: &Target) -> Result<HashSet<String>> {
+    let mut links = HashSet::new();
+    for entry in git(&t.root, &["ls-files", "-s", "-z"])?.split_terminator('\0') {
+        if let Some((meta, path)) = entry.split_once('\t')
+            && meta.starts_with("160000 ")
+        {
+            links.insert(path.to_owned());
+        }
+    }
+    Ok(links)
+}
+
+fn head_gitlinks(t: &Target) -> Result<HashSet<String>> {
+    let mut links = HashSet::new();
+    if !t.head.is_empty() {
+        for entry in git(&t.root, &["ls-tree", "-r", "-z", &t.head])?.split_terminator('\0') {
+            if let Some((meta, path)) = entry.split_once('\t')
+                && meta.starts_with("160000 ")
+            {
+                links.insert(path.to_owned());
+            }
+        }
+    }
+    Ok(links)
 }
 
 // A named remote can fan out to multiple push URLs. The confirmation
@@ -79,7 +148,15 @@ pub fn apply(t: &Target, op: &Action) -> Result<()> {
             if paths.is_empty() {
                 return Err("Select at least one file.".into());
             }
-            exact_files(t, paths)?;
+            exact_files(
+                t,
+                paths,
+                if matches!(op, Action::Stage(_)) {
+                    DirRule::StageGitlink
+                } else {
+                    DirRule::UnstageGitlink
+                },
+            )?;
             let mut args = if matches!(op, Action::Stage(_)) {
                 vec!["add", "--"]
             } else if t.head.is_empty() {
@@ -93,7 +170,7 @@ pub fn apply(t: &Target, op: &Action) -> Result<()> {
             git(path, &args)?;
         }
         Action::Commit(message) => {
-            git(path, &["commit", "-m", message])?;
+            git_slow(path, &["commit", "-m", message])?;
         }
         Action::Identity(name, email) => {
             if name.trim().is_empty()
@@ -107,7 +184,7 @@ pub fn apply(t: &Target, op: &Action) -> Result<()> {
             git(path, &["config", "--local", "user.email", email])?;
         }
         Action::Discard(file) | Action::Ignore(file) => {
-            exact_files(t, std::slice::from_ref(file))?;
+            exact_files(t, std::slice::from_ref(file), DirRule::Forbid)?;
             let entry = read::snapshot(path)?
                 .changes
                 .into_iter()
@@ -181,7 +258,7 @@ pub fn apply(t: &Target, op: &Action) -> Result<()> {
             }
             match op {
                 Action::Fetch => {
-                    git(
+                    git_slow(
                         path,
                         &[
                             "fetch",
@@ -198,7 +275,7 @@ pub fn apply(t: &Target, op: &Action) -> Result<()> {
                         .upstream
                         .as_deref()
                         .ok_or("Publish this branch before pulling.")?;
-                    git(
+                    git_slow(
                         path,
                         &[
                             "fetch",
@@ -225,7 +302,7 @@ pub fn apply(t: &Target, op: &Action) -> Result<()> {
                             "The fetched branch changed. Refresh and retry the pull.".into()
                         );
                     }
-                    git(
+                    git_slow(
                         path,
                         &[
                             "merge",
@@ -247,7 +324,7 @@ pub fn apply(t: &Target, op: &Action) -> Result<()> {
                         args.push("--set-upstream");
                     }
                     args.extend(["--", remote, &spec]);
-                    git(path, &args)?;
+                    git_slow(path, &args)?;
                 }
             }
         }
@@ -357,7 +434,7 @@ impl Open {
         match self {
             Self::Clone { url, .. } => {
                 let destination = name.to_str().ok_or("Invalid clone destination.")?;
-                git(parent, &["clone", "--", &url, destination])?;
+                git_slow(parent, &["clone", "--", &url, destination])?;
             }
             Self::Create {
                 branch,
@@ -412,7 +489,7 @@ impl Open {
                         )
                         .is_ok()
                     {
-                        git(dest, &["commit", "-m", "Initial commit"]).map_err(|e| {
+                        git_slow(dest, &["commit", "-m", "Initial commit"]).map_err(|e| {
                             format!("{KEPT} Open it locally to retry the first commit. {e}")
                         })?;
                     }
@@ -632,5 +709,85 @@ mod tests {
         };
         assert!(failing.prepare().is_err());
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn a_moved_submodule_can_be_staged_and_unstaged() {
+        use crate::fixture::Repo;
+        let r = Repo::new();
+        fs::write(r.root.join("file"), "one\n").unwrap();
+        r.git(&["init", "-b", "main", "lib"]);
+        let sub = |m: &str| {
+            r.git(&[
+                "-C",
+                "lib",
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@example.test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                m,
+            ]);
+            r.git(&["-C", "lib", "rev-parse", "HEAD"])
+        };
+        sub("lib 1");
+        r.git(&["add", "file", "lib"]);
+        r.git(&["commit", "-m", "base"]);
+        let moved = sub("lib 2");
+        fs::write(r.root.join("file"), "two\n").unwrap();
+        let changes: Vec<_> = read::snapshot(&r.root)
+            .unwrap()
+            .changes
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(changes, ["file", "lib"]);
+        let act = |op| apply(&read::target(&r.root).unwrap(), &op);
+        assert_eq!(act(Action::Stage(vec!["lib".into()])), Ok(()));
+        assert_eq!(r.git(&["rev-parse", ":lib"]), moved);
+        assert_eq!(act(Action::Unstage(vec!["lib".into()])), Ok(()));
+        assert_eq!(act(Action::Stage(changes)), Ok(()));
+        assert_eq!(r.git(&["rev-parse", ":lib"]), moved);
+        assert_eq!(act(Action::Unstage(vec!["lib".into()])), Ok(()));
+        assert!(
+            act(Action::Discard("lib".into()))
+                .unwrap_err()
+                .contains("Submodules")
+        );
+    }
+
+    #[test]
+    fn staging_refuses_an_ordinary_directory_that_replaced_a_submodule() {
+        use crate::fixture::Repo;
+        let r = Repo::new();
+        r.git(&["init", "-b", "main", "lib"]);
+        r.git(&[
+            "-C",
+            "lib",
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.test",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "lib 1",
+        ]);
+        r.git(&["add", "lib"]);
+        r.git(&["commit", "-m", "base"]);
+
+        // Remove the submodule from the index and replace it on disk with an ordinary folder.
+        r.git(&["rm", "--cached", "lib"]);
+        fs::remove_dir_all(r.root.join("lib")).unwrap();
+        fs::create_dir(r.root.join("lib")).unwrap();
+        fs::write(r.root.join("lib/unselected.txt"), "secret\n").unwrap();
+
+        let target = read::target(&r.root).unwrap();
+        assert!(apply(&target, &Action::Stage(vec!["lib".into()])).is_err());
+        assert_eq!(r.git(&["ls-files", "lib"]), "");
+        // Unstaging the deleted gitlink from the index is still allowed.
+        assert_eq!(apply(&target, &Action::Unstage(vec!["lib".into()])), Ok(()));
     }
 }

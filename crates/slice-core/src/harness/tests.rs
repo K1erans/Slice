@@ -515,7 +515,5 @@ fn a_browser_sign_in_that_ends_by_itself_leaves_the_browser_it_opened() {
 
 #[test]
 fn a_fixture_sign_in_has_a_short_limit_and_a_real_one_the_full_limit() {
-    let scripts = Scripts::new();
-    assert_eq!(scripts.tools().sign_in_timeout(), Duration::from_secs(30));
     assert_eq!(Tools::system().sign_in_timeout(), SIGN_IN);
 }

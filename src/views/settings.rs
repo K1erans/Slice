@@ -142,6 +142,7 @@ fn done(s: &mut State) {
     s.settings_ui.open_select = None;
     let back = s.settings_ui.back.take().unwrap_or(Route::Changes);
     s.route = back;
+    crate::views::pull_requests::auto_merge::live::app::refreshed(s);
 }
 
 fn set_font_size(s: &mut State, v: Option<f64>) {
@@ -781,8 +782,6 @@ mod tests {
         ] {
             assert!(rt.find(key).is_some(), "{key}");
         }
-        // The demo's simulated grading is gone.
-        assert!(rt.find("settings/guide/jev").is_none());
         // Read my plan is the real switch, off by default; the demo's sample-plan switch is untouched.
         assert!(!rt.state.settings.guide.read_plan);
         let sample = rt.state.settings.guide.use_plan;

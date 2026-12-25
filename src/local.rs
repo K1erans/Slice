@@ -8,6 +8,7 @@ mod remote_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use crate::autowiki::{Store, Wiki};
 use crate::remote::Host;
 use crate::state::*;
 pub use backend::{Backend, Conversation, Location};
@@ -40,6 +41,13 @@ pub struct Workspace {
     drafts: HashMap<Location, Drafts>,
     patch: Option<(String, Result<()>)>,
     startup: Option<PathBuf>,
+    /// True when an unreadable or corrupt `repositories.json` could not be moved aside to `.bad`.
+    repos_blocked: bool,
+    /// Slice's config folder, where each repository's wiki is saved. `None` (no home folder, and app tests that
+    /// don't pass one) keeps wikis in memory.
+    pub config: Option<PathBuf>,
+    /// The places for AI jobs Slice starts by itself.
+    pub slots: crate::slots::Slots,
     /// Per-commit file stats for History cards, by SHA, for the checkout at `stats_root`.
     /// A commit's files never change, so refreshes keep them and read only new commits.
     stats: HashMap<String, Vec<FileStat>>,
@@ -59,7 +67,7 @@ const STATS_BATCH: usize = 100;
 struct Drafts {
     summary: String,
     description: String,
-    wiki: Vec<AutoWikiPage>,
+    wiki: Wiki,
     wiki_ui: views::autowiki::AutoWikiUi,
 }
 
@@ -79,6 +87,11 @@ impl Workspace {
             .as_ref()
             .filter(|(id, _)| id == sha)
             .map(|(_, status)| status)
+    }
+
+    /// The wikis of the repositories switched away from, with their open editors.
+    pub fn parked_wikis(&mut self) -> impl Iterator<Item = (&mut Wiki, &mut views::autowiki::AutoWikiUi)> {
+        self.drafts.values_mut().map(|d| (&mut d.wiki, &mut d.wiki_ui))
     }
 
     pub fn location(&self) -> Option<&Location> {
@@ -113,14 +126,14 @@ impl Workspace {
         // Every app test builds its State here, so its Git never reads the developer's config.
         #[cfg(test)]
         fixture::isolate_git();
-        let mut this = Self::default();
-        if let Some(dir) = crate::theme::store::config_dir() {
+        let mut this = Self { config: crate::theme::store::config_dir(), ..Self::default() };
+        if let Some(dir) = this.config.clone() {
             this.separate =
                 std::fs::read_to_string(dir.join("staging")).is_ok_and(|v| v.trim() == "separate");
-            if let Ok(bytes) = std::fs::read(dir.join("repositories.json")) {
-                for location in backend::parse_repositories(&bytes) {
-                    this.register(repos, &location);
-                }
+            let (locations, blocked) = load_repositories(&dir.join("repositories.json"));
+            this.repos_blocked = blocked;
+            for location in locations {
+                this.register(repos, &location);
             }
             this.startup = std::env::var_os("SLICE_OPEN_REPO").map(PathBuf::from);
         }
@@ -241,7 +254,7 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
     if let Some(location) = s.local.paths.get(&i).cloned() {
         start_open(s, tx, move || load(location, true));
     } else {
-        save_draft(s);
+        let unsafe_draft = save_draft(s);
         if let Some(demo) = s.local.demo.take() {
             let mut local = std::mem::take(&mut s.local);
             let (name, email) = (
@@ -254,9 +267,11 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             let repos = std::mem::take(&mut s.repos);
             let accounts = std::mem::take(&mut s.accounts);
             let merge_apps = std::mem::take(&mut s.merge_apps);
+            let connectors = take_connectors(s);
             *s = *demo;
             s.accounts = accounts;
             s.merge_apps = merge_apps;
+            s.connectors = connectors;
             s.settings = settings;
             s.repos = repos;
             local.target = None;
@@ -272,37 +287,60 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             false,
             tx,
         );
+        if let Some(warning) = unsafe_draft {
+            s.toast(warning, true, tx);
+        }
     }
 }
 
-fn save_draft(s: &mut State) {
+/// The connectors belong to this Slice, not the repository. A send is about the repository being
+/// left, so it stays behind.
+fn take_connectors(s: &mut State) -> crate::connectors::Connectors {
+    let mut connectors = std::mem::take(&mut s.connectors);
+    connectors.send = None;
+    connectors
+}
+
+/// Keeps what was typed in the open repository for when it is opened again. `Some` when the wiki edit is only in
+/// memory: what to tell the user, after the switch.
+fn save_draft(s: &mut State) -> Option<String> {
+    let mut warning = None;
     if let Some(location) = s.local.location.clone() {
+        views::autowiki::drafts::flush(s);
+        if let Some(why) = s.autowiki_ui.editor.as_ref().and_then(|e| e.autosave.error()) {
+            warning = Some(format!(
+                "Slice can't keep a draft of your AutoWiki edit in {}: {why}. Save it there before you close Slice.",
+                s.repo().name
+            ));
+        }
+        let nothing = Wiki::in_memory(Vec::new());
         s.local.drafts.insert(
             location,
             Drafts {
                 summary: s.changes_ui.summary.text.clone(),
                 description: s.changes_ui.description.text.clone(),
-                wiki: std::mem::take(&mut s.autowiki),
+                wiki: std::mem::replace(&mut s.autowiki, nothing),
                 wiki_ui: std::mem::take(&mut s.autowiki_ui),
             },
         );
     }
+    warning
 }
 
-fn activate(s: &mut State, location: Location) {
-    save_draft(s);
+fn activate(s: &mut State, location: Location, tx: &mut Tx) {
+    let unsafe_draft = save_draft(s);
     let mut local = std::mem::take(&mut s.local);
     let mut fresh = State::new();
     fresh.accounts = std::mem::take(&mut s.accounts);
     // The merge Apps belong to this Slice, not the repository: a setup, upgrade or removal in progress carries on.
     fresh.merge_apps = std::mem::take(&mut s.merge_apps);
+    fresh.connectors = take_connectors(s);
     fresh.settings = s.settings.clone();
     fresh.diff_mode = s.diff_mode;
     fresh.sidebar_visible = s.sidebar_visible;
     fresh.repos = s.repos.clone();
     fresh.active_repo = local.register(&mut fresh.repos, &location);
     fresh.pull_requests.clear();
-    fresh.autowiki.clear();
     fresh.last_fetched = "".into();
     // The Connected inbox runs Git and gh on this machine, so only a local checkout gets a path.
     if let Location::Local(root) = &location {
@@ -313,12 +351,33 @@ fn activate(s: &mut State, location: Location) {
         fresh.changes_ui.description = rune::TextEdit::new(&draft.description);
         fresh.autowiki = draft.wiki;
         fresh.autowiki_ui = draft.wiki_ui;
+        // Another window may have saved pages meanwhile.
+        fresh.autowiki.reload();
+    } else {
+        fresh.autowiki = Wiki::open(local.config.as_deref().map(|config| Store::new(config, &location)));
     }
+    views::autowiki::drafts::resume(&mut fresh);
+    let mut save_error = None;
     if let Some(dir) = crate::theme::store::config_dir() {
-        let paths = (0..fresh.repos.len()).filter_map(|i| local.paths.get(&i));
-        if let Ok(data) = backend::repositories_json(paths) {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(dir.join("repositories.json"), data);
+        let repos_path = dir.join("repositories.json");
+        if local.repos_blocked
+            && matches!(
+                std::fs::symlink_metadata(&repos_path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        {
+            local.repos_blocked = false;
+        }
+        if local.repos_blocked {
+            save_error = Some(
+                "Slice couldn't read repositories.json on startup, so the repository list wasn't saved. Fix or move repositories.json to resume saving."
+                    .into(),
+            );
+        } else if let Ok(data) = backend::repositories_json(
+            (0..fresh.repos.len()).filter_map(|i| local.paths.get(&i)),
+        ) && let Err(e) = crate::private_file::write(&repos_path, &data)
+        {
+            save_error = Some(format!("Slice couldn't save the repository list. {e}"));
         }
     }
     local.location = Some(location);
@@ -329,6 +388,12 @@ fn activate(s: &mut State, location: Location) {
         local.demo = Some(Box::new(previous));
     }
     s.local = local;
+    if let Some(warning) = unsafe_draft {
+        s.toast(warning, true, tx);
+    }
+    if let Some(warning) = save_error {
+        s.toast(warning, true, tx);
+    }
 }
 
 fn replace(s: &mut State, snap: Snapshot) {
@@ -604,7 +669,7 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let mut errors = Vec::new();
         match reply {
             Ok(Reply::Open(Ok((location, snapshot)))) => {
-                activate(s, location);
+                activate(s, location, tx);
                 replace(s, snapshot);
             }
             Ok(Reply::Open(Err(err))) => errors.push(err),
@@ -683,4 +748,21 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         return true;
     }
     false
+}
+
+/// Reads `repositories.json`. Missing returns empty and unblocked; corrupt JSON is moved aside
+/// to `repositories.json.bad` (blocking saves if the rename fails); any other I/O error leaves
+/// the file untouched and blocks future saves so saved repositories are never overwritten.
+fn load_repositories(path: &Path) -> (Vec<Location>, bool) {
+    match std::fs::read(path) {
+        Ok(bytes) => match backend::parse_repositories_strict(&bytes) {
+            Ok(locations) => (locations, false),
+            Err(_) => {
+                let blocked = std::fs::rename(path, path.with_extension("json.bad")).is_err();
+                (Vec::new(), blocked)
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
+        Err(_) => (Vec::new(), true),
+    }
 }

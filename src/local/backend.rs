@@ -9,6 +9,13 @@ use slice_core::harness::{self, Harness, HarnessStatus, Prompt};
 use slice_core::inbox::{Checkout, PrHead};
 use slice_core::job::{JobError, JobErrorKind, JobOutput, JobRequest};
 use slice_core::protocol::{self, Request, Response};
+use slice_core::wiki::Lines;
+use slice_core::wiki::copy::CleanCopy;
+use slice_core::wiki::files::Excerpt;
+use slice_core::wiki::judge::{self, JudgeRequest, Judged};
+use slice_core::wiki::plan::{self, Outline, PlanRequest, Worked};
+use slice_core::wiki::revise::{self, ReviseRequest, Revised};
+use slice_core::wiki::write::{self, PageRequest, WrittenPage};
 use slice_core::worktree::Open;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -299,6 +306,164 @@ impl Backend {
     }
 }
 
+/// AutoWiki, on the repository's machine. Its files stay there: only page text and sources come back.
+impl Backend {
+    /// A clean copy of the default branch of the checkout at `repo`: of commit `at`, when it is named and still there.
+    pub fn wiki_copy(&self, repo: &Path, at: Option<&str>) -> Result<CleanCopy> {
+        match self.call(Request::WikiCopy {
+            repo: repo.to_owned(),
+            at: at.map(str::to_owned),
+        })? {
+            Response::WikiCopy(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    pub fn wiki_remove(&self, copy: &CleanCopy) -> Result<()> {
+        match self.call(Request::WikiRemove { copy: copy.clone() })? {
+            Response::WikiRemove(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    /// Runs the outline job: here with `tools`, or on the host with the harness signed in there.
+    pub fn wiki_plan(
+        &self,
+        tools: &harness::Tools,
+        request: PlanRequest,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(&str),
+    ) -> Worked<Outline> {
+        match self {
+            Self::Local => plan::plan(
+                &mut |job| tools.run_job(job, cancel, &mut on_progress),
+                &request,
+            ),
+            Self::Remote(c) => {
+                let request = Request::WikiPlan { request };
+                worked_on_host(c, request, cancel, on_progress, |reply| match reply {
+                    Response::WikiPlan(worked) => Some(worked),
+                    _ => None,
+                })
+            }
+        }
+    }
+
+    /// Writes and checks one page, like [`Backend::wiki_plan`].
+    pub fn wiki_page(
+        &self,
+        tools: &harness::Tools,
+        request: PageRequest,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(&str),
+    ) -> Worked<WrittenPage> {
+        match self {
+            Self::Local => write::write(
+                &mut |job| tools.run_job(job, cancel, &mut on_progress),
+                &request,
+            ),
+            Self::Remote(c) => {
+                let request = Request::WikiPage { request };
+                worked_on_host(c, request, cancel, on_progress, |reply| match reply {
+                    Response::WikiPage(worked) => Some(worked),
+                    _ => None,
+                })
+            }
+        }
+    }
+
+    /// Finds and judges the pages merged work affects, like [`Backend::wiki_plan`].
+    pub fn wiki_judge(
+        &self,
+        tools: &harness::Tools,
+        request: JudgeRequest,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(&str),
+    ) -> Worked<Judged> {
+        match self {
+            Self::Local => judge::judge(
+                &mut |job| tools.run_job(job, cancel, &mut on_progress),
+                &request,
+            ),
+            Self::Remote(c) => {
+                let request = Request::WikiJudge { request: Box::new(request) };
+                worked_on_host(c, request, cancel, on_progress, |reply| match reply {
+                    Response::WikiJudge(worked) => Some(worked),
+                    _ => None,
+                })
+            }
+        }
+    }
+
+    /// Changes one page after a merge and checks it, like [`Backend::wiki_plan`].
+    pub fn wiki_revise(
+        &self,
+        tools: &harness::Tools,
+        request: ReviseRequest,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(&str),
+    ) -> Worked<Revised> {
+        match self {
+            Self::Local => revise::revise(
+                &mut |job| tools.run_job(job, cancel, &mut on_progress),
+                &request,
+            ),
+            Self::Remote(c) => {
+                let request = Request::WikiRevise { request: Box::new(request) };
+                worked_on_host(c, request, cancel, on_progress, |reply| match reply {
+                    Response::WikiRevise(worked) => Some(worked),
+                    _ => None,
+                })
+            }
+        }
+    }
+
+    /// The text behind a source, for the reader.
+    pub fn wiki_lines(&self, root: &Path, lines: &Lines) -> Result<Excerpt> {
+        match self.call(Request::WikiLines {
+            root: root.to_owned(),
+            lines: lines.clone(),
+        })? {
+            Response::WikiLines(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+}
+
+/// Streams a wiki request to its host; `answer` picks its reply. What a lost or cancelled request used isn't known.
+fn worked_on_host<T>(
+    client: &Client,
+    request: Request,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(&str),
+    answer: impl FnOnce(Response) -> Option<Worked<T>>,
+) -> Worked<T> {
+    let reply = client.stream(request, cancel, |interim| {
+        if let Response::JobProgress(line) = interim {
+            on_progress(&line);
+        }
+    });
+    let error = match reply.map(answer) {
+        Ok(Some(worked)) => return worked,
+        Err(_) if cancel.load(Ordering::Acquire) => JobError {
+            kind: JobErrorKind::Cancelled,
+            message: "The job was cancelled.".into(),
+        },
+        Ok(None) => JobError {
+            kind: JobErrorKind::Failed,
+            message: UNEXPECTED.into(),
+        },
+        Err(message) => JobError {
+            kind: JobErrorKind::Failed,
+            message,
+        },
+    };
+    Worked {
+        result: Err(error),
+        jobs: Vec::new(),
+    }
+}
+
 /// A reply to another request: `answer` never gives one, and `Client::request` ends the
 /// connection to a host that does.
 const UNEXPECTED: &str = "Slice got an answer to a different request.";
@@ -341,19 +506,23 @@ impl Location {
 }
 
 /// The remembered repositories, in order. An entry that doesn't parse, or a remote one
-/// whose path isn't absolute, is skipped so the rest still load.
-pub fn parse_repositories(bytes: &[u8]) -> Vec<Location> {
-    let Ok(entries) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) else {
-        return Vec::new();
-    };
-    entries
+/// whose path isn't absolute, is skipped so the rest still load. Returns `Err` when the
+/// JSON itself is invalid (such as a truncated file).
+pub fn parse_repositories_strict(bytes: &[u8]) -> std::result::Result<Vec<Location>, serde_json::Error> {
+    let entries = serde_json::from_slice::<Vec<serde_json::Value>>(bytes)?;
+    Ok(entries
         .into_iter()
         .filter_map(|entry| serde_json::from_value(entry).ok())
         .filter(|location| match location {
             Location::Local(_) => true,
             Location::Remote { path, .. } => path.is_absolute(),
         })
-        .collect()
+        .collect())
+}
+
+#[cfg(test)]
+pub fn parse_repositories(bytes: &[u8]) -> Vec<Location> {
+    parse_repositories_strict(bytes).unwrap_or_default()
 }
 
 pub fn repositories_json<'a>(

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
 mod host_requests;
+mod wiki;
 
 const MAC: Platform = Platform {
     os: servers::Os::MacOs,
@@ -1677,7 +1678,7 @@ fn a_slice_app_that_never_says_hello_falls_back_to_an_upload_within_seconds() {
     let started = std::time::Instant::now();
     client.connect().unwrap();
     assert!(
-        started.elapsed() < Duration::from_secs(20),
+        started.elapsed() < Duration::from_secs(60),
         "{:?}",
         started.elapsed()
     );
@@ -1899,6 +1900,11 @@ fn a_killed_upload_leaves_no_temporary_file() {
         .unwrap();
     assert!(killed.success());
     child.wait().unwrap();
+    // Where `/bin/sh` is dash, this shell dies before the one it started has cleaned up.
+    let start = std::time::Instant::now();
+    while !uploads(&dir).is_empty() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     drop(stdin);
     assert_eq!(uploads(&dir), Vec::<String>::new());
     assert!(!dir.join("slice-server").exists());

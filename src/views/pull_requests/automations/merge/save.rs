@@ -15,6 +15,7 @@ use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, SegmentedContro
 use slice_core::rules::{
     self, Condition, MergeRule, MergeRules, RulesFile, SETTINGS_PATH, VERSION,
 };
+use slice_core::wiki::setup::WIKI_SETUP_PATH;
 
 use super::{branch, same_name};
 use crate::github::{RULES_PATH, SaveHow, Saved};
@@ -209,16 +210,16 @@ pub(super) fn start(s: &mut State, change: Change, warning: Option<String>) -> R
 }
 
 /// A repository file to save: its path, new text, the text as read and the blob it replaces (`None`: creating it).
-pub(in crate::views::pull_requests::automations) struct File {
-    pub(in crate::views::pull_requests::automations) path: &'static str,
-    pub(in crate::views::pull_requests::automations) yaml: String,
-    pub(in crate::views::pull_requests::automations) old: String,
-    pub(in crate::views::pull_requests::automations) blob: Option<String>,
+pub(crate) struct File {
+    pub(crate) path: &'static str,
+    pub(crate) yaml: String,
+    pub(crate) old: String,
+    pub(crate) blob: Option<String>,
 }
 
 /// Opens the save dialog on `file`'s diff, titled `title`, with `message` as the default pull request title or
 /// commit message.
-pub(in crate::views::pull_requests::automations) fn open(
+pub(crate) fn open(
     s: &mut State,
     file: File,
     title: String,
@@ -272,8 +273,16 @@ pub(in crate::views::pull_requests::automations) fn open(
     ui_mut(s).merge.save = Some(save);
 }
 
-/// The blob of `path` as the merge queue last read it (`Some(None)`: no file); `None` before any read.
+/// The blob of `path` as last read (`Some(None)`: no file); `None` before any read.
 fn current_blob(s: &State, path: &str) -> Option<Option<String>> {
+    if path == WIKI_SETUP_PATH {
+        return match &s.autowiki.repo_setup {
+            crate::autowiki::custom::RepoSetup::Unread
+            | crate::autowiki::custom::RepoSetup::Error(_) => None,
+            crate::autowiki::custom::RepoSetup::Missing => Some(None),
+            other => Some(other.blob()),
+        };
+    }
     let q = crate::merge_queue::queue(s)?;
     let read = if path == SETTINGS_PATH {
         q.settings_read.as_ref()
@@ -292,10 +301,14 @@ fn changed_meanwhile(error: &str, creating: bool) -> bool {
 /// Reload in the conflict callout: closes the dialog and reads the file again. The review settings editor reopens
 /// on the newest file, its edits dropped; the merge rule editor keeps its rule and saves against the newest file,
 /// whose diff the next save shows.
-fn reload(s: &mut State) {
+fn reload(s: &mut State, tx: &mut Tx) {
     let Some(save) = ui_mut(s).merge.save.take() else {
         return;
     };
+    if save.path == WIKI_SETUP_PATH {
+        crate::autowiki::custom::refresh_repo_setup(s, tx);
+        return;
+    }
     if save.path == SETTINGS_PATH {
         super::super::review::cancel(s);
     }
@@ -344,6 +357,8 @@ fn send(s: &mut State) {
             title: message,
             body: if save.path == SETTINGS_PATH {
                 format!("Changes `{SETTINGS_PATH}` from Slice's review settings.")
+            } else if save.path == WIKI_SETUP_PATH {
+                format!("Updates `{WIKI_SETUP_PATH}` from Slice's AutoWiki setup.")
             } else {
                 format!("Changes `{}` from Slice's merge rule editor.", save.path)
             },
@@ -366,7 +381,7 @@ fn send(s: &mut State) {
 }
 
 /// Takes finished checks and saves. True when something changed on screen.
-pub(in crate::views::pull_requests::automations) fn poll(
+pub(crate) fn poll(
     s: &mut State,
     now: f64,
     tx: &mut Tx,
@@ -410,7 +425,7 @@ pub(in crate::views::pull_requests::automations) fn poll(
     }
     let Some(answer) = answer else { return changed };
     save.sending = None;
-    let (branch, path) = (save.branch.clone(), save.path);
+    let (branch, path, saved_yaml) = (save.branch.clone(), save.path, save.yaml.clone());
     let shared = save.sharing.clone();
     let saved = match answer {
         Err(e) if changed_meanwhile(&e, save.blob.is_none()) => {
@@ -426,6 +441,18 @@ pub(in crate::views::pull_requests::automations) fn poll(
     let ui = ui_mut(s);
     ui.merge.save = None;
     let canned = ui.merge.canned.is_some();
+    if path == WIKI_SETUP_PATH {
+        crate::autowiki::custom::shared_saved(s, &saved_yaml, &saved, tx);
+        match saved {
+            Saved::Opened { number, .. } => {
+                s.toast(format!("Opened pull request #{number}"), false, tx);
+            }
+            Saved::Committed { .. } => {
+                s.toast(format!("Committed to {branch}"), false, tx);
+            }
+        }
+        return true;
+    }
     if path == SETTINGS_PATH {
         super::super::review::saved(s);
     } else if ui.editor.as_ref().is_some_and(|ed| ed.merge.is_some()) {
@@ -464,6 +491,8 @@ fn how_line(save: &Save, k: &Kit) -> El {
     let branch = &save.branch;
     let what = if save.path == SETTINGS_PATH {
         "settings"
+    } else if save.path == WIKI_SETUP_PATH {
+        "wiki setup"
     } else {
         "rules"
     };
@@ -519,6 +548,8 @@ fn conflict_callout(save: &Save, k: &Kit) -> El {
         .key("automations/merge/save/conflict/reload");
     let after = if save.path == SETTINGS_PATH {
         "Reload to edit the newest version. Your edits here are dropped."
+    } else if save.path == WIKI_SETUP_PATH {
+        "Reload to read the newest file from GitHub, then review your share diff again."
     } else {
         "Reload to read the newest version, then review your change again. Your rule keeps its edits."
     };
@@ -535,7 +566,14 @@ fn conflict_callout(save: &Save, k: &Kit) -> El {
         .key("automations/merge/save/conflict")
 }
 
-pub(in crate::views::pull_requests::automations) fn dialog(
+/// Shows the save dialog only when an open save targets `path`.
+pub(crate) fn dialog_for_path(s: &State, path: &str, k: &Kit, layer: &mut Vec<El>) {
+    if ui(s).merge.save.as_ref().is_some_and(|save| save.path == path) {
+        dialog(s, k, layer);
+    }
+}
+
+pub(crate) fn dialog(
     s: &State,
     k: &Kit,
     layer: &mut Vec<El>,

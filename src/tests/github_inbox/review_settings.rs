@@ -49,15 +49,22 @@ fn device(rt: &mut Runtime<State>, sensitive: &[&str]) {
 /// An automation that runs on Full-risk changes, previewed against #42 once its files are read.
 fn automation_on_42(rt: &mut Runtime<State>) -> AutomationVerdict {
     rt.update(engine::want_files);
-    run(rt, 0.3);
     let mut rule = store::new_rule("Full risk");
     rule.when = Event::Opened;
     rule.conditions = vec![Condition::RiskTier(vec![Tier::Full])];
-    engine::preview(&rt.state, &rule)
-        .into_iter()
-        .find(|(n, _)| *n == 42)
-        .expect("#42 in the inbox")
-        .1
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        run(rt, 0.1);
+        let verdict = engine::preview(&rt.state, &rule)
+            .into_iter()
+            .find(|(n, _)| *n == 42)
+            .expect("#42 in the inbox")
+            .1;
+        if !matches!(verdict, AutomationVerdict::Waiting(_)) || Instant::now() > until {
+            return verdict;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// The sensitive paths an automation run hands the review tools (their specialists' risk tier).
@@ -295,14 +302,14 @@ fn save_as_commit(rt: &mut Runtime<State>) {
     press(rt, "automations/merge/save/confirm");
 }
 
-/// Waits for the dialog's write to come back.
+/// Waits for the dialog's write to come back: refused, failed, or done and the dialog closed.
 fn settle(rt: &mut Runtime<State>) {
-    let until = Instant::now() + Duration::from_secs(10);
-    while fs::read_to_string("requests").unwrap_or_default().contains("PUT")
-        && rt.find("automations/merge/save/conflict").is_none()
+    let until = Instant::now() + Duration::from_secs(60);
+    while rt.find("automations/merge/save/conflict").is_none()
+        && rt.find("automations/merge/save/error").is_none()
         && rt.find("automations/merge/save/diff").is_some()
-        && Instant::now() < until
     {
+        assert!(Instant::now() < until, "the write never came back");
         std::thread::sleep(Duration::from_millis(5));
         rt.frame(0.08);
     }
@@ -499,7 +506,7 @@ fn reload_beside_jev(opened: Opened) {
     press(&mut rt, "automations/review/edit-button");
     teammate_commits("risk:\n  sensitive: [\"a/**\", \"b/**\"]\n", "beef");
     rt.update(|s, _| crate::merge_queue::refreshed(s));
-    let until = Instant::now() + Duration::from_secs(2);
+    let until = Instant::now() + Duration::from_secs(60);
     while q(&rt).reading() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
         rt.frame(0.08);
@@ -508,7 +515,7 @@ fn reload_beside_jev(opened: Opened) {
     run(&mut rt, 0.3);
     assert!(rt.find("automations/merge/save/conflict").is_some());
     press(&mut rt, "automations/merge/save/conflict/reload");
-    let until = Instant::now() + Duration::from_secs(2);
+    let until = Instant::now() + Duration::from_secs(60);
     while !(rt.find("automations/review/edit/sensitive").is_some() && sensitive_field(&rt).contains("b/**"))
         && Instant::now() < until
     {

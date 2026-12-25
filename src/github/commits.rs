@@ -1,13 +1,29 @@
-//! A PR's commits and one commit's files from GitHub's REST API, mapped to Slice's own
-//! types. Every sha GitHub returns is checked before it reaches a URL or Git.
+//! A PR's commits, one commit's files and a stack layer's files from GitHub's REST API, mapped
+//! to Slice's own types. Every sha GitHub returns is checked before it reaches a URL or Git.
 use serde_json::Value;
 
-use super::{Result, ago, initials, required};
+use super::{Repo, Result, ago, files as pull_files, get, initials, number, required};
 use crate::state::FileDiff;
 use slice_core::Commit;
 
 /// GitHub lists at most 250 commits on a PR; the tools show the newest 100, like a branch.
 const CAP: usize = 100;
+
+impl Repo {
+    /// PR `n`'s changed files with their patches, in two REST GETs. `None` unless both reads
+    /// succeed, the PR is still at commit `head` into branch `base`, and GitHub listed as many
+    /// files as it counts: [`Repo::detail`] then reads them, or says why it can't.
+    pub fn layer_files(&self, n: u32, head: &str, base: &str) -> Option<Vec<FileDiff>> {
+        let endpoint = format!("repos/{}/pulls/{n}", self.name);
+        let files = pull_files(&endpoint).ok()?;
+        let meta = get(&endpoint).ok()?;
+        (number(&meta) == Ok(n)
+            && meta["head"]["sha"] == head
+            && meta["base"]["ref"] == base
+            && meta["changed_files"].as_u64() == Some(files.len() as u64))
+        .then_some(files)
+    }
+}
 
 /// A full or abbreviated hex commit id; anything else could name another endpoint.
 pub(super) fn commit_id(sha: &str) -> Result<&str> {
@@ -20,7 +36,7 @@ pub(super) fn commit_id(sha: &str) -> Result<&str> {
 
 /// Drops control and invisible characters, which could disguise what the text says.
 /// `lines` keeps line breaks and tabs (a description); otherwise they go too (a summary).
-fn clean(text: &str, lines: bool) -> String {
+pub(super) fn clean(text: &str, lines: bool) -> String {
     text.chars()
         .filter(|&c| {
             !(c.is_control() && !(lines && matches!(c, '\n' | '\t')))
@@ -90,6 +106,7 @@ pub(super) fn files(pages: Value, sha: &str) -> Result<Vec<FileDiff>> {
             let mut file =
                 FileDiff::new(&required(f, "filename")?, f["patch"].as_str().unwrap_or(""));
             file.blob = f["sha"].as_str().map(str::to_owned);
+            file.previous = f["previous_filename"].as_str().map(str::to_owned);
             files.push(file);
         }
     }

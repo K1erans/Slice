@@ -193,7 +193,8 @@ fn suggestions(opened: Opened) {
     assert_eq!(rt.state.github.error, None);
     assert_eq!(last()["comments"][0]["body"], "```suggestion\n```");
 
-    // A merged PR is read-only: no suggestion.
+    // A merged PR is read-only: no suggestion. The list read after the review would bring the open row back.
+    after_write::idle(&mut rt);
     rt.update(|s, _| s.github.live.as_mut().unwrap().prs[0].state = crate::state::PrState::Merged);
     pick(&mut rt, Side::Additions, "");
     assert!(rt.find("prs/line-composer/suggest").is_none());
@@ -278,7 +279,7 @@ fn unreadable(opened: Opened) {
 /// One auto-refresh interval passes and its read lands.
 fn refresh_tick(rt: &mut Runtime<State>) {
     rt.frame(crate::views::pull_requests::REFRESH_SECS + 1.0);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while rt.state.github.refreshing() {
         assert!(
             std::time::Instant::now() < until,

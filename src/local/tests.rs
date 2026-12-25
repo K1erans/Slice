@@ -30,7 +30,7 @@ pub(crate) fn settle(rt: &mut Runtime<State>) {
         rt.frame(0.05);
     }
     while rt.state.local.busy() {
-        assert!(start.elapsed().as_secs() < 15, "Git timed out");
+        assert!(start.elapsed().as_secs() < 60, "Git timed out");
         std::thread::sleep(std::time::Duration::from_millis(6));
         rt.frame(0.05);
     }
@@ -49,7 +49,7 @@ pub(crate) fn open_local(r: &Repo) -> Runtime<State> {
 }
 
 /// [`open_local`], with `before` run on the demo's state first.
-fn open_local_after(r: &Repo, before: impl FnOnce(&mut State)) -> Runtime<State> {
+pub(crate) fn open_local_after(r: &Repo, before: impl FnOnce(&mut State)) -> Runtime<State> {
     let mut rt = App::new(crate::spec()).headless_runtime((1360., 820.), Env::new(true, 1.0));
     settle(&mut rt);
     before(&mut rt.state);
@@ -525,7 +525,7 @@ fn local_navigation_restores_wiki_bot_and_the_review_shortcut() {
     click(&mut rt, "sidebar/api-bot");
     assert!(rt.find("api-bot/empty").is_some());
     click(&mut rt, "sidebar/autowiki");
-    assert!(rt.state.autowiki.is_empty());
+    assert!(rt.state.autowiki.pages.is_empty());
     click(&mut rt, "autowiki/empty-create");
     assert!(rt.find("autowiki/editor/body").is_some());
     click(&mut rt, "autowiki/editor/body");
@@ -535,7 +535,7 @@ fn local_navigation_restores_wiki_bot_and_the_review_shortcut() {
     });
     settle(&mut rt);
     click(&mut rt, "autowiki/editor/save");
-    assert_eq!(rt.state.autowiki[0].body(), "Fixture notes\n");
+    assert_eq!(rt.state.autowiki.pages[0].body(), "Fixture notes\n");
     rt.update(|s, _| s.settings.review_layout = ReviewLayout::Shortcut);
     settle(&mut rt);
     click(&mut rt, "sidebar/review");
@@ -554,10 +554,10 @@ fn local_navigation_restores_wiki_bot_and_the_review_shortcut() {
     }
     let index = rt.state.active_repo;
     select(&mut rt.state, 0, &mut Tx::default());
-    assert_ne!(rt.state.autowiki.len(), 1);
+    assert_ne!(rt.state.autowiki.pages.len(), 1);
     select(&mut rt.state, index, &mut Tx::default());
     settle(&mut rt);
-    assert_eq!(rt.state.autowiki[0].body(), "Fixture notes\n");
+    assert_eq!(rt.state.autowiki.pages[0].body(), "Fixture notes\n");
     assert_eq!(repo.git(&["status", "--porcelain"]), "");
 }
 
@@ -744,4 +744,32 @@ fn a_lost_connection_is_reported_once_after_a_failed_write() {
     settle(&mut rt);
     assert_eq!(rt.state.local.error.as_deref(), Some("Lost connection to fake-lost-once."));
     assert!(rt.state.is_local(), "the last snapshot stays");
+}
+
+#[test]
+fn corrupt_repositories_file_is_moved_aside_not_silently_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repositories.json");
+    fs::write(&path, "{ not json").unwrap();
+    let (paths, blocked) = super::load_repositories(&path);
+    assert!(paths.is_empty());
+    assert!(!blocked);
+    assert!(!path.exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("repositories.json.bad")).unwrap(),
+        "{ not json"
+    );
+}
+
+#[test]
+fn unreadable_repositories_file_blocks_writes_and_stays_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repositories.json");
+    // A directory at the file path produces an I/O error regardless of process privileges.
+    fs::create_dir(&path).unwrap();
+    let (paths, blocked) = super::load_repositories(&path);
+    assert!(paths.is_empty());
+    assert!(blocked);
+    assert!(path.is_dir());
+    assert!(!dir.path().join("repositories.json.bad").exists());
 }

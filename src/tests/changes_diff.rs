@@ -1,0 +1,185 @@
+//! Changes keeps the open diff's elements between frames (`rune::memo`): typing a commit
+//! summary leaves them alone, and everything the diff draws from builds them again.
+use super::*;
+use crate::local::{fixture::Repo, tests::settle};
+use crate::state::{DiffMode, FileDiff};
+
+const BODY: &str = "changes/diff/body";
+
+/// The build of the diff on show: a new number each time its elements are built from new inputs.
+fn version(rt: &Runtime<State>) -> u64 {
+    let e = rt.elements().into_iter().find(|e| !e.exiting && e.key.as_deref() == Some(BODY)).expect("a diff is open");
+    e.memo.expect("the diff is kept between frames").1
+}
+
+/// Whether `e` is, or is inside, an element whose key starts with `key`.
+fn within(e: &rune::ElementInfo, key: &str) -> bool {
+    !e.exiting && e.path.contains(&key.replace('/', "%2F"))
+}
+
+/// Everything the diff shows and where.
+fn drawn(rt: &Runtime<State>) -> Vec<String> {
+    let all: Vec<_> = rt
+        .elements()
+        .iter()
+        .filter(|e| within(e, BODY))
+        .map(|e| {
+            let size = e.text_style.as_ref().map(|t| t.size);
+            format!("{} {:?} {:?} {:?} {:?} {:?} {size:?}", e.path, e.text, e.label, e.target, e.fill, e.text_color)
+        })
+        .collect();
+    assert!(!all.is_empty());
+    all
+}
+
+fn shows(rt: &Runtime<State>, text: &str) -> bool {
+    rt.elements().iter().any(|e| within(e, BODY) && e.text.as_deref() == Some(text))
+}
+
+/// `step` changes the diff, and what shows then is what building it from scratch gives.
+fn updates(rt: &mut Runtime<State>, what: &str, step: impl FnOnce(&mut Runtime<State>)) {
+    let (kept, before) = (version(rt), drawn(rt));
+    step(rt);
+    run(rt, 0.3);
+    let after = drawn(rt);
+    assert_ne!(version(rt), kept, "{what}: builds the diff again");
+    assert!(before != after, "{what}: shows");
+    // Rune builds every memo again when the system appearance changes. Slice has its own theme.
+    let kept = version(rt);
+    rt.set_system_dark(false);
+    run(rt, 0.1);
+    assert_ne!(version(rt), kept);
+    assert!(drawn(rt) == after, "{what}: the diff was stale");
+    rt.set_system_dark(true);
+    run(rt, 0.1);
+}
+
+/// Presses the element showing `text` under `key`.
+fn press_text(rt: &mut Runtime<State>, key: &str, text: &str) {
+    let e = rt.elements().into_iter().find(|e| within(e, key) && e.text.as_deref() == Some(text));
+    let [x, y, w, h] = e.unwrap_or_else(|| panic!("no {text} in {key}")).rect;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+}
+
+/// Changes on `src/ledger/client.ts`, whose unchanged lines expand.
+fn client() -> Runtime<State> {
+    let mut rt = app();
+    rt.state.route = Route::Changes;
+    rt.state.changes_ui.selected = Some(rt.state.changes[1].path.clone());
+    run(&mut rt, 0.3);
+    rt
+}
+
+#[test]
+fn typing_a_commit_message_keeps_the_open_diff() {
+    let mut rt = client();
+    let (kept, before) = (version(&rt), drawn(&rt));
+    rt.click("changes/summary");
+    run(&mut rt, 0.1);
+    for c in ["F", "i", "x"] {
+        type_text(&mut rt, c);
+        assert_eq!(version(&rt), kept, "no line is built again");
+    }
+    rt.click("changes/description");
+    run(&mut rt, 0.1);
+    type_text(&mut rt, "Why");
+    assert_eq!((rt.state.changes_ui.summary.text.as_str(), rt.state.changes_ui.description.text.as_str()), ("Fix", "Why"));
+    assert_eq!(version(&rt), kept);
+    assert!(drawn(&rt) == before);
+}
+
+#[test]
+fn everything_the_open_diff_draws_from_updates_it() {
+    let mut rt = client();
+    updates(&mut rt, "expanding a gap", |rt| rt.click(&format!("{BODY}/gap0/up")));
+    updates(&mut rt, "expanding it again", |rt| rt.click(&format!("{BODY}/gap0/all")));
+    updates(&mut rt, "split", |rt| ctrl(rt, 'd', true));
+    assert_eq!(rt.state.diff_mode, DiffMode::Split);
+    updates(&mut rt, "unified", |rt| ctrl(rt, 'd', true));
+    updates(&mut rt, "theme", |rt| rt.update(|s, _| s.settings.theme_id = "slice-light".into()));
+    updates(&mut rt, "font size", |rt| rt.update(|s, _| s.settings.diff_font_size += 2));
+    updates(&mut rt, "whitespace", |rt| rt.update(|s, _| s.settings.show_whitespace = true));
+    updates(&mut rt, "another file", |rt| rt.click("changes/file/0"));
+    updates(&mut rt, "back to the first", |rt| rt.click("changes/file/1"));
+
+    // Code colours are spans, which `drawn` can't see: a theme that changes only those.
+    let kept = version(&rt);
+    let mut theme = rt.state.settings.theme().clone();
+    theme.id = "mine".into();
+    theme.palette.code.keyword = theme.palette.code.string;
+    rt.update(|s, _| {
+        s.settings.custom_themes.push(theme);
+        s.settings.theme_id = "mine".into();
+    });
+    run(&mut rt, 0.1);
+    assert_ne!(version(&rt), kept, "code colours");
+}
+
+#[test]
+fn code_in_the_kept_diff_can_be_selected() {
+    let mut rt = client();
+    let kept = version(&rt);
+    let select = |rt: &mut Runtime<State>| {
+        let lines = rt.elements().into_iter().filter(|e| within(e, &format!("{BODY}/h0/")));
+        let code = lines.into_iter().find(|e| e.text.as_ref().is_some_and(|t| t.trim().len() > 12)).expect("a line of code");
+        let ([x, y, w, h], text) = (code.rect, code.text.unwrap());
+        rt.pointer_down(x + 0.5, y + h / 2.0);
+        rt.pointer_move(x + w / 2.0, y + h / 2.0);
+        rt.pointer_move(x + w - 0.5, y + h / 2.0);
+        rt.pointer_up(x + w - 0.5, y + h / 2.0);
+        run(rt, 0.1);
+        text
+    };
+    let text = select(&mut rt);
+    assert_eq!(rt.selected_text(), Some(text.clone()));
+    // Drawn again from the kept lines, it stays.
+    rt.invalidate();
+    run(&mut rt, 0.1);
+    assert_eq!((version(&rt), rt.selected_text()), (kept, Some(text.clone())));
+    // Selecting reads the new lines after the diff changes.
+    rt.update(|s, _| s.settings.show_whitespace = true);
+    run(&mut rt, 0.1);
+    let spaced = select(&mut rt);
+    assert_ne!(spaced, text);
+    assert_eq!(rt.selected_text(), Some(spaced));
+}
+
+#[test]
+fn staged_unstaged_and_a_refresh_update_a_local_diff() {
+    let repo = Repo::new();
+    let file = repo.root.join("a.rs");
+    std::fs::write(&file, "let a = 1;\n").unwrap();
+    repo.git(&["add", "a.rs"]);
+    repo.git(&["commit", "-qm", "Start"]);
+    std::fs::write(&file, "let a = 2;\n").unwrap();
+    repo.git(&["add", "a.rs"]);
+    std::fs::write(&file, "let a = 3;\n").unwrap();
+    let mut rt = app();
+    rt.update(|s, tx| crate::local::open(s, crate::local::Open::Existing(repo.root.clone()), tx));
+    settle(&mut rt);
+    rt.state.route = Route::Changes;
+    run(&mut rt, 0.3);
+    assert!(shows(&rt, "let a = 2;") && !shows(&rt, "let a = 3;"), "the staged version");
+
+    updates(&mut rt, "unstaged", |rt| press_text(rt, "changes/side", "Unstaged"));
+    assert!(shows(&rt, "let a = 3;") && !shows(&rt, "let a = 1;"));
+    std::fs::write(&file, "let a = 4;\n").unwrap();
+    updates(&mut rt, "a refresh after an edit", |rt| {
+        ctrl(rt, 'r', false);
+        settle(rt);
+    });
+    assert!(shows(&rt, "let a = 4;") && !shows(&rt, "let a = 3;"));
+    updates(&mut rt, "staged", |rt| press_text(rt, "changes/side", "Staged"));
+    assert!(shows(&rt, "let a = 1;") && shows(&rt, "let a = 2;"));
+
+    // A local diff without lines says why. The demo's words differ for the same diff.
+    rt.update(|s, _| {
+        s.local.entries.clear();
+        s.changes[0].diff = FileDiff::new("a.rs", "Unmerged changes");
+    });
+    run(&mut rt, 0.1);
+    assert!(shows(&rt, "Unmerged changes"));
+    updates(&mut rt, "leaving the local repository", |rt| rt.update(|s, _| s.local.target = None));
+    assert!(shows(&rt, "No textual changes"));
+}

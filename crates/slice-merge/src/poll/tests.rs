@@ -214,6 +214,16 @@ fn serve_settings(fake: &FakeGithub, settings: Option<&str>) {
     }
 }
 
+/// Routes the commit `o/r`'s `main` points at.
+fn serve_tip(fake: &FakeGithub, sha: &str) {
+    fake.route(
+        "GET",
+        "/repos/o/r/git/ref/heads/main",
+        200,
+        json!({"ref": "refs/heads/main", "object": {"sha": sha, "type": "commit"}}),
+    );
+}
+
 fn file_body(text: &str) -> Value {
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(text);
@@ -300,8 +310,7 @@ impl Fixture {
 #[test]
 fn a_settled_repository_costs_only_304s_and_one_change_one_evaluation() {
     let mut f = fixture(Some(AUTO_APPROVED), &[pr(1)]);
-    // A missing settings file is a 404 every pass (GitHub sends no ETag with one).
-    serve_settings(&f.fake, Some("{}\n"));
+    serve_tip(&f.fake, "c1");
     let first = f.poll();
     assert_eq!(
         (first.repos, first.evaluations, first.errors.len()),
@@ -335,6 +344,29 @@ fn a_settled_repository_costs_only_304s_and_one_change_one_evaluation() {
     assert_eq!(f.poll().evaluations, 0);
 }
 
+/// GitHub sends no ETag with a 404, so asking for a missing file again is never a free 304.
+#[test]
+fn a_missing_rules_or_settings_file_costs_nothing_once_settled() {
+    let mut charged = vec![];
+    for (rules, settings) in [
+        (Some(AUTO_APPROVED), Some("{}\n")),
+        (Some(AUTO_APPROVED), None),
+        (None, Some("{}\n")),
+        (None, None),
+    ] {
+        let mut f = fixture(rules, &[pr(1)]);
+        serve_settings(&f.fake, settings);
+        serve_tip(&f.fake, "c1");
+        f.poll();
+        f.poll();
+        let before = f.poller.github.requests();
+        assert!(f.poll().errors.is_empty());
+        let after = f.poller.github.requests();
+        charged.push((after.sent - before.sent) - (after.not_modified - before.not_modified));
+    }
+    assert_eq!(charged, [0, 0, 0, 0], "charged requests per settled pass");
+}
+
 #[test]
 fn the_check_run_carries_the_verdicts_reasons() {
     let mut f = fixture(Some(AUTO_APPROVED), &[pr(1).draft()]);
@@ -363,6 +395,178 @@ fn a_missing_rules_file_gives_every_pull_request_a_neutral_check_and_merges_noth
     }
     assert!(f.merges(1).is_empty() && f.merges(2).is_empty());
     assert_eq!(stats.merges, 0);
+}
+
+/// Each pull request in `prs` with the check run the App last posted on its head, as GitHub lists it.
+fn with_posted(f: &Fixture, prs: &[Pr]) -> Vec<Pr> {
+    let posts = f.fake.requests_to("POST", "/repos/o/r/check-runs");
+    prs.iter()
+        .map(|p| {
+            let mut p = p.clone();
+            let head = json!(p.head());
+            if let Some(post) = posts.iter().rev().find(|r| r.json()["head_sha"] == head) {
+                let mut run = post.json();
+                run["id"] = json!(900);
+                run["app"] = json!({"slug": "slice-merge"});
+                p.runs = json!({"total_count": 1, "check_runs": [run]});
+            }
+            p
+        })
+        .collect()
+}
+
+/// The App can only say "No rules file" here, so it reads what that takes: the list, and each head's check runs.
+#[test]
+fn without_a_rules_file_a_settled_pass_reads_only_the_list_and_each_heads_check_runs() {
+    let prs: Vec<Pr> = (1..=5).map(pr).collect();
+    let mut f = fixture(None, &prs);
+    serve_tip(&f.fake, "c1");
+    f.poll();
+    serve(&f.fake, None, &with_posted(&f, &prs));
+    f.poll();
+    f.fake.clear_requests();
+    let before = f.poller.github.requests();
+    let stats = f.poll();
+    let after = f.poller.github.requests();
+    assert_eq!((stats.evaluations, stats.errors.len()), (0, 0));
+    let sent = after.sent - before.sent;
+    let charged = sent - (after.not_modified - before.not_modified);
+    let mut asked: Vec<String> = f
+        .fake
+        .requests()
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path_only()))
+        .collect();
+    asked.sort();
+    assert_eq!(
+        asked,
+        [
+            "GET /app/installations",
+            "GET /installation/repositories",
+            "GET /repos/o/r",
+            "GET /repos/o/r/commits/h1/check-runs",
+            "GET /repos/o/r/commits/h2/check-runs",
+            "GET /repos/o/r/commits/h3/check-runs",
+            "GET /repos/o/r/commits/h4/check-runs",
+            "GET /repos/o/r/commits/h5/check-runs",
+            "GET /repos/o/r/git/ref/heads/main",
+            "GET /repos/o/r/pulls",
+        ],
+        "{sent} sent, {charged} charged"
+    );
+    assert_eq!((sent, charged), (10, 0));
+}
+
+#[test]
+fn without_a_rules_file_every_pull_request_gets_the_same_check_report_and_log_line() {
+    let mut fork = pr(2);
+    fork.pull["head"]["repo"] = json!({"full_name": "someone/r"});
+    let prs = [pr(1).draft(), fork, pr(3).with_state("behind")];
+    let mut f = fixture_with(None, &prs, |c| {
+        let mut heads = HeadsSeen::load(&c.state_dir);
+        for n in 1..=3 {
+            heads.see(REPO, n, &format!("h{n}"), 1_000);
+        }
+        heads.save(&c.state_dir).expect("the heads file is written");
+    });
+    serve_settings(&f.fake, Some("bots: nonsense\n"));
+    assert!(f.poll().errors.is_empty());
+    let posts = f.fake.requests_to("POST", "/repos/o/r/check-runs");
+    let bodies: Vec<Value> = posts.iter().map(Request::json).collect();
+    let want: Vec<Value> = (1..=3)
+        .map(|n| {
+            json!({
+                "name": "Slice merge", "status": "completed", "conclusion": "neutral",
+                "head_sha": format!("h{n}"),
+                "output": {
+                    "title": "No rules file",
+                    "summary": "This repository has no `.github/slice-merge.yml` on its default branch, so the App \
+                                merges nothing here until one is added there.",
+                    "text": format!(
+                        "<!-- slice-merge-report v1 {{\"head\":\"h{n}\",\"head_seen\":1000,\"jev\":[]}} -->"
+                    ),
+                },
+            })
+        })
+        .collect();
+    assert_eq!(bodies, want);
+    let verdicts = f.log_kind("verdict");
+    let logged: Vec<_> = verdicts
+        .iter()
+        .map(|e| (e["pr"].clone(), e["head"].clone(), e["verdict"].clone()))
+        .collect();
+    let want: Vec<_> = (1..=3)
+        .map(|n| (json!(n), json!(format!("h{n}")), json!("none")))
+        .collect();
+    assert_eq!(logged, want);
+
+    // Nothing is posted or logged again: not on the next pass, not while paused, not after a restart.
+    serve(&f.fake, None, &with_posted(&f, &prs));
+    f.fake.clear_requests();
+    f.poll();
+    state::pause(&f.state(), Some(REPO), "kim", false, 5).expect("pause");
+    f.poll();
+    assert_eq!(f.log_kind("verdict").len(), 3);
+    let mut again = Poller::new(config_like(&f)).expect("the poller starts");
+    again.poll_once(None);
+    assert!(f.checks().is_empty(), "{:?}", f.checks());
+    assert!(f.updates(3).is_empty());
+}
+
+#[test]
+fn a_rules_file_added_later_is_read_and_judged_in_full_in_that_pass() {
+    let mut f = fixture(None, &[pr(1)]);
+    f.poll();
+    f.poll();
+    serve(&f.fake, Some(AUTO_DOCS), &[pr(1)]);
+    f.fake.clear_requests();
+    let stats = f.poll();
+    assert_eq!((stats.evaluations, stats.merges), (1, 1));
+    assert_eq!(f.merges(1).len(), 1);
+
+    // A broken one is judged too.
+    let mut f = fixture(None, &[pr(1)]);
+    f.poll();
+    serve(&f.fake, Some(BROKEN), &with_posted(&f, &[pr(1)]));
+    f.poll();
+    assert_eq!(f.checks().last().map(|c| c.1.as_str()), Some("failure"));
+}
+
+#[test]
+fn a_deleted_rules_file_is_said_on_the_next_pass_with_nothing_more_read() {
+    let mut f = fixture(Some(BROKEN), &[pr(1)]);
+    f.poll();
+    serve(&f.fake, None, &with_posted(&f, &[pr(1)]));
+    f.fake.clear_requests();
+    f.poll();
+    assert!(f.fake.requests_to("GET", "/repos/o/r/pulls/1").is_empty());
+    assert_eq!(
+        f.checks().last().map(|c| c.0.as_str()),
+        Some("No rules file")
+    );
+}
+
+/// When a head arrived decides which bot scores count for it, so it's recorded while there are no rules yet.
+#[test]
+fn a_head_is_first_seen_when_it_arrives_though_there_is_no_rules_file_yet() {
+    let mut f = fixture_with(None, &[pr(1)], |c| {
+        let mut heads = HeadsSeen::load(&c.state_dir);
+        heads.see(REPO, 1, "h1", 1_000);
+        heads.save(&c.state_dir).expect("the heads file is written");
+    });
+    f.poll();
+    // Kept while the head stays, into the pass that finds a rules file.
+    serve(&f.fake, Some(AUTO_APPROVED), &[pr(1)]);
+    f.poll();
+    assert_eq!(f.reports().last().and_then(|r| r.head_seen), Some(1_000));
+    // A new head counts from the pass that lists it.
+    let pushed = [pr(1).with_head("h1b")];
+    serve(&f.fake, None, &pushed);
+    f.poll();
+    assert!(head_recorded(&f, 1, "h1b"));
+    let report = f.reports().pop().expect("a report");
+    assert_eq!(report.head, "h1b");
+    assert!(report.head_seen.is_some_and(|at| at > 1_000));
 }
 
 #[test]
@@ -983,17 +1187,21 @@ fn a_steady_stream_of_wakes_for_one_repository_doesnt_hold_off_the_full_pass() {
     f.poll();
     let before = f.fake.requests_to("GET", "/app/installations").len();
     let (stop, thread) = wake_steadily(&f);
+    let mut passes = Vec::new();
     let start = Instant::now();
-    while start.elapsed() < Duration::from_millis(1500) {
+    while passes.len() < 5 && start.elapsed() < Duration::from_secs(20) {
         f.poller.step();
+        let full = f.fake.requests_to("GET", "/app/installations").len() - before;
+        if full > passes.len() {
+            passes.push(Instant::now());
+        }
     }
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     thread.join().unwrap();
-    let full = f.fake.requests_to("GET", "/app/installations").len() - before;
-    assert!(
-        full >= 5,
-        "{full} full passes in 1.5 s with a 150 ms interval"
-    );
+    assert_eq!(passes.len(), 5, "full passes in 20 s with a 150 ms interval");
+    // A busy machine may delay some passes, but not every one.
+    let quickest = passes.windows(2).map(|w| w[1] - w[0]).min().unwrap();
+    assert!(quickest < Duration::from_secs(1), "{quickest:?} between passes");
 }
 
 #[test]
@@ -1374,6 +1582,95 @@ fn a_binary_jev_skips_is_left_out_and_one_it_doesnt_stops_jev_naming_the_file() 
         format!("Jev can't read {PNG}: leave it out with jev.skip in .github/slice-review.yml");
     assert!(title.starts_with("Blocked: "), "{title}");
     assert!(summary.contains(&why), "{summary}");
+}
+
+/// The file each head changes at two places, so Jev has two chunks to score, both naming `head`.
+fn two_chunks(head: &str) -> String {
+    format!("fn one() {{\n    {head}()\n}}\n\nfn two() {{\n    {head}()\n}}\n")
+}
+
+/// Pull request `number`, changing two chunks of code no other head has.
+fn with_code(number: u64) -> Pr {
+    let mut p = pr(number);
+    p.files = json!([{
+        "filename": "src/a.rs", "status": "modified", "additions": 2, "deletions": 2,
+        "patch": format!(
+            "@@ -1,3 +1,3 @@\n fn one() {{\n-    0\n+    h{number}()\n }}\n@@ -5,3 +5,3 @@\n fn two() {{\n-    0\n+    h{number}()\n }}"
+        ),
+    }]);
+    p
+}
+
+/// The `src/a.rs` reads at `head` and the Jev calls about `head`'s code.
+fn bought(f: &Fixture, head: &str) -> (usize, usize) {
+    let reads = f.fake.requests_to("GET", "/repos/o/r/contents/src/a.rs");
+    let calls = f.fake.requests_to("POST", "/v1/systemone");
+    (
+        reads
+            .iter()
+            .filter(|r| r.path.ends_with(&format!("ref={head}")))
+            .count(),
+        calls
+            .iter()
+            .filter(|r| r.body.contains(&format!("{head}()")))
+            .count(),
+    )
+}
+
+#[test]
+fn a_fork_buys_no_jev_scores_and_reads_no_files_while_others_still_do() {
+    // From another repository, and from one deleted since.
+    let mut fork = with_code(1);
+    fork.pull["head"]["repo"] = json!({"full_name": "stranger/r"});
+    let mut deleted = with_code(2);
+    deleted.pull["head"]["repo"] = Value::Null;
+    let mut f = fixture_with(Some(ASK_JEV), &[fork, deleted, with_code(3)], |c| {
+        let dir = c.key_path.parent().expect("a folder").to_path_buf();
+        c.jev_key_path = Some(private_file(&dir, "jev-key", "ts_test-key"));
+        c.jev_url = c.api_url.clone();
+    });
+    f.fake.route(
+        "POST",
+        "/v1/systemone",
+        200,
+        json!({"answers": {"q0": {"noul": 0.95}}}),
+    );
+    for head in ["h1", "h2", "h3"] {
+        let path = format!("/repos/o/r/contents/src/a.rs?ref={head}");
+        f.fake
+            .route("GET", &path, 200, file_body(&two_chunks(head)));
+    }
+    f.poll();
+    // The one worker takes the heads in turn, so once h3 is scored, anything asked for the forks is done too.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while bought(&f, "h3").1 < 2 {
+        assert!(Instant::now() < deadline, "h3 is never scored");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(bought(&f, "h3"), (1, 2));
+    assert_eq!(
+        [bought(&f, "h1"), bought(&f, "h2")],
+        [(0, 0), (0, 0)],
+        "(file reads, Jev calls)"
+    );
+
+    // Both stay Blocked for being forks, and the check run says why there are no scores, to people and to Slice.
+    let (checks, reports) = (f.checks(), f.reports());
+    for head in ["h1", "h2"] {
+        let at = reports
+            .iter()
+            .position(|r| r.head == head)
+            .expect("a report");
+        let (title, _, summary) = &checks[at];
+        assert!(title.starts_with("Blocked: "), "{title}");
+        assert!(summary.contains("Opened from a fork"), "{summary}");
+        assert!(summary.contains(JEV_FORK), "{summary}");
+        assert_eq!(reports[at].jev.len(), 1);
+        assert_eq!(
+            reports[at].jev[0].state,
+            JevState::Unavailable(JEV_FORK.into())
+        );
+    }
 }
 
 // ---- the merge comment ----
@@ -2233,6 +2530,115 @@ fn a_refused_merge_is_sent_again_after_ten_minutes_and_logged_once() {
     );
 }
 
+/// Merges docs changes on its own once every review thread is resolved.
+const RESOLVED_DOCS: &str = "version: 1\nrules:\n  - name: Docs\n    mode: automatic\n    merge_method: squash\n    approvals: 0\n    when:\n      only_touches: [\"docs/**\"]\n      no_unresolved_threads: true\n";
+
+/// Five polls of pr(1), Ready under RESOLVED_DOCS, while bob's review with an unresolved thread arrives between the first
+/// poll's read and the read right before the merge, whose GraphQL query answers `recheck`. Per poll: the pull
+/// request's check run afterwards, the merges logged so far as `outcome`, and the GraphQL queries sent so far.
+fn polls_with_a_late_thread(recheck: u16, outcome: &str) -> Vec<(String, usize, usize)> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let mut f = fixture(Some(RESOLVED_DOCS), &[pr(1)]);
+    let arrived = Arc::new(AtomicBool::new(false));
+    // The check run is posted between the two reads.
+    let flag = arrived.clone();
+    f.fake
+        .route_with("POST", "/repos/o/r/check-runs", move |_| {
+            flag.store(true, SeqCst);
+            Response::json(201, json!({"id": 900}))
+        });
+    // With an ETag, as GitHub: without one every read would look changed, and GraphQL be asked each time anyway.
+    let flag = arrived.clone();
+    f.fake
+        .route_with("GET", "/repos/o/r/pulls/1/reviews", move |req| {
+            let (tag, body) = match flag.load(SeqCst) {
+                false => ("\"none\"", json!([])),
+                true => (
+                    "\"bob\"",
+                    json!([{"id": 1, "user": {"login": "bob"}, "state": "COMMENTED", "body": "",
+                        "commit_id": "h1", "submitted_at": "2026-12-19T00:02:00Z"}]),
+                ),
+            };
+            let mut response = Response::json(200, body);
+            if req.header("if-none-match") == Some(tag) {
+                (response.status, response.body) = (304, String::new());
+            }
+            response.with_header("ETag", tag)
+        });
+    let queries = AtomicUsize::new(0);
+    f.fake.route_with("POST", "/graphql", move |_| {
+        let threads = match arrived.load(SeqCst) {
+            false => json!([]),
+            true => json!([{"isResolved": false}]),
+        };
+        let status = match queries.fetch_add(1, SeqCst) {
+            1 => recheck,
+            _ => 200,
+        };
+        Response::json(
+            status,
+            json!({"data": {"repository": {
+                "pullRequest": {
+                    "reviewDecision": null,
+                    "reviewThreads": {"nodes": threads, "pageInfo": {"hasNextPage": false}},
+                    "reviews": {"nodes": []},
+                    "timelineItems": {"nodes": []},
+                },
+                "object": {"statusCheckRollup": null},
+            }}}),
+        )
+    });
+    let polls = (0..5)
+        .map(|_| {
+            f.poll();
+            let merges = f.log_kind("merge");
+            (
+                f.checks().last().expect("a check run").0.clone(),
+                merges.iter().filter(|e| e["outcome"] == outcome).count(),
+                f.fake.requests_to("POST", "/graphql").len(),
+            )
+        })
+        .collect();
+    assert!(f.merges(1).is_empty(), "no merge was sent");
+    polls
+}
+
+/// The read right before the merge takes the changed replies, so the next poll gets only 304s: it must still judge the
+/// pull request as it is now, not on the GraphQL facts from before.
+#[test]
+fn the_poll_after_a_called_off_merge_judges_what_called_it_off() {
+    // The merge is called off by what that read saw, or because the read failed.
+    for (recheck, outcome) in [(200, "cancelled"), (502, "failed")] {
+        let blocked = "Blocked: 1 unresolved review thread";
+        let expected = [
+            ("Ready: merging with rule Docs", 1, 2),
+            (blocked, 1, 3),
+            (blocked, 1, 3),
+            (blocked, 1, 3),
+            (blocked, 1, 3),
+        ]
+        .map(|(title, logged, queries)| (title.to_string(), logged, queries));
+        assert_eq!(
+            polls_with_a_late_thread(recheck, outcome),
+            expected,
+            "{outcome}: (check run, merges logged, GraphQL queries) after each poll"
+        );
+    }
+}
+
+/// Reading GraphQL again after a refused merge finds nothing new, so it isn't a reason to send the merge again.
+#[test]
+fn a_refused_merge_costs_one_more_graphql_read_and_still_waits() {
+    let mut f = refusing(BASE_MOVED);
+    let mut asked = vec![];
+    for _ in 0..4 {
+        f.poll();
+        asked.push(f.fake.requests_to("POST", "/graphql").len());
+        assert_eq!(f.merges(1).len(), 1);
+    }
+    assert_eq!(asked, [2, 3, 3, 3]);
+}
+
 // ---- branch updates ----
 
 #[test]
@@ -2337,4 +2743,119 @@ fn a_pull_request_with_more_files_than_github_lists_never_passes_on_jev() {
         f.reports().last().unwrap().jev[0].state,
         JevState::Unreadable(TOO_MANY_FILES.into())
     );
+}
+
+// ---- archived repositories ----
+
+/// Lists `o/r` as the App's only repository, archived or not. As GitHub does, an archived one takes no writes.
+fn list_archived(fake: &FakeGithub, archived: bool) {
+    fake.route(
+        "GET",
+        "/installation/repositories",
+        200,
+        json!({"total_count": 1, "repositories": [{"full_name": REPO, "archived": archived}]}),
+    );
+    let (status, body) = match archived {
+        true => (
+            403,
+            json!({"message": "Repository was archived so is read-only."}),
+        ),
+        false => (201, json!({"id": 900})),
+    };
+    fake.route("POST", "/repos/o/r/check-runs", status, body.clone());
+    fake.route("PATCH", "/repos/o/r/check-runs/900", status, body);
+}
+
+/// The error the last full pass recorded for Slice.
+fn recorded_error(f: &Fixture) -> Option<String> {
+    let text = std::fs::read_to_string(f.state().join("status.json")).unwrap();
+    serde_json::from_str::<status::PollRecord>(&text)
+        .unwrap()
+        .error
+}
+
+#[test]
+fn an_archived_repository_costs_nothing_but_its_listing_and_isnt_an_error() {
+    let mut f = fixture(Some(AUTO_APPROVED), &[pr(1), pr(2)]);
+    list_archived(&f.fake, true);
+    f.poll();
+    f.poll();
+    let before = f.poller.github.requests();
+    let stats = f.poll();
+    let after = f.poller.github.requests();
+    let sent = after.sent - before.sent;
+    let charged = sent - (after.not_modified - before.not_modified);
+    // The installations and the installation's repositories, both 304s.
+    assert_eq!((sent, charged), (2, 0));
+    assert_eq!((stats.repos, stats.errors.len()), (0, 0));
+    assert_eq!(recorded_error(&f), None);
+}
+
+#[test]
+fn a_wake_for_an_archived_repository_is_dropped() {
+    let mut f = fixture(Some(AUTO_APPROVED), &[pr(1)]);
+    list_archived(&f.fake, true);
+    f.poller.interval = Duration::from_millis(400);
+    let start = Instant::now();
+    f.poll();
+    f.fake.clear_requests();
+    f.poller._sender.send(Wake::Repo(REPO.into())).unwrap();
+    // The step waits for the interval's full pass, and that pass is the only one.
+    assert_eq!(f.poller.step().repos, 0);
+    assert!(start.elapsed() >= Duration::from_millis(390));
+    assert_eq!(f.fake.requests_to("GET", "/app/installations").len(), 1);
+    assert!(f.poller.woken.is_empty());
+}
+
+#[test]
+fn a_repository_archived_between_passes_leaves_nothing_behind_and_unarchived_is_polled_again() {
+    let mut f = fixture(Some(AUTO_APPROVED), &[pr(1)]);
+    f.poll();
+    // Archived on GitHub while the poller still knows it as open: the post of a new text fails.
+    list_archived(&f.fake, true);
+    serve(&f.fake, Some(AUTO_APPROVED), &[pr(1).draft()]);
+    assert_eq!(f.poller.poll_once(Some(REPO)).errors.len(), 1);
+    f.fake
+        .route("GET", "/repos/o/r", 500, json!({"message": "Server Error"}));
+    assert_eq!(f.poller.poll_once(Some(REPO)).errors.len(), 1);
+    assert!(f.poller.errors.contains_key(REPO));
+    f.poller.woken.insert(REPO.into());
+
+    let stats = f.poll();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    assert_eq!(recorded_error(&f), None);
+    assert!(f.poller.prs.is_empty() && f.poller.errors.is_empty() && f.poller.woken.is_empty());
+    // Its heads can't move while it's archived: when each was first seen still holds.
+    assert!(f.poller.heads.see(REPO, 1, "h1", i64::MAX) < i64::MAX);
+
+    list_archived(&f.fake, false);
+    serve(&f.fake, Some(AUTO_APPROVED), &[pr(1).draft()]);
+    f.fake.clear_requests();
+    let stats = f.poll();
+    assert_eq!((stats.repos, stats.evaluations), (1, 1));
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    assert!(f.checks().last().unwrap().2.contains("Draft"));
+    // Wakes for it count again.
+    f.poller._sender.send(Wake::Repo(REPO.into())).unwrap();
+    f.fake.clear_requests();
+    assert_eq!(f.poller.step().repos, 1);
+    assert!(f.fake.requests_to("GET", "/app/installations").is_empty());
+}
+
+#[test]
+fn a_listing_that_fails_changes_nothing_about_which_repositories_are_archived() {
+    for path in ["/app/installations", "/installation/repositories"] {
+        for archived in [false, true] {
+            let mut f = fixture(Some(AUTO_APPROVED), &[pr(1)]);
+            list_archived(&f.fake, archived);
+            f.poll();
+            f.fake
+                .route("GET", path, 500, json!({"message": "Server Error"}));
+            let stats = f.poll();
+            assert_eq!(stats.repos, usize::from(!archived), "{path}");
+            assert_eq!(stats.errors.len(), 1, "{:?}", stats.errors);
+            assert_eq!(f.poller.installations.contains_key(REPO), !archived);
+            assert_eq!(f.poller.archived.contains_key(REPO), archived);
+        }
+    }
 }

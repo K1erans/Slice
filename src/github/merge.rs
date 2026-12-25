@@ -15,6 +15,8 @@ mod rest;
 mod save;
 mod snapshots;
 
+pub(super) use snapshots::actor;
+
 /// The most items Slice reads of one list of one pull request (reviews, comments, labels, check runs, statuses), as
 /// the merge App reads them. Past it the list is unknown.
 const MOST_ITEMS: usize = 3000;
@@ -181,6 +183,11 @@ impl Repo {
         }
         let mut seen = std::collections::HashSet::new();
         numbers.retain(|n| seen.insert(*n));
+        self.snapshots_of(&numbers)
+    }
+
+    /// The open ones of pull requests `numbers`, in that order, filled as [`Repo::merge_snapshots`] says.
+    pub fn snapshots_of(&self, numbers: &[u32]) -> Result<Vec<(u32, PrRead)>> {
         let mut out = Vec::with_capacity(numbers.len());
         for page in numbers.chunks(snapshots::PAGE) {
             let data = read(&snapshots::query(page), self.variables(None))?;

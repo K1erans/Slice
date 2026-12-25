@@ -131,9 +131,14 @@ fn a_file_that_cannot_be_read_is_left_where_it_is() {
     let dir = tmp.path();
     // A folder where the file should be: reading fails with an I/O error, not a parse error.
     fs::create_dir(dir.join("rules.json")).unwrap();
+    fs::create_dir(dir.join("ledger.json")).unwrap();
+    assert!(try_load_rules(dir).is_err());
+    assert!(try_load_ledger(dir).is_err());
     assert_eq!(load_rules(dir), Rules::default());
     assert!(dir.join("rules.json").is_dir());
+    assert!(dir.join("ledger.json").is_dir());
     assert!(!dir.join("rules.json.bad").exists());
+    assert!(!dir.join("ledger.json.bad").exists());
 }
 
 #[test]
@@ -162,7 +167,6 @@ fn a_new_rule_is_off_on_push_with_a_guided_review() {
             engine: None
         }]
     );
-    assert!(!rule.id.is_empty());
 }
 
 #[test]

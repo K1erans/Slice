@@ -89,7 +89,11 @@ pub(super) fn toolbar(s: &State, k: &Kit) -> El {
         .window_drag()
         .child(ui::logo(26.0))
         .child(title);
-    if super::shows_diff(s, live.filter) {
+    let diff = match super::shows_wiki(s) {
+        true => crate::views::autowiki::shows_diff(s),
+        false => super::shows_diff(s, live.filter),
+    };
+    if diff {
         bar = bar.child(crate::views::toolbar::diff_toggle(s, k));
     }
     if let Some(stale) = &s.github.stale {
@@ -253,9 +257,9 @@ pub(super) fn error(message: &str) -> El {
         .selectable(true)
 }
 
-pub(super) fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
+pub(crate) fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let g = &s.github;
-    if g.live.is_none() {
+    if g.live.is_none() && !matches!(s.route, crate::state::Route::Branch(_)) {
         crate::views::branch::pr_dialog(s, s.current_branch, k, layer);
     }
     if let Some(progress) = g.progress

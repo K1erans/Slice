@@ -1,6 +1,7 @@
 //! The connected inbox's Git reads and its push, run on the machine that holds the checkout:
 //! in process for a local repository, in the Slice server for a remote one. GitHub API calls
 //! stay with the client; only Git runs here.
+use crate::command::git_slow;
 use crate::{Result, git, run};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -84,12 +85,13 @@ pub fn push(expected: &Checkout) -> Result<()> {
         return Err("The checkout changed. Refresh before continuing.".into());
     }
     let spec = format!("{}:refs/heads/{}", expected.head, expected.branch);
-    git(
+    git_slow(
         &expected.path,
         &[
             "push",
             "--no-force",
             "--no-follow-tags",
+            "--recurse-submodules=no",
             "--",
             &expected.push,
             &spec,
@@ -167,7 +169,7 @@ fn check_out_branch(path: &Path, branch: &str, sha: &str) -> Result<String> {
     let local = format!("refs/heads/{branch}");
     let tracking = format!("refs/remotes/origin/{branch}");
     // Remote-tracking refs follow origin even after a force-push, as a plain fetch does.
-    git(
+    git_slow(
         path,
         &[
             "fetch",
@@ -181,7 +183,7 @@ fn check_out_branch(path: &Path, branch: &str, sha: &str) -> Result<String> {
         .status
         .success();
     if !exists {
-        git(path, &["switch", "--create", branch, "--track", &tracking])?;
+        git_slow(path, &["switch", "--create", branch, "--track", &tracking])?;
         return Ok(branch.to_owned());
     }
     let behind = run(
@@ -194,9 +196,9 @@ fn check_out_branch(path: &Path, branch: &str, sha: &str) -> Result<String> {
             "The local branch {branch} has diverged from the pull request. Slice left it as it is."
         ));
     }
-    git(path, &["switch", branch])?;
+    git_slow(path, &["switch", branch])?;
     // The ancestry check above makes this a fast-forward; Git refuses a conflicting change.
-    git(path, &["merge", "--ff-only", &tracking])?;
+    git_slow(path, &["merge", "--ff-only", &tracking])?;
     Ok(branch.to_owned())
 }
 
@@ -205,12 +207,12 @@ fn check_out_fork(path: &Path, number: u32, sha: &str) -> Result<String> {
     let pull = format!("refs/pull/{number}/head");
     if trimmed(path, &["branch", "--show-current"])? == branch {
         // Git won't fetch into the checked-out branch, so fetch and fast-forward it.
-        git(path, &["fetch", "--no-tags", "origin", &pull])?;
+        git_slow(path, &["fetch", "--no-tags", "origin", &pull])?;
         expect_head(path, "FETCH_HEAD", sha)?;
-        git(path, &["merge", "--ff-only", "FETCH_HEAD"])?;
+        git_slow(path, &["merge", "--ff-only", "FETCH_HEAD"])?;
     } else {
         // No `+`: Git refuses to move a `pr/<number>` that has diverged.
-        git(
+        git_slow(
             path,
             &[
                 "fetch",
@@ -220,7 +222,7 @@ fn check_out_fork(path: &Path, number: u32, sha: &str) -> Result<String> {
             ],
         )?;
         expect_head(path, &format!("refs/heads/{branch}"), sha)?;
-        git(path, &["switch", &branch])?;
+        git_slow(path, &["switch", &branch])?;
     }
     Ok(branch)
 }
@@ -537,5 +539,37 @@ mod tests {
         let error = push(&checkout).unwrap_err();
         assert!(error.contains("strange pathname"), "{error}");
         assert!(!pwned.exists());
+    }
+
+    #[test]
+    fn a_push_never_pushes_a_submodule_too() {
+        let lib = Repo::new();
+        lib.git(&["commit", "--allow-empty", "-m", "lib base"]);
+        lib.git(&["config", "receive.denyCurrentBranch", "ignore"]);
+        let remote = Repo::new();
+        remote.git(&["commit", "--allow-empty", "-m", "base"]);
+        let local = Repo::new();
+        let url = |r: &Repo| format!("file://{}", r.root.display());
+        local.git(&["remote", "add", "origin", &url(&remote)]);
+        local.git(&["switch", "-c", "topic"]);
+        local.git(&["submodule", "add", &url(&lib), "lib"]);
+        local.git(&["commit", "-m", "add lib"]);
+        let published = lib.git(&["rev-parse", "main"]);
+        let sub = |args: &[&str]| {
+            let all = [&["-C", "lib", "-c", "user.name=T", "-c", "user.email=t@example.test"], args].concat();
+            local.git(&all)
+        };
+        sub(&["commit", "--allow-empty", "-m", "private lib work"]);
+        local.git(&["commit", "-am", "move lib"]);
+        local.git(&["config", "push.recurseSubmodules", "on-demand"]);
+
+        let checkout = read(&local.root).unwrap();
+        push(&checkout).unwrap();
+        assert_eq!(remote.git(&["rev-parse", "topic"]), checkout.head);
+        assert_eq!(
+            lib.git(&["log", "-1", "--format=%s", "main"]),
+            "lib base",
+            "the submodule's own remote moved from {published}"
+        );
     }
 }

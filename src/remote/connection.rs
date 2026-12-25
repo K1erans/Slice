@@ -23,6 +23,8 @@ pub fn lost(host: &str) -> String {
 }
 
 pub struct Connection {
+    /// No other connection of this process has it.
+    pub id: u64,
     host: String,
     next: AtomicU64,
     /// Frames for the writer thread, so no caller ever blocks on a full pipe.
@@ -80,6 +82,14 @@ impl Shared {
         state.waiting.clear();
     }
 
+    /// Gives the reader up to [`EXIT`] to end the connection with what the host sent.
+    fn wait_for_end(&self) {
+        let start = Instant::now();
+        while lock(&self.state).ended.is_none() && start.elapsed() < EXIT {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn kill(&self) {
         let _ = lock(&self.child).kill();
     }
@@ -119,6 +129,8 @@ impl Connection {
         std::thread::spawn(move || {
             for frame in queue {
                 if protocol::write_frame(&mut stdin, &frame).is_err() {
+                    // The output may say why the input closed, so the reader goes first.
+                    writer.wait_for_end();
                     writer.end(End::Closed);
                     writer.kill();
                     break;
@@ -172,7 +184,9 @@ impl Connection {
                 }
             }
         });
+        static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
         Ok(Arc::new(Connection {
+            id: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
             host: host.as_str().to_owned(),
             next: AtomicU64::new(1),
             frames,

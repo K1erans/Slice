@@ -394,8 +394,9 @@ impl Repo {
     /// The commit pull request diffs from `base_sha` (the base branch's commit) to `head` start from: their merge
     /// base, where the merge App's Jev reads removed lines.
     pub fn merge_base(&self, base_sha: &str, head: &str) -> Result<String> {
+        // GitHub sends the changed files, patches and all, on page 1 only; every page names the merge base.
         let reply = get(&format!(
-            "repos/{}/compare/{}...{}?per_page=1",
+            "repos/{}/compare/{}...{}?per_page=1&page=2",
             self.name,
             encode(base_sha),
             encode(head)
@@ -525,7 +526,7 @@ fn login(author: &Value) -> String {
 
 /// An `Actor { __typename login }`'s login as rules spell it: GitHub gives a bot's login without `[bot]`
 /// (`greptile-apps`), rules and the From picker write `greptile-apps[bot]`. `None`: no actor or no login.
-pub(super) fn actor(v: &Value) -> Option<String> {
+pub(in crate::github) fn actor(v: &Value) -> Option<String> {
     actor_login(v, &v["__typename"])
 }
 

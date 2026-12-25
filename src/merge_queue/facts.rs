@@ -11,11 +11,16 @@ use crate::github::{HeadFiles, PrRead, Repo};
 use slice_core::rules::app_report::{self, AppReport};
 use slice_core::rules::{CheckKind, DOOR_STATUS, Snapshot, Viewer};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// How long a head GitHub had no time for waits before it is asked again: GitHub adds check suites and pushes after
 /// the fact, but a repository without CI may never have one.
 pub(super) const ASK_SINCE_AGAIN: Duration = Duration::from_secs(5 * 60);
+
+/// The most pull requests read at once, and the most files personal Jev reads at once. GitHub's secondary rate limits
+/// punish many requests at the same time.
+pub(super) const WORKERS: usize = 4;
 
 /// Facts that never change once read.
 #[derive(Clone, Default)]
@@ -67,6 +72,17 @@ impl Trust {
 type Marks = (BTreeMap<String, String>, usize);
 
 impl Facts {
+    /// [`Facts::read`] for every pull request in `prs`, at most [`WORKERS`] at once. Two workers may both ask about one
+    /// `Slice / door` poster.
+    pub(super) fn read_all(
+        repo: &Repo,
+        cache: &Cache,
+        prs: &[(u32, PrRead)],
+        trust: &Trust,
+    ) -> Facts {
+        spread(prs, |facts, (n, pr)| facts.read(repo, cache, *n, pr, trust))
+    }
+
     /// Reads what `cache` doesn't have for pull request `n` at `pr`'s head and base, and the report of the App
     /// `trust` believes. Runs on a worker thread.
     pub(super) fn read(&mut self, repo: &Repo, cache: &Cache, n: u32, pr: &PrRead, trust: &Trust) {
@@ -108,6 +124,34 @@ impl Facts {
             }
         }
     }
+}
+
+/// Runs `read` on every item, shared between at most [`WORKERS`] threads that each fill their own facts, and gives all
+/// they found. Panics when one of them does.
+pub(super) fn spread<T: Sync>(items: &[T], read: impl Fn(&mut Facts, &T) + Sync) -> Facts {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut facts = Facts::default();
+        while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+            read(&mut facts, item);
+        }
+        facts
+    };
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..WORKERS.min(items.len()))
+            .map(|_| s.spawn(work))
+            .collect();
+        let mut all = Facts::default();
+        for worker in workers {
+            let found = worker
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            all.new.keep(&found);
+            all.marks.extend(found.marks);
+            all.reports.extend(found.reports);
+        }
+        all
+    })
 }
 
 /// What changed files are read against beside the head: the base branch and its commit. A retarget changes the
@@ -280,6 +324,32 @@ fn door_posters(snap: &Snapshot) -> Vec<String> {
     out
 }
 
+/// Every open pull request's facts read one at a time, then by the workers, as sorted lines to compare. When a head's
+/// unknown time was asked is left out: it differs between any two reads.
+#[cfg(test)]
+pub(crate) fn read_both_ways(repo: &Repo) -> [Vec<String>; 2] {
+    let (cache, trust) = (Cache::default(), Trust::default());
+    let prs = repo.merge_snapshots().unwrap();
+    let mut one_by_one = Facts::default();
+    for (n, pr) in &prs {
+        one_by_one.read(repo, &cache, *n, pr, &trust);
+    }
+    [one_by_one, Facts::read_all(repo, &cache, &prs, &trust)].map(|facts| {
+        let new = &facts.new;
+        let mut out: Vec<String> = Vec::new();
+        out.extend(new.files.iter().map(|f| format!("files {f:?}")));
+        out.extend(new.merge_bases.iter().map(|b| format!("merge base {b:?}")));
+        out.extend(new.since.iter().map(|s| format!("since {s:?}")));
+        out.extend(new.unknown.keys().map(|k| format!("unknown {k:?}")));
+        out.extend(new.maintainers.iter().map(|m| format!("maintainer {m:?}")));
+        out.extend(new.texts.iter().map(|t| format!("text {t:?}")));
+        out.extend(facts.marks.iter().map(|m| format!("marks {m:?}")));
+        out.extend(facts.reports.iter().map(|r| format!("report {r:?}")));
+        out.sort();
+        out
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,6 +378,26 @@ mod tests {
             !cache.ask_since(&key, t + ASK_SINCE_AGAIN * 2),
             "a known time is final"
         );
+    }
+
+    #[test]
+    fn spread_reads_each_item_once_with_at_most_four_workers() {
+        use std::sync::Mutex;
+        for len in [0, 1, 3, 4, 20] {
+            let items: Vec<u32> = (0..len).collect();
+            let threads = Mutex::new(std::collections::HashSet::new());
+            let read = Mutex::new(Vec::new());
+            let facts = spread(&items, |facts, n| {
+                threads.lock().unwrap().insert(std::thread::current().id());
+                read.lock().unwrap().push(*n);
+                facts.marks.insert(*n, None);
+            });
+            let mut read = read.into_inner().unwrap();
+            read.sort();
+            assert_eq!(read, items, "{len} items");
+            assert_eq!(facts.marks.len(), items.len(), "{len} items");
+            assert!(threads.into_inner().unwrap().len() <= WORKERS.min(items.len()));
+        }
     }
 
     #[test]

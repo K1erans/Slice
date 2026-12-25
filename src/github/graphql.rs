@@ -14,19 +14,20 @@ const SUMMARY: &str = "
 fragment Summary on PullRequest {
   number title body createdAt state isDraft isCrossRepository
   headRefName headRefOid baseRefName additions deletions
-  reviewDecision mergeable mergeStateStatus
+  reviewDecision mergeable
   author { login }
   headRepositoryOwner { login }
   reviewRequests(first: 50) { nodes { requestedReviewer { __typename ... on User { login } } } }
   labels(first: 20) { nodes { name } }
 }";
 
-/// One page of open PRs, newest first, with the head commit's check rollup. Pages stay
-/// small because GitHub computes merge state per PR and times out (HTTP 502) on a page of
-/// 100 in a busy repository.
+/// One page of open PRs, newest first, with the head commit's check rollup, and where the default branch is. Without
+/// `mergeStateStatus`: GitHub works it out per PR, which is slow, and only a PR's own page shows it. Pages stay small
+/// because GitHub timed out (HTTP 502) on a page of 100 in a busy repository.
 pub(super) const LIST: &str = "
 query PullRequests($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
+    defaultBranchRef { name target { oid } }
     pullRequests(states: OPEN, first: 40, after: $after, orderBy: {field: CREATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes { ...Summary commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } }
@@ -34,12 +35,18 @@ query PullRequests($owner: String!, $name: String!, $after: String) {
   }
 }";
 
+/// Where the default branch is.
+pub(super) const DEFAULT_BRANCH: &str = "
+query DefaultBranch($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) { defaultBranchRef { name target { oid } } }
+}";
+
 /// One PR in any state, with each check, the review threads and the latest verdicts.
 pub(super) const DETAIL: &str = "
 query PullRequest($owner: String!, $name: String!, $n: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $n) {
-      ...Summary changedFiles
+      ...Summary mergeStateStatus changedFiles
       latestOpinionatedReviews(first: 20) { nodes { author { login } state } }
       commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
         __typename

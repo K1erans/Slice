@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 pub use patches::{branch_patch, patch, worktree_patch};
 
 pub fn snapshot(path: &Path) -> Result<Snapshot> {
-    let mut state = probe(path, true)?;
+    let (mut state, unreadable) = probe(path, true)?;
     let root = &state.target.root;
-    patches::load_changes(root, &mut state.changes)?;
+    patches::load_changes(root, &mut state.changes, &unreadable)?;
     if let Some(merge) = &mut state.merge {
         // A file over the budget is resolved outside Slice, like one too large to parse.
         let mut budget = patches::TOTAL_BYTES;
@@ -44,10 +44,10 @@ pub fn snapshot(path: &Path) -> Result<Snapshot> {
 }
 
 pub fn target(path: &Path) -> Result<Target> {
-    Ok(probe(path, false)?.target)
+    Ok(probe(path, false)?.0.target)
 }
 
-fn probe(path: &Path, preview_stashes: bool) -> Result<Snapshot> {
+fn probe(path: &Path, preview_stashes: bool) -> Result<(Snapshot, HashSet<String>)> {
     let top = git(path, &["rev-parse", "--show-toplevel"])?;
     let root = PathBuf::from(top.strip_suffix('\n').unwrap_or(&top));
     let mut stamp = blake3::Hasher::new();
@@ -94,18 +94,21 @@ fn probe(path: &Path, preview_stashes: bool) -> Result<Snapshot> {
         }
     });
     target.stamp = stamp.finalize().to_hex().to_string();
-    Ok(Snapshot {
-        target,
-        branches,
-        current,
-        changes: status.entries,
-        commits: Vec::new(),
-        tags,
-        stashes,
-        merge,
-        name,
-        email,
-    })
+    Ok((
+        Snapshot {
+            target,
+            branches,
+            current,
+            changes: status.entries,
+            commits: Vec::new(),
+            tags,
+            stashes,
+            merge,
+            name,
+            email,
+        },
+        status.unreadable,
+    ))
 }
 
 fn config(target: &mut Target, stamp: &mut blake3::Hasher) -> Result<(String, String)> {

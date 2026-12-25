@@ -490,6 +490,7 @@ mod review_settings_ui;
 mod automations_share;
 mod scenes;
 mod changes_diff;
+mod pr_diff;
 pub(crate) mod guide_engine;
 mod guide_frame;
 mod guide_lines;

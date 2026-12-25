@@ -1211,15 +1211,19 @@ fn files(s: &State, p: &PullRequest, k: &Kit) -> El {
 }
 
 /// One file of the PR, via the shared renderer, framed as a card. Its line numbers
-/// select lines to comment on; the composer opens under the range.
+/// select lines to comment on; the composer opens under the range. The lines are kept
+/// between frames, except in the file being commented on.
 fn file_diff(s: &State, number: u32, i: usize, f: &FileDiff, k: &Kit) -> El {
     use std::rc::Rc;
     let m = colors();
     let path = f.path.clone();
+    let scope = format!("prs/{number}/{path}");
     let draft = s.prs_ui.line_draft.as_ref().filter(|d| d.number == number && d.file == f.path);
+    // Lines being dragged over in this file.
+    let drag = s.diff_ui.drag.as_ref().filter(|d| d.scope == scope).map(|d| (d.side == crate::guide::Side::Additions, d.range()));
     let (open_path, pick_path) = (path.clone(), path.clone());
     let comments = super::diff::Comments {
-        scope: format!("prs/{number}/{path}"),
+        scope,
         open: Rc::new(move |s: &State| {
             s.prs_ui
                 .line_draft
@@ -1231,21 +1235,31 @@ fn file_diff(s: &State, number: u32, i: usize, f: &FileDiff, k: &Kit) -> El {
         composer: draft.map(|d| line_composer(s, d, k)),
     };
     let comments = progress::pr(s, number).is_none_or(|p| writable(s, p)).then_some(comments);
+    let key = format!("prs/{number}/file/{i}");
+    let body = format!("{key}/body");
+    let lines = if draft.is_some() {
+        super::diff::hunks_with(s, &body, f, s.diff_mode, comments, k)
+    } else {
+        // Kept, so typing a line comment doesn't build every other file again. The version
+        // must hold everything the lines show and every value their handlers capture.
+        let version = (super::diff::hunks_version(s, f, s.diff_mode), comments.is_some(), drag);
+        rune::memo::region_with(body.clone(), version, || super::diff::hunks_with(s, &body, f, s.diff_mode, comments, k))
+    };
     col()
-        .key(format!("prs/{number}/file/{i}/card"))
+        .key(format!("{key}/card"))
         .w_full()
         .min_w(0.0)
         .radius(size::RADIUS_LG)
         .border(1.0, m.border)
         .clip_rounded(size::RADIUS_LG)
-        .child(super::diff::file_diff_with(
-            s,
-            &format!("prs/{number}/file/{i}"),
-            f,
-            s.diff_mode,
-            comments,
-            k,
-        ))
+        .child(
+            col()
+                .key(key.clone())
+                .w_full()
+                .min_w(0.0)
+                .child(super::diff::file_header(&format!("{key}/header"), f, k))
+                .child(lines),
+        )
 }
 
 /// The composer under picked lines: which lines, the field, Cancel / Comment.

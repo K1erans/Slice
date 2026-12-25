@@ -500,7 +500,11 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             return false;
         }
         let (runs, job) = g.tick.take().unwrap();
-        let result = job.join().unwrap_or_else(|_| Err("GitHub worker stopped.".into()));
+        let result = job.join().unwrap_or_else(|_| {
+            // Perhaps `recheck`'s own read, which must not start over and over.
+            g.recheck = None;
+            Err("GitHub worker stopped.".into())
+        });
         if runs != g.runs {
             tx.wake_at(now + 0.05);
             return false;
@@ -533,7 +537,6 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             Err(_) => {
                 s.github.list_due = false;
-                s.github.recheck = None;
                 s.github.stale = Some(format!(
                     "Last updated {}",
                     crate::views::review::dialogs::posted::ago(now - s.github.loaded_at)

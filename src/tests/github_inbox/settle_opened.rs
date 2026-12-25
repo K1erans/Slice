@@ -427,3 +427,53 @@ fn reload(opened: Opened) {
         calls()
     );
 }
+
+one!(
+    a_failed_refresh_leaves_the_second_read_waiting,
+    refresh_fails
+);
+
+fn refresh_fails(opened: Opened) {
+    let mut rt = opened_as(opened, "CLEAN");
+    pass(&mut rt, 58.5);
+    assert_eq!(calls(), [""; 0]);
+    serve(42, "UNKNOWN");
+    rt.update(|s, tx| open(s, 42, tx));
+    idle(&mut rt);
+    serve(42, "CLEAN");
+    gql("PullRequests", json!({"errors": [{"message": "Bad"}]}));
+    forget();
+    pass(&mut rt, 1.7);
+    assert!(rt.state.github.stale.is_some(), "the refresh failed first");
+    assert!(!calls().contains(&"PullRequest".into()), "{:?}", calls());
+    pass(&mut rt, 1.0);
+    assert_eq!(calls().iter().filter(|c| *c == "PullRequest").count(), 1);
+    assert_eq!(status(&rt, 42), MergeStatus::Clean);
+}
+
+one!(
+    the_next_pr_after_a_merge_is_asked_about_again,
+    next_after_merge
+);
+
+/// A merge moves the base, so GitHub checks the other PRs again. The one opened next counts as opened.
+fn next_after_merge(opened: Opened) {
+    list_both("CLEAN");
+    let mut rt = opened_as(opened, "CLEAN");
+    let mut left = pr_42();
+    left["number"] = json!(43);
+    gql(
+        "PullRequests",
+        json!({"data": {"repository": {"pullRequests": {"nodes": [left]}}}}),
+    );
+    serve(43, "UNKNOWN");
+    rt.update(|s, tx| send(s, 42, github::Action::Merge(github::Method::Squash), tx));
+    idle(&mut rt);
+    assert_eq!(rt.state.github.live.as_ref().unwrap().selected, Some(43));
+    assert_eq!(status(&rt, 43), MergeStatus::Unknown);
+    serve(43, "CLEAN");
+    forget();
+    pass(&mut rt, 2.5);
+    assert_eq!(calls().iter().filter(|c| *c == "PullRequest").count(), 1);
+    assert_eq!(status(&rt, 43), MergeStatus::Clean);
+}

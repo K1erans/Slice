@@ -805,8 +805,8 @@ fn no_statements_no_results() {
     assert!(results(&server, &[], &[]).is_empty());
 }
 
-/// Two chunks for 10,001 statements are more scores than the cache keeps: scoring them would buy the evicted ones
-/// again every pass, so none is bought and every statement blocks, saying why.
+/// Two chunks for 10,001 statements are more scores than the cache keeps: a restart would buy the evicted ones
+/// again, so none is bought and every statement blocks, saying why.
 #[test]
 fn a_head_needing_more_scores_than_the_cache_keeps_is_unreadable_and_costs_nothing() {
     let rig = Rig::new();
@@ -991,4 +991,320 @@ fn skipping_an_unreadable_file_at_a_known_head_judges_the_rest() {
         states(&results_with(&server, &stmts, &patches, &skip_big)),
         vec![JevState::Pending]
     );
+}
+
+/// `n` one-line functions named after `file`, and the diff that adds them: `n` chunks no other file shares.
+fn many(gh: &FakeGithub, file: &str, n: usize) -> FilePatch {
+    let lines: Vec<String> = (0..n).map(|i| format!("fn {file}{i}() {{}}")).collect();
+    let path = format!("src/{file}.rs");
+    serve_file(gh, &path, &format!("{}\n\n", lines.join("\n\n")));
+    let added: String = lines.iter().map(|l| format!("+{l}\n \n")).collect();
+    let diff = format!("@@ -1,{n} +1,{} @@\n{added}", 2 * n);
+    patch(&path, Some(&diff))
+}
+
+/// Cuts the shared score cache down to `limit` scores.
+fn cut_cache(server: &JevServer, limit: usize) {
+    let running = server.running.as_ref().expect("Jev is running");
+    lock(&running.shared.cache).limit = limit;
+}
+
+/// Waits until the worker has nothing queued or running.
+fn until_idle(server: &JevServer) {
+    let running = server.running.as_ref().expect("Jev is running");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !lock(&running.shared.busy).is_empty() {
+        assert!(Instant::now() < deadline, "the worker never finished");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Two heads whose scores don't fit the cache together are each bought once, not again every pass.
+#[test]
+fn heads_that_dont_fit_the_cache_together_are_bought_once() {
+    let rig = Rig::new();
+    let heads = [[many(&rig.gh, "a", 6)], [many(&rig.gh, "b", 6)]];
+    let (server, _rx) = rig.start(Some(KEY));
+    cut_cache(&server, 10);
+    let stmts = statements(&["is correct"]);
+    let mut bought = Vec::new();
+    let mut scored = Vec::new();
+    for _ in 0..6 {
+        let pass = heads.each_ref().map(|h| results(&server, &stmts, h));
+        scored.push(
+            pass.iter()
+                .filter(|r| matches!(&r[0].state, JevState::Scored(s) if s.len() == 6))
+                .count(),
+        );
+        until_idle(&server);
+        bought.push(rig.jev_calls());
+    }
+    println!("calls after each pass: {bought:?}; heads scored in each pass: {scored:?}");
+    assert_eq!(bought, [12; 6]);
+    assert_eq!(scored, [0, 2, 2, 2, 2, 2]);
+}
+
+/// Another head filling the cache: every score in it is gone.
+fn fill_cache(server: &JevServer) {
+    let running = server.running.as_ref().expect("Jev is running");
+    let mut cache = lock(&running.shared.cache);
+    for i in 0..cache.limit {
+        cache.insert(format!("other {i}"), 0.5);
+    }
+}
+
+/// Scores the cache already held count as the head's own once it has used them, for a new head and for a statement
+/// new to a known one.
+#[test]
+fn a_heads_scores_from_the_cache_outlive_it_too() {
+    let rig = Rig::new();
+    let head = [many(&rig.gh, "a", 3)];
+    let (one, two) = (statements(&["is correct"]), statements(&["is fast"]));
+    {
+        let (server, rx) = rig.start(Some(KEY));
+        settled(&server, &rx, &one, &head);
+        settled(&server, &rx, &two, &head);
+        until_idle(&server);
+    }
+    assert_eq!(rig.jev_calls(), 6);
+    let (server, rx) = rig.start(Some(KEY));
+    let first = settled(&server, &rx, &one, &head);
+    // Scored from the cache at once, and kept at once too.
+    let second = results(&server, &two, &head);
+    assert!(matches!(second[0].state, JevState::Scored(_)));
+    until_idle(&server);
+    cut_cache(&server, 10);
+    fill_cache(&server);
+    assert_eq!(results(&server, &one, &head), first);
+    assert_eq!(results(&server, &two, &head), second);
+    until_idle(&server);
+    assert_eq!(rig.jev_calls(), 6);
+}
+
+/// Scores the poller found in the cache aren't bought again when another head, still being scored, pushes them out of
+/// it before the worker gets to this one.
+#[test]
+fn scores_found_while_another_head_is_scored_arent_bought_again() {
+    let rig = Rig::new();
+    let (head, other) = ([many(&rig.gh, "a", 3)], [many(&rig.gh, "b", 1)]);
+    let (one, two) = (statements(&["is correct"]), statements(&["is fast"]));
+    {
+        let (server, rx) = rig.start(Some(KEY));
+        settled(&server, &rx, &one, &head);
+        settled(&server, &rx, &two, &head);
+        until_idle(&server);
+    }
+    let (server, rx) = rig.start(Some(KEY));
+    settled(&server, &rx, &one, &head);
+    until_idle(&server);
+    assert_eq!(rig.jev_calls(), 6);
+    let (release, held) = channel::<()>();
+    let held = Mutex::new(held);
+    rig.gh.route_with("POST", "/v1/systemone", move |_| {
+        let _ = lock(&held).recv_timeout(Duration::from_secs(10));
+        Response::json(200, json!({"answers": {"q0": {"noul": 0.5}}}))
+    });
+    results(&server, &one, &other);
+    until_calls(&rig, 7);
+    // The worker is busy with the other head: this one is scored from the cache, then the cache fills.
+    let found = results(&server, &two, &head);
+    assert!(matches!(found[0].state, JevState::Scored(_)));
+    cut_cache(&server, 10);
+    fill_cache(&server);
+    drop(release);
+    until_idle(&server);
+    assert_eq!(results(&server, &two, &head), found);
+    until_idle(&server);
+    assert_eq!(rig.jev_calls(), 7);
+}
+
+#[test]
+fn a_new_statement_at_a_known_head_buys_only_that_statement() {
+    let rig = Rig::new();
+    let head = [many(&rig.gh, "a", 3)];
+    let (server, rx) = rig.start(Some(KEY));
+    cut_cache(&server, 10);
+    settled(&server, &rx, &statements(&["is correct"]), &head);
+    until_idle(&server);
+    fill_cache(&server);
+    let both = statements(&["is correct", "is fast"]);
+    assert_eq!(
+        results(&server, &both, &head)[1].state,
+        JevState::Pending,
+        "the new one isn't scored yet"
+    );
+    let got = settled(&server, &rx, &both, &head);
+    assert!(got.iter().all(|r| matches!(r.state, JevState::Scored(_))));
+    let sent = rig.gh.requests_to("POST", "/v1/systemone");
+    let asked = |what: &str| {
+        let about = |r: &&crate::testing::Request| {
+            r.json()["questions"]["q0"]["instructions"]
+                .as_str()
+                .is_some_and(|i| i.contains(what))
+        };
+        sent.iter().filter(about).count()
+    };
+    assert_eq!((asked("correct"), asked("fast")), (3, 3));
+}
+
+#[test]
+fn a_failed_chunk_stays_pending_and_only_it_is_asked_again() {
+    let rig = Rig::new();
+    let head = [many(&rig.gh, "a", 3)];
+    rig.gh.route_with(
+        "POST",
+        "/v1/systemone",
+        |req| match req.json()["state"]["code"].as_str() {
+            Some("fn a1() {}") => Response::json(422, json!({})),
+            _ => Response::json(200, json!({"answers": {"q0": {"noul": 0.9}}})),
+        },
+    );
+    let (server, rx) = rig.start(Some(KEY));
+    cut_cache(&server, 10);
+    let stmts = statements(&["is correct"]);
+    results(&server, &stmts, &head);
+    until_idle(&server);
+    fill_cache(&server);
+    for _ in 0..3 {
+        assert_eq!(
+            states(&results(&server, &stmts, &head)),
+            vec![JevState::Pending]
+        );
+        until_idle(&server);
+    }
+    assert_eq!(rig.jev_calls(), 3);
+
+    rig.gh.route_with("POST", "/v1/systemone", |_| {
+        Response::json(200, json!({"answers": {"q0": {"noul": 0.5}}}))
+    });
+    forget_failures(&server);
+    assert_eq!(
+        states(&settled(&server, &rx, &stmts, &head)),
+        vec![scored(&[
+            ("src/a.rs:1-1", 0.9),
+            ("src/a.rs:3-3", 0.5),
+            ("src/a.rs:5-5", 0.9)
+        ])]
+    );
+    assert_eq!(rig.jev_calls(), 4);
+}
+
+/// The kept scores belong to one base and one set of judged files: either changing asks again.
+#[test]
+fn a_changed_base_or_skip_doesnt_reuse_the_heads_scores() {
+    let rig = Rig::new();
+    let patches = [many(&rig.gh, "a", 2), many(&rig.gh, "b", 2)];
+    let (server, rx) = rig.start(Some(KEY));
+    cut_cache(&server, 10);
+    let stmts = statements(&["is correct"]);
+    settled(&server, &rx, &stmts, &patches);
+    until_idle(&server);
+    fill_cache(&server);
+    let skip_b = ReviewSettings {
+        jev_skip: vec!["src/b.rs".into()],
+        ..ReviewSettings::default()
+    };
+    assert_eq!(
+        states(&results_with(&server, &stmts, &patches, &skip_b)),
+        vec![JevState::Pending]
+    );
+    until_idle(&server);
+    assert_eq!(
+        states(&results_with(&server, &stmts, &patches, &skip_b)),
+        vec![scored(&[("src/a.rs:1-1", 0.9), ("src/a.rs:3-3", 0.9)])]
+    );
+    let retargeted = server.results(&JevJob {
+        repo: REPO,
+        head: HEAD,
+        base: "base100",
+        token: &token(),
+        statements: &stmts,
+        patches: &patches,
+        settings: &ReviewSettings::default(),
+    });
+    assert_eq!(states(&retargeted), vec![JevState::Pending]);
+}
+
+#[test]
+fn a_dropped_heads_scores_go_with_its_chunks() {
+    let mut heads = Heads::default();
+    let id = |i: usize| (REPO.to_string(), format!("head{i}"), String::new());
+    for i in 0..KEPT_HEADS + 1 {
+        heads.keep(id(i), Ok(vec![]));
+        heads.scores.insert(id(i), Scores::new());
+    }
+    assert_eq!(
+        (heads.chunks.len(), heads.scores.len()),
+        (KEPT_HEADS, KEPT_HEADS)
+    );
+    assert!(!heads.scores.contains_key(&id(0)));
+}
+
+/// Statements a head is no longer asked about go once it would hold more than the cache's 20,000 scores.
+#[test]
+fn a_head_never_holds_more_scores_than_the_cache_keeps() {
+    let rig = Rig::new();
+    let head = [many(&rig.gh, "a", 2)];
+    let (server, _rx) = rig.start(Some(KEY));
+    let stmts = statements(&["is correct"]);
+    results(&server, &stmts, &head);
+    until_idle(&server);
+    let shared = &server.running.as_ref().expect("Jev is running").shared;
+    for scores in lock(&shared.heads).scores.values_mut() {
+        for i in 1..cache::MAX_ENTRIES / 2 {
+            scores.insert(format!("old {i}"), vec![Some(0.5); 2]);
+        }
+    }
+    let new = statements(&["is correct", "is fast"]);
+    results(&server, &new, &head);
+    until_idle(&server);
+    for scores in lock(&shared.heads).scores.values() {
+        assert_eq!(scores.len(), 2);
+    }
+    assert_eq!(rig.jev_calls(), 4);
+}
+
+/// A save that failed is tried again, also when nothing more is bought: here the file's place is blocked until the
+/// second chunk, which Jev gives no score.
+#[test]
+fn a_failed_save_is_tried_again() {
+    let rig = Rig::new();
+    let head = [many(&rig.gh, "a", 2)];
+    let (server, _rx) = rig.start(Some(KEY));
+    let cache = rig.dir.path().join("state/jev-cache.json");
+    std::fs::create_dir_all(&cache).unwrap();
+    let at = cache.clone();
+    rig.gh.route_with("POST", "/v1/systemone", move |req| {
+        if req.json()["state"]["code"].as_str() == Some("fn a0() {}") {
+            return Response::json(200, json!({"answers": {"q0": {"noul": 0.9}}}));
+        }
+        let _ = std::fs::remove_dir(&at);
+        Response::json(422, json!({}))
+    });
+    results(&server, &statements(&["is correct"]), &head);
+    until_idle(&server);
+    assert_eq!(rig.jev_calls(), 2);
+    let text = std::fs::read_to_string(&cache).expect("saved");
+    let scores: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(scores.as_object().map(|o| o.len()), Some(1));
+}
+
+/// Scores are saved while a head is still being scored, so a restart then loses few.
+#[test]
+fn scores_are_saved_before_the_head_is_done() {
+    let rig = Rig::new();
+    let head = [many(&rig.gh, "a", 3)];
+    let cache = rig.dir.path().join("state/jev-cache.json");
+    let (seen, at) = (Arc::new(Mutex::new(Vec::new())), cache.clone());
+    let saved = seen.clone();
+    rig.gh.route_with("POST", "/v1/systemone", move |_| {
+        let text = std::fs::read_to_string(&at).unwrap_or("{}".into());
+        let scores: Value = serde_json::from_str(&text).expect("the cache is JSON");
+        lock(&saved).push(scores.as_object().map_or(0, |o| o.len()));
+        Response::json(200, json!({"answers": {"q0": {"noul": 0.9}}}))
+    });
+    let (server, _rx) = rig.start(Some(KEY));
+    results(&server, &statements(&["is correct"]), &head);
+    until_idle(&server);
+    assert_eq!(*lock(&seen), [0, 1, 2]);
 }

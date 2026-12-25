@@ -97,7 +97,7 @@ The IDs match the ones we discussed. Tickets use `WK-`.
 | 8. Check | Slice checks sources, links and edits. One [reason check](#the-reason-check) per changed page looks for reasons without a source. | Yes |
 | 9. Save | Each page is saved as a revision or a proposal, and its baseline moves forward. | No |
 
-The baseline moves forward for pages judged **No change** too, and for pages that were never listed, because nothing they cite changed. A page that fails keeps its old baseline, so the next update covers what it missed.
+The baseline moves forward for pages judged **No change** too, and for pages that were never listed, because nothing they cite changed. A page that fails keeps its old baseline, so the next update covers what it missed. So does a page whose text a person saved while the update ran, and a page brought back from the archive gets the baseline from before the change that got it archived.
 
 **Why both code and AI choose the pages.** Tools that leave the choice to the model alone miss pages. In [DoGBench](https://dogbench.ai/paper), a benchmark led by a vendor, in 30.1% of submissions the agent edited the first plausible page and missed others. Code alone misses prose that cites nothing.
 
@@ -108,7 +108,7 @@ A page is listed when any of these is true:
 - a changed file is one of its sources, under its old or new name
 - the lines it cites are no longer the same (lines that only moved within the file are re-pointed without AI)
 - it mentions a `code term` that existed at its baseline and is now gone from the repository
-- it links to a page being archived
+- it links to an archived page, unless you turned down taking that link out
 - it takes a reason from a code comment, and the code around that comment changed, even if the comment itself didn't
 
 "The code around it" is the function, type or setting that the comment describes, or the nearest lines when there isn't a clear one. The judge then reads the new code and says whether the comment still holds. If it doesn't, the reason is corrected from another source or removed. The usual rules apply, so a page a person edited gets a proposal. AutoWiki updates its page, never the comment in your code.
@@ -154,7 +154,7 @@ These checks prove that a source exists. They don't prove that the page describe
 After a page is written, created or edited, and before it's saved, a second AI job reads it as numbered sentences. For each reason it returns the source's exact words, or says that nothing states it. Slice looks for those words itself.
 
 - The job also gets a few lines on each side of every cited range, because a citation often stops just short of the comment it rests on. When the words are there, Slice widens the citation.
-- Slice searches everything a source holds, HTML comments included. If the job says a sentence is stated but Slice can't find the quoted words, it asks once more before removing anything.
+- Slice searches everything a file or commit message holds, HTML comments included. In a PR's description and discussion it leaves out HTML comments, which GitHub doesn't show, and quoted lines (`>`), which repeat someone else's words. If the job says a sentence is stated but Slice can't find the quoted words, it asks once more before removing anything.
 - The second answer only settles the words Slice couldn't find, one answer for each quote. With fewer answers than quotes, the sentence still loses its reasons, and keeps what the second answer says may stay. A reason that the first answer called unstated still goes.
 - When a sentence goes, the text around it must still read properly, and its source marker stays if another sentence relies on it.
 - When a line that introduces a list, table or code block goes, what it introduces goes too, with the paragraphs and tables inside a list's items. Without "Never do these:", the list would say the opposite.
@@ -165,15 +165,17 @@ It checks reasons, not facts. Showing the source of every statement is still how
 
 A "statement" here is a paragraph, list item or table row. One that never had a source is kept, and the Sources list says how many there are.
 
-PR text is untrusted: anyone who can open a PR can write in it. It's sent fenced and labelled as data, as guides do today. Jobs can't write files, and Slice drops any reply that doesn't fit the expected format.
+PR text is untrusted: anyone who can open a PR can write in it. A PR's title, description and discussion can prove a reason only in the words of people who can write to the repository. Words of outside contributors and bots are read, but prove nothing. For their PRs, only the commit messages that reached the branch count. The text is sent fenced and labelled as data, as guides do today. Jobs can't write files, and Slice drops any reply that doesn't fit the expected format.
 
 ### Freshness
 
 Slice counts changes to the code a page cites. It doesn't use the page's age.
 
 - **Current:** nothing the page cites has changed since its baseline.
-- **Behind:** "2 merged changes touch this page's sources". Links to them, with **Update now**.
+- **Behind:** "2 merged changes touch this page's sources". Links to them, with **Update now**. Commits pushed without a PR count too.
 - **Update failed:** the reason, and **Try again**.
+
+While Slice can't read what merged, for example when GitHub isn't connected, no page says **Current**.
 
 Slice reads the default branch, so a page never says that a change has been released or deployed.
 
@@ -185,6 +187,7 @@ Slice reads the default branch, so a page never says that a change has been rele
 | Usage limit reached or signed out | Stops, keeps finished pages, says why, and tries again at the next merge or when you ask. |
 | Too many pages for the limit | Updates none of them automatically. Shows "12 pages need updating" with **Update 12 pages**. |
 | The baseline commit no longer exists (rewritten history) | Explains it and offers a rebuild. Never rebuilds without asking. |
+| A rebuild was stopped or interrupted | Waits. **Go on** writes the pages that are left, and **Update now** returns to ordinary updates. |
 | The patch is too big to send | Sends the file list and lets the job read files in the clean copy. |
 | GitHub is unreachable | Waits. The existing pages stay readable. |
 
@@ -195,8 +198,9 @@ One folder per repository in Slice's config folder, written the way AI job resul
 | File | Holds |
 | --- | --- |
 | `setup.yml` | The [setup](#setup-file) |
-| `wiki.json` | Default branch and last commit processed. Paused or not comes with updates after merges |
-| `pages/<id>.json` | Title, group, questions, baseline, sources, reasons (each with its source's words and the lines of the comment it comes from), questions the repository doesn't answer, revisions, pending proposal, rejected changes |
+| `wiki.json` | Default branch, last commit processed, and whether automatic updates are paused |
+| `pages/<id>.json` | Title, group, questions, baseline, sources, reasons (each with its source's words and the lines of the comment it comes from), questions the repository doesn't answer, revisions, pending proposal, rejected changes, and who archived it and why |
+| `offers/<id>.json` | A page AutoWiki suggests adding, or one you turned down, so it isn't suggested again |
 | `drafts/<id>.json` | An edit a person hasn't saved yet, with a `.lock` beside it while a window holds it |
 | `lock` | Held while a page is written, so two windows can't overwrite each other |
 | `updates/<n>.json` | The first wiki: its planned pages, how each one went, what the checks removed, and each AI job's time and usage. An update adds the PRs covered, and a page check and reason for each page. |
@@ -273,7 +277,7 @@ The page list, reader, editor and history stay as [designed](DESIGN.md#autowiki-
 - **Reader:** a freshness line under the title, with the source commit. A **Sources** list. A label saying whether the page is managed by AutoWiki or yours.
 - **Page list:** a mark on pages that are behind, failed or have a proposal.
 - **History:** the source PR beside each AutoWiki revision.
-- **Updates:** a new list of runs, each with its PRs, a page check and reason for every page, and any failures.
+- **Updates:** a new list of runs, each with its PRs, a page check and reason for every page that the changes could affect, and any failures.
 - **Sidebar:** AutoWiki also shows while the GitHub inbox is connected. Today only Pull requests, Auto-merge, Automations and Settings do.
 - **Pull request:** once merged, a line such as "Wiki: 2 pages updated, 1 proposal".
 - **Demo workspace:** keeps its sample wiki.

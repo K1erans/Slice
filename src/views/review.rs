@@ -785,6 +785,11 @@ pub(super) fn reset_guide_screen_state(s: &mut State) {
     deep.pending.clear();
     deep.grading.clear();
     deep.failed.clear();
+    // Chapter drafts are keyed only by chapter index, which may refer to a different chapter in a new guide.
+    s.review_ui
+        .shell
+        .kept_drafts
+        .retain(|key, _| !key.starts_with("review/card/"));
 }
 
 /// Reset all per-guide view state when switching to a different target's guide.

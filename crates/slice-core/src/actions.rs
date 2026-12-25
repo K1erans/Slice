@@ -206,8 +206,13 @@ fn undo(t: &Target, sha: &str) -> Result<()> {
         )?
         .is_empty()
         {
-            let empty = git(root, &["ls-remote", "--heads", "--tags", "--", remote])
-                .is_ok_and(|out| out.trim().is_empty());
+            let empty = crate::command::run_with_timeout(
+                root,
+                &["ls-remote", "--heads", "--tags", "--", remote],
+                None,
+                std::time::Duration::from_secs(5),
+            )
+            .is_ok_and(|out| out.status.success() && out.stdout.iter().all(u8::is_ascii_whitespace));
             if !empty {
                 return Err(format!("Fetch {remote} before undoing a commit."));
             }

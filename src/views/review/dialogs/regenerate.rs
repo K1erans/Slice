@@ -31,9 +31,6 @@ fn thousands(n: usize) -> String {
 pub(super) fn confirm(s: &mut State, tx: &mut Tx) {
     let instructions: String = s.review_ui.dialogs.instructions.text.chars().take(MAX_INSTRUCTIONS).collect();
     s.review_ui.dialogs.open = Open::None;
-    if let Some(x) = s.review_ui.real.as_mut() {
-        x.instructions = Some(instructions.clone());
-    }
     let Some(r) = s.review.as_mut() else { return };
     r.instructions = instructions;
     crate::views::review::regenerate(s, tx);

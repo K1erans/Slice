@@ -100,6 +100,7 @@ pub(super) fn begin_gathering(
     s: &State,
     target: &ReviewTarget,
     runner: &Runner,
+    instructions: Option<&str>,
 ) -> Result<JoinHandle<Result<Gathered, String>>, String> {
     let location = super::location_of(s, target).ok_or("Open a repository to write a guide.")?;
     let snapshot = s.local.target.clone();
@@ -162,19 +163,13 @@ pub(super) fn begin_gathering(
         tip,
         pr: pr.map(PrChange::subject),
         read_plan: s.settings.guide.read_plan,
-        instructions: session_instructions(s),
+        instructions: instructions
+            .map(str::to_owned)
+            .unwrap_or_else(|| s.settings.guide.instructions.clone()),
         runner: runner.clone(),
         store,
     };
     Ok(thread::spawn(move || gather(ask)))
-}
-
-fn session_instructions(s: &State) -> String {
-    s.review_ui
-        .real
-        .as_ref()
-        .and_then(|x| x.instructions.clone())
-        .unwrap_or_else(|| s.settings.guide.instructions.clone())
 }
 
 /// What a guide job on pull request `change` will be given, read on this thread: the change
@@ -378,8 +373,12 @@ pub(super) fn content_hash(files: &[FileDiff]) -> String {
 /// `gathered` prepared again when the card no longer says what would be sent: the runner or
 /// the standing instructions changed since.
 pub(super) fn refreshed(s: &State, gathered: &Gathered) -> Option<Gathered> {
-    let runner = &s.review_ui.real.as_ref()?.runner;
-    let instructions = session_instructions(s);
+    let session = s.review_ui.real.as_ref()?;
+    let runner = &session.runner;
+    let instructions = session
+        .instructions
+        .as_deref()
+        .unwrap_or(&s.settings.guide.instructions);
     let o = &gathered.outgoing;
     if o.harness == runner.harness
         && o.model == runner.model
@@ -393,7 +392,7 @@ pub(super) fn refreshed(s: &State, gathered: &Gathered) -> Option<Gathered> {
         &gathered.subject,
         &gathered.files,
         &gathered.context,
-        &instructions,
+        instructions,
         runner,
     );
     Some(Gathered {
@@ -401,7 +400,7 @@ pub(super) fn refreshed(s: &State, gathered: &Gathered) -> Option<Gathered> {
         revision: gathered.revision.clone(),
         subject: gathered.subject.clone(),
         context: gathered.context.clone(),
-        instructions,
+        instructions: instructions.to_owned(),
         read_plan: gathered.read_plan,
         key: key_of(&outgoing),
         outgoing,

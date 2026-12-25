@@ -8,9 +8,18 @@ use std::{
 
 // Even literal Git pathspecs select descendants when the path is a directory.
 // Reject file/directory swaps so that selecting one row cannot stage another.
-// Submodule gitlinks (mode 160000) are single entries with no tracked descendants,
-// so staging and unstaging allow them while discard and ignore still refuse them.
-fn exact_files(t: &Target, files: &[String], allow_gitlinks: bool) -> Result<()> {
+// Submodule gitlinks (mode 160000) are single entries with no tracked descendants:
+// staging allows a directory only when the index holds it as a gitlink and it is
+// still a submodule checkout on disk; unstaging allows index or HEAD gitlinks;
+// discard and ignore refuse submodules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirRule {
+    Forbid,
+    StageGitlink,
+    UnstageGitlink,
+}
+
+fn exact_files(t: &Target, files: &[String], rule: DirRule) -> Result<()> {
     let selected: HashSet<_> = files.iter().map(String::as_str).collect();
     let parents: HashSet<_> = files
         .iter()
@@ -28,15 +37,31 @@ fn exact_files(t: &Target, files: &[String], allow_gitlinks: bool) -> Result<()>
         .filter(|file| fs::symlink_metadata(t.root.join(file)).is_ok_and(|m| m.is_dir()))
         .collect();
     if !dirs.is_empty() {
-        let links = gitlinks(t)?;
-        let all_links = dirs.iter().all(|dir| links.contains(*dir));
-        if all_links && !allow_gitlinks {
-            return Err(
-                "Submodules cannot be discarded or ignored here. Update them in Git, then refresh."
-                    .into(),
-            );
-        }
-        if !all_links {
+        let index_links = index_gitlinks(t)?;
+        let allowed = match rule {
+            DirRule::StageGitlink => dirs
+                .iter()
+                .all(|dir| index_links.contains(*dir) && t.root.join(dir).join(".git").exists()),
+            DirRule::UnstageGitlink => {
+                let head_links = head_gitlinks(t)?;
+                dirs.iter()
+                    .all(|dir| index_links.contains(*dir) || head_links.contains(*dir))
+            }
+            DirRule::Forbid => {
+                let head_links = head_gitlinks(t)?;
+                if dirs
+                    .iter()
+                    .all(|dir| index_links.contains(*dir) || head_links.contains(*dir))
+                {
+                    return Err(
+                        "Submodules cannot be discarded or ignored here. Update them in Git, then refresh."
+                            .into(),
+                    );
+                }
+                false
+            }
+        };
+        if !allowed {
             return Err("This path is a directory in one version. Resolve the file and directory change in Git, then refresh.".into());
         }
     }
@@ -53,7 +78,7 @@ fn exact_files(t: &Target, files: &[String], allow_gitlinks: bool) -> Result<()>
     Ok(())
 }
 
-fn gitlinks(t: &Target) -> Result<HashSet<String>> {
+fn index_gitlinks(t: &Target) -> Result<HashSet<String>> {
     let mut links = HashSet::new();
     for entry in git(&t.root, &["ls-files", "-s", "-z"])?.split_terminator('\0') {
         if let Some((meta, path)) = entry.split_once('\t')
@@ -62,6 +87,11 @@ fn gitlinks(t: &Target) -> Result<HashSet<String>> {
             links.insert(path.to_owned());
         }
     }
+    Ok(links)
+}
+
+fn head_gitlinks(t: &Target) -> Result<HashSet<String>> {
+    let mut links = HashSet::new();
     if !t.head.is_empty() {
         for entry in git(&t.root, &["ls-tree", "-r", "-z", &t.head])?.split_terminator('\0') {
             if let Some((meta, path)) = entry.split_once('\t')
@@ -117,7 +147,15 @@ pub fn apply(t: &Target, op: &Action) -> Result<()> {
             if paths.is_empty() {
                 return Err("Select at least one file.".into());
             }
-            exact_files(t, paths, true)?;
+            exact_files(
+                t,
+                paths,
+                if matches!(op, Action::Stage(_)) {
+                    DirRule::StageGitlink
+                } else {
+                    DirRule::UnstageGitlink
+                },
+            )?;
             let mut args = if matches!(op, Action::Stage(_)) {
                 vec!["add", "--"]
             } else if t.head.is_empty() {
@@ -145,7 +183,7 @@ pub fn apply(t: &Target, op: &Action) -> Result<()> {
             git(path, &["config", "--local", "user.email", email])?;
         }
         Action::Discard(file) | Action::Ignore(file) => {
-            exact_files(t, std::slice::from_ref(file), false)?;
+            exact_files(t, std::slice::from_ref(file), DirRule::Forbid)?;
             let entry = read::snapshot(path)?
                 .changes
                 .into_iter()
@@ -717,5 +755,38 @@ mod tests {
                 .unwrap_err()
                 .contains("Submodules")
         );
+    }
+
+    #[test]
+    fn staging_refuses_an_ordinary_directory_that_replaced_a_submodule() {
+        use crate::fixture::Repo;
+        let r = Repo::new();
+        r.git(&["init", "-b", "main", "lib"]);
+        r.git(&[
+            "-C",
+            "lib",
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.test",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "lib 1",
+        ]);
+        r.git(&["add", "lib"]);
+        r.git(&["commit", "-m", "base"]);
+
+        // Remove the submodule from the index and replace it on disk with an ordinary folder.
+        r.git(&["rm", "--cached", "lib"]);
+        fs::remove_dir_all(r.root.join("lib")).unwrap();
+        fs::create_dir(r.root.join("lib")).unwrap();
+        fs::write(r.root.join("lib/unselected.txt"), "secret\n").unwrap();
+
+        let target = read::target(&r.root).unwrap();
+        assert!(apply(&target, &Action::Stage(vec!["lib".into()])).is_err());
+        assert_eq!(r.git(&["ls-files", "lib"]), "");
+        // Unstaging the deleted gitlink from the index is still allowed.
+        assert_eq!(apply(&target, &Action::Unstage(vec!["lib".into()])), Ok(()));
     }
 }

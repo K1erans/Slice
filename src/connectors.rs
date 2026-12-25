@@ -282,11 +282,14 @@ impl Connectors {
     }
 
     /// The log as saved: an automation may have sent something since it was read.
+    /// Keeps the in-memory log when the file on disk is blocked so duplicate-send protection stays intact.
     fn reload_log(&mut self) {
         if let Some(dir) = &self.dir {
             let (log, blocked) = store::load_log(dir);
-            self.log = log;
             self.log_blocked = blocked;
+            if !blocked {
+                self.log = log;
+            }
         }
     }
 
@@ -365,6 +368,19 @@ pub fn send(s: &mut State) {
     let Some(connector) = x.connector.as_deref().and_then(|id| c.get(id)) else {
         return;
     };
+    if c.log_blocked {
+        let name = connector.name.clone();
+        if let Some(x) = s.connectors.send.as_mut() {
+            x.phase = Phase::Done {
+                name,
+                outcome: Outcome::Failed {
+                    reason: LOG_BLOCKED_ERR.into(),
+                    output: None,
+                },
+            };
+        }
+        return;
+    }
     let already = c.log.already_sent(
         &connector.id,
         &connector.command,
@@ -380,8 +396,31 @@ pub fn send(s: &mut State) {
     start(s);
 }
 
+const LOG_BLOCKED_ERR: &str =
+    "Slice couldn't read or move aside the send log, so nothing was sent.";
+
 /// "Send again", after the dialog said some items were sent there before.
 pub fn send_again(s: &mut State) {
+    s.connectors.reload_log();
+    if s.connectors.log_blocked {
+        let name = s
+            .connectors
+            .send
+            .as_ref()
+            .and_then(|x| x.connector.as_deref())
+            .and_then(|id| s.connectors.get(id))
+            .map_or_else(|| "the connector".to_owned(), |c| c.name.clone());
+        if let Some(x) = s.connectors.send.as_mut() {
+            x.phase = Phase::Done {
+                name,
+                outcome: Outcome::Failed {
+                    reason: LOG_BLOCKED_ERR.into(),
+                    output: None,
+                },
+            };
+        }
+        return;
+    }
     if s.connectors
         .send
         .as_ref()
@@ -488,8 +527,14 @@ pub fn deliver(
 }
 
 /// The send log saved in `dir`, for a send made off the UI thread.
-pub fn load_log(dir: &Path) -> Log {
-    store::load_log(dir).0
+/// Returns `Err` when an unreadable log could not be moved aside, so callers stop before delivering.
+pub fn load_log(dir: &Path) -> Result<Log, String> {
+    let (log, blocked) = store::load_log(dir);
+    if blocked {
+        Err(LOG_BLOCKED_ERR.into())
+    } else {
+        Ok(log)
+    }
 }
 
 /// Records a send made off the UI thread (an automation's) in the log saved in `dir`.

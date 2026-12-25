@@ -988,6 +988,17 @@ fn plan_keeps_a_claude_plan_the_reviewer_approved() {
 }
 
 #[test]
+fn plan_keeps_an_approved_edited_claude_plan_whose_body_mentions_rejected() {
+    let plan = plan_with_result(serde_json::json!({
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": "User has approved your plan.\nApproved Plan (edited by user):\nLog rejected requests."
+    }))
+    .unwrap();
+    assert!(plan.text.contains("(plan) Log rejected requests."), "{}", plan.text);
+}
+
+#[test]
 fn plan_leaves_out_a_claude_plan_the_reviewer_rejected() {
     let plan = plan_with_result(serde_json::json!({"type": "tool_result", "tool_use_id": "toolu_1", "is_error": true, "content": "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."})).unwrap();
     assert_eq!(plan.text, "- Speed up the page load");

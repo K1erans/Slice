@@ -354,12 +354,8 @@ pub(crate) fn mirror(s: &mut State, n: u32, lines: Vec<(u64, Inline)>, body: Str
     let mut mirrored = Vec::with_capacity(lines.len());
     for (id, line) in lines {
         if old.iter().any(|(was, before)| *was == id && same_line(before, &line)) {
-            // Keep only entries that still have a note, so an entry saved without one while
-            // files were absent is retried once the file returns instead of looking removed.
-            if record.notes.iter().any(|note| note.guide == Some(id)) {
-                mirrored.push((id, line));
-                continue;
-            }
+            mirrored.push((id, line));
+            continue;
         }
         let at = record.notes.iter().position(|note| note.guide == Some(id));
         let Some(f) = files.iter().find(|f| f.path == line.path) else {

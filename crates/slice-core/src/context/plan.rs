@@ -281,17 +281,22 @@ fn claude_words(
     (words, on_branch, cwd)
 }
 
+const EDITED_PLAN_MARKER: &str = "Approved Plan (edited by user):";
+
 fn claude_plan_approved(result: &str) -> bool {
-    let lower = result.to_ascii_lowercase();
+    let (header, has_edited) = match result.split_once(EDITED_PLAN_MARKER) {
+        Some((head, _)) => (head, true),
+        None => (result, false),
+    };
+    let lower = header.to_ascii_lowercase();
     !lower.contains("doesn't want to proceed")
         && !lower.contains("rejected")
-        && (lower.contains("approved") || lower.contains("start coding"))
+        && (has_edited || lower.contains("approved") || lower.contains("start coding"))
 }
 
 fn claude_edited_plan(result: &str) -> Option<&str> {
-    let marker = "Approved Plan (edited by user):";
-    let start = result.find(marker)? + marker.len();
-    let edited = result[start..].trim();
+    let (_, rest) = result.split_once(EDITED_PLAN_MARKER)?;
+    let edited = rest.trim();
     (!edited.is_empty()).then_some(edited)
 }
 

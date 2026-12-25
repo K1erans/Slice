@@ -66,6 +66,7 @@ fn scene(s: &mut State, runner: Runner, phase: impl FnOnce(&State, &Runner) -> P
         tried: None,
         asked: false,
         instructions: None,
+        previous: None,
     });
 }
 
@@ -199,6 +200,7 @@ pub fn scene_pr_ready(s: &mut State) {
         tried: None,
         asked: false,
         instructions: None,
+        previous: None,
     });
 }
 

@@ -23,6 +23,44 @@ fn a_merge_updates_the_wiki_by_itself_as_the_worked_example_says() {
     super::variant(module_path!(), name, false, the_worked_example);
 }
 
+/// Pull requests shows but the window is hidden: the wiki still hears of a merge, from the branch alone.
+#[test]
+fn a_hidden_window_still_hears_of_a_merge() {
+    let name = "a_hidden_window_still_hears_of_a_merge";
+    super::variant(module_path!(), name, false, hidden);
+}
+
+fn hidden(_: Opened) {
+    let rig = Rig::here();
+    let before = set_up(&rig);
+    head(&before);
+    let mut rt = rig.window();
+    click(&mut rt, "sidebar/prs");
+    connect(&mut rt);
+    settle(&mut rt);
+    let after = raise_the_timeout(&rig);
+    merged(&before, &after, 60);
+    head(&after);
+    fs::write("fixture-calls", "").unwrap();
+    rt.set_live_visible(false);
+    later(&mut rt, 0);
+    wait(&mut rt, "what merged", |rt| {
+        rt.state.autowiki.updates.due.is_some()
+    });
+    let calls = fs::read_to_string("fixture-calls").unwrap();
+    assert!(calls.lines().any(|c| c == "DefaultBranch"), "{calls}");
+    assert!(!calls.lines().any(|c| c == "PullRequests"), "{calls}");
+
+    // Back: the list is overdue, and read at once.
+    rt.set_live_visible(true);
+    rt.frame(0.0);
+    settle(&mut rt);
+    wait(&mut rt, "the list", |_| {
+        let calls = fs::read_to_string("fixture-calls").unwrap();
+        calls.lines().any(|c| c == "PullRequests")
+    });
+}
+
 /// GitHub's default branch stands at `commit`.
 fn head(commit: &str) {
     let branch = json!({"name": "main", "target": {"oid": commit}});

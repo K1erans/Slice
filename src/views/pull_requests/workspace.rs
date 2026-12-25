@@ -518,13 +518,14 @@ fn head_read(s: &mut State, head: Option<Head>, tx: &mut Tx) {
 /// an enabled automation or a wiki to keep current, re-read the open PRs and the selected PR every
 /// [`REFRESH_SECS`] on a worker thread, without the busy state. When only the wiki needs it, the default branch alone is
 /// read. A tick that finds a job running skips; a read overtaken by a user's job is dropped. After a write that reloaded
-/// only its PR, the list alone is read as soon as no job runs, on any page, again if a job overtakes it.
+/// only its PR, the list alone is read as soon as no job runs, on any page, again if a job overtakes it. While the
+/// window is hidden the page itself needs nothing; an overdue read starts as the window shows again.
 pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let on_page = matches!(s.route, crate::state::Route::PullRequests(_) | crate::state::Route::AutoMerge);
     let wiki = super::has_wiki(s) && crate::autowiki::update::active(s);
-    let list = on_page || s.github.list_due || crate::automations::engine::active(s);
+    let list = (on_page && tx.window_visible()) || s.github.list_due || crate::automations::engine::active(s);
     let g = &mut s.github;
-    if !(list || wiki) || g.live.is_none() {
+    if !(on_page || list || wiki) || g.live.is_none() {
         g.next_tick = None;
         return false;
     }
@@ -532,7 +533,9 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         // Reads of the branch alone didn't keep the list fresh.
         g.next_tick = None;
     }
-    g.ticks_list = list;
+    if list || wiki {
+        g.ticks_list = list;
+    }
     if let Some((_, job)) = &g.tick {
         if !job.is_finished() {
             tx.wake_at(now + 0.05);
@@ -585,6 +588,10 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         return true;
     }
     let due = *g.next_tick.get_or_insert((g.loaded_at + REFRESH_SECS).max(now));
+    if !(list || wiki) {
+        // Hidden: the due time stays, and Rune polls once when the window shows again.
+        return false;
+    }
     if now < due && (!g.list_due || g.busy()) {
         tx.wake_at(due);
         recheck(s, now, tx);

@@ -476,7 +476,11 @@ the diff gets nearly the whole window.
 - While Pull requests shows, the connected inbox re-reads the open list and the
   selected PR every 60 seconds on a worker thread. On other pages it keeps
   refreshing on the same schedule while the connected repository has an
-  enabled automation, so rules see new pushes and review requests. A refresh never shows
+  enabled automation, so rules see new pushes and review requests. While the
+  window is hidden (minimised, on another workspace or fully covered, where the
+  system reports it) and no automation is enabled, the refresh pauses, except the
+  small check that keeps the open repository's wiki current; if one is
+  due when the window shows again, it runs straight away. A refresh never shows
   progress or moves the selection, tab, scroll or drafts, and never changes the
   head under an open confirmation. A push that leaves an open line comment's
   lines alone keeps the composer; one that changes them keeps the text and

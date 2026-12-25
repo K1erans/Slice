@@ -70,6 +70,7 @@ mod automations_ui;
 #[path = "github_inbox/editor_files.rs"] mod editor_files;
 #[path = "github_inbox/merge_app_status.rs"] mod merge_app_status;
 #[path = "github_inbox/review_settings.rs"] mod review_settings;
+mod hidden;
 
 fn script(path: &Path, body: &str) {
     fs::write(path, body).unwrap();

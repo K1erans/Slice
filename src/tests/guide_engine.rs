@@ -1044,6 +1044,37 @@ fn a_ready_guide_says_when_its_change_moved_on_and_regenerate_reads_it_again() {
 }
 
 #[test]
+fn staging_a_new_file_keeps_the_guide_up_to_date() {
+    let repo = changed_repo();
+    fs::write(repo.root.join("aa.rs"), "fn aa() {}\n").unwrap();
+    let fake = Fake::new(&guide(&["a.rs", "aa.rs", "b.rs", "new.rs"]));
+    let mut rt = open_with(&repo, &fake);
+    idle_card(&mut rt);
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "the guide", job::ready_shown);
+
+    for file in ["aa.rs", "new.rs"] {
+        repo.git(&["add", file]);
+        refresh(&mut rt);
+        // The index moved, so the guide is in doubt until the change is read again.
+        wait(&mut rt, "the guide up to date again", |s| {
+            !job::out_of_date(s)
+        });
+        assert!(job::ready_shown(&rt.state), "the guide stays");
+        assert!(rt.find("review/out-of-date").is_none());
+    }
+    assert_eq!(fake.runs(), 1);
+
+    fs::write(repo.root.join("aa.rs"), "fn aa() { edit(); }\n").unwrap();
+    refresh(&mut rt);
+    wait(&mut rt, "the edit read", |s| {
+        let files = &s.review.as_ref().unwrap().files;
+        files.iter().any(|f| f.unified.contains("edit()"))
+    });
+    assert!(rt.find("review/out-of-date").is_some(), "a real edit does");
+}
+
+#[test]
 fn regenerate_never_writes_for_the_old_patch() {
     let repo = changed_repo();
     let fake = Fake::new(&guide(&["a.rs", "b.rs", "new.rs"]));

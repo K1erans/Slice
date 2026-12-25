@@ -183,7 +183,7 @@ fn check_out_branch(path: &Path, branch: &str, sha: &str) -> Result<String> {
         .status
         .success();
     if !exists {
-        git(path, &["switch", "--create", branch, "--track", &tracking])?;
+        git_slow(path, &["switch", "--create", branch, "--track", &tracking])?;
         return Ok(branch.to_owned());
     }
     let behind = run(
@@ -196,9 +196,9 @@ fn check_out_branch(path: &Path, branch: &str, sha: &str) -> Result<String> {
             "The local branch {branch} has diverged from the pull request. Slice left it as it is."
         ));
     }
-    git(path, &["switch", branch])?;
+    git_slow(path, &["switch", branch])?;
     // The ancestry check above makes this a fast-forward; Git refuses a conflicting change.
-    git(path, &["merge", "--ff-only", &tracking])?;
+    git_slow(path, &["merge", "--ff-only", &tracking])?;
     Ok(branch.to_owned())
 }
 
@@ -209,7 +209,7 @@ fn check_out_fork(path: &Path, number: u32, sha: &str) -> Result<String> {
         // Git won't fetch into the checked-out branch, so fetch and fast-forward it.
         git_slow(path, &["fetch", "--no-tags", "origin", &pull])?;
         expect_head(path, "FETCH_HEAD", sha)?;
-        git(path, &["merge", "--ff-only", "FETCH_HEAD"])?;
+        git_slow(path, &["merge", "--ff-only", "FETCH_HEAD"])?;
     } else {
         // No `+`: Git refuses to move a `pr/<number>` that has diverged.
         git_slow(
@@ -222,7 +222,7 @@ fn check_out_fork(path: &Path, number: u32, sha: &str) -> Result<String> {
             ],
         )?;
         expect_head(path, &format!("refs/heads/{branch}"), sha)?;
-        git(path, &["switch", &branch])?;
+        git_slow(path, &["switch", &branch])?;
     }
     Ok(branch)
 }

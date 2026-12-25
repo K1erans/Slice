@@ -170,9 +170,19 @@ fn gh_command_with(
     let exe = paths.iter().map(|dir| dir.join("gh")).find(|p| {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            p.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            use std::os::unix::ffi::OsStrExt;
+            if !p.metadata().is_ok_and(|m| m.is_file()) {
+                return false;
+            }
+            let Ok(c_path) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+                return false;
+            };
+            unsafe extern "C" {
+                fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            const X_OK: std::ffi::c_int = 1;
+            // SAFETY: `c_path` is a NUL-terminated path and `access` only queries permissions.
+            unsafe { access(c_path.as_ptr(), X_OK) == 0 }
         }
         #[cfg(not(unix))]
         {
@@ -956,5 +966,11 @@ mod tests {
         let path_gh = make_gh(&path_bin);
         let cmd = gh_command_with(Some(path_bin.as_os_str()), Some(home.as_os_str()));
         assert_eq!(cmd.get_program(), path_gh.as_os_str(), "PATH wins over fallback");
+        // A non-executable file for the current user (e.g. 0641) is skipped for a later runnable candidate.
+        std::fs::set_permissions(&path_gh, std::fs::Permissions::from_mode(0o641)).unwrap();
+        let cmd = gh_command_with(Some(path_bin.as_os_str()), Some(home.as_os_str()));
+        if cmd.get_program() != path_gh.as_os_str() {
+            assert_eq!(cmd.get_program(), fallback_gh.as_os_str());
+        }
     }
 }

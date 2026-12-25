@@ -358,12 +358,19 @@ fn activate(s: &mut State, location: Location, tx: &mut Tx) {
     }
     views::autowiki::drafts::resume(&mut fresh);
     let mut save_error = None;
-    if !local.repos_blocked
-        && let Some(dir) = crate::theme::store::config_dir()
-    {
-        let paths = (0..fresh.repos.len()).filter_map(|i| local.paths.get(&i));
-        if let Ok(data) = backend::repositories_json(paths)
-            && let Err(e) = crate::private_file::write(&dir.join("repositories.json"), &data)
+    if let Some(dir) = crate::theme::store::config_dir() {
+        let repos_path = dir.join("repositories.json");
+        if local.repos_blocked && !repos_path.exists() {
+            local.repos_blocked = false;
+        }
+        if local.repos_blocked {
+            save_error = Some(
+                "Slice couldn't read repositories.json on startup, so the repository list wasn't saved. Fix or move repositories.json to resume saving."
+                    .into(),
+            );
+        } else if let Ok(data) = backend::repositories_json(
+            (0..fresh.repos.len()).filter_map(|i| local.paths.get(&i)),
+        ) && let Err(e) = crate::private_file::write(&repos_path, &data)
         {
             save_error = Some(format!("Slice couldn't save the repository list. {e}"));
         }

@@ -302,7 +302,7 @@ pub fn apply(t: &Target, op: &Action) -> Result<()> {
                             "The fetched branch changed. Refresh and retry the pull.".into()
                         );
                     }
-                    git(
+                    git_slow(
                         path,
                         &[
                             "merge",

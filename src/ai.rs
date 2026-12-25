@@ -327,11 +327,12 @@ pub fn specialists(tier: Tier) -> Vec<Specialist> {
 }
 
 /// The specialists for what `setup` sends: the risk tier of the files sent (noise and generated files are not)
-/// against the repository's sensitive paths, including the old paths of renamed files.
+/// against the repository's sensitive paths, including the old paths of renamed files that are sent.
 fn review_specialists(setup: &Setup, outgoing: &Outgoing) -> Vec<Specialist> {
     let moved_from: Vec<String> = setup
         .files
         .iter()
+        .filter(|f| outgoing.files.iter().any(|o| o.path == f.path))
         .filter_map(|f| f.previous.clone())
         .collect();
     specialists(risk::tier_with_renames(
@@ -534,6 +535,14 @@ mod tests {
                 "Documentation",
                 prompt::JUDGE,
             ]
+        );
+        // A generated file skipped from the request does not pull in extra passes via its old path.
+        let mut skipped = setup;
+        skipped.context.generated = vec!["src/util/a.rs".into()];
+        let plan = prepare(&skipped, Tool::Review, &[]);
+        assert_eq!(
+            plan.passes,
+            vec!["Code quality", "Security", prompt::JUDGE]
         );
     }
 }

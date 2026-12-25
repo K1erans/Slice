@@ -214,10 +214,28 @@ pub fn save_rules(s: &mut State, rules: store::Rules) -> Result<(), String> {
     sync(s);
     let rt = &mut s.automations;
     let repo = rt.repo.as_mut().ok_or("Connect the pull request inbox.")?;
-    if let Some(err) = &repo.rules_blocked {
-        return Err(format!(
-            "Couldn't read the saved automations ({err}). Fix or move rules.json before saving."
-        ));
+    if repo.rules_blocked.is_some()
+        && let Some(dir) = &repo.dir
+    {
+        match store::try_load_rules(dir) {
+            Err(e) => {
+                repo.rules_blocked = Some(e.to_string());
+                return Err(format!(
+                    "Couldn't read the saved automations ({e}). Fix or move rules.json before saving."
+                ));
+            }
+            Ok(disk) if disk != store::Rules::default() => {
+                rt.rules = disk;
+                repo.rules_blocked = None;
+                return Err(
+                    "Reloaded the saved automations from rules.json. Review them and save again."
+                        .into(),
+                );
+            }
+            Ok(_) => {
+                repo.rules_blocked = None;
+            }
+        }
     }
     if let Some(dir) = &repo.dir {
         store::save_rules(dir, &rules)

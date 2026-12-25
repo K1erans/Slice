@@ -761,18 +761,15 @@ fn corrupt_repositories_file_is_moved_aside_not_silently_overwritten() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn unreadable_repositories_file_blocks_writes_and_stays_intact() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("repositories.json");
-    fs::write(&path, r#"["/tmp/a"]"#).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    // A directory at the file path produces an I/O error regardless of process privileges.
+    fs::create_dir(&path).unwrap();
     let (paths, blocked) = super::load_repositories(&path);
     assert!(paths.is_empty());
     assert!(blocked);
+    assert!(path.is_dir());
     assert!(!dir.path().join("repositories.json.bad").exists());
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(fs::read_to_string(&path).unwrap(), r#"["/tmp/a"]"#);
 }

@@ -1416,12 +1416,9 @@ fn old_paths(opened: Opened) {
     );
 }
 
-#[cfg(unix)]
 one!(unreadable_automations_files_are_never_overwritten, unreadable_store_files);
 
-#[cfg(unix)]
 fn unreadable_store_files(opened: Opened) {
-    use std::os::unix::fs::PermissionsExt;
     let mut rt = opened.rt;
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().to_path_buf();
@@ -1430,19 +1427,24 @@ fn unreadable_store_files(opened: Opened) {
     fs::create_dir_all(&repo_dir).unwrap();
     let rules_path = repo_dir.join("rules.json");
     let ledger_path = repo_dir.join("ledger.json");
-    fs::write(&rules_path, r#"{"rules":[]}"#).unwrap();
-    fs::write(&ledger_path, r#"{"seen":null}"#).unwrap();
-    fs::set_permissions(&rules_path, fs::Permissions::from_mode(0o000)).unwrap();
-    fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o000)).unwrap();
+    // Directories at the file paths produce deterministic I/O errors regardless of process privileges.
+    fs::create_dir(&rules_path).unwrap();
+    fs::create_dir(&ledger_path).unwrap();
 
     connect(&mut rt);
     tick(&mut rt);
     let mut err = Ok(());
     rt.update(|s, _| err = engine::save_rules(s, Rules::default()));
     assert!(err.is_err(), "save_rules refuses to overwrite unreadable rules.json");
+    assert!(rules_path.is_dir(), "rules.json stays untouched");
+    assert!(ledger_path.is_dir(), "ledger.json stays untouched");
+    assert!(!repo_dir.join("rules.json.bad").exists());
+    assert!(!repo_dir.join("ledger.json.bad").exists());
 
-    fs::set_permissions(&rules_path, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(fs::read_to_string(&rules_path).unwrap(), r#"{"rules":[]}"#);
-    assert_eq!(fs::read_to_string(&ledger_path).unwrap(), r#"{"seen":null}"#);
+    // Once the user moves/removes the unreadable rules.json, saving resumes without reconnecting.
+    fs::remove_dir(&rules_path).unwrap();
+    let mut ok = Err(String::new());
+    rt.update(|s, _| ok = engine::save_rules(s, Rules::default()));
+    assert!(ok.is_ok(), "save_rules resumes after rules.json is cleared: {ok:?}");
+    assert!(rules_path.is_file());
 }

@@ -481,7 +481,9 @@ the diff gets nearly the whole window.
   head under an open confirmation. A push that leaves an open line comment's
   lines alone keeps the composer; one that changes them keeps the text and
   suggestion and asks to select the lines again. A failed refresh shows a muted **Last
-  updated N min ago** beside Refresh until a later read succeeds.
+  updated N min ago** beside Refresh until a later read succeeds. When a PR
+  opens while GitHub is still working out whether it can merge, its merge state
+  and checks are read once more after about 2 seconds.
 - **Review threads** group inline discussion in Conversation, in time order
   with the timeline's comments and review verdicts. Open threads show the code
   lines, the comments, Resolve and a Reply box that posts at once. Resolved and

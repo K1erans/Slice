@@ -34,7 +34,7 @@ pub use wiki_line::scene_wiki_line;
 #[cfg(test)]
 pub(crate) use workspace::send;
 #[cfg(test)]
-pub(crate) use workspace::REFRESH_SECS;
+pub(crate) use workspace::{Dialog, REFRESH_SECS, open};
 
 use rune::{El, ScrollSpec, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Kit, RadioGroup, RadioItem, TextArea, TextInput};

@@ -124,7 +124,7 @@ impl Trouble {
 }
 
 impl Work {
-    pub(super) fn run(&self) -> Option<&Run> {
+    pub(crate) fn run(&self) -> Option<&Run> {
         self.task.as_ref().map(|task| &*task.run)
     }
 

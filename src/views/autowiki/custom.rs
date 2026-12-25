@@ -251,7 +251,10 @@ pub fn view(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
                 .wrap(),
         );
     let head = if narrow {
-        col().gap(12.0).child(heading.w_full()).child(back)
+        col()
+            .gap(12.0)
+            .child(heading.w_full())
+            .child(row().child(back))
     } else {
         row()
             .gap(24.0)
@@ -266,22 +269,52 @@ pub fn view(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
         CustomTab::Notes => 2,
         CustomTab::Share => 3,
     };
-    let tabs = SegmentedControl::new(
-        &["Questions", "Instructions", "Notes", "Share"],
-        Some(tab_index),
-    )
-    .label("Setup section")
-    .fit()
-    .on_pick(|s: &mut State, i: usize, _: &mut Tx| {
-        s.autowiki_ui.custom.tab = match i {
-            0 => CustomTab::Questions,
-            1 => CustomTab::Instructions,
-            2 => CustomTab::Notes,
-            _ => CustomTab::Share,
-        };
-    })
-    .build(k)
-    .key("autowiki/custom/tabs");
+    let tabs = if narrow {
+        let items = [
+            (CustomTab::Questions, "Questions"),
+            (CustomTab::Instructions, "Instructions"),
+            (CustomTab::Notes, "Notes"),
+            (CustomTab::Share, "Share"),
+        ];
+        row()
+            .key("autowiki/custom/tabs")
+            .w_full()
+            .gap(4.0)
+            .flex_wrap()
+            .children(items.into_iter().enumerate().map(|(i, (tab, label))| {
+                let active = s.autowiki_ui.custom.tab == tab;
+                Button::new(label)
+                    .variant(if active {
+                        ButtonVariant::Neutral
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| {
+                        s.autowiki_ui.custom.tab = tab;
+                    })
+                    .build(k)
+                    .key(format!("autowiki/custom/tab/{i}"))
+            }))
+    } else {
+        SegmentedControl::new(
+            &["Questions", "Instructions", "Notes", "Share"],
+            Some(tab_index),
+        )
+        .label("Setup section")
+        .as_tabs()
+        .width(None)
+        .on_pick(|s: &mut State, i: usize, _: &mut Tx| {
+            s.autowiki_ui.custom.tab = match i {
+                0 => CustomTab::Questions,
+                1 => CustomTab::Instructions,
+                2 => CustomTab::Notes,
+                _ => CustomTab::Share,
+            };
+        })
+        .build(k)
+        .key("autowiki/custom/tabs")
+    };
 
     let tab_body = match s.autowiki_ui.custom.tab {
         CustomTab::Questions => questions_tab(s, k),
@@ -337,11 +370,11 @@ fn repo_setup_banner(s: &State, k: &Kit) -> Option<El> {
             let eff = setup::effective(device, Some(setup));
             let capped = eff.limits != setup.limits;
             let mut summary = format!(
-                "{} custom section(s), {} instruction(s), {} project note(s). \
+                "{}, {}, {}. \
                  A repository setup comes from the repository, so review it before use.",
-                setup.groups.len(),
-                setup.instructions.len(),
-                setup.notes.len(),
+                count_word(setup.groups.len(), "custom section", "custom sections"),
+                count_word(setup.instructions.len(), "instruction", "instructions"),
+                count_word(setup.notes.len(), "project note", "project notes"),
             );
             if capped {
                 summary.push_str(&format!(
@@ -562,6 +595,7 @@ fn questions_tab(s: &State, k: &Kit) -> El {
                     .key(format!("autowiki/custom/remove-q/{}/{qi}", page.title));
                 custom_rows.push(
                     row()
+                        .key(format!("autowiki/custom/q-row/{}/{qi}", page.title))
                         .w_full()
                         .px(14.0)
                         .py(10.0)
@@ -594,6 +628,7 @@ fn questions_tab(s: &State, k: &Kit) -> El {
     if custom_rows.is_empty() {
         custom_rows.push(
             text("No custom questions yet. Add one above to create a custom section or extend an existing page.")
+                .key("autowiki/custom/sections-empty")
                 .font(ty::LABEL)
                 .color(m.fg_muted)
                 .wrap()
@@ -604,7 +639,7 @@ fn questions_tab(s: &State, k: &Kit) -> El {
 
     let default_rows: Vec<El> = DEFAULTS
         .iter()
-        .map(|d| default_row(d, !setup.off.contains(&d.id), k))
+        .map(|d| default_row(d, !setup.off.contains(&d.id), narrow, k))
         .collect();
 
     let mut out = col().w_full().gap(20.0);
@@ -628,7 +663,15 @@ fn questions_tab(s: &State, k: &Kit) -> El {
         )
 }
 
-fn default_row(d: &DefaultPage, on: bool, k: &Kit) -> El {
+fn count_word(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("{n} {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+fn default_row(d: &DefaultPage, on: bool, narrow: bool, k: &Kit) -> El {
     let m = colors();
     let id = d.id;
     let title = d.title.unwrap_or("One page per main feature");
@@ -639,21 +682,28 @@ fn default_row(d: &DefaultPage, on: bool, k: &Kit) -> El {
         })
         .build(k)
         .key(format!("autowiki/custom/default/{title}"));
-    row()
-        .w_full()
-        .px(14.0)
-        .py(8.0)
-        .gap(10.0)
-        .items_start()
-        .child(check)
-        .child(
-            col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
-                text(d.questions.join(" "))
-                    .font(ty::META)
-                    .color(m.fg_muted)
-                    .wrap(),
-            ),
-        )
+    let desc = text(d.questions.join(" "))
+        .font(ty::META)
+        .color(m.fg_muted)
+        .wrap();
+    if narrow {
+        col()
+            .w_full()
+            .px(14.0)
+            .py(8.0)
+            .gap(4.0)
+            .child(check)
+            .child(desc.pl(24.0))
+    } else {
+        row()
+            .w_full()
+            .px(14.0)
+            .py(8.0)
+            .gap(10.0)
+            .items_start()
+            .child(check)
+            .child(col().grow(1.0).shrink().min_w(0.0).pt(2.0).child(desc))
+    }
 }
 
 fn submit_custom_question(s: &mut State, tx: &mut Tx) {
@@ -730,7 +780,11 @@ fn instructions_tab(s: &State, k: &Kit) -> El {
         .build(k)
         .key("autowiki/custom/add-instruction");
     let add_row = if narrow {
-        col().w_full().gap(8.0).child(input.w_full()).child(add)
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(input.w_full())
+            .child(row().child(add))
     } else {
         row()
             .w_full()
@@ -811,28 +865,33 @@ fn instructions_tab(s: &State, k: &Kit) -> El {
         .build(k)
         .key("autowiki/custom/rewrite");
 
+    let rewrite_note = text(
+        "New text follows your instructions right away. Existing pages stay as they are until rewritten.",
+    )
+    .font(ty::META)
+    .color(m.fg_muted)
+    .wrap();
+    let rewrite_bar = if narrow {
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(row().child(rewrite))
+            .child(rewrite_note)
+    } else {
+        row()
+            .w_full()
+            .gap(12.0)
+            .items_center()
+            .child(rewrite)
+            .child(rewrite_note.grow(1.0).shrink().min_w(0.0))
+    };
+
     col()
         .w_full()
         .gap(20.0)
         .child(card("autowiki/custom/instructions-add", [composer]))
         .child(card("autowiki/custom/instructions-list", rows))
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .flex_wrap()
-                .items_center()
-                .child(rewrite)
-                .child(
-                    text("New text follows your instructions right away. Existing pages stay as they are until rewritten.")
-                        .font(ty::META)
-                        .color(m.fg_muted)
-                        .wrap()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
-                ),
-        )
+        .child(rewrite_bar)
 }
 
 fn submit_instruction(s: &mut State, tx: &mut Tx) {
@@ -865,7 +924,11 @@ fn notes_tab(s: &State, k: &Kit) -> El {
         .build(k)
         .key("autowiki/custom/add-note");
     let add_row = if narrow {
-        col().w_full().gap(8.0).child(input.w_full()).child(add)
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(input.w_full())
+            .child(row().child(add))
     } else {
         row()
             .w_full()
@@ -998,9 +1061,9 @@ fn share_tab(s: &State, k: &Kit) -> El {
             let name = label.clone();
             let chosen = setup.clone();
             let summary = format!(
-                "{} section(s) · {} instruction(s)",
-                setup.groups.len(),
-                setup.instructions.len()
+                "{} · {}",
+                count_word(setup.groups.len(), "section", "sections"),
+                count_word(setup.instructions.len(), "instruction", "instructions"),
             );
             let btn = Button::new("Copy setup")
                 .icon(&icons::COPY)
@@ -1089,7 +1152,9 @@ fn share_tab(s: &State, k: &Kit) -> El {
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut State, tx: &mut Tx| {
-                            s.toast(format!("Would open {open_url}"), false, tx);
+                            if tx.open_url(&open_url).is_err() {
+                                s.toast("Couldn't open the browser.", true, tx);
+                            }
                         })
                         .build(k)
                         .key("autowiki/custom/shared-pr"),

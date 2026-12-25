@@ -390,8 +390,9 @@ fn gaps(s: &State, p: &Page, k: &Kit) -> Option<El> {
         } else {
             gap.to_owned()
         };
-        let mut item = col().w_full().gap(6.0);
+        let mut item = col().key(format!("autowiki/gap-item/{i}")).w_full().gap(6.0);
         let head = row()
+            .key(format!("autowiki/gap-head/{i}"))
             .w_full()
             .gap(8.0)
             .items_start()

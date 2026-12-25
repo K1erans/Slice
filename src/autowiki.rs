@@ -7,6 +7,7 @@
 //! Every change names the revision it was made on. When another window saved a newer one, or deleted the page, the
 //! change is refused and the pages are read again, so the window shows what is there now.
 
+pub mod custom;
 pub mod first;
 pub mod record;
 mod store;
@@ -29,6 +30,9 @@ pub struct Wiki {
     pub first_work: first::Work,
     /// Keeping it current.
     pub updates: update::Updates,
+    /// Shared `.github/slice-wiki.yml` read from the connected default branch.
+    pub repo_setup: custom::RepoSetup,
+    pub(super) repo_setup_work: custom::RepoSetupWork,
     /// In no particular order.
     pub pages: Vec<Page>,
     /// What the screen asked for that hasn't landed. It stays with the wiki when its repository is switched away from.
@@ -105,6 +109,8 @@ impl Wiki {
             first: first::First::None,
             first_work: first::Work::default(),
             updates: update::Updates::default(),
+            repo_setup: custom::RepoSetup::default(),
+            repo_setup_work: custom::RepoSetupWork::default(),
             pages,
             work: Work::default(),
             store: None,

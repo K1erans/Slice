@@ -1,7 +1,7 @@
 //! A first wiki in the real app loop, with a stand-in for the machine that holds the repository: nothing here runs Git
 //! or a coding tool.
 
-pub(in crate::autowiki) mod fake;
+pub(crate) mod fake;
 mod trouble;
 
 use super::*;
@@ -38,12 +38,12 @@ pub(in crate::autowiki) fn location() -> Location {
     Location::Local("/repo".into())
 }
 
-pub(in crate::autowiki) fn store(config: &Path) -> Store {
+pub(crate) fn store(config: &Path) -> Store {
     Store::new(config, &location())
 }
 
 /// A window on the repository, its wiki in `config`.
-pub(in crate::autowiki) fn window(fake: &Arc<Fake>, config: Option<&Path>) -> Runtime<State> {
+pub(crate) fn window(fake: &Arc<Fake>, config: Option<&Path>) -> Runtime<State> {
     let mut rt = App::new(crate::spec()).headless_runtime((1440.0, 900.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.state.local.set_location(Some(location()));

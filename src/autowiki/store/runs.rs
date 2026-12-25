@@ -55,6 +55,12 @@ impl RunFile {
     }
 }
 
+/// Stored `questions.json` payload (must be a struct so `Versioned<T>` can flatten it).
+#[derive(Serialize, Deserialize)]
+struct QuestionsFile {
+    questions: Vec<OpenQuestion>,
+}
+
 /// How far the default branch the wiki has read (`wiki.json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Processed {
@@ -183,10 +189,10 @@ impl Store {
 
     /// All Questions for you (waiting, answered and skipped).
     pub fn questions(&self) -> Vec<OpenQuestion> {
-        match read::<Vec<OpenQuestion>>(&self.questions_path()) {
-            Found::Good(list) => list,
+        match read::<QuestionsFile>(&self.questions_path()) {
+            Found::Good(file) => file.questions,
             Found::Damaged => {
-                let _ = self.set_aside(&self.questions_path(), read::<Vec<OpenQuestion>>);
+                let _ = self.set_aside(&self.questions_path(), read::<QuestionsFile>);
                 Vec::new()
             }
             _ => Vec::new(),
@@ -202,7 +208,8 @@ impl Store {
         let mut list = self.questions();
         let added = merge_asked(&mut list, asked, super::new_id, at);
         if added > 0 {
-            write(&self.questions_path(), &list).map_err(|e| failed(&e))?;
+            write(&self.questions_path(), &QuestionsFile { questions: list })
+                .map_err(|e| failed(&e))?;
         }
         Ok(added)
     }
@@ -237,7 +244,8 @@ impl Store {
         let yaml = setup::to_yaml(&setup).map_err(Refusal::Failed)?;
         crate::private_file::write(&self.setup_path(), yaml.as_bytes()).map_err(|e| failed(&e))?;
         q.state = QuestionState::Answered { at };
-        write(&self.questions_path(), &list).map_err(|e| failed(&e))?;
+        write(&self.questions_path(), &QuestionsFile { questions: list })
+            .map_err(|e| failed(&e))?;
         Ok(())
     }
 
@@ -249,7 +257,8 @@ impl Store {
             return Err(Refusal::Deleted);
         };
         q.state = QuestionState::Skipped { at };
-        write(&self.questions_path(), &list).map_err(|e| failed(&e))?;
+        write(&self.questions_path(), &QuestionsFile { questions: list })
+            .map_err(|e| failed(&e))?;
         Ok(())
     }
 

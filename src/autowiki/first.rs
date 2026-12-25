@@ -7,7 +7,7 @@
 mod outline;
 pub(super) mod run;
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;
 
 use super::record::{PageRun, PageState, Record};
 use super::{Wiki, new_id, now};

@@ -402,8 +402,8 @@ impl Repo {
         Ok((repo, prs, head))
     }
 
-    /// The open PRs, newest first, with checks and readiness: one GraphQL request per 40
-    /// PRs (up to 1,000), no Git. And where the default branch was when the read began, if GitHub said.
+    /// The open PRs, newest first, with checks: one GraphQL request per 40 PRs (up to 1,000), no Git. Whether each can
+    /// merge comes with its detail. And where the default branch was when the read began, if GitHub said.
     pub fn list(&self) -> Result<(Vec<PullRequest>, Option<merged::Head>)> {
         let pages = list_pages(&self.name)?;
         let head = pages.first().and_then(merged::Head::of);

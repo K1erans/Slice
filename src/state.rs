@@ -194,6 +194,7 @@ pub enum MergeStatus {
 /// What GitHub says about merging a live PR.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Readiness {
+    /// Detail only; Dirty or Unknown in the list.
     pub status: MergeStatus,
     /// None: the repository requires no review.
     pub decision: Option<ReviewDecision>,

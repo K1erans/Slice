@@ -127,6 +127,26 @@ fn list_with_43(left: bool) {
     );
 }
 
+/// Replies to every read of PR #43, open.
+fn serve_43() {
+    let mut reply = detail_reply();
+    let pr = &mut reply["data"]["repository"]["pullRequest"];
+    pr["number"] = json!(43);
+    let meta = json!({"number": 43, "head": {"sha": pr["headRefOid"]}, "base": {"ref": pr["baseRefName"]}});
+    gql("PullRequest.43", reply);
+    fs::create_dir_all("rest").unwrap();
+    fs::write("rest/repos_test_project_pulls_43.json", meta.to_string()).unwrap();
+}
+
+/// #43 is the only PR left, selected and loaded.
+fn on_43(rt: &Runtime<State>) {
+    assert_eq!(rt.state.github.error, None);
+    assert_eq!(numbers(rt), [43]);
+    let live = rt.state.github.live.as_ref().unwrap();
+    assert_eq!(live.selected, Some(43));
+    assert!(live.sha.is_some() && !live.prs[0].files.is_empty());
+}
+
 fn resolve(rt: &mut Runtime<State>) {
     rt.update(|s, tx| send(s, 42, github::Action::Resolve("PRRT_1".into()), tx));
 }
@@ -328,12 +348,11 @@ fn merged_elsewhere(opened: Opened) {
     assert_eq!(numbers(&rt), [43, 42]);
     list_with_43(true);
     detail(|pr| pr["state"] = json!("MERGED"));
+    serve_43();
     forget();
     resolve(&mut rt);
     idle(&mut rt);
-    let live = rt.state.github.live.as_ref().unwrap();
-    assert_eq!(live.selected, Some(43));
-    assert_eq!(numbers(&rt), [43]);
+    on_43(&rt);
     let loads = calls().iter().filter(|c| *c == "PullRequest").count();
     assert_eq!(loads, 2, "#42, then #43");
 }
@@ -346,11 +365,10 @@ fn merged_with_a_new_one(opened: Opened) {
     assert_eq!(numbers(&rt), [42]);
     list_with_43(true);
     detail(|pr| pr["state"] = json!("MERGED"));
+    serve_43();
     resolve(&mut rt);
     idle(&mut rt);
-    let live = rt.state.github.live.as_ref().unwrap();
-    assert_eq!(live.selected, Some(43));
-    assert_eq!(numbers(&rt), [43]);
+    on_43(&rt);
 }
 
 /// The same under Pending reviews: nothing else is pending, so nothing stays selected.

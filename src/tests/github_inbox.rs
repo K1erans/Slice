@@ -236,7 +236,10 @@ if test "$endpoint" = graphql; then
         op=$(sed -n 's/.*"query":"query \([A-Za-z]*\).*/\1/p' "$body")
         echo "$op" >> fixture-calls
         if ! test -f "gql/$op.json"; then echo "No fixture reply gql/$op.json" >&2; exit 1; fi
-        reply=$(sed "s/@SHA@/$sha/g" "gql/$op.json")
+        # gql/<operation>.<n>.json, if there, answers for PR n alone.
+        one="gql/$op.$(sed -n 's/.*"n":\([0-9]*\).*/\1/p' "$body").json"
+        if ! test -f "$one"; then one="gql/$op.json"; fi
+        reply=$(sed "s/@SHA@/$sha/g" "$one")
         while test -f "hold-$op"; do sleep 0.02; done
         printf '%s\n' "$reply"
     fi

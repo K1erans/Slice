@@ -222,6 +222,9 @@ fn gather(ask: Ask) -> Result<Gathered, String> {
             if files.is_empty() {
                 return Err("There is nothing to review: the working tree is clean.".into());
             }
+            // Staging a file moves it from the snapshot into Git's list. Neither the revision
+            // nor the prompt may depend on which one it came from.
+            files.sort_by(|a, b| a.path.cmp(&b.path));
             let revision = Revision::LocalChanges {
                 hash: content_hash(&files),
             };
@@ -361,7 +364,9 @@ pub(super) fn content_hash(files: &[FileDiff]) -> String {
     for f in files {
         h.update(f.path.as_bytes());
         h.update(b"\0");
-        h.update(f.unified.as_bytes());
+        // Only the last file of a Git patch keeps its final newline.
+        let unified = f.unified.strip_suffix('\n').unwrap_or(&f.unified);
+        h.update(unified.as_bytes());
         h.update(b"\0");
     }
     h.finalize().to_hex().to_string()
@@ -434,5 +439,147 @@ pub(super) fn empty_gathered() -> Gathered {
         cwd: PathBuf::new(),
         cached: None,
         by: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::local::fixture::Repo;
+    use std::fs;
+
+    /// What a local guide is given for `repo` as it is now.
+    fn read(repo: &Repo) -> Gathered {
+        let snapshot = slice_core::read::snapshot(&repo.root).unwrap();
+        gather(Ask {
+            target: ReviewTarget::LocalChanges,
+            location: Location::Local(repo.root.clone()),
+            root: snapshot.target.root.clone(),
+            branch: snapshot.target.branch.clone(),
+            snapshot: Some(snapshot.target),
+            entries: snapshot.changes,
+            comparison: None,
+            tip: None,
+            pr: None,
+            read_plan: false,
+            instructions: String::new(),
+            runner: Runner {
+                harness: Harness::Claude,
+                model: None,
+                effort: None,
+                place: HERE.into(),
+                blocked: None,
+            },
+            store: None,
+        })
+        .unwrap()
+    }
+
+    /// `m.rs` committed, then edited.
+    fn edited() -> Repo {
+        let repo = Repo::new();
+        fs::write(repo.root.join("m.rs"), "fn m() {}\n").unwrap();
+        repo.git(&["add", "."]);
+        repo.git(&["commit", "-m", "base"]);
+        fs::write(repo.root.join("m.rs"), "fn m() { edit(); }\n").unwrap();
+        repo
+    }
+
+    #[test]
+    fn staging_an_untracked_file_keeps_the_revision_and_the_prompt() {
+        let repo = edited();
+        let multibyte = "\u{65e5}".repeat(300) + "\n";
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("one line", b"one\n".into()),
+            ("two lines", b"one\ntwo\n".into()),
+            ("one line, no newline at the end", b"one".into()),
+            ("two lines, no newline at the end", b"one\ntwo".into()),
+            ("a blank last line", b"one\n\n".into()),
+            ("empty", Vec::new()),
+            ("CRLF", b"one\r\ntwo\r\n".into()),
+            ("CRLF, no newline at the end", b"one\r\ntwo".into()),
+            ("binary", b"a\0b\n".into()),
+            ("not UTF-8", b"text\xff\n".into()),
+            ("large", b"0123456789\n".repeat(60_000)),
+            ("large, multibyte", multibyte.repeat(700).into()),
+            (
+                "large, multibyte, one byte on",
+                ["a", &multibyte.repeat(700)].concat().into(),
+            ),
+            (
+                "large, multibyte, two bytes on",
+                ["ab", &multibyte.repeat(700)].concat().into(),
+            ),
+            ("4999 lines", b"x\n".repeat(4999)),
+            ("large, 5000 lines", b"x\n".repeat(5000)),
+            ("the longest line", vec![b'x'; 16 * 1024]),
+        ];
+        let mut wrong = Vec::new();
+        let mut revisions = Vec::new();
+        for (what, bytes) in &cases {
+            // Before and after the tracked edit, in Git's order.
+            for path in ["a.rs", "z.rs"] {
+                fs::write(repo.root.join(path), bytes).unwrap();
+                let before = read(&repo);
+                repo.git(&["add", path]);
+                let after = read(&repo);
+                if before.revision != after.revision
+                    || before.outgoing.prompt != after.outgoing.prompt
+                {
+                    wrong.push(format!("{path}: {what}"));
+                }
+                if path == "a.rs"
+                    && !what.starts_with("large")
+                    && !["binary", "not UTF-8"].contains(what)
+                {
+                    revisions.push((*what, before.revision));
+                }
+                repo.git(&["rm", "-q", "-f", path]);
+            }
+        }
+        assert!(wrong.is_empty(), "changed by staging alone: {wrong:#?}");
+        // Any two of those contents are a real edit apart. Files without a text preview are left out.
+        for (i, (what, revision)) in revisions.iter().enumerate() {
+            for (other, r) in &revisions[..i] {
+                assert_ne!(revision, r, "{what} reads as {other}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_edited_after_staging_reads_as_it_is_now() {
+        let repo = edited();
+        let file = repo.root.join("a.rs");
+        fs::write(&file, "one\n").unwrap();
+        let first = read(&repo).revision;
+        fs::write(&file, "one\ntwo\n").unwrap();
+        let untracked = read(&repo).revision;
+        assert_ne!(first, untracked, "an edit to an untracked file");
+        fs::write(&file, "one\n").unwrap();
+        repo.git(&["add", "a.rs"]);
+        fs::write(&file, "one\ntwo\n").unwrap();
+        let partly = read(&repo).revision;
+        assert_eq!(partly, untracked, "staged and unstaged edits together");
+        repo.git(&["add", "a.rs"]);
+        assert_eq!(read(&repo).revision, untracked);
+        fs::write(&file, "one\nTWO\n").unwrap();
+        assert_ne!(read(&repo).revision, untracked, "an edit to a staged file");
+    }
+
+    #[test]
+    fn files_are_read_in_path_order() {
+        let repo = edited();
+        for path in ["z.rs", "a.rs", "B.rs"] {
+            fs::write(repo.root.join(path), "x\n").unwrap();
+        }
+        let before = read(&repo);
+        assert_eq!(before.outgoing.changed, ["B.rs", "a.rs", "m.rs", "z.rs"]);
+        // Git's own order follows this setting.
+        fs::write(repo.root.join(".git/order"), "z.rs\n").unwrap();
+        repo.git(&["config", "diff.orderFile", ".git/order"]);
+        repo.git(&["add", "."]);
+        let after = read(&repo);
+        assert_eq!(after.outgoing.prompt, before.outgoing.prompt);
+        assert_eq!(after.revision, before.revision);
     }
 }

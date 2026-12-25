@@ -12,6 +12,7 @@
 //!
 //! One job runs at a time, off the UI thread. A failure other than a refused key (a rate limit, an overload, no
 //! connection) is shown on the step and not asked about again until the head changes or the viewer chooses Re-run.
+//! Re-run asks for every score again, except those the failed attempts since the last finished run got themselves.
 //! A refused key is shown on every step until a queue read or a Re-run finds another key.
 
 use crate::github::{FilePatch, Repo};
@@ -63,13 +64,16 @@ struct Known {
     chunks: Option<Result<Vec<Chunk>, String>>,
     /// Why the last job couldn't score it; it isn't asked about again until a Re-run.
     failed: Option<String>,
+    /// The scores bought by the attempts that stopped partway since the last run that finished, by [`cache_key`]:
+    /// a Re-run keeps them.
+    got: HashSet<String>,
 }
 
 struct Job {
     heads: HashSet<HeadKey>,
     /// Started before the review settings' `jev.skip` changed: what it read is dropped when it lands.
     stale: bool,
-    /// Heads asked again ignoring the cache.
+    /// Heads a Re-run asked for.
     forced: HashSet<HeadKey>,
     handle: JoinHandle<Done>,
 }
@@ -82,8 +86,10 @@ pub(super) struct Ask {
     pub(super) statements: Vec<String>,
     /// The files to judge.
     pub(super) files: Vec<Judged>,
-    /// Asked again whatever the cache holds.
+    /// Asked again whatever the cache holds, except for `got`.
     pub(super) forced: bool,
+    /// What the attempts that stopped partway already got ([`Personal::got`]).
+    pub(super) got: HashSet<String>,
 }
 
 /// What a job learned.
@@ -91,6 +97,8 @@ pub(super) struct Ask {
 struct Done {
     chunks: Vec<(HeadKey, Result<Vec<Chunk>, String>)>,
     failed: Vec<(HeadKey, String)>,
+    /// Heads whose scoring stopped partway, with every score a Re-run keeps.
+    got: Vec<(HeadKey, HashSet<String>)>,
     /// The key was turned down: its fingerprint.
     refused: Option<String>,
     /// Some key was found and not turned down.
@@ -186,7 +194,15 @@ impl Personal {
         self.job.is_none() && (fresh || (self.refused.is_none() && !self.no_key))
     }
 
-    /// Re-run on `head`: forget its failure and ask again ignoring the cache.
+    /// The scores a Re-run on `head` keeps: those its attempts that stopped partway got.
+    pub(super) fn got(&self, head: &HeadKey) -> HashSet<String> {
+        self.heads
+            .get(head)
+            .map(|k| k.got.clone())
+            .unwrap_or_default()
+    }
+
+    /// Re-run on `head`: forget its failure and ask again for all but [`Self::got`], whatever the cache holds.
     pub(super) fn rerun(&mut self, head: HeadKey) {
         if let Some(known) = self.heads.get_mut(&head) {
             known.failed = None;
@@ -258,9 +274,13 @@ impl Personal {
             let known = self.heads.entry(head).or_default();
             known.chunks = Some(chunks);
             known.failed = None;
+            known.got.clear();
         }
         for (head, why) in done.failed {
             self.heads.entry(head).or_default().failed = Some(why);
+        }
+        for (head, got) in done.got {
+            self.heads.entry(head).or_default().got = got;
         }
         true
     }
@@ -307,8 +327,8 @@ fn failed_text(why: &str) -> String {
     format!("Jev couldn't score it. {why}{stop} Re-run to try again.")
 }
 
-/// The job: finds the key, reads each head's chunks it doesn't know, and scores what the cache lacks (everything,
-/// for a forced head). Saves the cache when it scored anything.
+/// The job: finds the key, reads each head's chunks it doesn't know, and scores what the cache lacks (for a
+/// forced head, everything its failed attempts didn't get). Saves each head's new scores before the next head.
 fn run(
     repo: &Repo,
     asks: Vec<Ask>,
@@ -327,8 +347,7 @@ fn run(
         done.refused = Some(print);
         return done;
     }
-    let mut scored = false;
-    'heads: for ask in asks {
+    for ask in asks {
         let (head, merge_base) = (&ask.key.1, &ask.key.2);
         // Only this head's files are read together; heads and scores go one at a time.
         let chunks = match read_files(&ask.files, head, merge_base, |path, at| {
@@ -342,34 +361,62 @@ fn run(
         };
         done.chunks.push((ask.key.clone(), chunks.clone()));
         let Ok(chunks) = chunks else { continue };
-        for statement in &ask.statements {
-            for chunk in &chunks {
-                let id = cache_key(statement, &chunk.text, MODEL);
-                if !ask.forced && lock(scores).get(&id).is_some() {
-                    continue;
-                }
-                match crate::jev::score(&key, statement, &chunk.text, base) {
-                    Ok(score) => {
-                        lock(scores).insert(id, score);
-                        scored = true;
+        let mut bought = Vec::new();
+        let stopped = 'ask: {
+            for statement in &ask.statements {
+                for chunk in &chunks {
+                    let id = cache_key(statement, &chunk.text, MODEL);
+                    if (!ask.forced || ask.got.contains(&id)) && lock(scores).get(&id).is_some() {
+                        continue;
                     }
-                    Err(crate::jev::ScoreError::Refused) => {
-                        done.refused = Some(print);
-                        break 'heads;
-                    }
-                    Err(crate::jev::ScoreError::Failed(why)) => {
-                        done.failed.push((ask.key.clone(), why));
-                        continue 'heads;
+                    match crate::jev::score(&key, statement, &chunk.text, base) {
+                        Ok(score) => {
+                            lock(scores).buy(id.clone(), score);
+                            bought.push(id);
+                        }
+                        Err(e) => break 'ask Some(e),
                     }
                 }
             }
+            None
+        };
+        if let Some(path) = path {
+            // What a failed save leaves unsaved goes with the next one.
+            let _ = save_bought(path, scores);
+        }
+        let Some(stopped) = stopped else { continue };
+        let mut got = ask.got;
+        got.extend(bought);
+        done.got.push((ask.key.clone(), got));
+        match stopped {
+            crate::jev::ScoreError::Refused => {
+                done.refused = Some(print);
+                break;
+            }
+            crate::jev::ScoreError::Failed(why) => done.failed.push((ask.key, why)),
         }
     }
     done.key_worked = done.refused.is_none();
-    if scored && let Some(path) = path {
-        let _ = lock(scores).save(path);
-    }
     done
+}
+
+/// Adds the bought scores no save has written yet to the scores file at `path`, one job at a time: a job left over
+/// from before a disconnect may still be scoring beside the current one, and neither may drop or age what the other
+/// saved.
+fn save_bought(path: &Path, scores: &Mutex<Scores>) -> std::io::Result<()> {
+    static FILE: Mutex<()> = Mutex::new(());
+    let _one = lock(&FILE);
+    let unsaved = lock(scores).unsaved.clone();
+    if unsaved.is_empty() {
+        return Ok(());
+    }
+    let mut saved = Scores::read(path)?;
+    for (id, score) in &unsaved {
+        saved.insert(id.clone(), *score);
+    }
+    saved.save(path)?;
+    lock(scores).unsaved.drain(..unsaved.len());
+    Ok(())
 }
 
 /// A changed file as [`slice_core::rules::jev::judged_files`] picks from.
@@ -386,25 +433,34 @@ pub(super) fn diff(p: &FilePatch) -> FileDiff<'_> {
 pub(super) struct Scores {
     scores: HashMap<String, f64>,
     order: VecDeque<String>,
+    /// Bought scores the file doesn't have yet, oldest first.
+    unsaved: Vec<(String, f64)>,
 }
 
 impl Scores {
     /// The scores saved at `path`; empty when there are none or the file can't be read. Entries that aren't a score
     /// in 0..=1 are skipped.
     pub(super) fn load(path: &Path) -> Scores {
+        Self::read(path).unwrap_or_default()
+    }
+
+    /// The same, with an error when the file is there but can't be read, so a save doesn't replace it.
+    fn read(path: &Path) -> std::io::Result<Scores> {
         let mut out = Scores::default();
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return out;
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
         };
-        let Ok(entries) = serde_json::from_str::<Vec<(String, f64)>>(&text) else {
-            return out;
+        let Ok(entries) = serde_json::from_slice::<Vec<(String, f64)>>(&bytes) else {
+            return Ok(out);
         };
         for (key, score) in entries {
             if (0.0..=1.0).contains(&score) {
                 out.insert(key, score);
             }
         }
-        out
+        Ok(out)
     }
 
     pub(super) fn get(&self, key: &str) -> Option<f64> {
@@ -421,6 +477,12 @@ impl Scores {
                 self.scores.remove(&old);
             }
         }
+    }
+
+    /// Keeps a score just bought, for the next [`save_bought`] too.
+    fn buy(&mut self, key: String, score: f64) {
+        self.insert(key.clone(), score);
+        self.unsaved.push((key, score));
     }
 
     /// Writes the scores to `path`, oldest first, as a private file (mode 0600) replaced whole.

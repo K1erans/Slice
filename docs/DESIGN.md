@@ -368,7 +368,8 @@ the diff gets nearly the whole window.
   0.7" or "highest chunk … must be at most 0.3"); a coral cross with the
   reason when it fails; a gold history icon with why it waits. Under them a
   small **Re-run** (REFRESH_CW, off while a job runs) asks again for the
-  latest head without the cache. Without a Jev key the line reads "Connect Jev
+  latest head without the cache; after a run that failed partway it keeps the
+  scores that run got. Without a Jev key the line reads "Connect Jev
   in Settings to score this" and an underlined link **Connect Jev in
   Settings** opens Settings → Guided review in place of Re-run; a refused key
   shows **Connect Jev again in Settings** beside Re-run. Scenes:

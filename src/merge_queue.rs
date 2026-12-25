@@ -498,7 +498,7 @@ fn judge_again(s: &mut State, kick: Option<bool>) {
 }
 
 /// Re-run on pull request `n`'s personal Jev statements: asks Jev again for its current head, whatever the cache
-/// holds, and forgets a failure on show.
+/// holds, and forgets a failure on show. After a failure it keeps the scores the failed attempt got.
 pub fn rerun_jev(s: &mut State, n: u32) {
     let trust = trust(s);
     let Some(live) = s.github.live.as_mut() else {
@@ -587,6 +587,7 @@ fn start_jev(
         match rules::jev::judged_files(files.patches.iter().map(jev::diff), settings) {
             Err(path) => unreadable.push((key, path)),
             Ok(files) => asks.push(jev::Ask {
+                got: q.work.jev.got(&key),
                 key,
                 statements: wanted,
                 files,

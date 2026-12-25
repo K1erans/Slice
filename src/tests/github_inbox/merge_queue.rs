@@ -1630,6 +1630,172 @@ fn personal_jev_errors(opened: Opened) {
     assert_eq!(q(&rt).entry(42).unwrap().button(), MergeButton::Ready);
 }
 
+/// #42 changes `n` files, src/f0.rs on, each one chunk of its own.
+fn files_42(n: usize) {
+    let files: Vec<Value> = (0..n)
+        .map(|i| {
+            file_at(&format!("src/f{i}.rs"), "abc1234", &format!("a\nfile{i}\n"));
+            json!({"filename": format!("src/f{i}.rs"), "status": "modified", "additions": 1, "deletions": 0,
+                "patch": format!("@@ -1 +1,2 @@\n a\n+file{i}")})
+        })
+        .collect();
+    fs::write(
+        "rest/repos_test_project_pulls_42_files_per_page_100.json",
+        json!([files]).to_string(),
+    )
+    .unwrap();
+    let mut detail = detail_42("main");
+    detail["changed_files"] = json!(n);
+    fs::write("rest/repos_test_project_pulls_42.json", detail.to_string()).unwrap();
+    let mut gql_detail: Value =
+        serde_json::from_str(&fs::read_to_string("gql/PullRequest.json").unwrap()).unwrap();
+    gql_detail["data"]["repository"]["pullRequest"]["changedFiles"] = json!(n);
+    gql("PullRequest", gql_detail);
+}
+
+/// Presses Re-run on #42 and waits; how many requests it made.
+fn rerun_42(rt: &mut Runtime<State>, jev: &Fake) -> usize {
+    let before = asked(jev).len();
+    rt.update(|s, _| merge_queue::rerun_jev(s, 42));
+    wait(rt);
+    asked(jev).len() - before
+}
+
+one!(
+    re_run_after_a_failure_partway_asks_only_what_the_failed_attempt_did_not_get,
+    personal_jev_resumes
+);
+
+/// Two statements on ten chunks, and Jev is rate limited on the 15th request: Re-run asks the six left, not all
+/// twenty. Re-run after that finished run asks all twenty again.
+fn personal_jev_resumes(opened: Opened) {
+    fixture(Some(RULES));
+    prs(&[(42, pr(42, "@SHA@", "OPEN", &["backend"], "SUCCESS"))]);
+    files_42(10);
+    let mut replies = vec![Reply::Answer(|_| 0.95); 14];
+    replies.extend([Reply::Status(429, "{}"), Reply::Answer(|_| 0.95)]);
+    let jev = fake(replies);
+    let mut rt = open(opened);
+    use_jev(&mut rt, &jev, true);
+    personal_rules(&mut rt, vec![jev_rule(&[("makes network calls", 0.7), ("logs", 0.7)])]);
+    assert_eq!(asked(&jev).len(), 15);
+    let resumed = rerun_42(&mut rt, &jev);
+    let total = asked(&jev).len();
+    let fresh = rerun_42(&mut rt, &jev);
+    println!("requests: first attempt 15, Re-run {resumed}, total {total}, Re-run after a finished run {fresh}");
+    assert_eq!((resumed, total, fresh), (6, 21, 20));
+    let asked = asked(&jev);
+    assert_eq!(asked[14], asked[15], "it goes on from the request that failed");
+    assert_eq!(q(&rt).entry(42).unwrap().button(), MergeButton::Ready);
+}
+
+one!(
+    re_run_after_a_failed_re_run_never_keeps_an_older_score,
+    personal_jev_never_mixes
+);
+
+/// Every chunk has an older, low score. A Re-run that fails partway, twice, keeps what those attempts got and asks
+/// again for the rest, so no older score is left when it finishes.
+fn personal_jev_never_mixes(opened: Opened) {
+    fixture(Some(RULES));
+    prs(&[(42, pr(42, "@SHA@", "OPEN", &["backend"], "SUCCESS"))]);
+    files_42(3);
+    let (old, new) = (Reply::Answer(|_| 0.2), Reply::Answer(|_| 0.95));
+    let limited = Reply::Status(429, "{}");
+    let jev = fake(vec![
+        old.clone(),
+        old.clone(),
+        old,
+        new.clone(),
+        limited.clone(),
+        new.clone(),
+        limited,
+        new,
+    ]);
+    let mut rt = open(opened);
+    use_jev(&mut rt, &jev, true);
+    personal_rules(&mut rt, vec![jev_rule(&[("makes network calls", 0.7)])]);
+    assert_eq!(asked(&jev).len(), 3);
+    let failed = MergeButton::Disabled(
+        "Your rule Careful: Jev couldn't score it. Jev answered HTTP 429. Re-run to try again.".into(),
+    );
+    assert_eq!(rerun_42(&mut rt, &jev), 2, "the older scores don't count");
+    assert_eq!(q(&rt).entry(42).unwrap().button(), failed);
+    assert_eq!(rerun_42(&mut rt, &jev), 2, "the first is kept");
+    assert_eq!(q(&rt).entry(42).unwrap().button(), failed);
+    assert_eq!(rerun_42(&mut rt, &jev), 1, "both attempts' scores are kept");
+    assert_eq!(q(&rt).entry(42).unwrap().button(), MergeButton::Ready, "every score is new");
+    assert_eq!(rerun_42(&mut rt, &jev), 3, "the run finished: everything again");
+}
+
+one!(
+    re_run_with_a_new_key_goes_on_from_where_the_old_key_was_refused,
+    personal_jev_resumes_with_new_key
+);
+
+/// Jev turns the key down partway through a Re-run. Re-run with that key sends nothing and forgets nothing; with
+/// another key it asks only what is left, and no older score counts.
+fn personal_jev_resumes_with_new_key(opened: Opened) {
+    fixture(Some(RULES));
+    prs(&[(42, pr(42, "@SHA@", "OPEN", &["backend"], "SUCCESS"))]);
+    files_42(3);
+    let (old, new) = (Reply::Answer(|_| 0.2), Reply::Answer(|_| 0.95));
+    let jev = fake(vec![
+        old.clone(),
+        old.clone(),
+        old,
+        new.clone(),
+        Reply::Status(401, "{}"),
+        new,
+    ]);
+    let mut rt = open(opened);
+    use_jev(&mut rt, &jev, true);
+    personal_rules(&mut rt, vec![jev_rule(&[("makes network calls", 0.7)])]);
+    assert_eq!(rerun_42(&mut rt, &jev), 2);
+    assert_eq!(rerun_42(&mut rt, &jev), 0, "the refused key isn't sent again");
+    fs::write("jev-key", "tsk_AnotherKey_77").unwrap();
+    assert_eq!(rerun_42(&mut rt, &jev), 2);
+    assert_eq!(q(&rt).entry(42).unwrap().button(), MergeButton::Ready, "every score is new");
+}
+
+one!(
+    personal_jev_scores_are_saved_after_each_pull_request,
+    personal_jev_saves_each
+);
+
+/// One pull request's scores are on disk while the same job still waits for Jev about the next, so quitting then
+/// loses none of them.
+fn personal_jev_saves_each(opened: Opened) {
+    fixture(Some(RULES));
+    prs(&[
+        (42, pr(42, "@SHA@", "OPEN", &["backend"], "SUCCESS")),
+        (43, pr(43, "4343434", "OPEN", &["backend"], "SUCCESS")),
+    ]);
+    file_at("test.rs", "abc1234", "fn f() {}\n");
+    file_at("test.rs", "4343434", "fn g() {}\n");
+    let jev = fake(vec![Reply::Answer(|_| 0.95), Reply::Hang, Reply::Answer(|_| 0.95)]);
+    let mut rt = open(opened);
+    use_jev(&mut rt, &jev, true);
+    rt.update(|s, _| {
+        let mut saved = crate::automations::engine::rules(s).clone();
+        saved.merge = vec![jev_rule(&[("makes network calls", 0.7)])];
+        crate::automations::engine::save_rules(s, saved).unwrap();
+        merge_queue::recompute(s);
+    });
+    let until = Instant::now() + Duration::from_secs(10);
+    while asked(&jev).len() < 2 {
+        assert!(Instant::now() < until, "the second pull request was never asked about");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let saved = || -> usize {
+        fs::read_to_string("jev-scores.json")
+            .map_or(0, |t| serde_json::from_str::<Vec<Value>>(&t).unwrap().len())
+    };
+    assert_eq!(saved(), 1, "the first pull request's score is saved already");
+    wait(&mut rt);
+    assert_eq!(saved(), 2);
+}
+
 one!(
     only_personal_statements_on_pull_requests_the_rule_covers_are_sent,
     personal_jev_scope

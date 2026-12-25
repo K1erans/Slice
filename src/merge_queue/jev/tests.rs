@@ -103,3 +103,70 @@ fn the_oldest_scores_go_past_the_limit() {
     assert_eq!(scores.get("1"), Some(0.5));
     assert_eq!(scores.get(&MAX_SCORES.to_string()), Some(0.5));
 }
+
+/// `jev` with a finished job for `h` that learned `done`; `stale`: `jev.skip` changed while it ran.
+fn finish(jev: &mut Personal, h: &HeadKey, done: Done, stale: bool) {
+    jev.job = Some(Job {
+        heads: HashSet::from([h.clone()]),
+        stale: false,
+        forced: HashSet::from([h.clone()]),
+        handle: std::thread::spawn(|| done),
+    });
+    if stale {
+        jev.skip_changed();
+    }
+    while !jev.land() {
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn a_re_run_keeps_only_what_attempts_since_the_last_finished_run_got() {
+    let h = head();
+    let a = HashSet::from(["a".to_owned()]);
+    let partway = || Done {
+        chunks: vec![(h.clone(), Ok(vec![]))],
+        failed: vec![(h.clone(), "Jev answered HTTP 429".into())],
+        got: vec![(h.clone(), a.clone())],
+        ..Done::default()
+    };
+    let mut jev = Personal::default();
+    finish(&mut jev, &h, partway(), false);
+    jev.rerun(h.clone());
+    assert_eq!(jev.got(&h), a);
+    // GitHub wouldn't give the files, or a refused key stopped the job before this head: nothing is forgotten.
+    let unread = Done {
+        failed: vec![(h.clone(), "GitHub is down".into())],
+        ..Done::default()
+    };
+    finish(&mut jev, &h, unread, false);
+    assert_eq!(jev.got(&h), a);
+    // A run that finished: the next Re-run keeps nothing.
+    let finished = Done {
+        chunks: vec![(h.clone(), Ok(vec![]))],
+        ..Done::default()
+    };
+    finish(&mut jev, &h, finished, false);
+    assert!(jev.got(&h).is_empty());
+    // `jev.skip` changed while the job ran: its failure is dropped, and what it got with it.
+    finish(&mut jev, &h, partway(), true);
+    assert!(jev.got(&h).is_empty());
+    assert!(jev.needs(&h, &[]), "the head is read again");
+}
+
+#[test]
+fn a_leftover_job_keeps_what_another_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SCORES_FILE);
+    save_bought(&path, &[("a".into(), 0.2)]).unwrap();
+    std::thread::scope(|scope| {
+        for i in 0..8 {
+            let path = &path;
+            scope.spawn(move || save_bought(path, &[(format!("job {i}"), 0.5)]).unwrap());
+        }
+    });
+    save_bought(&path, &[("a".into(), 0.9)]).unwrap();
+    let back = Scores::load(&path);
+    assert_eq!(back.get("a"), Some(0.9));
+    assert!((0..8).all(|i| back.get(&format!("job {i}")) == Some(0.5)));
+}

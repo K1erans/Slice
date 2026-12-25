@@ -1069,7 +1069,7 @@ fn a_heads_scores_from_the_cache_outlive_it_too() {
     assert_eq!(rig.jev_calls(), 6);
     let (server, rx) = rig.start(Some(KEY));
     let first = settled(&server, &rx, &one, &head);
-    // Scored from the cache at once: nothing else tells the worker to keep it.
+    // Scored from the cache at once, and kept at once too.
     let second = results(&server, &two, &head);
     assert!(matches!(second[0].state, JevState::Scored(_)));
     until_idle(&server);
@@ -1079,6 +1079,43 @@ fn a_heads_scores_from_the_cache_outlive_it_too() {
     assert_eq!(results(&server, &two, &head), second);
     until_idle(&server);
     assert_eq!(rig.jev_calls(), 6);
+}
+
+/// Scores the poller found in the cache aren't bought again when another head, still being scored, pushes them out of
+/// it before the worker gets to this one.
+#[test]
+fn scores_found_while_another_head_is_scored_arent_bought_again() {
+    let rig = Rig::new();
+    let (head, other) = ([many(&rig.gh, "a", 3)], [many(&rig.gh, "b", 1)]);
+    let (one, two) = (statements(&["is correct"]), statements(&["is fast"]));
+    {
+        let (server, rx) = rig.start(Some(KEY));
+        settled(&server, &rx, &one, &head);
+        settled(&server, &rx, &two, &head);
+        until_idle(&server);
+    }
+    let (server, rx) = rig.start(Some(KEY));
+    settled(&server, &rx, &one, &head);
+    until_idle(&server);
+    assert_eq!(rig.jev_calls(), 6);
+    let (release, held) = channel::<()>();
+    let held = Mutex::new(held);
+    rig.gh.route_with("POST", "/v1/systemone", move |_| {
+        let _ = lock(&held).recv_timeout(Duration::from_secs(10));
+        Response::json(200, json!({"answers": {"q0": {"noul": 0.5}}}))
+    });
+    results(&server, &one, &other);
+    until_calls(&rig, 7);
+    // The worker is busy with the other head: this one is scored from the cache, then the cache fills.
+    let found = results(&server, &two, &head);
+    assert!(matches!(found[0].state, JevState::Scored(_)));
+    cut_cache(&server, 10);
+    fill_cache(&server);
+    drop(release);
+    until_idle(&server);
+    assert_eq!(results(&server, &two, &head), found);
+    until_idle(&server);
+    assert_eq!(rig.jev_calls(), 7);
 }
 
 #[test]

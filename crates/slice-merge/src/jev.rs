@@ -136,7 +136,7 @@ type Scores = HashMap<String, Vec<Option<f64>>>;
 #[derive(Default)]
 struct Heads {
     chunks: HashMap<HeadId, Result<Vec<Chunk>, String>>,
-    /// What the worker scored or found in the cache for the heads in `chunks`.
+    /// What was scored or found in the cache for the heads in `chunks`.
     scores: HashMap<HeadId, Scores>,
     order: VecDeque<HeadId>,
 }
@@ -248,9 +248,10 @@ impl JevServer {
             format!("{}\0{}", job.base, paths.join("\0")),
         );
         let (known, held) = lock(&running.shared.heads).get(&id);
-        // Whether the worker has something to do: a missing score worth asking Jev for now, or a cached one to keep
-        // beside the head.
+        // Whether the worker has something to do: files to read, or a missing score worth asking Jev for now.
         let mut ask = false;
+        // Scores only the cache had: kept beside the head at once, before another head's push them out of it.
+        let mut found = Scores::new();
         let results = match known {
             None => {
                 ask = true;
@@ -273,7 +274,14 @@ impl JevServer {
                             let score = held.get(statement).and_then(|s| s[i]).or_else(|| {
                                 let key = cache_key(statement, &c.text, MODEL);
                                 let cached = cache.get(&key);
-                                ask |= cached.is_some() || !running.shared.failed_lately(&key);
+                                match cached {
+                                    Some(_) => {
+                                        found
+                                            .entry(statement.clone())
+                                            .or_insert_with(|| vec![None; chunks.len()])[i] = cached
+                                    }
+                                    None => ask |= !running.shared.failed_lately(&key),
+                                }
                                 cached
                             });
                             match (score, scores.as_mut()) {
@@ -293,6 +301,9 @@ impl JevServer {
                     .collect()
             }
         };
+        if !found.is_empty() {
+            lock(&running.shared.heads).keep_scores(&id, found, job.statements);
+        }
         if ask {
             running.queue(job, files, id);
         }
@@ -388,22 +399,23 @@ impl Worker {
             held.entry(statement.clone())
                 .or_insert_with(|| vec![None; chunks.len()]);
         }
-        // Statements no longer asked about go once the head would hold more scores than the cache.
-        if beyond_cache(held.len(), chunks.len()) {
-            held.retain(|statement, _| work.statements.contains(statement));
-        }
-        let mut scored = false;
+        // Scores bought since the last save.
+        let mut unsaved = false;
         let mut saved = Instant::now();
         'all: for statement in &work.statements {
             let Some(scores) = held.get_mut(statement) else {
                 continue;
             };
-            for (chunk, kept) in chunks.iter().zip(scores) {
+            for (i, (chunk, kept)) in chunks.iter().zip(scores).enumerate() {
                 if kept.is_some() {
                     continue;
                 }
                 let key = cache_key(statement, &chunk.text, MODEL);
                 *kept = lock(&self.shared.cache).get(&key);
+                if kept.is_none() {
+                    // The poller may have found it in the cache since this job started.
+                    *kept = lock(&self.shared.heads).score(&id, statement, i);
+                }
                 if kept.is_some() || self.shared.failed_lately(&key) {
                     continue;
                 }
@@ -411,11 +423,8 @@ impl Worker {
                     Ok(score) => {
                         *kept = Some(score);
                         lock(&self.shared.cache).insert(key, score);
-                        scored = true;
-                        if saved.elapsed() >= SAVE_EVERY {
-                            self.save();
-                            saved = Instant::now();
-                        }
+                        unsaved = true;
+                        news = true;
                     }
                     Err(Failure::Refused) => {
                         eprintln!("slice-merge: {REFUSED}; Jev conditions wait until a restart");
@@ -432,12 +441,17 @@ impl Worker {
                         self.shared.remember_failure(key);
                     }
                 }
+                // After a failure too: a run of timeouts must not hold back what was bought before it.
+                if unsaved && saved.elapsed() >= SAVE_EVERY {
+                    self.save();
+                    unsaved = false;
+                    saved = Instant::now();
+                }
             }
         }
-        lock(&self.shared.heads).scores.insert(id, held);
-        if scored {
+        lock(&self.shared.heads).keep_scores(&id, held, &work.statements);
+        if unsaved {
             self.save();
-            news = true;
         }
         news
     }
@@ -520,6 +534,31 @@ impl Heads {
     fn get(&self, id: &HeadId) -> (Option<Result<Vec<Chunk>, String>>, Scores) {
         let scores = self.scores.get(id).cloned().unwrap_or_default();
         (self.chunks.get(id).cloned(), scores)
+    }
+
+    /// The score kept for `statement` about the head's chunk `i`.
+    fn score(&self, id: &HeadId, statement: &str, i: usize) -> Option<f64> {
+        self.scores.get(id)?.get(statement)?[i]
+    }
+
+    /// Adds `found` to the scores kept for `id`, unless the head was dropped. Statements not in `asked` go once the
+    /// head would hold more scores than the cache.
+    fn keep_scores(&mut self, id: &HeadId, found: Scores, asked: &[String]) {
+        let Some(Ok(chunks)) = self.chunks.get(id) else {
+            return;
+        };
+        let held = self.scores.entry(id.clone()).or_default();
+        for (statement, scores) in found {
+            let kept = held
+                .entry(statement)
+                .or_insert_with(|| vec![None; chunks.len()]);
+            for (kept, score) in kept.iter_mut().zip(scores) {
+                *kept = score.or(*kept);
+            }
+        }
+        if beyond_cache(held.len(), chunks.len()) {
+            held.retain(|statement, _| asked.contains(statement));
+        }
     }
 
     fn keep(&mut self, id: HeadId, chunks: Result<Vec<Chunk>, String>) {

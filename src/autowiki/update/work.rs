@@ -67,8 +67,8 @@ struct Task {
     asked: bool,
     /// `Board::version` as last drawn.
     seen: u64,
-    /// `Board::settled` as last drawn.
-    settled: usize,
+    /// `Board::saved` as last drawn.
+    saved: u64,
 }
 
 /// What to read of the default branch.
@@ -256,7 +256,7 @@ pub fn start(s: &mut State, go: Go, tx: &mut Tx) {
         run,
         asked,
         seen: 0,
-        settled: 0,
+        saved: 0,
     });
     updates.running = Some(Box::new(Running {
         record,
@@ -320,7 +320,7 @@ fn poll_run(s: &mut State, tx: &mut Tx) -> bool {
     let Some(task) = &mut updates.work.task else {
         return false;
     };
-    let (record, stage, doing, settled, n, end) = {
+    let (record, stage, doing, saved, n, end) = {
         let mut board = task.run.board();
         if board.version == task.seen {
             return false;
@@ -330,16 +330,17 @@ fn poll_run(s: &mut State, tx: &mut Tx) -> bool {
             record,
             stage,
             doing,
+            saved,
             n,
             ..
         } = &*board;
-        let shown = (record.clone(), *stage, doing.clone(), board.settled(), *n);
-        let (record, stage, doing, settled, n) = shown;
-        (record, stage, doing, settled, n, board.end.take())
+        let shown = (record.clone(), *stage, doing.clone(), *saved, *n);
+        let (record, stage, doing, saved, n) = shown;
+        (record, stage, doing, saved, n, board.end.take())
     };
     let Some(end) = end else {
         let stopping = task.run.cancelled();
-        let more = std::mem::replace(&mut task.settled, settled) != settled;
+        let more = std::mem::replace(&mut task.saved, saved) != saved;
         updates.running = Some(Box::new(Running {
             record,
             stage,

@@ -86,6 +86,8 @@ pub struct Board {
     pub doing: Vec<(PageId, String)>,
     /// Counts the changes.
     pub version: u64,
+    /// Counts page and offer writes on disk.
+    pub saved: u64,
     pub end: Option<End>,
     plan: Option<Judged>,
     again: Vec<u64>,
@@ -109,11 +111,6 @@ impl Board {
             .filter(|(_, outcome)| **outcome == Outcome::Waiting)
             .map(|(id, _)| id)
             .find(|id| !self.doing.iter().any(|(busy, _)| busy == id))
-    }
-
-    /// Pages and offers that have their result.
-    pub fn settled(&self) -> usize {
-        self.record.count(|outcome| *outcome != Outcome::Waiting)
     }
 
     fn outcome(&mut self, id: PageId, is: Outcome) {
@@ -194,6 +191,7 @@ impl Run {
                 stage: Stage::Gathering,
                 doing: Vec::new(),
                 version: 1,
+                saved: 0,
                 end: None,
                 plan: None,
                 again: Vec::new(),
@@ -390,19 +388,24 @@ impl Run {
             let plan = board.plan.clone().or_else(|| record.waits.clone());
             (plan, board.judged.clone(), record.rebuild)
         };
+        let mut saved = false;
         if rebuild {
-            self.free_the_lost(shared);
+            saved |= self.free_the_lost(shared);
         }
         for check in plan.into_iter().flat_map(|plan| plan.pages) {
             match check.check {
                 Check::NoChange => {
-                    let _ = self.store.revisit(check.page, |page| {
+                    let settled = self.store.revisit(check.page, |page| {
                         // A page that changed since the judge read it is left to the next update.
                         let same = judged.get(&check.page) == Some(&as_judged(page, shared));
                         if page.archived.is_none() && same {
                             page.settle(&shared.commit, check.anchors);
+                            true
+                        } else {
+                            false
                         }
                     });
+                    saved |= matches!(settled, Ok(true));
                 }
                 Check::Archive if !only_unchanged && self.waits(check.page) => {
                     let id = check.page;
@@ -413,11 +416,14 @@ impl Run {
                 Check::Archive | Check::Change | Check::Lost => {}
             }
         }
+        if saved {
+            self.board().change(|board| board.saved += 1);
+        }
     }
 
     /// Pages that a rebuild can't write keep their text and their baseline: the next update compares them with what merged
     /// since. One whose baseline isn't on the branch any more can't be compared, so it starts anew from here.
-    fn free_the_lost(&self, shared: &Shared) {
+    fn free_the_lost(&self, shared: &Shared) -> bool {
         let (branch, kept) = {
             let board = self.board();
             let kept = board.record.pages.iter();
@@ -426,6 +432,7 @@ impl Run {
             (board.record.branch.clone(), kept)
         };
         let mut lost: HashMap<String, bool> = HashMap::new();
+        let mut saved = false;
         for id in kept {
             let Ok(page) = self.store.page_now(id) else {
                 continue;
@@ -438,9 +445,12 @@ impl Run {
             });
             if *lost {
                 let anew = |page: &mut Page| page.settle(&shared.commit, Anchors::default());
-                let _ = self.store.revisit(id, anew);
+                if self.store.revisit(id, anew).is_ok() {
+                    saved = true;
+                }
             }
         }
+        saved
     }
 
     fn waits(&self, id: PageId) -> bool {
@@ -504,6 +514,7 @@ impl Run {
         self.board().change(|board| {
             board.outcome(id, outcome);
             board.doing.retain(|(busy, _)| *busy != id);
+            board.saved += 1;
         });
         self.save_record();
     }

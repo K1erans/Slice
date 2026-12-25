@@ -623,3 +623,30 @@ fn a_page_about_something_gone_is_only_offered_for_archiving() {
     assert!(request.pages.is_empty() && request.archived == ["One"]);
     assert_eq!(rig.at("One"), "c2", "caught up once it is back");
 }
+
+#[test]
+fn an_unchanged_page_catches_up_before_the_next_page_finishes() {
+    let rig = Rig::new(&["One", "Two"]);
+    rig.check("Two", Check::NoChange);
+    rig.merge(&[HOUR]);
+    rig.fake.hold(true);
+    let mut rt = rig.open();
+    rig.refresh(&mut rt);
+    wait(&mut rt, "the judge", |s| stage(s) == Some(Stage::Judging));
+    settled("the judge's job", || rig.judged() == 1);
+    rig.fake.pass();
+    // Poll while the update moves from Judging into Editing so a poll landing
+    // right after take() cannot starve the refresh after settle_the_rest().
+    wait(&mut rt, "One's edit", |s| {
+        stage(s) == Some(Stage::Editing) && rig.edited().len() == 1
+    });
+    wait(&mut rt, "Two to catch up", |s| {
+        !s.autowiki.busy()
+            && s.autowiki
+                .find("Two")
+                .is_some_and(|p| p.baseline.as_deref() == Some("c2"))
+    });
+    assert_eq!(freshness(&rt, "Two"), Freshness::Current);
+    rig.fake.hold(false);
+    over(&mut rt);
+}

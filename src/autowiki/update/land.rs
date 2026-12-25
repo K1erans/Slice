@@ -123,9 +123,15 @@ impl Landing<'_> {
         if self.may_save(now) && now.pending().is_none() {
             now.proposal = None;
             now.revise(edits, self.reason, self.by, self.written);
+            clear_answered(now, &self.read.unanswered);
             return Ok(saved(now, removed));
         }
-        Ok(self.propose(now, Offered::Edit(edits), before, removed))
+        let answered = self.read.unanswered.clone();
+        let outcome = self.propose(now, Offered::Edit(edits), before, removed);
+        if matches!(outcome, Outcome::Proposed { .. }) {
+            clear_answered(now, &answered);
+        }
+        Ok(outcome)
     }
 
     /// The new sources have ids that the page's newer text doesn't use.
@@ -177,6 +183,7 @@ impl Landing<'_> {
             now.sources.extend(sources);
             now.reasons = reasons;
             now.gaps = gaps;
+            clear_answered(now, &self.read.unanswered);
             return Ok(saved(now, removed));
         }
         let edits = Edits {
@@ -189,8 +196,21 @@ impl Landing<'_> {
             sources,
             reasons,
         };
-        Ok(self.propose(now, Offered::Edit(edits), before, removed))
+        let answered = self.read.unanswered.clone();
+        let outcome = self.propose(now, Offered::Edit(edits), before, removed);
+        if matches!(outcome, Outcome::Proposed { .. }) {
+            clear_answered(now, &answered);
+        }
+        Ok(outcome)
     }
+}
+
+fn clear_answered(page: &mut Page, answered: &[String]) {
+    if answered.is_empty() {
+        return;
+    }
+    page.unanswered
+        .retain(|q| !answered.iter().any(|done| done.eq_ignore_ascii_case(q)));
 }
 
 fn saved(page: &Page, removed: Vec<Removed>) -> Outcome {

@@ -235,9 +235,10 @@ impl Run {
             (board.record.rebuild, board.plan.is_some())
         };
         if !rebuild && !judged {
-            let Some(plan) = self.judge(shared) else {
+            let Some(mut plan) = self.plan_update(shared) else {
                 return;
             };
+            self.include_unanswered(&mut plan);
             let over = self.take(plan, shared);
             // Before any page changes, so going on does the rest and nothing twice.
             self.save_record();
@@ -253,6 +254,94 @@ impl Run {
             }
         });
         self.finish(shared);
+    }
+
+    /// Produces the update plan: skips the judge AI job when nothing merged and only newly added custom questions
+    /// are waiting to be answered.
+    fn plan_update(&self, shared: &Shared) -> Option<Judged> {
+        let pages = self.pages();
+        let nothing_merged = shared.merged.from == shared.merged.to
+            && shared.merged.prs.is_empty()
+            && shared.merged.direct.is_empty()
+            && self.board().owed.is_empty();
+        let all_at_commit = pages
+            .iter()
+            .filter(|p| p.archived.is_none())
+            .all(|p| p.baseline.is_none() || p.baseline.as_deref() == Some(&shared.commit));
+        if nothing_merged && all_at_commit {
+            let judged = pages
+                .iter()
+                .map(|page| (page.id, as_judged(page, shared)))
+                .collect();
+            self.board().change(|board| board.judged = judged);
+            let checks = pages
+                .iter()
+                .filter(|p| p.archived.is_none())
+                .map(|p| {
+                    if !p.unanswered.is_empty() {
+                        PageCheck {
+                            page: p.id,
+                            listed: vec![slice_core::wiki::judge::Why::Added],
+                            check: Check::Change,
+                            reason: format!(
+                                "Answer newly added question(s): {}",
+                                p.unanswered.join(" ")
+                            ),
+                            evidence: String::new(),
+                            anchors: Anchors::default(),
+                        }
+                    } else {
+                        PageCheck {
+                            page: p.id,
+                            listed: Vec::new(),
+                            check: Check::NoChange,
+                            reason: String::new(),
+                            evidence: String::new(),
+                            anchors: Anchors::default(),
+                        }
+                    }
+                })
+                .collect();
+            return Some(Judged {
+                pages: checks,
+                create: Vec::new(),
+                questions: Vec::new(),
+            });
+        }
+        self.judge(shared)
+    }
+
+    /// Ensures every non-archived page with unanswered custom questions is scheduled for change, even after an
+    /// unrelated merge where the judge left it unchanged.
+    fn include_unanswered(&self, plan: &mut Judged) {
+        let pages = self.pages();
+        for page in pages
+            .iter()
+            .filter(|p| p.archived.is_none() && !p.unanswered.is_empty())
+        {
+            let reason = format!(
+                "Answer newly added question(s): {}",
+                page.unanswered.join(" ")
+            );
+            if let Some(existing) = plan.pages.iter_mut().find(|c| c.page == page.id) {
+                if existing.check == Check::NoChange {
+                    existing.check = Check::Change;
+                    if existing.listed.is_empty() {
+                        existing.listed.push(slice_core::wiki::judge::Why::Added);
+                    }
+                    existing.reason = reason;
+                }
+            } else {
+                plan.pages.push(PageCheck {
+                    page: page.id,
+                    listed: vec![slice_core::wiki::judge::Why::Added],
+                    check: Check::Change,
+                    reason,
+                    evidence: String::new(),
+                    anchors: Anchors::default(),
+                });
+            }
+        }
     }
 
     fn judge(&self, shared: &Shared) -> Option<Judged> {
@@ -549,7 +638,17 @@ impl Run {
         match (new, check) {
             (Some(new), _) => self.create(id, new.plan, new.reason, shared),
             (None, _) if rebuild => self.write_again(id, shared),
-            (None, Some(check)) => self.revise(check, shared),
+            (None, Some(check)) => {
+                // A newly created custom page with no sources/baseline yet is written whole rather than patched.
+                let fresh_custom = self.read(id).ok().is_some_and(|p| {
+                    !p.unanswered.is_empty() && p.sources.is_empty() && p.baseline.is_none()
+                });
+                if fresh_custom {
+                    self.write_again(id, shared)
+                } else {
+                    self.revise(check, shared)
+                }
+            }
             (None, None) => Err(failure(NOT_JUDGED.into())),
         }
     }

@@ -52,7 +52,7 @@ pub struct Work {
     /// The highest number a run has had.
     pub(super) newest: u32,
     /// Something that the schedule goes by changed.
-    pub(super) dirty: bool,
+    pub(in crate::autowiki) dirty: bool,
     /// When to look at the schedule, and at another window's update, again. Interface-clock seconds.
     next_look: f64,
     /// What the changes beside the pages have to say, or why one wasn't saved. To toast at the next poll.
@@ -270,6 +270,11 @@ pub fn start(s: &mut State, go: Go, tx: &mut Tx) {
 
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    if s.route == crate::state::Route::AutoWiki
+        && matches!(s.autowiki.repo_setup, crate::autowiki::custom::RepoSetup::Unread)
+    {
+        crate::autowiki::custom::refresh_repo_setup(s, tx);
+    }
     changed |= crate::autowiki::custom::poll_repo_setup(s, now, tx);
     changed |= crate::views::pull_requests::automations::merge::save::poll(s, now, tx);
     if s.autowiki.store.is_none() {

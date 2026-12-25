@@ -97,6 +97,9 @@ pub struct Page {
     /// What the page answers. Empty for a page made by hand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<Question>,
+    /// Custom questions added to this page that AutoWiki has not answered yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unanswered: Vec<String>,
     /// The default-branch commit the page was last checked against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<String>,
@@ -290,6 +293,7 @@ impl Page {
             revisions: Vec::new(),
             handed_back: None,
             questions: Vec::new(),
+            unanswered: Vec::new(),
             baseline: None,
             lines_at: None,
             sources: BTreeMap::new(),

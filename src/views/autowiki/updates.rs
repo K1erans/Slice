@@ -684,15 +684,35 @@ fn card(s: &State, k: &Kit) -> El {
                 Some(ui::primary_when_actionable(review, true, k).key("autowiki/updates/review")),
             )
         }
-        Standing::Current => (
-            icon(&icons::CIRCLE_CHECK, m.success),
-            "The wiki is current".to_owned(),
-            match last_update(u) {
-                last if last.is_empty() => "Nothing merged since it was written.".to_owned(),
-                last => format!("Everything that merged is checked.{last}"),
-            },
-            None,
-        ),
+        Standing::Current => {
+            let unanswered_pages = s
+                .autowiki
+                .pages
+                .iter()
+                .filter(|p| p.archived.is_none() && !p.unanswered.is_empty())
+                .count();
+            if unanswered_pages > 0 {
+                (
+                    icon(&icons::HISTORY, m.fg_muted),
+                    format!(
+                        "{unanswered_pages} {} waiting for answers",
+                        if unanswered_pages == 1 { "page" } else { "pages" }
+                    ),
+                    "New custom questions were added since the last update.".to_owned(),
+                    Some(update("Update now")),
+                )
+            } else {
+                (
+                    icon(&icons::CIRCLE_CHECK, m.success),
+                    "The wiki is current".to_owned(),
+                    match last_update(u) {
+                        last if last.is_empty() => "Nothing merged since it was written.".to_owned(),
+                        last => format!("Everything that merged is checked.{last}"),
+                    },
+                    None,
+                )
+            }
+        }
     };
     if below.is_none() && !matches!(standing, Standing::Running(_)) {
         below = waiting(u).map(|merged| waiting_list(s, merged, k));

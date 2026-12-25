@@ -71,6 +71,7 @@ pub fn pages(now: u64) -> Vec<Page> {
             .collect(),
         handed_back: None,
         questions: Vec::new(),
+        unanswered: Vec::new(),
         baseline: None,
         lines_at: None,
         sources: Default::default(),

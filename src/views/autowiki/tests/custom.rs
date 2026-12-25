@@ -830,3 +830,145 @@ fn review_regressions_store_isolation_unreadable_repo_setup_multi_question_remov
     });
     assert_eq!(rt.state.autowiki.repo_setup, RepoSetup::Missing);
 }
+
+#[test]
+fn greptile_unanswered_questions_copied_setup_and_retry_after_error() {
+    // 1. Added custom questions (on an existing page and on a brand-new page) are answered on
+    // Update now even when the default branch commit has NOT moved.
+    let dir = tempfile::tempdir().unwrap();
+    let store = test_store(dir.path());
+    let p = auto_page("Ledger", "Ledger waits 5 seconds.\n", "c1");
+    store.create(&p).unwrap();
+    store.bring_to("main", "c1").unwrap();
+
+    let fake = Fake::new(&["Ledger", "Merging safely"]);
+    let mut rt = window(&fake, Some(dir.path()));
+    let hub = Arc::new(OneMerge {
+        head: Head {
+            branch: "main".into(),
+            commit: "c1".into(),
+        },
+        pr: 42,
+    });
+    rt.state.autowiki.updates.read_from(hub.clone());
+    rt.update(|s, tx| update::refreshed(s, Some(hub.head.clone()), tx));
+    wait_idle(&mut rt);
+
+    let by = Signed {
+        name: "kk".into(),
+        initials: "KK".into(),
+        at: 100,
+    };
+    let ledger_id = rt.state.autowiki.find("Ledger").unwrap().id;
+    rt.update(|s, tx| {
+        wiki_custom::add_custom_question(
+            s,
+            "Engineering",
+            "Ledger",
+            "What timeout does the ledger use?",
+            Some(ledger_id),
+            by.clone(),
+            tx,
+        )
+        .unwrap();
+    });
+    wait_idle(&mut rt);
+    rt.update(|s, tx| {
+        wiki_custom::add_custom_question(
+            s,
+            "Safety",
+            "Merging safely",
+            "What prevents an unsafe PR from merging?",
+            None,
+            by.clone(),
+            tx,
+        )
+        .unwrap();
+    });
+    wait_idle(&mut rt);
+    assert_eq!(
+        rt.state.autowiki.find("Ledger").unwrap().unanswered,
+        ["What timeout does the ledger use?"]
+    );
+    assert_eq!(
+        rt.state.autowiki.find("Merging safely").unwrap().unanswered,
+        ["What prevents an unsafe PR from merging?"]
+    );
+
+    // Branch has NOT moved (still at c1), yet Update now must answer both pages and clear `unanswered`.
+    rt.update(update::now);
+    wait_idle(&mut rt);
+    let ledger = rt.state.autowiki.find("Ledger").unwrap();
+    assert!(
+        ledger.unanswered.is_empty(),
+        "existing page unanswered question should be cleared after update: {:?}",
+        ledger.unanswered
+    );
+    let safety = rt.state.autowiki.find("Merging safely").unwrap();
+    assert!(
+        safety.unanswered.is_empty(),
+        "new custom page should be written whole and cleared: {:?}",
+        safety.unanswered
+    );
+    assert!(
+        !safety.body().contains("AutoWiki will answer"),
+        "placeholder body must be replaced: {}",
+        safety.body()
+    );
+
+    // 2. Copy setup from another repository applies copied custom questions to existing pages and
+    // creates missing custom pages queued in `unanswered`.
+    let mut source_setup = Setup::default();
+    setup::add_question(
+        &mut source_setup,
+        "Engineering",
+        "Ledger",
+        "How does ledger backoff work?",
+    )
+    .unwrap();
+    setup::add_question(
+        &mut source_setup,
+        "Operations",
+        "On-call",
+        "Who handles stuck queues?",
+    )
+    .unwrap();
+    rt.update(|s, tx| wiki_custom::copy_setup_from(s, &source_setup, "other/repo", tx));
+    wait_idle(&mut rt);
+    let ledger2 = rt.state.autowiki.find("Ledger").unwrap();
+    assert!(
+        ledger2
+            .unanswered
+            .iter()
+            .any(|q| q == "How does ledger backoff work?"),
+        "copied question for existing page must be queued"
+    );
+    let oncall = rt
+        .state
+        .autowiki
+        .find("On-call")
+        .expect("copied missing custom page must be created");
+    assert_eq!(oncall.group, "Operations");
+    assert_eq!(oncall.unanswered, ["Who handles stuck queues?"]);
+
+    // 3. Setup loading retries at the same commit after a transient GitHub Error, and skips
+    // redundant refreshes once that commit loaded cleanly.
+    let mut work = crate::autowiki::custom::RepoSetupWork::default();
+    assert!(work.needs_refresh(Some("abc"), &RepoSetup::Unread));
+    work.set_last_commit_for_test(Some("abc"));
+    assert!(
+        work.needs_refresh(
+            Some("abc"),
+            &RepoSetup::Error("temporary network failure".into())
+        ),
+        "a failed read must retry on the next refresh at the same commit"
+    );
+    assert!(
+        !work.needs_refresh(Some("abc"), &RepoSetup::Missing),
+        "a successful read at the same commit should not refetch"
+    );
+    assert!(
+        work.needs_refresh(Some("def"), &RepoSetup::Missing),
+        "a new commit on the default branch must refetch"
+    );
+}

@@ -32,8 +32,18 @@ impl Run {
     fn start(&self, saved: Saved, setup: Setup, rebuild: bool) -> Result<Shared, End> {
         let held = self.copy(None)?;
         let (branch, commit) = (held.copy.branch.clone(), held.copy.commit.clone());
+        if rebuild && !setup.groups.is_empty() {
+            crate::autowiki::custom::sync_groups_in_store(
+                &self.store,
+                &setup.groups,
+                self.runner().harness,
+            );
+        }
         let pages = self.pages();
         let owed = self.owed();
+        let has_unanswered = pages
+            .iter()
+            .any(|p| p.archived.is_none() && !p.unanswered.is_empty());
         let (merged, processed) = if rebuild {
             let from = saved.processed.map_or_else(|| commit.clone(), |p| p.commit);
             let merged = Merged {
@@ -46,7 +56,7 @@ impl Run {
             let processed = saved.processed.ok_or(End::Elsewhere)?;
             let texts = texts(&pages, &processed.commit);
             let done = texts.iter().all(|(_, text)| text.baseline == commit);
-            if processed.commit == commit && done && owed.is_empty() {
+            if processed.commit == commit && done && owed.is_empty() && !has_unanswered {
                 return Err(End::Nothing);
             }
             let merged = self.gather(&texts, &processed, &held.copy)?;

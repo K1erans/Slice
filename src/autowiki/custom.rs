@@ -9,7 +9,7 @@ use rune::Tx;
 use slice_core::harness::Harness;
 use slice_core::wiki::plan::Planned;
 use slice_core::wiki::proposal::{self, Change, Edits};
-use slice_core::wiki::setup::{self, DefaultId, Note, Setup, WIKI_SETUP_PATH};
+use slice_core::wiki::setup::{self, DefaultId, Group, Note, Setup, WIKI_SETUP_PATH};
 use slice_core::wiki::{
     Offered, Origin, Page, PageId, Proposal, Question, QuestionState, Signed, Text, Written,
     link_name,
@@ -77,12 +77,27 @@ pub struct RepoSetupWork {
     pub canned: Option<crate::github::Result<Fetched>>,
 }
 
+impl RepoSetupWork {
+    /// Whether `.github/slice-wiki.yml` should be fetched for `commit` given `current` state:
+    /// true when never read, when the last read failed (`Error`), or when the default branch moved.
+    pub fn needs_refresh(&self, commit: Option<&str>, current: &RepoSetup) -> bool {
+        let unchanged = commit.is_some()
+            && self.last_commit.as_deref() == commit
+            && !matches!(current, RepoSetup::Unread | RepoSetup::Error(_));
+        !unchanged
+    }
+}
+
 #[cfg(test)]
 impl RepoSetupWork {
     pub fn set_reading_for_test(&mut self, result: crate::github::Result<Fetched>) {
         let (send, recv) = mpsc::channel();
         let _ = send.send(result);
         self.reading = Some(recv);
+    }
+
+    pub fn set_last_commit_for_test(&mut self, commit: Option<&str>) {
+        self.last_commit = commit.map(str::to_owned);
     }
 }
 
@@ -137,12 +152,20 @@ pub fn refresh_repo_setup(s: &mut State, tx: &mut Tx) {
     tx.request_poll();
 }
 
-/// Refreshes `.github/slice-wiki.yml` only when the default branch moved to a new commit or it has never been read.
+/// Refreshes `.github/slice-wiki.yml` when AutoWiki is open or active and the default branch moved to a new commit,
+/// it has never been read, or the last read failed.
 pub fn refresh_repo_setup_for_head(s: &mut State, commit: Option<&str>, tx: &mut Tx) {
-    let unchanged = commit.is_some()
-        && s.autowiki.repo_setup_work.last_commit.as_deref() == commit
-        && !matches!(s.autowiki.repo_setup, RepoSetup::Unread);
-    if unchanged {
+    let relevant = s.route == crate::state::Route::AutoWiki
+        || !s.autowiki.pages.is_empty()
+        || super::update::active(s);
+    if !relevant {
+        return;
+    }
+    if !s
+        .autowiki
+        .repo_setup_work
+        .needs_refresh(commit, &s.autowiki.repo_setup)
+    {
         return;
     }
     if let Some(sha) = commit {
@@ -266,18 +289,27 @@ pub fn approve_repo_setup(s: &mut State, tx: &mut Tx) {
     s.autowiki.updates.settings = super::update::Settings::of(&eff);
     s.autowiki.updates.repo_setup_state.approved_setup = Some(hash.clone());
     s.autowiki.updates.repo_setup_state.dismissed_setup = None;
+    let groups = eff.groups.clone();
+    let tool = active_harness(s);
     s.autowiki.repo_setup = RepoSetup::Approved {
         read,
         setup,
         hash: hash.clone(),
     };
     if s.autowiki.store().is_some() {
+        let sync_pages = !s.autowiki.pages.is_empty() && !groups.is_empty();
         s.autowiki.change_beside(move |store| {
             store.approve_repo_setup(&hash, &yaml)?;
+            if sync_pages {
+                sync_groups_in_store(store, &groups, tool);
+            }
             Ok(Some("Using the repository's AutoWiki setup".into()))
         });
         tx.request_poll();
     } else {
+        if !s.autowiki.pages.is_empty() && !groups.is_empty() {
+            sync_groups_in_memory(&mut s.autowiki.pages, &groups, tool);
+        }
         s.toast("Using the repository's AutoWiki setup", false, tx);
     }
 }
@@ -613,13 +645,21 @@ pub fn add_custom_question(
                         _ => false,
                     });
                     if !has {
-                        page.questions.push(Question::Own(q));
+                        page.questions.push(Question::Own(q.clone()));
+                        if !page
+                            .unanswered
+                            .iter()
+                            .any(|old| old.eq_ignore_ascii_case(&q))
+                        {
+                            page.unanswered.push(q);
+                        }
                     }
                     true
                 }),
             },
             Slot::default(),
         );
+        s.autowiki.updates.work.dirty = true;
         s.toast(format!("Added question to {name}"), false, tx);
         tx.request_poll();
     } else if !s.autowiki.pages.is_empty() {
@@ -631,16 +671,9 @@ pub fn add_custom_question(
             .map(|p| p.order.saturating_add(1))
             .max()
             .unwrap_or(0);
-        let commit = s
-            .autowiki
-            .updates
-            .processed
-            .as_ref()
-            .map(|p| p.commit.clone())
-            .unwrap_or_default();
         let origin = Origin::AutoWiki(Written {
             prs: Vec::new(),
-            commit,
+            commit: String::new(),
             tool: active_harness(s),
             model: None,
         });
@@ -650,11 +683,13 @@ pub fn add_custom_question(
             summary: "Added custom question".into(),
         };
         let page = Page {
-            questions: vec![Question::Own(question)],
+            questions: vec![Question::Own(question.clone())],
+            unanswered: vec![question],
             ..Page::new(new_id(), &group, order, text, by, origin)
         };
         s.autowiki
             .start(Ask::Create(Box::new(page)), Slot::default());
+        s.autowiki.updates.work.dirty = true;
         s.toast(format!("Added page {title}"), false, tx);
         tx.request_poll();
     } else {
@@ -698,6 +733,8 @@ pub fn remove_custom_question(s: &mut State, title: &str, question: &str, tx: &m
                     Question::Own(text) => !text.trim().eq_ignore_ascii_case(&q_drop),
                     Question::Default(_) => true,
                 });
+                page.unanswered
+                    .retain(|old| !old.trim().eq_ignore_ascii_case(&q_drop));
                 if page.questions.len() == before {
                     return false;
                 }
@@ -851,19 +888,193 @@ fn norm_words(text: &str) -> String {
 }
 
 /// Copies questions, instructions and settings from `source` into this repository's setup, leaving project notes behind.
+/// Also applies copied custom questions onto existing pages (or creates missing custom pages) and queues them for answers.
 pub fn copy_setup_from(s: &mut State, source: &Setup, from_name: &str, tx: &mut Tx) {
     let copied = setup::copy_from(&s.autowiki.updates.device_setup, source);
+    let groups = copied.groups.clone();
+    let tool = active_harness(s);
     let label = from_name.to_owned();
-    mutate_device_setup(
-        s,
-        tx,
-        Some(format!(
-            "Copied setup from {label} (kept this repository's notes)"
-        )),
-        move |setup| {
-            *setup = copied.clone();
-        },
-    );
+    let sync_pages = !s.autowiki.pages.is_empty() && !groups.is_empty();
+    s.autowiki.updates.device_setup = copied.clone();
+    recompute_effective(s);
+    if s.autowiki.store().is_some() {
+        let toast = format!("Copied setup from {label} (kept this repository's notes)");
+        s.autowiki.change_beside(move |store| {
+            store.change_setup(|setup| *setup = copied.clone())?;
+            if sync_pages {
+                sync_groups_in_store(store, &groups, tool);
+            }
+            Ok(Some(toast))
+        });
+        s.autowiki.updates.work.dirty = true;
+        tx.request_poll();
+    } else {
+        if sync_pages {
+            sync_groups_in_memory(&mut s.autowiki.pages, &groups, tool);
+        }
+        s.autowiki.updates.work.dirty = true;
+        s.toast(
+            format!("Copied setup from {label} (kept this repository's notes)"),
+            false,
+            tx,
+        );
+    }
+}
+
+/// Applies custom sections/pages from `groups` onto `store`'s pages: attaches any missing questions to existing
+/// pages and creates missing custom pages, queueing every newly added question in `page.unanswered`.
+pub fn sync_groups_in_store(store: &Store, groups: &[Group], tool: Harness) {
+    let (pages, _) = store.load(Vec::new());
+    if pages.is_empty() {
+        return;
+    }
+    let at = now();
+    let by = Signed {
+        name: "AutoWiki".into(),
+        initials: "A".into(),
+        at,
+    };
+    let mut orders: BTreeMap<String, u32> = BTreeMap::new();
+    for p in &pages {
+        let next = p.order.saturating_add(1);
+        orders
+            .entry(p.group.clone())
+            .and_modify(|cur| *cur = (*cur).max(next))
+            .or_insert(next);
+    }
+    for group in groups {
+        let g = group.name.trim();
+        if g.is_empty() {
+            continue;
+        }
+        for own in &group.pages {
+            let title = own.title.trim();
+            if title.is_empty() || own.questions.is_empty() {
+                continue;
+            }
+            let key = link_name(title);
+            if let Some(existing) = pages
+                .iter()
+                .find(|p| p.archived.is_none() && link_name(p.title()) == key)
+            {
+                let qs = own.questions.clone();
+                let _ = store.revisit(existing.id, |page| {
+                    for q in &qs {
+                        let has = page.questions.iter().any(|old| match old {
+                            Question::Own(text) => text.eq_ignore_ascii_case(q),
+                            _ => false,
+                        });
+                        if !has {
+                            page.questions.push(Question::Own(q.clone()));
+                            if !page
+                                .unanswered
+                                .iter()
+                                .any(|old| old.eq_ignore_ascii_case(q))
+                            {
+                                page.unanswered.push(q.clone());
+                            }
+                        }
+                    }
+                });
+            } else {
+                let order = *orders.entry(g.to_owned()).or_insert(0);
+                *orders.get_mut(g).unwrap() = order.saturating_add(1);
+                let page =
+                    placeholder_custom_page(g, order, title, &own.questions, by.clone(), tool);
+                let _ = store.create(&page);
+            }
+        }
+    }
+}
+
+fn sync_groups_in_memory(pages: &mut Vec<Page>, groups: &[Group], tool: Harness) {
+    if pages.is_empty() {
+        return;
+    }
+    let by = Signed {
+        name: "AutoWiki".into(),
+        initials: "A".into(),
+        at: now(),
+    };
+    for group in groups {
+        let g = group.name.trim();
+        if g.is_empty() {
+            continue;
+        }
+        for own in &group.pages {
+            let title = own.title.trim();
+            if title.is_empty() || own.questions.is_empty() {
+                continue;
+            }
+            let key = link_name(title);
+            if let Some(existing) = pages
+                .iter_mut()
+                .find(|p| p.archived.is_none() && link_name(p.title()) == key)
+            {
+                for q in &own.questions {
+                    let has = existing.questions.iter().any(|old| match old {
+                        Question::Own(text) => text.eq_ignore_ascii_case(q),
+                        _ => false,
+                    });
+                    if !has {
+                        existing.questions.push(Question::Own(q.clone()));
+                        if !existing
+                            .unanswered
+                            .iter()
+                            .any(|old| old.eq_ignore_ascii_case(q))
+                        {
+                            existing.unanswered.push(q.clone());
+                        }
+                    }
+                }
+            } else {
+                let order = pages
+                    .iter()
+                    .filter(|p| p.group == g)
+                    .map(|p| p.order.saturating_add(1))
+                    .max()
+                    .unwrap_or(0);
+                pages.push(placeholder_custom_page(
+                    g,
+                    order,
+                    title,
+                    &own.questions,
+                    by.clone(),
+                    tool,
+                ));
+            }
+        }
+    }
+}
+
+fn placeholder_custom_page(
+    group: &str,
+    order: u32,
+    title: &str,
+    questions: &[String],
+    by: Signed,
+    tool: Harness,
+) -> Page {
+    let origin = Origin::AutoWiki(Written {
+        prs: Vec::new(),
+        commit: String::new(),
+        tool,
+        model: None,
+    });
+    let body = questions
+        .iter()
+        .map(|q| format!("AutoWiki will answer \"{q}\" on the next update.\n"))
+        .collect::<String>();
+    let text = Text {
+        title: title.to_owned(),
+        body,
+        summary: "Added custom question".into(),
+    };
+    Page {
+        questions: questions.iter().cloned().map(Question::Own).collect(),
+        unanswered: questions.to_vec(),
+        ..Page::new(new_id(), group, order, text, by, origin)
+    }
 }
 
 /// Lists other repositories on this computer that have a readable AutoWiki setup.

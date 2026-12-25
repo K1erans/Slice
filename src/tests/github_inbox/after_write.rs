@@ -178,6 +178,18 @@ const DETAIL: [&str; 5] = [
 fn only_its_pr(opened: Opened) {
     let mut rt = opened.rt;
     connect(&mut rt);
+    idle(&mut rt);
+    // The files answer once GraphQL, the comments and the reviews are asked for, so the check after them is last.
+    super::detail::wrap_gh(
+        r#"case "$6" in */files\?*)
+    tries=0
+    while test "$(grep -cE '^PullRequest$|^GET .*(comments|reviews)\?per_page' fixture-calls)" -lt 3; do
+        tries=$((tries + 1))
+        if test $tries -gt 100; then echo "Files read alone" >&2; exit 1; fi
+        sleep 0.05
+    done ;;
+esac"#,
+    );
     let thread = |field| vec!["GET user", field];
     let rest = |write| vec!["GET user", "GET repos/test/project/pulls/42", write];
     let line = github::Inline {
@@ -230,18 +242,18 @@ fn only_its_pr(opened: Opened) {
         rt.update(|s, tx| send(s, 42, action, tx));
         idle(&mut rt);
         assert_eq!(rt.state.github.error, None);
-        // The files, comments and reviews may be read in any order.
-        let paged_in_order = |mut calls: Vec<String>| {
-            let paged = |c: &String| c.ends_with("?per_page=100");
-            let from = calls.iter().position(paged).unwrap();
-            let to = calls.iter().rposition(paged).unwrap();
+        // GraphQL, the files, the comments and the reviews may be read in any order. The check stays last.
+        let reads_in_order = |mut calls: Vec<String>| {
+            let read = |c: &String| c == "PullRequest" || c.ends_with("?per_page=100");
+            let from = calls.iter().position(read).unwrap();
+            let to = calls.iter().rposition(read).unwrap();
             calls[from..=to].sort();
             calls
         };
         let expected = then_list([write, DETAIL.to_vec()].concat());
         assert_eq!(
-            paged_in_order(calls()),
-            paged_in_order(expected.into_iter().map(String::from).collect())
+            reads_in_order(calls()),
+            reads_in_order(expected.into_iter().map(String::from).collect())
         );
         assert_eq!(queue_reads(), 1);
         let live = rt.state.github.live.as_ref().unwrap();

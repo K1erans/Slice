@@ -169,6 +169,23 @@ fn a_commit_github_doesnt_know_yet_reads_both_files_at_the_branch() {
 }
 
 #[test]
+fn a_commit_github_loses_between_the_two_files_reads_both_at_the_branch() {
+    let mut r = rig();
+    r.read();
+    // The branch moved on to a commit with both files. The ref still names c2, which lacks the rules.
+    push(&r.fake, "c2", &[RULES_PATH, SETTINGS_PATH]);
+    r.fake.route(
+        "GET",
+        &contents(RULES_PATH, "c2"),
+        404,
+        json!({"message": "Not Found"}),
+    );
+    r.fake
+        .route("GET", &contents(SETTINGS_PATH, "c2"), 404, no_commit("c2"));
+    assert_eq!(r.found(), (true, true));
+}
+
+#[test]
 fn a_deleted_file_is_missing_from_the_next_poll_and_found_when_restored() {
     for path in [RULES_PATH, SETTINGS_PATH] {
         let there = (path == RULES_PATH, path == SETTINGS_PATH);

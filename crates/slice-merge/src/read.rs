@@ -132,12 +132,15 @@ impl Reader {
             .ok_or_else(|| Error::Decode(format!("{repo} has no default branch")))?
             .to_string();
         let mut tip = Tip::Unread;
-        let rules = self
-            .file(gh, auth, repo, &default_branch, &mut tip, RULES_PATH)?
-            .map_or(RulesFile::Missing, |b| rest::rules_file(&b));
-        let settings = self
-            .file(gh, auth, repo, &default_branch, &mut tip, SETTINGS_PATH)?
-            .map_or(SettingsFile::Missing, |b| rest::settings_file(&b));
+        let mut rules = self.file(gh, auth, repo, &default_branch, &mut tip, RULES_PATH)?;
+        let at_tip = matches!(tip, Tip::At(_));
+        let settings = self.file(gh, auth, repo, &default_branch, &mut tip, SETTINGS_PATH)?;
+        // The settings are the branch's then, which may have moved on from the commit the rules were read at.
+        if at_tip && matches!(tip, Tip::Unusable) {
+            rules = self.file(gh, auth, repo, &default_branch, &mut tip, RULES_PATH)?;
+        }
+        let rules = rules.map_or(RulesFile::Missing, |b| rest::rules_file(&b));
+        let settings = settings.map_or(SettingsFile::Missing, |b| rest::settings_file(&b));
         let (list, _) = gh.get_all(
             auth,
             &format!("/repos/{repo}/pulls?state=open&per_page=100"),

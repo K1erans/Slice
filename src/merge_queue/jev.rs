@@ -408,7 +408,7 @@ fn save_bought(path: &Path, scores: &Mutex<Scores>) -> std::io::Result<()> {
     if unsaved.is_empty() {
         return Ok(());
     }
-    let mut saved = Scores::load(path);
+    let mut saved = Scores::read(path)?;
     for (id, score) in &unsaved {
         saved.insert(id.clone(), *score);
     }
@@ -439,19 +439,26 @@ impl Scores {
     /// The scores saved at `path`; empty when there are none or the file can't be read. Entries that aren't a score
     /// in 0..=1 are skipped.
     pub(super) fn load(path: &Path) -> Scores {
+        Self::read(path).unwrap_or_default()
+    }
+
+    /// The same, with an error when the file is there but can't be read, so a save doesn't replace it.
+    fn read(path: &Path) -> std::io::Result<Scores> {
         let mut out = Scores::default();
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return out;
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
         };
-        let Ok(entries) = serde_json::from_str::<Vec<(String, f64)>>(&text) else {
-            return out;
+        let Ok(entries) = serde_json::from_slice::<Vec<(String, f64)>>(&bytes) else {
+            return Ok(out);
         };
         for (key, score) in entries {
             if (0.0..=1.0).contains(&score) {
                 out.insert(key, score);
             }
         }
-        out
+        Ok(out)
     }
 
     pub(super) fn get(&self, key: &str) -> Option<f64> {

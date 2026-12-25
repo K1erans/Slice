@@ -178,6 +178,28 @@ fn a_leftover_job_keeps_what_another_saved() {
     assert!((0..8).all(|i| back.get(&format!("job {i}")) == Some(0.5)));
 }
 
+/// A scores file that can't be read is left as it is: replacing it would drop what it holds.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cant_be_read_isnt_replaced() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(SCORES_FILE);
+    save_one(&path, "first", 0.2);
+    let mode = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    if std::fs::read(&path).is_ok() {
+        return; // Root reads anything.
+    }
+    let scores = Mutex::new(Scores::default());
+    lock(&scores).buy("second".into(), 0.9);
+    assert!(save_bought(&path, &scores).is_err());
+    mode(0o600);
+    save_bought(&path, &scores).unwrap();
+    let back = Scores::load(&path);
+    assert_eq!((back.get("first"), back.get("second")), (Some(0.2), Some(0.9)));
+}
+
 /// A save that fails loses nothing: the next one writes its scores too, beside what another job saved meanwhile.
 #[test]
 fn a_failed_save_goes_with_the_next_one() {

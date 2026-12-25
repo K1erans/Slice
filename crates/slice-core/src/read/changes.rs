@@ -194,7 +194,12 @@ fn digest_entry(
         return Ok((None, false));
     }
     let mut reader = match fs::File::open(file) {
-        Ok(reader) => reader,
+        Ok(reader) => {
+            // BLAKE3 hashes 64 KiB pieces much faster than the 8 KiB that `copy` reads by itself.
+            // Smaller files go without: with musl, allocating a buffer can cost more than it saves.
+            let large = metadata.len() > patches::FILE_BYTES as u64;
+            std::io::BufReader::with_capacity(if large { 64 * 1024 } else { 0 }, reader)
+        }
         Err(e) if allow_unreadable && e.kind() == std::io::ErrorKind::PermissionDenied => {
             let modified = metadata.modified().map_err(error)?;
             stamp.update(format!("unreadable {} {modified:?}", metadata.len()).as_bytes());

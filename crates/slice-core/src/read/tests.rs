@@ -243,6 +243,37 @@ fn large_files_do_not_hide_paths_or_late_edits() {
 }
 
 #[test]
+fn a_file_is_hashed_whole_whatever_part_of_it_is_previewed() {
+    let repo = Repo::new();
+    let file = repo.root.join("file");
+    let sizes = [8 * 1024, 64 * 1024, patches::FILE_BYTES]
+        .into_iter()
+        .flat_map(|size| [size - 1, size, size + 1]);
+    for size in [0, 1, 2 * patches::FILE_BYTES + 1].into_iter().chain(sizes) {
+        // The pattern doesn't line up with any read size, so a lost or repeated piece shows.
+        let content: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        fs::write(&file, &content).unwrap();
+        let mut expected = blake3::Hasher::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&file).unwrap().permissions().mode();
+            expected.update(&mode.to_le_bytes());
+        }
+        expected.update(blake3::hash(&content).as_bytes());
+        for budget in [0, 1, 100, 64 * 1024 - 1, 64 * 1024, patches::TOTAL_BYTES] {
+            let mut stamp = blake3::Hasher::new();
+            let preview = changes::digest_file(&repo.root, "file", &mut stamp, budget).unwrap();
+            assert_eq!(stamp.finalize(), expected.finalize(), "{size} {budget}");
+            // One byte over the limit tells a cut preview from a whole one.
+            let end = size.min(patches::FILE_BYTES.min(budget) + 1);
+            let shown = (budget != 0).then_some(&content[..end]);
+            assert!(preview.as_deref() == shown, "{size} {budget}");
+        }
+    }
+}
+
+#[test]
 fn branch_divergence_and_destination_changes_are_visible_from_a_subfolder() {
     let repo = Repo::new();
     repo.git(&["commit", "--allow-empty", "-m", "base"]);

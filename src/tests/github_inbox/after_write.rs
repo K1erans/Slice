@@ -61,6 +61,12 @@ pair!(
     moved_since
 );
 
+pair!(
+    a_base_changed_since_the_reload_waits_for_its_files,
+    a_base_changed_since_the_reload_waits_for_its_files_on_a_remote_repository,
+    base_changed
+);
+
 /// The calls since the last [`forget`], without the merge queue's own background reads.
 fn calls() -> Vec<String> {
     let log = fs::read_to_string("fixture-calls").unwrap_or_default();
@@ -543,4 +549,44 @@ fn moved_since(opened: Opened) {
     assert_eq!(sha(&rt).as_deref(), Some("def"));
     assert_eq!(rt.state.github.error, None);
     assert_eq!(lists(), 2);
+}
+
+/// The list shows another base before the files are read against it: the PR keeps the base its files belong to, which
+/// a write is checked against, until both are read.
+fn base_changed(opened: Opened) {
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    idle(&mut rt);
+    fs::write("hold-PullRequests", "").unwrap();
+    forget();
+    resolve(&mut rt);
+    let mut moved = pr_42();
+    moved["baseRefName"] = json!("release");
+    gql(
+        "PullRequests",
+        json!({"data": {"repository": {"pullRequests": {"nodes": [moved]}}}}),
+    );
+    settle(&mut rt);
+    // The list in flight holds the old reply: a second write drops it, and the next one shows the new base.
+    resolve(&mut rt);
+    settle(&mut rt);
+    detail(|pr| pr["baseRefName"] = json!("release"));
+    let meta = json!({"number": 42, "head": {"sha": "abc"}, "base": {"ref": "release"}, "state": "open"});
+    fs::create_dir_all("rest").unwrap();
+    fs::write("rest/repos_test_project_pulls_42.json", meta.to_string()).unwrap();
+    fs::write("hold-PullRequest", "").unwrap();
+    fs::remove_file("hold-PullRequests").unwrap();
+    let details = || calls().iter().filter(|c| *c == "PullRequest").count();
+    let until = Instant::now() + Duration::from_secs(10);
+    while details() < 3 {
+        assert!(Instant::now() < until, "stuck waiting for the new files");
+        std::thread::sleep(Duration::from_millis(5));
+        rt.frame(0.01);
+    }
+    let base = |rt: &Runtime<State>| rt.state.github.live.as_ref().unwrap().prs[0].base.clone();
+    assert_eq!(base(&rt), "main");
+    fs::remove_file("hold-PullRequest").unwrap();
+    idle(&mut rt);
+    assert_eq!(base(&rt), "release");
+    assert_eq!(rt.state.github.error, None);
 }

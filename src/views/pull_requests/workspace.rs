@@ -530,7 +530,12 @@ fn keep_detail(s: &mut State, mut prs: Vec<PullRequest>, now: f64, on_page: bool
                 row.check_runs = old.check_runs.clone();
                 row.readiness = old.readiness.clone();
                 row.threads = old.threads.clone();
-                (&row.head_sha, &row.base) != (&old.head_sha, &old.base)
+                let moved = (&row.head_sha, &row.base) != (&old.head_sha, &old.base);
+                if on_page {
+                    // Until the files are read against the new base, a write is refused, not sent for the old ones.
+                    row.base = old.base.clone();
+                }
+                moved
             }
             None => {
                 prs.push(old.clone());

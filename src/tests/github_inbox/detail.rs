@@ -31,7 +31,7 @@ fn fixture(name: &str, body: fn()) {
 
 /// Puts `before` (shell, with the endpoint in `$6`) in front of the fixture `gh`, and logs each call's start and
 /// end to `calls`.
-fn wrap_gh(before: &str) {
+pub(super) fn wrap_gh(before: &str) {
     fs::rename("gh", "gh-fixture").unwrap();
     script(
         Path::new("gh"),
@@ -42,26 +42,26 @@ fn wrap_gh(before: &str) {
 }
 
 /// The calls logged since the last look, in order.
-fn calls() -> Vec<String> {
+pub(super) fn calls() -> Vec<String> {
     let log = fs::read_to_string("calls").unwrap_or_default();
     let _ = fs::remove_file("calls");
     log.lines().map(String::from).collect()
 }
 
-fn rest_path(endpoint: &str, extension: &str) -> String {
+pub(super) fn rest_path(endpoint: &str, extension: &str) -> String {
     format!(
         "rest/{}.{extension}",
         endpoint.replace(['/', '?', '='], "_")
     )
 }
 
-fn rest(endpoint: &str, reply: &Value) {
+pub(super) fn rest(endpoint: &str, reply: &Value) {
     fs::create_dir_all("rest").unwrap();
     fs::write(rest_path(endpoint, "json"), reply.to_string()).unwrap();
 }
 
 /// Makes the read of `endpoint` fail with `error`.
-fn fail(endpoint: &str, error: &str) {
+pub(super) fn fail(endpoint: &str, error: &str) {
     fs::create_dir_all("rest").unwrap();
     fs::write(rest_path(endpoint, "err"), error).unwrap();
 }

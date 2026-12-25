@@ -216,6 +216,7 @@ fn read(root: &Path, command: &[&str], tail: &[&str]) -> Result<Vec<FileDiff>> {
         }
         files.push(FileDiff {
             path: path.into(),
+            previous: status.starts_with('R').then(|| first.into()),
             unified,
             blob: None,
             head: None,
@@ -326,6 +327,7 @@ pub(super) fn added(path: &str, bytes: Option<&[u8]>, budget: &mut usize) -> Fil
     *budget -= size;
     FileDiff {
         path: path.into(),
+        previous: None,
         unified,
         blob: None,
         head: None,

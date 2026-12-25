@@ -9,6 +9,7 @@ const MOVED: &str = "The repository moved. Update origin first.";
 
 fn connect_here() -> github::Result<(github::Repo, Vec<crate::state::PullRequest>)> {
     github::Repo::connect(crate::local::Location::Local(env::current_dir().unwrap()))
+        .map(|(repo, prs, _)| (repo, prs))
 }
 
 /// Runs `name` in the fixture as a child test process.

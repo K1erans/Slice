@@ -43,6 +43,20 @@ fn fixture(dir: &std::path::Path, binary: &str) -> Option<Command> {
     Some(cmd)
 }
 
+/// Standard user and Homebrew folders Finder omits from `PATH`.
+pub fn fallback_bin_dirs(home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home.filter(|h| h.is_absolute()) {
+        dirs.push(home.join(".local/bin"));
+    }
+    dirs.extend(
+        ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+            .into_iter()
+            .map(std::path::PathBuf::from),
+    );
+    dirs
+}
+
 #[cfg(not(test))]
 fn system(binary: &str) -> Option<Command> {
     use std::{env, os::unix::fs::PermissionsExt, path::PathBuf};
@@ -54,13 +68,9 @@ fn system(binary: &str) -> Option<Command> {
     // Finder normally lacks Homebrew and native user installation paths.
     // Keep absolute paths for account-manager wrappers and Node shebangs.
     let cwd = env::current_dir().ok();
-    for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default()).chain([
-        home.join(".local/bin"),
-        "/opt/homebrew/bin".into(),
-        "/usr/local/bin".into(),
-        "/usr/bin".into(),
-        "/bin".into(),
-    ]) {
+    for dir in env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .chain(fallback_bin_dirs(Some(&home)))
+    {
         if !dir.is_absolute() || paths.contains(&dir) {
             continue;
         }

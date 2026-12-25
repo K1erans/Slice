@@ -53,9 +53,12 @@ mod guide_memory;
 mod guide_paired;
 #[path = "guide_pr.rs"]
 mod guide_pr;
+mod merged;
 mod open;
 mod threads;
 mod after_write;
+mod wiki;
+mod wiki_update;
 #[path = "automations_work.rs"] mod automations_work;
 #[path = "automations_engine.rs"] mod automations_engine;
 #[path = "github_inbox/merge_save.rs"] mod merge_save;
@@ -239,6 +242,10 @@ if test "$endpoint" = graphql; then
     else
         op=$(sed -n 's/.*"query":"query \([A-Za-z]*\).*/\1/p' "$body")
         echo "$op" >> fixture-calls
+        # Reads of what merged are logged, and gql/<op>.next/ holds replies for its next calls, each used once.
+        case "$op" in Merged*) printf '%s\n' "$(cat "$body")" >> graphql-merged ;; esac
+        next=$(ls "gql/$op.next" 2>/dev/null | head -n 1)
+        if test -n "$next"; then cat "gql/$op.next/$next"; rm "gql/$op.next/$next"; exit; fi
         if ! test -f "gql/$op.json"; then echo "No fixture reply gql/$op.json" >&2; exit 1; fi
         # gql/<operation>.<n>.json, if there, answers for PR n alone.
         one="gql/$op.$(sed -n 's/.*"n":\([0-9]*\).*/\1/p' "$body").json"
@@ -388,7 +395,7 @@ pub(super) fn connect(rt: &mut Runtime<State>) {
 pub(super) fn settle(rt: &mut Runtime<State>) {
     let until = Instant::now() + Duration::from_secs(60);
     run(rt, 0.15);
-    while rt.state.github.busy() {
+    while rt.state.github.busy() || rt.state.autowiki.busy() {
         assert!(Instant::now() < until, "stuck waiting for {:?}", rt.state.github.progress);
         std::thread::sleep(Duration::from_millis(5));
         // About the time that passed, so a slow reply doesn't outlast the toast it shows.

@@ -3,7 +3,7 @@
 //! approvals, the floor as locked rows), the missing-status warning, and saving: personal rules to this device,
 //! shared rules as a commit or a pull request to the default branch after showing the diff ([`save`]).
 
-pub(super) mod save;
+pub(crate) mod save;
 mod settings;
 pub(super) mod share;
 

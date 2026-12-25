@@ -86,6 +86,12 @@ impl From<Host> for String {
 
 /// How long a request may take: longer than the server's 120-second Git timeout.
 const REQUEST: Duration = Duration::from_secs(150);
+/// How long a single slow Git operation (clone, fetch, push, commit hooks) plus its
+/// surrounding fast checks may take on the server (30-minute slow Git timeout plus slack).
+const SLOW_REQUEST: Duration = Duration::from_secs(35 * 60);
+/// How long a multi-step slow Git request (`Pull`, `CheckOutPr` — fetch, switch, merge)
+/// may take on the server (up to three sequential 30-minute slow Git calls plus slack).
+const MULTI_SLOW_REQUEST: Duration = Duration::from_secs(3 * 30 * 60 + 5 * 60);
 /// How long the server may take to say hello, ssh's own connect included.
 const HELLO: Duration = Duration::from_secs(60);
 /// How long the Slice app on a Mac may take to say hello. A real server mode answers at once;
@@ -96,6 +102,12 @@ const SIGN_IN_WAIT: Duration = Duration::from_secs(16 * 60);
 /// How long past its own limit a job's answer may take to arrive: the host stops the tool at
 /// the limit and then answers.
 const JOB_SLACK: Duration = Duration::from_secs(60);
+/// How long a wiki job's answer may take. A page or a changed page takes the longest: the job that writes it, its reason
+/// check and what that asks once more, each of at most ten minutes and tried twice. A plan and a judge are one such job.
+const WIKI_WAIT: Duration = Duration::from_secs(65 * 60);
+/// How long a clean copy may take. The host asks for the default branch, fetches it and checks it out, each within the
+/// server's Git timeout.
+const COPY_WAIT: Duration = Duration::from_secs(10 * 60);
 /// How long the upload of a server may take.
 const UPLOAD: Duration = Duration::from_secs(600);
 
@@ -162,6 +174,33 @@ fn registry() -> MutexGuard<'static, HashMap<Host, Arc<Client>>> {
     lock(CLIENTS.get_or_init(Default::default))
 }
 
+/// How long the answer to `request` may take.
+fn patience(request: &Request) -> Duration {
+    use slice_core::{Action, worktree::Open};
+    match request {
+        Request::WikiCopy { .. } => COPY_WAIT,
+        Request::Apply {
+            action: Action::Pull,
+            ..
+        }
+        | Request::CheckOutPr { .. } => MULTI_SLOW_REQUEST,
+        Request::Prepare {
+            open: Open::Clone { .. } | Open::Create { .. },
+        }
+        | Request::Apply {
+            action:
+                Action::Commit(_)
+                | Action::Fetch
+                | Action::Push
+                | Action::Publish
+                | Action::PushTag(_),
+            ..
+        }
+        | Request::Push { .. } => SLOW_REQUEST,
+        _ => REQUEST,
+    }
+}
+
 impl Client {
     /// One Client per host per process, shared by the main job, the stats worker and
     /// Review's branch-patch thread.
@@ -170,6 +209,12 @@ impl Client {
             .entry(host.clone())
             .or_insert_with(|| Arc::new(Client::new(host.clone(), Transport::default())))
             .clone()
+    }
+
+    /// A number that only the live connection has, if one is up. What belongs to a connection, like a wiki's clean copy,
+    /// is gone when this changes.
+    pub fn connection_id(&self) -> Option<u64> {
+        self.connection().map(|c| c.id)
     }
 
     /// Whether a live connection is up, for tests that kill the server and must wait until
@@ -217,7 +262,7 @@ impl Client {
     pub fn request(&self, request: Request) -> Result<Response> {
         let lost = || connection::lost(self.host.as_str());
         let connection = self.connection().ok_or_else(lost)?;
-        match connection.call(&request, REQUEST)? {
+        match connection.call(&request, patience(&request))? {
             Response::Error(e) => Err(reply::bounded(e)),
             response => reply::check(&request, response).ok_or_else(|| {
                 connection.garbled();
@@ -248,6 +293,10 @@ impl Client {
                 Duration::from_secs(run.limit_secs).saturating_add(JOB_SLACK),
                 "The connector was cancelled.",
             ),
+            Request::WikiPlan { .. }
+            | Request::WikiPage { .. }
+            | Request::WikiJudge { .. }
+            | Request::WikiRevise { .. } => (WIKI_WAIT, "The job was cancelled."),
             _ => (SIGN_IN_WAIT, "Sign-in cancelled."),
         };
         let deadline = Instant::now() + wait;

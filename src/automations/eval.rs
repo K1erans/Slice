@@ -18,6 +18,8 @@ pub struct Facts<'a> {
     /// takes every file.
     /// `None`: not read yet.
     pub files: Option<&'a [Changed]>,
+    /// Old paths of renamed files at this head, so moving a file out of a watched path still counts.
+    pub moved_from: &'a [String],
     /// Chapter doors a guide assessed for this head, in chapter order. `None`: no guide for this head yet.
     pub assessed: Option<&'a [Option<DoorKind>]>,
     /// The repository's sensitive-path globs (risk tier).
@@ -117,6 +119,7 @@ fn snapshot(facts: &Facts) -> Snapshot {
         body: pr.body.clone(),
         labels: pr.labels.clone(),
         files: facts.files.map(<[Changed]>::to_vec),
+        moved_from: facts.moved_from.to_vec(),
         assessed: facts.assessed.map(<[Option<DoorKind>]>::to_vec),
         viewer: Some(Viewer {
             login: facts.me.to_owned(),

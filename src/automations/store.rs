@@ -137,16 +137,26 @@ pub fn fired_key(rule: &str, pr: u32, head: &str) -> String {
     format!("{rule}|{pr}|{head}")
 }
 
+#[cfg(test)]
 pub fn load_rules(repo_dir: &Path) -> Rules {
-    read(&repo_dir.join(RULES)).unwrap_or_default()
+    try_load_rules(repo_dir).unwrap_or_default()
+}
+
+pub fn try_load_rules(repo_dir: &Path) -> io::Result<Rules> {
+    Ok(try_read(&repo_dir.join(RULES))?.unwrap_or_default())
 }
 
 pub fn save_rules(repo_dir: &Path, rules: &Rules) -> io::Result<()> {
     write(&repo_dir.join(RULES), rules)
 }
 
+#[cfg(test)]
 pub fn load_ledger(repo_dir: &Path) -> Ledger {
-    read(&repo_dir.join(LEDGER)).unwrap_or_default()
+    try_load_ledger(repo_dir).unwrap_or_default()
+}
+
+pub fn try_load_ledger(repo_dir: &Path) -> io::Result<Ledger> {
+    Ok(try_read(&repo_dir.join(LEDGER))?.unwrap_or_default())
 }
 
 /// Trims `log` to the newest `LOG_KEEP` before writing.
@@ -191,15 +201,20 @@ fn new_id() -> String {
     format!("{nanos:x}-{:x}-{n:x}", std::process::id())
 }
 
-/// `None` when missing or unreadable. A file that reads but doesn't parse is renamed to `.bad` so it is kept, not
-/// overwritten; any other I/O error (permissions, a disk error) leaves the file alone, so good rules never vanish.
-fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let bytes = fs::read(path).ok()?;
+/// `Ok(None)` when missing or when corrupt and successfully moved aside to `.bad`. Any other I/O error
+/// (permissions, a disk error, or a failed `.bad` rename) returns `Err` and leaves the file alone, so
+/// callers can refuse to overwrite good rules or ledger data.
+fn try_read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     match serde_json::from_slice(&bytes) {
-        Ok(value) => Some(value),
+        Ok(value) => Ok(Some(value)),
         Err(_) => {
-            let _ = fs::rename(path, path.with_extension("json.bad"));
-            None
+            fs::rename(path, path.with_extension("json.bad"))?;
+            Ok(None)
         }
     }
 }

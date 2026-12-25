@@ -15,6 +15,8 @@ mod rest;
 mod save;
 mod snapshots;
 
+pub(super) use snapshots::actor;
+
 /// The most items Slice reads of one list of one pull request (reviews, comments, labels, check runs, statuses), as
 /// the merge App reads them. Past it the list is unknown.
 const MOST_ITEMS: usize = 3000;

@@ -11,7 +11,7 @@ mod conditions;
 mod describe;
 mod editor;
 mod log;
-mod merge;
+pub(crate) mod merge;
 mod preview;
 mod review;
 mod scenes;
@@ -77,6 +77,14 @@ fn ui(s: &State) -> &AutomationsUi {
 
 fn ui_mut(s: &mut State) -> &mut AutomationsUi {
     &mut s.automations_ui
+}
+
+/// Closes any open automation editor after `rules.json` is reloaded from disk so a stale draft
+/// cannot silently overwrite the recovered rules on the next Save.
+pub(crate) fn close_editor(s: &mut State) {
+    s.automations_ui.editor = None;
+    s.automations_ui.deleting = None;
+    s.automations_ui.sensitive = TextEdit::new(engine::rules(s).sensitive.join("\n"));
 }
 
 /// Opens the page with the sensitive paths as saved.

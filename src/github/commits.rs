@@ -36,7 +36,7 @@ pub(super) fn commit_id(sha: &str) -> Result<&str> {
 
 /// Drops control and invisible characters, which could disguise what the text says.
 /// `lines` keeps line breaks and tabs (a description); otherwise they go too (a summary).
-fn clean(text: &str, lines: bool) -> String {
+pub(super) fn clean(text: &str, lines: bool) -> String {
     text.chars()
         .filter(|&c| {
             !(c.is_control() && !(lines && matches!(c, '\n' | '\t')))
@@ -106,6 +106,7 @@ pub(super) fn files(pages: Value, sha: &str) -> Result<Vec<FileDiff>> {
             let mut file =
                 FileDiff::new(&required(f, "filename")?, f["patch"].as_str().unwrap_or(""));
             file.blob = f["sha"].as_str().map(str::to_owned);
+            file.previous = f["previous_filename"].as_str().map(str::to_owned);
             files.push(file);
         }
     }

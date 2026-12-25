@@ -57,6 +57,7 @@ mod merged;
 mod open;
 mod threads;
 mod after_write;
+mod settle_opened;
 mod wiki;
 mod wiki_update;
 #[path = "automations_work.rs"] mod automations_work;

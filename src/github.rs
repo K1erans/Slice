@@ -471,7 +471,7 @@ impl Repo {
     }
 
     /// What GraphQL gives of PR `n`, its head sha and how many files it changes.
-    fn summary_of(&self, n: u32) -> Result<(PullRequest, String, Option<u64>)> {
+    pub fn summary_of(&self, n: u32) -> Result<(PullRequest, String, Option<u64>)> {
         graphql::detail(&read(graphql::DETAIL, self.variables(Some(n)))?, &self.login, n)
     }
 

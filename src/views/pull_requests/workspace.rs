@@ -7,7 +7,7 @@ use super::{PrTab, PullRequestsUi, ReviewKind};
 use crate::github::merged::Head;
 use crate::github::{Action, Method, Repo, Result};
 use crate::local::Location;
-use crate::state::{PrFilter, PrState, PullRequest, State};
+use crate::state::{MergeStatus, PrFilter, PrState, PullRequest, State};
 
 #[derive(Default)]
 pub struct Workspace {
@@ -29,6 +29,8 @@ pub struct Workspace {
     /// The auto-refresh read in flight, with the `runs` it started under.
     tick: Option<(u64, JoinHandle<Result<Fresh>>)>,
     next_tick: Option<f64>,
+    /// The PR just opened while GitHub was still working out whether it can merge, and when to ask again. Asked once.
+    recheck: Option<(u32, f64)>,
     /// The ticks read the list, not the default branch alone.
     ticks_list: bool,
     /// A write reloaded only its PR: the list alone is read as soon as no job runs.
@@ -44,11 +46,18 @@ pub struct Workspace {
 /// Seconds between automatic re-reads while the Pull requests page shows (or an automation or the wiki needs them).
 pub const REFRESH_SECS: f64 = 60.0;
 
-/// An auto-refresh read: the default branch, and unless it was read alone, the open PRs.
-type Fresh = (Option<Head>, Option<Listed>);
+/// How long GitHub gets to work out whether a PR just opened can merge before it is asked again.
+const RECHECK_SECS: f64 = 2.0;
 
-/// The open PRs, and the selected one's detail with its head sha.
-type Listed = (Vec<PullRequest>, Option<(PullRequest, String)>);
+/// An auto-refresh read.
+enum Fresh {
+    /// The default branch alone.
+    Branch(Option<Head>),
+    /// The default branch, the open PRs, and the selected one's detail with its head sha.
+    List(Option<Head>, Vec<PullRequest>, Option<(PullRequest, String)>),
+    /// What GraphQL alone gives of the PR in `recheck`, with its head sha; `None` when the read failed.
+    Recheck(Option<(PullRequest, String)>),
+}
 
 pub const SENDING: &str = "Sending to GitHub…";
 const LOADING: &str = "Loading conversation and files…";
@@ -342,7 +351,12 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             select(s, n, tx);
         }
-        Ok(Reply::Detail(pr, sha)) => apply_detail(s, pr, sha),
+        Ok(Reply::Detail(pr, sha)) => {
+            let n = pr.number;
+            apply_detail(s, pr, sha);
+            let live = s.github.live.as_ref();
+            s.github.recheck = live.is_some_and(|l| unsettled(l, n)).then_some((n, now + RECHECK_SECS));
+        }
         Ok(Reply::Reloaded(pr, sha)) => {
             let (n, open) = (pr.number, matches!(pr.state, PrState::Open | PrState::Draft));
             apply_detail(s, pr, sha);
@@ -486,17 +500,21 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             return false;
         }
         let (runs, job) = g.tick.take().unwrap();
-        let result = job.join().unwrap_or_else(|_| Err("GitHub worker stopped.".into()));
+        let result = job.join().unwrap_or_else(|_| {
+            // Perhaps `recheck`'s own read, which must not start over and over.
+            g.recheck = None;
+            Err("GitHub worker stopped.".into())
+        });
         if runs != g.runs {
             tx.wake_at(now + 0.05);
             return false;
         }
         match result {
-            Ok((head, None)) => {
+            Ok(Fresh::Branch(head)) => {
                 s.github.stale = None;
                 head_read(s, head, tx);
             }
-            Ok((head, Some((prs, detail)))) => {
+            Ok(Fresh::List(head, prs, detail)) => {
                 match detail {
                     Some(detail) => merge(s, prs, detail, now),
                     None => keep_detail(s, prs, now, on_page),
@@ -509,6 +527,12 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     && let Some(n) = super::listed(s, live.filter).first().map(|p| p.number)
                 {
                     select(s, Some(n), tx);
+                }
+            }
+            Ok(Fresh::Recheck(read)) => {
+                s.github.recheck = None;
+                if let Some((pr, sha)) = read {
+                    settled(s, pr, &sha);
                 }
             }
             Err(_) => {
@@ -524,6 +548,7 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let due = *g.next_tick.get_or_insert((g.loaded_at + REFRESH_SECS).max(now));
     if now < due && (!g.list_due || g.busy()) {
         tx.wake_at(due);
+        recheck(s, now, tx);
         return false;
     }
     g.next_tick = Some(now + REFRESH_SECS);
@@ -538,15 +563,65 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         g.runs,
         std::thread::spawn(move || {
             if !list {
-                return Ok((repo.head()?, None));
+                return Ok(Fresh::Branch(repo.head()?));
             }
             let (prs, head) = repo.list()?;
             let detail = selected.map(|n| repo.detail(n)).transpose()?;
-            Ok((head, Some((prs, detail))))
+            Ok(Fresh::List(head, prs, detail))
         }),
     ));
     tx.wake_at(now + 0.05);
     false
+}
+
+/// PR `n` is selected, loaded and open, and GitHub hadn't worked out yet whether it can merge. Closed and merged PRs
+/// can stay that way for good.
+fn unsettled(live: &Live, n: u32) -> bool {
+    live.selected == Some(n)
+        && live.sha.is_some()
+        && live.prs.iter().any(|p| {
+            p.number == n
+                && matches!(p.state, PrState::Open | PrState::Draft)
+                && p.readiness.as_ref().is_some_and(|r| r.status == MergeStatus::Unknown)
+        })
+}
+
+/// Between two ticks, asks GitHub once more about the PR in `recheck`, on its page only and once no job runs. It runs
+/// as a tick does: a user's job that overtakes it drops its answer, and it is then asked again if still needed.
+fn recheck(s: &mut State, now: f64, tx: &mut Tx) {
+    let g = &mut s.github;
+    let Some((n, due)) = g.recheck else { return };
+    if g.busy() || !matches!(s.route, crate::state::Route::PullRequests(_)) {
+        return;
+    }
+    if now < due {
+        tx.wake_at(due);
+        return;
+    }
+    let Some(live) = g.live.as_ref().filter(|l| unsettled(l, n)) else {
+        g.recheck = None;
+        return;
+    };
+    let repo = live.repo.clone();
+    let read = move || Ok(Fresh::Recheck(repo.summary_of(n).ok().map(|(pr, sha, _)| (pr, sha))));
+    g.tick = Some((g.runs, std::thread::spawn(read)));
+    tx.wake_at(now + 0.05);
+}
+
+/// Takes the merge state and the checks from `pr`, read without its files, for the revision on screen only. Anything
+/// else that changed waits for the next tick, which reads the files too.
+fn settled(s: &mut State, pr: PullRequest, sha: &str) {
+    if let Some(l) = &mut s.github.live
+        && l.selected == Some(pr.number)
+        && l.sha.as_deref() == Some(sha)
+        && l.read_base == pr.base
+        && let Some(row) = l.prs.iter_mut().find(|p| p.number == pr.number)
+        && row.state == pr.state
+    {
+        row.readiness = pr.readiness;
+        row.checks = pr.checks;
+        row.check_runs = pr.check_runs;
+    }
 }
 
 /// Replace the open-PR rows keyed by number, keeping the selected PR when it left the list,

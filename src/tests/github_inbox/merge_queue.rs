@@ -1906,8 +1906,8 @@ fn personal_jev_merge_base(opened: Opened) {
     .unwrap();
     for tip in ["babe000", "babe001"] {
         fs::write(
-            format!("rest/repos_test_project_compare_{tip}...abc1234_per_page_1.json"),
-            json!({"merge_base_commit": {"sha": "f0rk000"}}).to_string(),
+            format!("rest/repos_test_project_compare_{tip}...abc1234_per_page_1&page_2.json"),
+            json!({"merge_base_commit": {"sha": "f0rk000"}, "commits": [], "files": []}).to_string(),
         )
         .unwrap();
         // At the base branch's tip (another pull request merged since) the file reads differently.
@@ -1962,7 +1962,7 @@ fn on_base(mut p: Value, sha: &str) -> Value {
 
 /// Makes GitHub's compare of `base...head` answer `err` (`None`: answer the merge base ba5e000).
 fn compare_fails_with(base: &str, head: &str, err: Option<&str>) {
-    let path = format!("rest/repos_test_project_compare_{base}...{head}_per_page_1.err");
+    let path = format!("rest/repos_test_project_compare_{base}...{head}_per_page_1&page_2.err");
     match err {
         Some(err) => fs::write(path, err).unwrap(),
         None => _ = fs::remove_file(path),

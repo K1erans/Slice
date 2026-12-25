@@ -563,6 +563,12 @@ fn a_rename_without_a_patch_has_an_empty_one_and_a_binary_none() {
 fn the_merge_base_is_compares_else_the_base_commit() {
     let reply = json!({"merge_base_commit": {"sha": "f0rk000"}});
     assert_eq!(merge_base(&reply, "babe000"), "f0rk000");
+    // Page 2 when the head is 0 or 1 commits ahead: nothing left to list, and still the merge base.
+    for (status, ahead) in [("identical", 0), ("ahead", 1)] {
+        let reply = json!({"status": status, "ahead_by": ahead, "total_commits": ahead,
+            "merge_base_commit": {"sha": "f0rk000"}, "commits": [], "files": []});
+        assert_eq!(merge_base(&reply, "babe000"), "f0rk000");
+    }
     for none in [
         json!({}),
         json!({"merge_base_commit": {"sha": "  "}}),

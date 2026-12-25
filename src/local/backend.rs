@@ -506,19 +506,23 @@ impl Location {
 }
 
 /// The remembered repositories, in order. An entry that doesn't parse, or a remote one
-/// whose path isn't absolute, is skipped so the rest still load.
-pub fn parse_repositories(bytes: &[u8]) -> Vec<Location> {
-    let Ok(entries) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) else {
-        return Vec::new();
-    };
-    entries
+/// whose path isn't absolute, is skipped so the rest still load. Returns `Err` when the
+/// JSON itself is invalid (such as a truncated file).
+pub fn parse_repositories_strict(bytes: &[u8]) -> std::result::Result<Vec<Location>, serde_json::Error> {
+    let entries = serde_json::from_slice::<Vec<serde_json::Value>>(bytes)?;
+    Ok(entries
         .into_iter()
         .filter_map(|entry| serde_json::from_value(entry).ok())
         .filter(|location| match location {
             Location::Local(_) => true,
             Location::Remote { path, .. } => path.is_absolute(),
         })
-        .collect()
+        .collect())
+}
+
+#[cfg(test)]
+pub fn parse_repositories(bytes: &[u8]) -> Vec<Location> {
+    parse_repositories_strict(bytes).unwrap_or_default()
 }
 
 pub fn repositories_json<'a>(

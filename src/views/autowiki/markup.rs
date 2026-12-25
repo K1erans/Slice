@@ -95,8 +95,11 @@ pub fn parse(src: &str) -> Vec<Block> {
             while i < lines.len() && !lines[i].trim().is_empty() {
                 match list_marker(lines[i]) {
                     Some((depth, marker, rest)) => items.push(Item { depth, marker, text: rest.to_owned() }),
-                    // A wrapped line continues the item above.
+                    // A wrapped line continues the item above unless it starts another block.
                     None => {
+                        if starts_block(&lines, i) {
+                            break;
+                        }
                         if let Some(last) = items.last_mut() {
                             last.text.push(' ');
                             last.text.push_str(lines[i].trim());
@@ -110,10 +113,7 @@ pub fn parse(src: &str) -> Vec<Block> {
             let mut parts = Vec::new();
             while i < lines.len() {
                 let l = lines[i].trim();
-                if l.is_empty() || l.starts_with("```") || heading(l).is_some() || l.starts_with('>') || list_marker(lines[i]).is_some() || is_rule(l) {
-                    break;
-                }
-                if l.starts_with('|') && lines.get(i + 1).is_some_and(|n| is_table_rule(n.trim())) {
+                if starts_block(&lines, i) || list_marker(lines[i]).is_some() {
                     break;
                 }
                 parts.push(l.to_owned());
@@ -123,6 +123,16 @@ pub fn parse(src: &str) -> Vec<Block> {
         }
     }
     out
+}
+
+fn starts_block(lines: &[&str], i: usize) -> bool {
+    let l = lines[i].trim();
+    l.is_empty()
+        || l.starts_with("```")
+        || heading(l).is_some()
+        || l.starts_with('>')
+        || is_rule(l)
+        || (l.starts_with('|') && lines.get(i + 1).is_some_and(|n| is_table_rule(n.trim())))
 }
 
 fn heading(t: &str) -> Option<(u8, &str)> {

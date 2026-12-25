@@ -299,6 +299,22 @@ fn letter_keys_do_nothing_while_typing() {
     assert_eq!(rt.state.autowiki_ui.mode, Mode::Read);
 }
 
+#[test]
+fn a_fence_or_heading_right_after_a_list_item_is_its_own_block() {
+    let blocks = markup::parse("1. Install:\n```sh\npnpm i\n\npnpm dev\n```\n\n## Next\n");
+    let heading = blocks
+        .iter()
+        .any(|b| matches!(b, markup::Block::Heading { text, .. } if text == "Next"));
+    let code = blocks
+        .iter()
+        .any(|b| matches!(b, markup::Block::Code { lang, lines } if lang == "sh" && lines.len() == 3));
+    let under = markup::parse("- item\n## Next\n");
+    let under_ok = under
+        .iter()
+        .any(|b| matches!(b, markup::Block::Heading { .. }));
+    assert!(heading && code && under_ok, "fence: {blocks:#?}\nheading: {under:#?}");
+}
+
 #[path = "tests/saved.rs"]
 mod saved;
 

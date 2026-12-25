@@ -9,7 +9,7 @@ use std::path::Path;
 use std::{sync::atomic::AtomicBool, time::Duration};
 
 mod process;
-pub use process::{FAILED, run, run_opening_browser, spawn};
+pub use process::{FAILED, fallback_bin_dirs, run, run_opening_browser, spawn};
 
 /// How long a status check may take.
 pub const CHECK: Duration = Duration::from_secs(20);

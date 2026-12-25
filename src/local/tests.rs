@@ -745,3 +745,31 @@ fn a_lost_connection_is_reported_once_after_a_failed_write() {
     assert_eq!(rt.state.local.error.as_deref(), Some("Lost connection to fake-lost-once."));
     assert!(rt.state.is_local(), "the last snapshot stays");
 }
+
+#[test]
+fn corrupt_repositories_file_is_moved_aside_not_silently_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repositories.json");
+    fs::write(&path, "{ not json").unwrap();
+    let (paths, blocked) = super::load_repositories(&path);
+    assert!(paths.is_empty());
+    assert!(!blocked);
+    assert!(!path.exists());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("repositories.json.bad")).unwrap(),
+        "{ not json"
+    );
+}
+
+#[test]
+fn unreadable_repositories_file_blocks_writes_and_stays_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repositories.json");
+    // A directory at the file path produces an I/O error regardless of process privileges.
+    fs::create_dir(&path).unwrap();
+    let (paths, blocked) = super::load_repositories(&path);
+    assert!(paths.is_empty());
+    assert!(blocked);
+    assert!(path.is_dir());
+    assert!(!dir.path().join("repositories.json.bad").exists());
+}

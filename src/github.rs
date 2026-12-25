@@ -142,8 +142,65 @@ fn run(mut cmd: Command, input: Option<Value>) -> Result<String> {
     String::from_utf8(out.stdout).map_err(|e| e.to_string())
 }
 
+fn gh_command() -> Command {
+    gh_command_with(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// Resolves `gh` on `path_env` first, then the standard user and Homebrew folders Finder omits
+/// (`slice_core::harness::fallback_bin_dirs`), and passes the extended `PATH` without clearing
+/// the rest of the environment.
+fn gh_command_with(
+    path_env: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Command {
+    use std::path::PathBuf;
+    let home = home.map(PathBuf::from);
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for dir in std::env::split_paths(path_env.unwrap_or_default())
+        .chain(slice_core::harness::fallback_bin_dirs(home.as_deref()))
+    {
+        if !dir.is_absolute() || paths.contains(&dir) {
+            continue;
+        }
+        paths.push(dir);
+    }
+    let exe = paths.iter().map(|dir| dir.join("gh")).find(|p| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            if !p.metadata().is_ok_and(|m| m.is_file()) {
+                return false;
+            }
+            let Ok(c_path) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+                return false;
+            };
+            unsafe extern "C" {
+                fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            const X_OK: std::ffi::c_int = 1;
+            // SAFETY: `c_path` is a NUL-terminated path and `access` only queries permissions.
+            unsafe { access(c_path.as_ptr(), X_OK) == 0 }
+        }
+        #[cfg(not(unix))]
+        {
+            p.is_file()
+        }
+    });
+    let mut cmd = match exe {
+        Some(path) => Command::new(path),
+        None => Command::new("gh"),
+    };
+    if let Ok(joined) = std::env::join_paths(&paths) {
+        cmd.env("PATH", joined);
+    }
+    cmd
+}
+
 fn api(method: &str, endpoint: &str, body: Option<Value>, pages: bool) -> Result<Value> {
-    let mut cmd = Command::new("gh");
+    let mut cmd = gh_command();
     cmd.args(["api", "--hostname", "github.com", "--method", method, endpoint]);
     if pages {
         cmd.args(["--paginate", "--slurp"]);
@@ -187,6 +244,7 @@ fn files(endpoint: &str) -> Result<Vec<FileDiff>> {
         .map(|f| {
             let mut file = FileDiff::new(&required(f, "filename")?, f["patch"].as_str().unwrap_or(""));
             file.blob = f["sha"].as_str().map(str::to_owned);
+            file.previous = f["previous_filename"].as_str().map(str::to_owned);
             Ok(file)
         })
         .collect()
@@ -874,5 +932,52 @@ mod tests {
             body,
             json!({"body":"@file\ntext","path":"a b.rs","commit_id":"a1","line":6,"side":"LEFT","start_line":4,"start_side":"LEFT"})
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_falls_back_to_user_and_homebrew_paths_after_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let local_bin = home.join(".local/bin");
+        let path_bin = tmp.path().join("path-bin");
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&path_bin).unwrap();
+        std::fs::create_dir_all(&empty).unwrap();
+        let make_gh = |dir: &std::path::Path| {
+            let p = dir.join("gh");
+            std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let fallback_gh = make_gh(&local_bin);
+        let cmd = gh_command_with(Some(empty.as_os_str()), Some(home.as_os_str()));
+        assert_eq!(cmd.get_program(), fallback_gh.as_os_str());
+        let env_path = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .and_then(|(_, v)| v)
+            .expect("extended PATH");
+        let dirs: Vec<std::path::PathBuf> = std::env::split_paths(env_path).collect();
+        assert!(dirs.contains(&local_bin));
+        assert!(dirs.contains(&std::path::PathBuf::from("/opt/homebrew/bin")));
+        let path_gh = make_gh(&path_bin);
+        let cmd = gh_command_with(Some(path_bin.as_os_str()), Some(home.as_os_str()));
+        assert_eq!(cmd.get_program(), path_gh.as_os_str(), "PATH wins over fallback");
+        // A file with no execute bits is unconditionally rejected in favor of fallback_gh.
+        std::fs::set_permissions(&path_gh, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let cmd = gh_command_with(Some(path_bin.as_os_str()), Some(home.as_os_str()));
+        assert_eq!(cmd.get_program(), fallback_gh.as_os_str());
+        // A file executable only by others (0641) is skipped whenever the OS refuses execution.
+        std::fs::set_permissions(&path_gh, std::fs::Permissions::from_mode(0o641)).unwrap();
+        let can_exec = Command::new(&path_gh).output().is_ok();
+        let cmd = gh_command_with(Some(path_bin.as_os_str()), Some(home.as_os_str()));
+        if can_exec {
+            assert_eq!(cmd.get_program(), path_gh.as_os_str());
+        } else {
+            assert_eq!(cmd.get_program(), fallback_gh.as_os_str());
+        }
     }
 }

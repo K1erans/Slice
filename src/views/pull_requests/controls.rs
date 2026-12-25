@@ -257,9 +257,9 @@ pub(super) fn error(message: &str) -> El {
         .selectable(true)
 }
 
-pub(super) fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
+pub(crate) fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let g = &s.github;
-    if g.live.is_none() {
+    if g.live.is_none() && !matches!(s.route, crate::state::Route::Branch(_)) {
         crate::views::branch::pr_dialog(s, s.current_branch, k, layer);
     }
     if let Some(progress) = g.progress

@@ -111,14 +111,18 @@ pub fn apply(t: &Target, action: &Action) -> Result<()> {
             super::worktree::push_destination(root, remote)?;
             let tag = format!("refs/tags/{name}");
             execute(&["check-ref-format", &tag])?;
-            execute(&[
-                "push",
-                "--no-follow-tags",
-                "--recurse-submodules=no",
-                "--",
-                remote,
-                &format!("{tag}:{tag}"),
-            ])
+            super::command::git_slow(
+                root,
+                &[
+                    "push",
+                    "--no-follow-tags",
+                    "--recurse-submodules=no",
+                    "--",
+                    remote,
+                    &format!("{tag}:{tag}"),
+                ],
+            )
+            .map(|_| ())
         }
         Action::DeleteTag(name) => execute(&["tag", "-d", "--", name]),
         Action::Resolve(file) => resolution::stage(root, file),

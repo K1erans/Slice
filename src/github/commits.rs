@@ -106,6 +106,7 @@ pub(super) fn files(pages: Value, sha: &str) -> Result<Vec<FileDiff>> {
             let mut file =
                 FileDiff::new(&required(f, "filename")?, f["patch"].as_str().unwrap_or(""));
             file.blob = f["sha"].as_str().map(str::to_owned);
+            file.previous = f["previous_filename"].as_str().map(str::to_owned);
             files.push(file);
         }
     }

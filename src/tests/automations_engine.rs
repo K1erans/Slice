@@ -1338,3 +1338,113 @@ fn before_wiki(opened: Opened) {
     wait(&mut rt, "the run to finish", |s| done(s) == 1);
     fs::remove_file("changed").unwrap();
 }
+
+one!(old_paths_of_renamed_files_count, old_paths);
+
+fn old_paths(opened: Opened) {
+    use crate::automations::risk::Tier;
+    let mut rt = opened.rt;
+    let fake = Fake::install(&mut rt);
+    let files = "rest/repos_test_project_pulls_42_files_per_page_100.json";
+    fs::create_dir_all("rest").unwrap();
+    // Control: the file edited in place.
+    fs::write(
+        files,
+        r#"[[{"filename":"src/auth/a.rs","status":"modified","patch":"@@ -1 +1 @@\n-old\n+new"}]]"#,
+    )
+    .unwrap();
+    connect(&mut rt);
+    let never = || vec![Condition::NeverTouches(vec!["src/auth/**".into()])];
+    rt.update(|s, _| {
+        let rules = vec![rule("never", Event::Pushed, never())];
+        let sensitive = vec!["**/auth/**".into()];
+        engine::save_rules(
+            s,
+            Rules {
+                rules,
+                sensitive,
+                merge: Vec::new(),
+                shares: Vec::new(),
+            },
+        )
+        .unwrap()
+    });
+    tick(&mut rt);
+    let verdicts = |rt: &mut Runtime<State>| {
+        rt.update(engine::want_files);
+        wait(rt, "changed files", |s| {
+            let head = &s
+                .github
+                .live
+                .as_ref()
+                .unwrap()
+                .prs
+                .iter()
+                .find(|p| p.number == 42)
+                .unwrap()
+                .head_sha;
+            engine::files_for_test(s, 42, head).is_some()
+        });
+        [
+            never(),
+            vec![Condition::ChangedPaths(vec!["src/auth/**".into()])],
+            vec![Condition::RiskTier(vec![Tier::Full])],
+        ]
+        .map(|c| {
+            matches!(
+                engine::preview(&rt.state, &rule("p", Event::Opened, c))[..],
+                [(42, Verdict::Match(_))]
+            )
+        })
+    };
+    assert_eq!(verdicts(&mut rt), [false, true, true], "control: in place");
+    // The push moves the same file out of src/auth.
+    fs::write(
+        files,
+        r#"[[{"filename":"src/util/a.rs","previous_filename":"src/auth/a.rs","status":"renamed","patch":"@@ -1 +1 @@\n-old\n+new"}]]"#,
+    )
+    .unwrap();
+    push(&mut rt);
+    run(&mut rt, 0.5);
+    let got = verdicts(&mut rt);
+    let ran = fake.calls().len();
+    fs::remove_file("changed").unwrap();
+    assert_eq!(
+        (got, ran),
+        ([false, true, true], 0),
+        "[never touches, changed paths, tier Full] match, and runs of the Never touches rule"
+    );
+}
+
+one!(unreadable_automations_files_are_never_overwritten, unreadable_store_files);
+
+fn unreadable_store_files(opened: Opened) {
+    let mut rt = opened.rt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    rt.state.automations.dir = Some(dir.clone());
+    let repo_dir = crate::automations::store::repo_dir(&dir, "test/project");
+    fs::create_dir_all(&repo_dir).unwrap();
+    let rules_path = repo_dir.join("rules.json");
+    let ledger_path = repo_dir.join("ledger.json");
+    // Directories at the file paths produce deterministic I/O errors regardless of process privileges.
+    fs::create_dir(&rules_path).unwrap();
+    fs::create_dir(&ledger_path).unwrap();
+
+    connect(&mut rt);
+    tick(&mut rt);
+    let mut err = Ok(());
+    rt.update(|s, _| err = engine::save_rules(s, Rules::default()));
+    assert!(err.is_err(), "save_rules refuses to overwrite unreadable rules.json");
+    assert!(rules_path.is_dir(), "rules.json stays untouched");
+    assert!(ledger_path.is_dir(), "ledger.json stays untouched");
+    assert!(!repo_dir.join("rules.json.bad").exists());
+    assert!(!repo_dir.join("ledger.json.bad").exists());
+
+    // Once the user moves/removes the unreadable rules.json, saving resumes without reconnecting.
+    fs::remove_dir(&rules_path).unwrap();
+    let mut ok = Err(String::new());
+    rt.update(|s, _| ok = engine::save_rules(s, Rules::default()));
+    assert!(ok.is_ok(), "save_rules resumes after rules.json is cleared: {ok:?}");
+    assert!(rules_path.is_file());
+}

@@ -382,7 +382,7 @@ pub(super) fn connect(rt: &mut Runtime<State>) {
 pub(super) fn settle(rt: &mut Runtime<State>) {
     let until = Instant::now() + Duration::from_secs(60);
     run(rt, 0.15);
-    while rt.state.github.busy() {
+    while rt.state.github.busy() || rt.state.autowiki.busy() {
         assert!(Instant::now() < until, "stuck waiting for {:?}", rt.state.github.progress);
         std::thread::sleep(Duration::from_millis(5));
         // About the time that passed, so a slow reply doesn't outlast the toast it shows.

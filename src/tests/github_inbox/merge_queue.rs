@@ -1452,13 +1452,18 @@ fn use_jev(rt: &mut Runtime<State>, jev: &Fake, key: bool) {
 
 /// Saves `rules` as the viewer's personal merge rules, judges again and waits for any Jev job.
 fn personal_rules(rt: &mut Runtime<State>, rules: Vec<MergeRule>) {
+    start_personal_rules(rt, rules);
+    wait(rt);
+}
+
+/// The same without waiting: a Jev job may be running after it.
+fn start_personal_rules(rt: &mut Runtime<State>, rules: Vec<MergeRule>) {
     rt.update(move |s, _| {
         let mut saved = crate::automations::engine::rules(s).clone();
         saved.merge = rules.clone();
         crate::automations::engine::save_rules(s, saved).unwrap();
         merge_queue::recompute(s);
     });
-    wait(rt);
 }
 
 /// Opens the merge queue page with #42 expanded.
@@ -2188,7 +2193,7 @@ rules:
         "gh: Server Error (HTTP 502)",
     )
     .unwrap();
-    slow_gh("0.05");
+    slow_gh("0.05", "*");
     let mut rt = opened.rt;
     connect(&mut rt);
     let until = Instant::now() + Duration::from_secs(60);
@@ -2246,15 +2251,16 @@ fn worker_panics(opened: Opened) {
     assert_eq!(q(&rt).error, None);
 }
 
-/// From now on each `gh` call takes `secs` longer and logs its start and end to `calls`.
-fn slow_gh(secs: &str) {
+/// From now on each `gh` call logs its start and end to `calls`, and one whose endpoint matches the shell pattern
+/// `slow` takes `secs` longer.
+fn slow_gh(secs: &str, slow: &str) {
     fs::rename("gh", "gh-fixture").unwrap();
     script(
         Path::new("gh"),
         &format!(
             "#!/bin/sh
 echo \"+ $6\" >> calls
-sleep {secs}
+case \"$6\" in {slow}) sleep {secs};; esac
 code=0
 ./gh-fixture \"$@\" || code=$?
 echo \"- $6\" >> calls
@@ -2289,4 +2295,314 @@ fn overlap(calls: &[(bool, String)], watched: impl Fn(&str) -> bool) -> (usize, 
         }
     }
     (count, peak)
+}
+
+// ---------------------------------------------------------------------------
+// Personal Jev reads one pull request's files together.
+
+/// The files [`changes`] makes, as an endpoint pattern for [`slow_gh`].
+const CHANGED: &str = "*/contents/p4*";
+
+/// Pull request `n` at `head` changes `count` files, each adding one line of its own.
+fn changes(n: u32, head: &str, count: usize) {
+    let files = (0..count)
+        .map(|i| {
+            let path = format!("p{n}/f{i}.rs");
+            file_at(&path, head, &format!("a\nfile {n}/{i} at {head}\n"));
+            json!({"filename": path, "status": "modified", "additions": 1, "deletions": 0,
+                "patch": format!("@@ -1 +1,2 @@\n a\n+file {n}/{i} at {head}")})
+        })
+        .collect();
+    changed_files(n, files);
+}
+
+/// GitHub lists `files` as what pull request `n` changes.
+fn changed_files(n: u32, files: Vec<Value>) {
+    if n == 42 {
+        let mut detail = detail_42("main");
+        detail["changed_files"] = json!(files.len());
+        fs::write("rest/repos_test_project_pulls_42.json", detail.to_string()).unwrap();
+        let mut detail: Value =
+            serde_json::from_str(&fs::read_to_string("gql/PullRequest.json").unwrap()).unwrap();
+        detail["data"]["repository"]["pullRequest"]["changedFiles"] = json!(files.len());
+        gql("PullRequest", detail);
+    }
+    fs::write(
+        format!("rest/repos_test_project_pulls_{n}_files_per_page_100.json"),
+        json!([files]).to_string(),
+    )
+    .unwrap();
+}
+
+/// #42 and #43 open, both covered by Backend, #43 at `head_43`.
+fn prs_42_43(head_43: &str) {
+    prs(&[
+        (42, pr(42, "@SHA@", "OPEN", &["backend"], "SUCCESS")),
+        (43, pr(43, head_43, "OPEN", &["backend"], "SUCCESS")),
+    ]);
+}
+
+/// Slice restarts: personal Jev knows only what its scores file holds.
+fn restart_jev(rt: &mut Runtime<State>, jev: &Fake) {
+    let base = jev.base.clone();
+    rt.update(move |s, _| {
+        let jev = &mut s.github.live.as_mut().unwrap().merge.work.jev;
+        *jev = Default::default();
+        jev.base = Some(base.clone());
+        merge_queue::recompute(s);
+    });
+}
+
+fn button(rt: &Runtime<State>, n: u32) -> MergeButton {
+    q(rt).entry(n).unwrap().button()
+}
+
+one!(
+    a_restart_reads_a_pull_requests_files_four_at_a_time_and_asks_jev_nothing,
+    personal_jev_reads_together
+);
+
+/// #42 and #43 change six files each, all scored already. After a restart Slice reads the files again, at most four
+/// at once, asks Jev nothing, and Merge is on.
+fn personal_jev_reads_together(opened: Opened) {
+    fixture(Some(RULES));
+    prs_42_43("4343434");
+    changes(42, "abc1234", 6);
+    changes(43, "4343434", 6);
+    let jev = fake(vec![Reply::Answer(|_| 0.95)]);
+    let mut rt = open(opened);
+    use_jev(&mut rt, &jev, true);
+    personal_rules(&mut rt, vec![jev_rule(&[("makes network calls", 0.7)])]);
+    assert_eq!(asked(&jev).len(), 12);
+    slow_gh("0.5", CHANGED);
+    let start = Instant::now();
+    restart_jev(&mut rt, &jev);
+    assert_ne!(button(&rt, 42), MergeButton::Ready);
+    wait(&mut rt);
+    let took = start.elapsed();
+    let (count, peak) = overlap(&gh_calls(), |e| e.contains("/contents/p4"));
+    println!("restart: Merge on after {took:.1?}, {count} file reads, peak {peak}");
+    assert_eq!(asked(&jev).len(), 12, "every score is saved");
+    for n in [42, 43] {
+        assert_eq!(button(&rt, n), MergeButton::Ready, "#{n}");
+    }
+    assert_eq!(count, 12);
+    assert!((2..=4).contains(&peak), "{peak} at once");
+}
+
+one!(
+    personal_jev_asks_about_files_read_together_in_their_order,
+    personal_jev_order
+);
+
+/// Files with added and removed lines, a rename and a slow first file: Jev is asked about the same chunks in the
+/// order GitHub lists the files, added lines before removed ones, pull request by pull request.
+fn personal_jev_order(opened: Opened) {
+    fixture(Some(RULES));
+    prs_42_43("4343434");
+    changed_files(
+        42,
+        vec![
+            json!({"filename": "p42/both.rs", "status": "modified", "additions": 1, "deletions": 1,
+                "patch": "@@ -1,4 +1,4 @@\n a\n+new\n b\n-old\n c"}),
+            json!({"filename": "p42/now.rs", "previous_filename": "p42/was.rs", "status": "renamed",
+                "additions": 1, "deletions": 1, "patch": "@@ -1,4 +1,4 @@\n d\n+moved in\n e\n-moved out\n f"}),
+            json!({"filename": "p42/last.rs", "status": "added", "additions": 1, "deletions": 0,
+                "patch": "@@ -0,0 +1 @@\n+last"}),
+        ],
+    );
+    file_at("p42/both.rs", "abc1234", "a\nnew\nb\nc\n");
+    file_at("p42/both.rs", "ba5e000", "a\nb\nold\nc\n");
+    file_at("p42/now.rs", "abc1234", "d\nmoved in\ne\nf\n");
+    file_at("p42/was.rs", "ba5e000", "d\ne\nmoved out\nf\n");
+    file_at("p42/last.rs", "abc1234", "last\n");
+    changes(43, "4343434", 2);
+    let jev = fake(vec![Reply::Answer(|_| 0.95)]);
+    let mut rt = open(opened);
+    use_jev(&mut rt, &jev, true);
+    slow_gh("0.3", "*/both.rs*");
+    let statements = ["makes network calls", "is tidy"];
+    personal_rules(&mut rt, vec![jev_rule(&statements.map(|s| (s, 0.7)))]);
+    let of_42 = [
+        "a\nnew\nb\nc",
+        "a\nb\nold\nc",
+        "d\nmoved in\ne\nf",
+        "d\ne\nmoved out\nf",
+        "last",
+    ];
+    let of_43 = ["a\nfile 43/0 at 4343434", "a\nfile 43/1 at 4343434"];
+    let expected: Vec<(String, String)> = [&of_42[..], &of_43[..]]
+        .iter()
+        .flat_map(|codes| {
+            statements.iter().flat_map(|s| {
+                codes
+                    .iter()
+                    .map(move |c| ((*c).to_owned(), format!("The `code` {s}")))
+            })
+        })
+        .collect();
+    assert_eq!(asked(&jev), expected);
+    assert_eq!(button(&rt, 42), MergeButton::Ready);
+}
+
+one!(
+    a_failed_file_read_stops_its_pull_requests_reads_and_no_other,
+    personal_jev_failed_read
+);
+
+/// Only the first of #42's 20 files can be read: only the reads already handed out finish, Jev is asked nothing about
+/// #42, whose step says why, and #43 is scored.
+fn personal_jev_failed_read(opened: Opened) {
+    fixture(Some(RULES));
+    prs_42_43("4343434");
+    changes(42, "abc1234", 20);
+    changes(43, "4343434", 2);
+    for i in 1..20 {
+        let bad = format!("rest/repos_test_project_contents_p42_f{i}.rs_ref_abc1234");
+        fs::remove_file(format!("{bad}.json")).unwrap();
+        fs::write(format!("{bad}.err"), "gh: secondary rate limit (HTTP 403)").unwrap();
+    }
+    let jev = fake(vec![Reply::Answer(|_| 0.95)]);
+    let mut rt = open(opened);
+    use_jev(&mut rt, &jev, true);
+    slow_gh("0.2", CHANGED);
+    personal_rules(&mut rt, vec![jev_rule(&[("makes network calls", 0.7)])]);
+    let (count, _) = overlap(&gh_calls(), |e| e.contains("/contents/p42/"));
+    println!("a failed read: {count} of 20 files read");
+    assert!(count <= 5, "{count} reads after an early failure");
+    let why = reasons_of_steps(&rt, 42);
+    assert!(why[0].contains("secondary rate limit"), "{why:?}");
+    assert_ne!(button(&rt, 42), MergeButton::Ready);
+    assert_eq!(button(&rt, 43), MergeButton::Ready);
+    let codes: Vec<String> = asked(&jev).into_iter().map(|(code, _)| code).collect();
+    assert_eq!(
+        codes,
+        ["a\nfile 43/0 at 4343434", "a\nfile 43/1 at 4343434"]
+    );
+}
+
+one!(
+    a_push_while_files_are_read_never_uses_the_old_heads_scores,
+    personal_jev_push_mid_job
+);
+
+/// #43 is pushed to while a job reads its old head, whose code scores well. The new head's code scores badly: Merge
+/// is never on for it.
+fn personal_jev_push_mid_job(opened: Opened) {
+    fixture(Some(RULES));
+    prs_42_43("4343434");
+    changes(42, "abc1234", 6);
+    changes(43, "4343434", 6);
+    let jev = fake(vec![Reply::Answer(|code| {
+        if code.contains("beefbee") { 0.2 } else { 0.95 }
+    })]);
+    let mut rt = open(opened);
+    use_jev(&mut rt, &jev, true);
+    slow_gh("0.7", CHANGED);
+    start_personal_rules(&mut rt, vec![jev_rule(&[("makes network calls", 0.7)])]);
+    changes(43, "beefbee", 6);
+    prs_42_43("beefbee");
+    refresh_during_job(&mut rt);
+    assert_eq!(q(&rt).entry(43).unwrap().snap.head, "beefbee");
+    until_idle(&mut rt, |rt| assert_ne!(button(rt, 43), MergeButton::Ready));
+    let low = "Your rule Careful: “makes network calls”: p43/f0.rs:1-2 scored 0.2, needs 0.7";
+    assert_eq!(button(&rt, 43), MergeButton::Disabled(low.into()));
+    assert_eq!(button(&rt, 42), MergeButton::Ready);
+    assert_eq!(asked(&jev).len(), 18, "both heads of #43, and #42 once");
+}
+
+one!(
+    a_new_jev_skip_while_files_are_read_drops_what_the_job_read,
+    personal_jev_skip_mid_job
+);
+
+/// The review settings skip each f0.rs, which scores badly, while a job reads it: what that job read is dropped, and
+/// the next one reads the other files.
+fn personal_jev_skip_mid_job(opened: Opened) {
+    fixture(Some(RULES));
+    settings_file(None);
+    prs_42_43("4343434");
+    changes(42, "abc1234", 6);
+    changes(43, "4343434", 6);
+    let jev = fake(vec![Reply::Answer(|code| {
+        if code.contains("/0 at") { 0.2 } else { 0.95 }
+    })]);
+    let mut rt = open(opened);
+    use_jev(&mut rt, &jev, true);
+    slow_gh("0.7", CHANGED);
+    start_personal_rules(&mut rt, vec![jev_rule(&[("makes network calls", 0.7)])]);
+    settings_file(Some("jev:\n  skip: [\"**/f0.rs\"]\n"));
+    refresh_during_job(&mut rt);
+    until_idle(&mut rt, |rt| {
+        for n in [42, 43] {
+            let why = reasons_of_steps(rt, n);
+            assert!(!why.iter().any(|w| w.contains("f0.rs")), "{why:?}");
+        }
+    });
+    for n in [42, 43] {
+        assert_eq!(button(&rt, n), MergeButton::Ready, "#{n}");
+        let rules::JevState::Scored(chunks) = &q(&rt).entry(n).unwrap().snap.jev[0].state else {
+            panic!("#{n} isn't scored");
+        };
+        assert_eq!(chunks.len(), 5, "#{n} without f0.rs");
+    }
+    assert_eq!(asked(&jev).len(), 12, "the scores bought are kept");
+}
+
+one!(
+    a_panicking_file_read_says_so_on_every_pull_request_and_re_run_works,
+    personal_jev_read_panics
+);
+
+/// One file read's panic is the whole job's: both its pull requests say the check stopped, and Re-run scores each.
+fn personal_jev_read_panics(opened: Opened) {
+    fixture(Some(RULES));
+    prs_42_43("4343434");
+    changes(42, "abc1234", 2);
+    changes(43, "4343434", 2);
+    let jev = fake(vec![Reply::Answer(|_| 0.95)]);
+    let mut rt = open(opened);
+    use_jev(&mut rt, &jev, true);
+    personal_rules(&mut rt, vec![jev_rule(&[("makes network calls", 0.7)])]);
+    rt.update(|s, _| {
+        let live = s.github.live.as_mut().unwrap();
+        live.merge.work.jev.job_that_panics();
+    });
+    wait(&mut rt);
+    let stopped = MergeButton::Disabled(
+        "Your rule Careful: Jev couldn't score it. Slice's Jev check stopped. Re-run to try again.".into(),
+    );
+    for n in [42, 43] {
+        assert_eq!(button(&rt, n), stopped, "#{n}");
+    }
+    for n in [42, 43] {
+        rt.update(move |s, _| merge_queue::rerun_jev(s, n));
+        wait(&mut rt);
+        assert_eq!(button(&rt, n), MergeButton::Ready, "#{n}");
+    }
+}
+
+/// Reads the queue again while a personal Jev job runs, which must outlast that read.
+fn refresh_during_job(rt: &mut Runtime<State>) {
+    rt.update(|s, _| merge_queue::refreshed(s));
+    assert!(q(rt).reading());
+    let until = Instant::now() + Duration::from_secs(60);
+    while q(rt).reading() {
+        assert!(Instant::now() < until, "stuck waiting for the queue read");
+        std::thread::sleep(Duration::from_millis(5));
+        rt.frame(0.08);
+    }
+    assert!(q(rt).work.jev.running(43), "the job is still running");
+}
+
+/// Waits as [`wait`] does, with `each` checked on every frame.
+fn until_idle(rt: &mut Runtime<State>, each: impl Fn(&Runtime<State>)) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while q(rt).busy() {
+        assert!(Instant::now() < until, "stuck waiting for the merge queue");
+        each(rt);
+        std::thread::sleep(Duration::from_millis(5));
+        rt.frame(0.08);
+    }
+    each(rt);
 }

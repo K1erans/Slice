@@ -492,6 +492,7 @@ mod scenes;
 mod changes_diff;
 pub(crate) mod guide_engine;
 mod guide_frame;
+mod guide_lines;
 mod ai_tools;
 mod ai_rereview;
 pub(crate) mod ai_ui;

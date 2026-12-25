@@ -589,7 +589,9 @@ pub fn push_inline(out: &mut String, spans: &mut Vec<Span>, src: &str, size: f32
                 continue;
             }
         }
-        let next = rest[1..].find(['`', '*']).map_or(rest.len(), |i| i + 1);
+        // Past the first character, which may be an unmatched marker or several bytes long.
+        let first = rest.chars().next().map_or(0, char::len_utf8);
+        let next = rest[first..].find(['`', '*']).map_or(rest.len(), |i| i + first);
         plain(out, spans, &rest[..next]);
         rest = &rest[next..];
     }
@@ -789,5 +791,21 @@ mod tests {
 
         let s = find_sensitive_files(["db/migrations/0042_x.sql", "src/auth/session.ts", "src/refunds/service.ts"]);
         assert_eq!(s.iter().map(|f| f.reason).collect::<Vec<_>>(), vec!["migration", "auth"]);
+    }
+
+    #[test]
+    fn inline_markdown_takes_text_that_starts_with_a_multi_byte_character() {
+        for (src, want) in [
+            ("Über das", "Über das"),
+            ("“Quoted”", "“Quoted”"),
+            ("🎉 `x` ok", "🎉 x ok"),
+            ("`refund()`—now async", "refund()—now async"),
+            ("**Bold**’s", "Bold’s"),
+            ("*é", "*é"),
+        ] {
+            let (mut out, mut spans) = (String::new(), Vec::new());
+            push_inline(&mut out, &mut spans, src, 13.0, colors().fg, None);
+            assert_eq!(out, want);
+        }
     }
 }

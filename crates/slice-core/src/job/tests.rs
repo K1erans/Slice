@@ -1174,7 +1174,8 @@ fn claude_denies_credential_folders_where_the_environment_moves_them() {
             env.iter()
                 .find(|(k, _)| *k == var)
                 .map(|(_, v)| v.to_string())
-        });
+        })
+        .unwrap();
         let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
         args[at + 1]
             .split(',')
@@ -1185,21 +1186,34 @@ fn claude_denies_credential_folders_where_the_environment_moves_them() {
     assert!(base.contains(&"Read(~/.codex/**)".to_owned()));
     let moved = denied(&[
         ("CLAUDE_CONFIG_DIR", "/home/u/.local/state/claude/"),
-        ("CODEX_HOME", "/srv/codex"),
+        ("CODEX_HOME", "/srv/my codex"),
         ("GH_CONFIG_DIR", "/etc/gh"),
     ]);
     for rule in [
         "Read(//home/u/.local/state/claude/.credentials.json)",
         "Read(//home/u/.local/state/claude/.claude.json)",
-        "Read(//srv/codex/**)",
+        "Read(//srv/my codex/**)",
         "Read(//etc/gh/**)",
     ] {
         assert!(moved.contains(&rule.to_owned()), "{rule} in {moved:?}");
     }
     assert_eq!(moved.len(), base.len() + 4);
-    // A path that can't be written in a rule, or isn't absolute, adds nothing.
-    for dir in ["relative/codex", "/a,Bash(rm:*)", "/a b", "/x)", "/*", ""] {
+    // Relative or empty values add no absolute-path rule.
+    for dir in ["relative/codex", ""] {
         assert_eq!(denied(&[("CODEX_HOME", dir)]), base, "{dir:?}");
+    }
+    // An absolute path that cannot be safely written as a permission rule refuses the job.
+    for dir in [
+        "/a,Bash(rm:*)",
+        "/x)",
+        "/*",
+        "/srv/my codex[1]",
+        "/srv/my codex?",
+    ] {
+        assert!(
+            claude::args(&r, |var| (var == "CODEX_HOME").then(|| dir.to_owned())).is_err(),
+            "{dir:?}"
+        );
     }
 }
 
@@ -1324,7 +1338,7 @@ fn rule_matches(rule: &str, tool: &str, input: &str) -> bool {
 fn policy_rules(policy: Policy, flag: &str) -> Vec<String> {
     let mut r = request(Harness::Claude, Path::new("/repo"));
     r.policy = policy;
-    let args = claude::args(&r, |_| None);
+    let args = claude::args(&r, |_| None).unwrap();
     let at = args.iter().position(|a| a == flag).unwrap();
     args[at + 1].split(',').map(String::from).collect()
 }
@@ -1412,7 +1426,8 @@ fn claude_denies_slices_settings_where_the_environment_moves_them() {
         "SLICE_CONFIG_DIR" => Some("/srv/slice".into()),
         "XDG_CONFIG_HOME" => Some("/home/u/cfg/".into()),
         _ => None,
-    });
+    })
+    .unwrap();
     let at = args.iter().position(|a| a == "--disallowedTools").unwrap();
     let denied: Vec<&str> = args[at + 1].split(',').collect();
     for rule in ["Read(//srv/slice/**)", "Read(//home/u/cfg/slice/**)"] {

@@ -57,6 +57,7 @@ pub(super) fn record(g: &Gathered, trigger: Trigger) -> JobRecord {
         started: unix_now(),
         finished: None,
         key: g.key.clone(),
+        change_key: g.change_key.clone(),
         result: None,
     }
 }
@@ -126,8 +127,9 @@ pub(super) fn store_doors(store: &Store, subject: &Owned, guide: &Guide) {
 }
 
 /// Writes the guide of `i.change` with `i.runner`, blocking until it is written or `cancel` is
-/// set, and records it with `trigger`. A guide already written for the same request is used as
-/// it is. `Ok`: each chapter's assessed door. `Err`: why, in the guide page's words.
+/// set, and records it with `trigger`. A guide already written for the same request, the pull
+/// request's title and description included, is used as it is. `Ok`: each chapter's assessed
+/// door. `Err`: why, in the guide page's words.
 pub(crate) fn guide(
     i: Inputs,
     trigger: &Trigger,
@@ -148,7 +150,7 @@ pub(crate) fn guide(
         i.store.clone(),
     )
     .map_err(failed)?;
-    if let Some(guide) = g.cached.take() {
+    if let Some(guide) = g.cached.take().filter(|_| !g.older_words()) {
         if let Some(store) = &i.store {
             store_doors(store, &g.subject, &guide);
         }

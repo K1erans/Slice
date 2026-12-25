@@ -86,6 +86,8 @@ After the last stop the forward action is **Defend it · n** (opens the quiz). O
 
 On a chapter's last screen **Next without ticking** (Skip in one column) sits beside Reviewed & next. On Explain it with questions left blank, the footer says so ("2 of 2 questions unanswered").
 
+**Title or description changed** (`shell_header::older_words_line`): a connected pull request's guide is kept when only its title or description changed since. A muted line under the header says "This guide was written before the title or description changed." Regenerate writes a new guide and the line goes away. Automations take only a guide written from the same title and description. Scene: `review-guide-pr-older-words`.
+
 **Chapter bar** (`frame/bar.rs`): the picker (a rune-kit `Popover`) lists Briefing, each chapter (door tag, reviewed tick, file count), Everything else, Tests and Defend it. One segment tick per screen; a one-way chapter's three ticks are grouped. Prev / next step stops.
 
 **Pins** (`chapters::pins`): decisions nobody stated, plan deviations and pending carry-over comments that touch a chapter's files are listed under "Pinned to this chapter"; pressing one opens the decision on the Whiteboard tab or the comment on its line. A flagged decision also tags its file header ("Guess · Table removal · lines 1–6").

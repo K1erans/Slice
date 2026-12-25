@@ -287,10 +287,15 @@ fn gather(ask: Ask) -> Result<Gathered, String> {
     let context = backend.context(&ask.root, &ask.branch, &paths, ask.read_plan)?;
     let outgoing = prepare(&subject, &files, &context, &ask.instructions, &ask.runner);
     let key = key_of(&outgoing);
-    let cached = ask
+    let change_key = change_key(&subject, &files, &context, &ask.instructions, &ask.runner);
+    let (cached, cached_key) = ask
         .store
         .as_ref()
-        .and_then(|store| store.cached_guide(&revision, &key));
+        .and_then(|store| match store.cached_guide(&revision, &key) {
+            Some(guide) => Some((guide, key.clone())),
+            None => store.cached_change(&revision, &change_key),
+        })
+        .unzip();
     // Who wrote the cached guide, when an automation did.
     let by = ask
         .store
@@ -307,6 +312,8 @@ fn gather(ask: Ask) -> Result<Gathered, String> {
         read_plan: ask.read_plan,
         outgoing,
         key,
+        change_key,
+        cached_key,
         cwd: ask.root,
         cached,
         by,
@@ -361,6 +368,24 @@ pub(super) fn key_of(o: &Outgoing) -> String {
     )
 }
 
+/// The key of a pull request's guide had its title and description been blank: the same while
+/// only they change. Empty for local changes and a branch, whose requests hold no such words.
+fn change_key(
+    subject: &Owned,
+    files: &[FileDiff],
+    context: &RepoContext,
+    instructions: &str,
+    runner: &Runner,
+) -> String {
+    let mut subject = subject.clone();
+    let Owned::PullRequest { title, body, .. } = &mut subject else {
+        return String::new();
+    };
+    title.clear();
+    body.clear();
+    key_of(&prepare(&subject, files, context, instructions, runner))
+}
+
 /// The local changes' revision: what the patch says, so the same edits are the same guide.
 pub(super) fn content_hash(files: &[FileDiff]) -> String {
     let mut h = blake3::Hasher::new();
@@ -408,6 +433,14 @@ pub(super) fn refreshed(s: &State, gathered: &Gathered) -> Option<Gathered> {
         instructions: instructions.to_owned(),
         read_plan: gathered.read_plan,
         key: key_of(&outgoing),
+        change_key: change_key(
+            &gathered.subject,
+            &gathered.files,
+            &gathered.context,
+            instructions,
+            runner,
+        ),
+        cached_key: None,
         outgoing,
         cwd: gathered.cwd.clone(),
         cached: None,
@@ -442,6 +475,8 @@ pub(super) fn empty_gathered() -> Gathered {
         instructions: String::new(),
         read_plan: false,
         key: key_of(&outgoing),
+        change_key: String::new(),
+        cached_key: None,
         outgoing,
         cwd: PathBuf::new(),
         cached: None,

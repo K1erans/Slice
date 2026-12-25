@@ -2627,7 +2627,8 @@ fn a_repository_archived_between_passes_leaves_nothing_behind_and_unarchived_is_
     assert!(stats.errors.is_empty(), "{:?}", stats.errors);
     assert_eq!(recorded_error(&f), None);
     assert!(f.poller.prs.is_empty() && f.poller.errors.is_empty() && f.poller.woken.is_empty());
-    assert_eq!(f.poller.heads.see(REPO, 1, "h1", i64::MAX), i64::MAX);
+    // Its heads can't move while it's archived: when each was first seen still holds.
+    assert!(f.poller.heads.see(REPO, 1, "h1", i64::MAX) < i64::MAX);
 
     list_archived(&f.fake, false);
     serve(&f.fake, Some(AUTO_APPROVED), &[pr(1).draft()]);

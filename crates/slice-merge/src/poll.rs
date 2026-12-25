@@ -369,7 +369,9 @@ impl Poller {
         // The heads file outlives a restart, `self.installations` doesn't: an installation that can't be listed
         // just after one would take its repositories' records with it.
         if every_listed {
-            self.heads.retain(|r, _| listed.contains_key(r));
+            // An archived repository's heads can't move, so its records still hold once it's unarchived.
+            self.heads
+                .retain(|r, _| listed.contains_key(r) || archived.contains_key(r));
         }
         self.errors
             .retain(|r, _| r == EVERY_REPO || r == HEADS_PLACE || listed.contains_key(r));

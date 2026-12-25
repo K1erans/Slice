@@ -112,11 +112,17 @@ pub(super) fn load_changes(
             .filter(|e| e.unstaged.is_some() && !unreadable.contains(&e.path))
             .map(|e| e.path.clone())
             .collect();
+        let mut budget = TOTAL_BYTES;
         for chunk in paths.chunks(200) {
             let mut tail = Vec::with_capacity(1 + chunk.len());
             tail.push("--");
             tail.extend(chunk.iter().map(String::as_str));
-            for diff in read(root, &["diff", "--ours", "--diff-filter=u"], &tail)? {
+            for mut diff in read(root, &["diff", "--ours", "--diff-filter=u"], &tail)? {
+                if !fits(&diff.unified, budget) {
+                    diff.unified = LARGE.into();
+                } else {
+                    budget -= json_len(&diff.unified);
+                }
                 let entry = by_path
                     .get_mut(&diff.path)
                     .ok_or("The worktree changed. Refresh to try again.")?;

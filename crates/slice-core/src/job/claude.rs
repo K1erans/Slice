@@ -112,8 +112,12 @@ const SETTINGS: &str = r#"{"disableAllHooks":true}"#;
 
 /// The argv for `request`. `env` is the child's environment: a credential folder moved by
 /// `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GH_CONFIG_DIR`, `SLICE_CONFIG_DIR` or `XDG_CONFIG_HOME` is
-/// denied where it is.
-pub(super) fn args(request: &JobRequest, env: impl Fn(&str) -> Option<String>) -> Vec<String> {
+/// denied where it is. Returns `Err` if a configured absolute path cannot be safely represented in
+/// a permission rule, so the job never starts with an unprotected credential folder.
+pub(super) fn args(
+    request: &JobRequest,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Vec<String>, String> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -152,13 +156,17 @@ pub(super) fn args(request: &JobRequest, env: impl Fn(&str) -> Option<String>) -
         ("SLICE_CONFIG_DIR", &["**"]),
         ("XDG_CONFIG_HOME", &["slice/**"]),
     ] {
-        // `//` starts an absolute path in a permission rule. A path with a comma or
-        // parenthesis can't be written in one, so no rule covers it.
-        let Some(dir) = env(var)
-            .filter(|d| d.starts_with('/') && !d.contains([',', '(', ')', '\\', '*', '?', '[', ']', '\n']))
-        else {
+        // `//` starts an absolute path in a permission rule. If an absolute path contains
+        // characters that break rule syntax or glob-match a different folder, refuse the job
+        // instead of starting without a deny rule.
+        let Some(dir) = env(var).filter(|d| d.starts_with('/')) else {
             continue;
         };
+        if dir.contains([',', '(', ')', '\\', '*', '?', '[', ']', '\n']) {
+            return Err(format!(
+                "{var} contains characters that cannot be represented in a Claude permission rule."
+            ));
+        }
         let dir = dir.trim_end_matches('/');
         denied.extend(files.iter().map(|f| format!("Read(/{dir}/{f})")));
     }
@@ -183,7 +191,7 @@ pub(super) fn args(request: &JobRequest, env: impl Fn(&str) -> Option<String>) -
         ]
         .map(String::from),
     );
-    args
+    Ok(args)
 }
 
 pub(super) struct Claude {

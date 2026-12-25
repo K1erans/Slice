@@ -65,6 +65,8 @@ const UNREADABLE_PAUSE: &str = "an unreadable pause file";
 const WAKE_GAP: Duration = Duration::from_secs(2);
 /// How long a merge GitHub refused waits before it is sent again with nothing changed.
 const RETRY_REFUSED: Duration = Duration::from_secs(10 * 60);
+/// What Jev's results say on a pull request from a fork.
+const JEV_FORK: &str = "Jev doesn't score pull requests from forks";
 /// What Jev's results say when the pull request changes more files than GitHub lists.
 const TOO_MANY_FILES: &str = "more changed files than GitHub lists";
 
@@ -510,7 +512,8 @@ impl Poller {
 
     /// Jev's results for the statements of every shared rule that applies and asks Jev; none when no rule asks.
     /// Files the review settings skip are left out. `patches` are the head's changed files and `base` the commit
-    /// their diff starts from. Jev isn't asked while the changed files aren't all known: each statement is Pending,
+    /// their diff starts from. Jev isn't asked about a pull request from a fork, which no rule can merge: each
+    /// statement is Unavailable. Nor is it asked while the changed files aren't all known: each statement is Pending,
     /// or Unreadable when there are more than GitHub lists.
     fn jev_results(
         &self,
@@ -546,8 +549,9 @@ impl Poller {
         if statements.is_empty() {
             return vec![];
         }
-        if snap.files.is_none() {
+        if snap.fork || snap.files.is_none() {
             let state = match snap.too_many_files {
+                _ if snap.fork => JevState::Unavailable(JEV_FORK.into()),
                 true => JevState::Unreadable(TOO_MANY_FILES.into()),
                 false => JevState::Pending,
             };

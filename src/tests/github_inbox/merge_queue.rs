@@ -810,6 +810,28 @@ fn trusted_report(opened: Opened) {
     assert_ne!(q(&rt).entry(42).unwrap().status(), Status::Ready);
 }
 
+one!(
+    a_fork_the_app_doesnt_score_is_blocked_and_says_so,
+    fork_unscored
+);
+
+/// The App doesn't score a pull request from a fork: the queue shows its words, and the fork stays Blocked.
+fn fork_unscored(opened: Opened) {
+    fixture(Some(JEV_RULES));
+    let why = "Jev doesn't score pull requests from forks";
+    let mut p = pr(42, "@SHA@", "OPEN", &["backend"], "SUCCESS");
+    p["isCrossRepository"] = json!(true);
+    let mut unscored = report("abc1234", 0.95, None);
+    unscored.jev[0].state = rules::JevState::Unavailable(why.into());
+    prs(&[(42, with_app_run(p, "slice-merge-kk", &unscored))]);
+    let mut rt = open(opened);
+    assert_eq!(q(&rt).entry(42).unwrap().status(), Status::Blocked);
+    assert_eq!(reasons(&rt, 42), ["Opened from a fork", why]);
+    expand_42(&mut rt);
+    let shown = texts(&rt);
+    assert!(shown.iter().any(|t| t.contains(why)), "{shown:?}");
+}
+
 one!(a_report_for_another_head_waits, report_for_another_head);
 
 /// The App's report is about the previous head: the condition waits on the App again.

@@ -191,9 +191,10 @@ case "$1" in
   push)
     test "$2" = --no-force
     test "$3" = --no-follow-tags
-    test "$4" = --
-    test "$5" = https://github.com/test/project.git
-    exec /usr/bin/git push "$2" "$3" -- ./remote.git "$6" ;;
+    test "$4" = --recurse-submodules=no
+    test "$5" = --
+    test "$6" = https://github.com/test/project.git
+    exec /usr/bin/git push "$2" "$3" "$4" -- ./remote.git "$7" ;;
   fetch)
     shift
     n=$#

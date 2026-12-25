@@ -100,6 +100,9 @@ pub struct Page {
     /// Custom questions added to this page that AutoWiki has not answered yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unanswered: Vec<String>,
+    /// Those of `unanswered` that an edit job was asked about and changed nothing for. They aren't answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tried: Vec<String>,
     /// The default-branch commit the page was last checked against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub baseline: Option<String>,
@@ -294,6 +297,7 @@ impl Page {
             handed_back: None,
             questions: Vec::new(),
             unanswered: Vec::new(),
+            tried: Vec::new(),
             baseline: None,
             lines_at: None,
             sources: BTreeMap::new(),
@@ -305,6 +309,12 @@ impl Page {
         };
         page.push(text, by, origin);
         page
+    }
+
+    /// A custom question waits that no edit job has looked for an answer to.
+    pub fn untried(&self) -> bool {
+        let tried = |q: &String| self.tried.iter().any(|old| old.eq_ignore_ascii_case(q));
+        self.unanswered.iter().any(|q| !tried(q))
     }
 
     /// The page as it reads now.

@@ -277,29 +277,14 @@ impl Run {
             let checks = pages
                 .iter()
                 .filter(|p| p.archived.is_none())
-                .map(|p| {
-                    if !p.unanswered.is_empty() {
-                        PageCheck {
-                            page: p.id,
-                            listed: vec![slice_core::wiki::judge::Why::Added],
-                            check: Check::Change,
-                            reason: format!(
-                                "Answer newly added question(s): {}",
-                                p.unanswered.join(" ")
-                            ),
-                            evidence: String::new(),
-                            anchors: Anchors::default(),
-                        }
-                    } else {
-                        PageCheck {
-                            page: p.id,
-                            listed: Vec::new(),
-                            check: Check::NoChange,
-                            reason: String::new(),
-                            evidence: String::new(),
-                            anchors: Anchors::default(),
-                        }
-                    }
+                // [`Run::include_unanswered`] picks those with a question.
+                .map(|p| PageCheck {
+                    page: p.id,
+                    listed: Vec::new(),
+                    check: Check::NoChange,
+                    reason: String::new(),
+                    evidence: String::new(),
+                    anchors: Anchors::default(),
                 })
                 .collect();
             return Some(Judged {
@@ -312,13 +297,19 @@ impl Run {
     }
 
     /// Ensures every non-archived page with unanswered custom questions is scheduled for change, even after an
-    /// unrelated merge where the judge left it unchanged.
+    /// unrelated merge where the judge left it unchanged. In an update nobody asked for, questions that were all tried
+    /// wait until the changes touch their page.
     fn include_unanswered(&self, plan: &mut Judged) {
         let pages = self.pages();
+        let asked = self.board().record.asked;
         for page in pages
             .iter()
             .filter(|p| p.archived.is_none() && !p.unanswered.is_empty())
         {
+            let touched = |c: &PageCheck| c.page == page.id && !c.listed.is_empty();
+            if !asked && !page.untried() && !plan.pages.iter().any(touched) {
+                continue;
+            }
             let reason = format!(
                 "Answer newly added question(s): {}",
                 page.unanswered.join(" ")
@@ -330,6 +321,8 @@ impl Run {
                         existing.listed.push(slice_core::wiki::judge::Why::Added);
                     }
                     existing.reason = reason;
+                } else if existing.check == Check::Change {
+                    existing.reason = format!("{} {reason}", existing.reason);
                 }
             } else {
                 plan.pages.push(PageCheck {
@@ -674,6 +667,9 @@ impl Run {
             baseline: before.clone(),
             ..PageText::of(&page, &self.pages(), &shared.processed)
         };
+        // Until this job lands, nobody has looked: one that fails or is stopped is tried again.
+        let looks_anew = self.store.revisit(id, |page| page.tried.clear());
+        looks_anew.map_err(|e| failure(not_saved(e)))?;
         let request = |copy: CleanCopy| ReviseRequest {
             copy,
             runner: self.runner(),

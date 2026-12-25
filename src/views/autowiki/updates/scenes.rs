@@ -42,6 +42,14 @@ pub fn scene_nothing_waits(s: &mut State) {
     s.autowiki.pages[1].proposal = None;
 }
 
+/// An update looked for an answer to an added question and changed nothing.
+pub fn scene_tried(s: &mut State) {
+    scene_nothing_waits(s);
+    let page = &mut s.autowiki.pages[1];
+    page.unanswered = vec!["Who may change the ledger?".into()];
+    page.tried = page.unanswered.clone();
+}
+
 /// The repository's inbox isn't connected, so nobody knows what merged.
 pub fn scene_not_connected(s: &mut State) {
     updates(s, |u| u.waiting = None);

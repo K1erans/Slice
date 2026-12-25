@@ -7,11 +7,12 @@ use super::state::compared_from;
 use super::{Block, Merges, Running, Stage, connected, first_unfinished, no_tool, unix};
 use crate::autowiki::first::run::{Stops, not_saved};
 use crate::autowiki::first::{self, ELSEWHERE_EVERY, QUIT_WITHIN, SOON, Threads};
-use crate::autowiki::record::UpdateRecord;
+use crate::autowiki::record::{Outcome, UpdateRecord};
 use crate::autowiki::{Processed, Refusal, Wiki};
 use crate::github::merged::{Head, Since};
 use crate::state::State;
 use rune::Tx;
+use slice_core::wiki::Page;
 use slice_core::wiki::merged::Merged;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, mpsc};
@@ -368,6 +369,12 @@ fn poll_run(s: &mut State, tx: &mut Tx) -> bool {
     updates.work.noticed = None;
     let troubled = updates.work.run_trouble.take();
     let mut say = None;
+    let pages = &s.autowiki.pages;
+    let still_waits = record.pages.iter().any(|p| {
+        let unchanged = matches!(p.outcome, Outcome::Unchanged | Outcome::TurnedDown);
+        let asks = |page: &Page| page.id == p.id && !page.unanswered.is_empty();
+        unchanged && pages.iter().any(asks)
+    });
     match end {
         End::Over => match n {
             Some(n) => {
@@ -375,7 +382,11 @@ fn poll_run(s: &mut State, tx: &mut Tx) -> bool {
                 updates.past.retain(|(other, _)| *other != n);
                 updates.past.insert(0, (n, record));
                 if asked && finished {
-                    say = Some(("The wiki is up to date".to_owned(), false));
+                    let words = match still_waits {
+                        true => "The update is done, but a question still waits for an answer",
+                        false => "The wiki is up to date",
+                    };
+                    say = Some((words.to_owned(), false));
                 }
             }
             None => updates.work.hushed = true,

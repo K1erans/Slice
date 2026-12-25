@@ -735,6 +735,8 @@ pub fn remove_custom_question(s: &mut State, title: &str, question: &str, tx: &m
                 });
                 page.unanswered
                     .retain(|old| !old.trim().eq_ignore_ascii_case(&q_drop));
+                page.tried
+                    .retain(|old| !old.trim().eq_ignore_ascii_case(&q_drop));
                 if page.questions.len() == before {
                     return false;
                 }

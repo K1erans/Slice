@@ -883,7 +883,7 @@ submodules). Keys are `autowiki/…`.
   `autowiki-proposal-several`, `autowiki-proposal-long`, `autowiki-proposal-reject`,
   `autowiki-proposal-edit`, `autowiki-proposal-archive`,
   `autowiki-proposed-page`, `autowiki-proposed-page-rejected`. The list: `autowiki-updates`, and
-  `autowiki-updates-current`, `-not-connected`, `-checking`, `-rebuild-stopped`,
+  `autowiki-updates-current`, `-tried`, `-not-connected`, `-checking`, `-rebuild-stopped`,
   `-due`, `-waiting`, `-running`, `-over-limit`, `-blocked`,
   `-rewritten`, `-rebuild`, `-paused`, `-stopped`, `-empty`, `-failed`,
   `-elsewhere`, `-settings`. Custom setup: `autowiki-custom-questions`,

@@ -777,7 +777,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= crate::accounts::poll(s, now, tx);
     changed |= views::add_repo::poll(s, now, tx);
     changed |= views::settings::poll(s, now, tx);
-    changed |= crate::merge_app::poll(s);
+    changed |= crate::merge_app::poll(s, now, tx);
     if let Some((op, due)) = s.op.clone() {
         if now >= due {
             s.op = None;

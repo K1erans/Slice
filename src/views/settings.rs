@@ -142,6 +142,7 @@ fn done(s: &mut State) {
     s.settings_ui.open_select = None;
     let back = s.settings_ui.back.take().unwrap_or(Route::Changes);
     s.route = back;
+    crate::views::pull_requests::auto_merge::live::app::refreshed(s);
 }
 
 fn set_font_size(s: &mut State, v: Option<f64>) {

@@ -265,7 +265,7 @@ pub fn file_card(s: &State, path: &str, summary: Option<&str>, k: &Kit) -> El {
         .clip_rounded(size::RADIUS_MD)
         .child(header);
     if !folded {
-        bx = bx.child(body(s, fi, f, k));
+        bx = bx.child(kept_body(s, fi, f, k));
     } else if kind == FileKind::Generated {
         bx = bx.child(
             row()
@@ -323,6 +323,25 @@ pub fn select_range(s: &mut State, file: &str, side: Side, start: u32, end: u32,
     let held = drafts::kept(s, Which::Line).unwrap_or_default();
     s.review_ui.chapters.draft_text = focused(TextEdit::new(held));
     show_composer(tx);
+}
+
+/// [`body`], kept between frames until something it draws from changes, so typing a comment
+/// builds only the file it's on. Anything new it reads must join the inputs here, or the page
+/// keeps showing the old lines. A file with a composer or comments is built each time.
+fn kept_body(s: &State, fi: usize, f: &FileDiff, k: &Kit) -> El {
+    let ui = &s.review_ui.chapters;
+    let commented = ui.draft.as_ref().is_some_and(|d| d.file == f.path)
+        || s.review.as_ref().is_some_and(|r| {
+            r.line_comments.iter().any(|c| c.file == f.path) || r.carry_over.iter().any(|e| e.file == f.path)
+        });
+    if commented {
+        return body(s, fi, f, k);
+    }
+    let hover = ui.hover.as_ref().filter(|h| h.0 == f.path).map(|h| (side_tag(h.1), h.2));
+    let drag = s.diff_ui.drag.as_ref().filter(|d| d.scope == scope(&f.path)).map(|d| (side_tag(d.side), d.anchor, d.head));
+    // This page's mode, not the setting: one column is always unified.
+    let inputs = (diff::hunks_version(s, f, diff_mode(s)), hover, drag);
+    rune::memo::region_with(format!("review/file/{fi}/body"), inputs, || body(s, fi, f, k))
 }
 
 fn body(s: &State, fi: usize, f: &FileDiff, k: &Kit) -> El {

@@ -1057,3 +1057,25 @@ exit 1
         assert!(!r.fixture.path().join("signed-in").exists());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn open_remote_clone_loads_the_github_list() {
+    let dir = TempDir::new().unwrap();
+    tool(&dir, "gh", LOGGED_IN);
+    let mut rt = isolated(&dir);
+    click(&mut rt, "welcome/local-only");
+    click(&mut rt, "welcome/continue");
+    click(&mut rt, "welcome/demo");
+    click(&mut rt, "sidebar/settings");
+    click(&mut rt, "settings/account/github/connect");
+    click(&mut rt, "welcome/confirm");
+    click(&mut rt, "settings/account/add-repo");
+    // Control: the Clone tab loads the list by itself.
+    assert_eq!(rt.state.accounts.repos, Repositories::Ready(vec!["octo/repo".into()]));
+    click(&mut rt, "segments/#0/segment2");
+    click(&mut rt, "add-repo/remote-modes/segment1");
+    assert_eq!(rt.state.add_repo_ui.tab, AddTab::Remote);
+    assert_eq!(rt.state.accounts.repos, Repositories::Ready(vec!["octo/repo".into()]));
+    assert!(rt.find("welcome/github/0").is_some());
+}

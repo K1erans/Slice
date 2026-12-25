@@ -90,6 +90,7 @@ pub fn push(expected: &Checkout) -> Result<()> {
             "push",
             "--no-force",
             "--no-follow-tags",
+            "--recurse-submodules=no",
             "--",
             &expected.push,
             &spec,
@@ -537,5 +538,37 @@ mod tests {
         let error = push(&checkout).unwrap_err();
         assert!(error.contains("strange pathname"), "{error}");
         assert!(!pwned.exists());
+    }
+
+    #[test]
+    fn a_push_never_pushes_a_submodule_too() {
+        let lib = Repo::new();
+        lib.git(&["commit", "--allow-empty", "-m", "lib base"]);
+        lib.git(&["config", "receive.denyCurrentBranch", "ignore"]);
+        let remote = Repo::new();
+        remote.git(&["commit", "--allow-empty", "-m", "base"]);
+        let local = Repo::new();
+        let url = |r: &Repo| format!("file://{}", r.root.display());
+        local.git(&["remote", "add", "origin", &url(&remote)]);
+        local.git(&["switch", "-c", "topic"]);
+        local.git(&["submodule", "add", &url(&lib), "lib"]);
+        local.git(&["commit", "-m", "add lib"]);
+        let published = lib.git(&["rev-parse", "main"]);
+        let sub = |args: &[&str]| {
+            let all = [&["-C", "lib", "-c", "user.name=T", "-c", "user.email=t@example.test"], args].concat();
+            local.git(&all)
+        };
+        sub(&["commit", "--allow-empty", "-m", "private lib work"]);
+        local.git(&["commit", "-am", "move lib"]);
+        local.git(&["config", "push.recurseSubmodules", "on-demand"]);
+
+        let checkout = read(&local.root).unwrap();
+        push(&checkout).unwrap();
+        assert_eq!(remote.git(&["rev-parse", "topic"]), checkout.head);
+        assert_eq!(
+            lib.git(&["log", "-1", "--format=%s", "main"]),
+            "lib base",
+            "the submodule's own remote moved from {published}"
+        );
     }
 }

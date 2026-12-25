@@ -221,7 +221,8 @@ pub(super) fn start(tools: &Tools, request: JobRequest) -> Result<Job, JobError>
                         .then(|| std::env::var(var).ok())
                         .flatten()
                 })
-            }),
+            })
+            .map_err(|msg| failed(&msg))?,
             Box::new(claude::Claude::new(&request)),
         ),
         Harness::Codex => (

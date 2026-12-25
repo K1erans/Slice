@@ -480,7 +480,12 @@ pub(super) fn save(s: &mut State, n: u32) {
 fn unsaved(s: &State) -> Option<(u32, Drafts)> {
     let n = s.github.live.as_ref()?.selected?;
     let record = s.prs_ui.records.get(&n)?;
-    let drafts = Drafts::of(&s.prs_ui, pr(s, n)?);
+    let p = pr(s, n)?;
+    if s.prs_ui.line_draft.is_some() && p.files.is_empty() {
+        // Not loaded: the draft's lines can't be read. Nothing was typed since it was saved with them.
+        return None;
+    }
+    let drafts = Drafts::of(&s.prs_ui, p);
     (drafts != record.drafts).then_some((n, drafts))
 }
 

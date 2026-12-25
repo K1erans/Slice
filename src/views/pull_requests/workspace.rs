@@ -1,5 +1,6 @@
 //! Live work stays separate from the sample repository, including selections
-//! and draft comments. Only one operation may be in flight at a time.
+//! and draft comments. Only one operation may be in flight at a time, but opening another PR
+//! replaces the read of one that hasn't loaded yet.
 use rune::{TextEdit, Tx};
 use std::{collections::BTreeSet, thread::JoinHandle};
 
@@ -21,6 +22,11 @@ pub struct Workspace {
     pub error: Option<String>,
     drafts: std::collections::HashMap<u32, PullRequestsUi>,
     job: Option<JoinHandle<Result<Reply>>>,
+    /// The PR `job` only reads to show. Opening another one replaces it; every other job makes that wait.
+    opening: Option<u32>,
+    /// The read of a PR left before it loaded, its answer dropped. One at most: while it and `job` both run, the last
+    /// PR picked waits for either to end.
+    left: Option<JoinHandle<Result<Reply>>>,
     pub progress: Option<&'static str>,
     /// The per-check list under the readiness strip is open.
     pub checks_open: bool,
@@ -145,6 +151,11 @@ impl Workspace {
     pub fn busy(&self) -> bool {
         self.job.is_some()
     }
+
+    /// A job runs that opening another PR or filter can't replace.
+    pub fn held(&self) -> bool {
+        self.busy() && self.opening.is_none()
+    }
     fn start(&mut self, label: &'static str, tx: &mut Tx, work: impl FnOnce() -> Result<Reply> + Send + 'static) {
         if self.busy() {
             return;
@@ -202,13 +213,29 @@ pub fn disconnect(s: &mut State) {
 }
 
 pub fn select(s: &mut State, n: Option<u32>, tx: &mut Tx) {
-    if s.github.busy() {
-        return;
+    let g = &mut s.github;
+    if g.busy() {
+        let Some(reading) = g.opening else { return };
+        let left_runs = running(&g.left);
+        if n == Some(reading) || left_runs && running(&g.job) {
+            return switch(s, n);
+        }
+        let job = g.job.take();
+        if !left_runs {
+            g.left = job;
+        }
+        g.opening = None;
+        g.progress = None;
     }
     let read = s.github.live.as_ref().zip(n).map(|(live, n)| live.read_detail(n));
     switch(s, n);
     let Some(read) = read else { return };
     s.github.start(LOADING, tx, move || read().map(|(pr, sha)| Reply::Detail(pr, sha)));
+    s.github.opening = n;
+}
+
+fn running(read: &Option<JoinHandle<Result<Reply>>>) -> bool {
+    read.as_ref().is_some_and(|read| !read.is_finished())
 }
 
 pub fn filter(s: &mut State, f: PrFilter, tx: &mut Tx) {
@@ -217,7 +244,7 @@ pub fn filter(s: &mut State, f: PrFilter, tx: &mut Tx) {
     if s.github.live.is_some() && matches!(s.route, Route::AutoMerge | Route::Automations | Route::AutoWiki) {
         s.navigate(Route::PullRequests(f));
     }
-    if s.github.busy() {
+    if s.github.held() {
         return;
     }
     s.github.search.clear();
@@ -277,13 +304,22 @@ pub fn send(s: &mut State, n: u32, action: Action, tx: &mut Tx) {
         }
         (sha, live.read_base.clone())
     };
+    // The read of a PR just left ends first, though its answer is dropped: only the auto-refresh runs beside a write.
+    let left = s.github.left.take();
     s.github.start(SENDING, tx, move || {
+        let _ = left.map(JoinHandle::join);
         repo.apply(action, n, &sha, &base).map(|created| Reply::Sent(created, sent))
     });
 }
 
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let Some(job) = &s.github.job else { return false };
+    let picked = s.github.live.as_ref().and_then(|l| l.selected);
+    if s.github.opening.is_some_and(|n| picked != Some(n)) && !(running(&s.github.job) && running(&s.github.left)) {
+        // Another PR was picked meanwhile: neither this one's page nor its error is wanted.
+        select(s, picked, tx);
+        return true;
+    }
     if !job.is_finished() {
         tx.wake_at(now + 0.05);
         return false;
@@ -296,6 +332,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         .join()
         .unwrap_or_else(|_| Err("GitHub worker stopped. Refresh to check the result.".into()));
     s.github.progress = None;
+    s.github.opening = None;
     let result = match result {
         Ok(Reply::Opened(pr, sha)) => {
             opened(s, &pr);
@@ -312,6 +349,8 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 return true;
             }
             s.github.dialog = None;
+            // The new rows have no files, which an unsent line comment is saved with.
+            super::progress::flush(s);
             s.github.refreshed(now);
             if s.github.live.is_none() {
                 s.github.search.clear();
@@ -712,7 +751,7 @@ fn apply_detail(s: &mut State, pr: PullRequest, sha: String) {
 
 /// Open PR `n` by number: select it when listed, otherwise fetch it in any state.
 pub fn open(s: &mut State, n: u32, tx: &mut Tx) {
-    if s.github.busy() {
+    if s.github.held() {
         return;
     }
     let Some(live) = &s.github.live else { return };

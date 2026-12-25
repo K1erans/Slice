@@ -17,7 +17,7 @@ fn a_second_read_of_an_unchanged_repository_costs_only_304s() {
         "creator": {"login": "kk"}, "updated_at": "2026-12-19T02:00:00Z"}]);
     let fake = FakeGithub::start();
     serve(&fake, Some(VALID_RULES), &[reviewed, pr(2)]);
-    // A missing settings file is a 404 each time (GitHub sends no ETag with one), so serve one.
+    // A missing settings file is a 404 for the first reads (GitHub sends no ETag with one), so serve one.
     fake.route(
         "GET",
         "/repos/o/r/contents/.github/slice-review.yml?ref=main",

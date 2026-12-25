@@ -761,3 +761,22 @@ fn a_hand_edited_rule_opens_with_every_rows_values() {
     click(&mut rt, "automations/rule/everything/edit");
     every_row_shows_its_values(&rt, "automation");
 }
+
+#[test]
+fn personal_rules_and_automations_refuse_a_glob_that_never_matches() {
+    let glob = || vec!["migrations/".to_owned()];
+    let mut rt = editor(Draft::Personal, vec![Condition::OnlyTouches(glob())]);
+    let e = save_error(&mut rt);
+    assert!(e.contains("ends with a slash"), "{e}");
+    for kind in [Draft::Personal, Draft::Automation] {
+        for c in [
+            Condition::ChangedPaths(glob()),
+            Condition::BaseBranch("release/".into()),
+            Condition::BranchPattern("{a,b}/*".into()),
+        ] {
+            let mut rt = editor(kind, vec![c.clone()]);
+            let error = save_error(&mut rt);
+            assert!(error.contains("glob `"), "{kind:?} {c:?}: {error:?}");
+        }
+    }
+}

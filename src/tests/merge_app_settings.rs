@@ -225,7 +225,7 @@ fn a_bad_server_or_owner_says_why_and_create_does_nothing() {
     rt.click("settings/merge-app/owner");
     run(&mut rt, 0.1);
     type_text(&mut rt, "-acme");
-    let owner_error = "A GitHub account name has only letters, digits and -, at most 39.";
+    let owner_error = "A GitHub account name has only letters, digits, - and _, at most 39.";
     assert!(shows(&rt, owner_error));
     rt.update(|s, _| s.settings_ui.merge_app.owner = TextEdit::new("a".repeat(40)));
     run(&mut rt, 0.1);

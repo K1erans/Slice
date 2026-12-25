@@ -695,3 +695,27 @@ fn a_rerun_starts_the_tour_and_the_patches_afresh() {
         "no patch open on new results"
     );
 }
+
+#[test]
+fn commits_reads_again_after_a_new_commit() {
+    let repo = changed_repo();
+    repo.git(&["switch", "-c", "topic"]);
+    repo.git(&["commit", "-m", "First on topic", "a.rs"]);
+    let fake = Fake::new();
+    let mut rt = tools_tab(&repo, &fake);
+    press(&mut rt, "tools/method/commits");
+    wait(&mut rt, "the commits", |rt| shows(rt, "First on topic"));
+
+    repo.git(&["commit", "-m", "Second on topic", "b.rs"]);
+    rt.update(crate::local::refresh);
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.local.target.as_ref().unwrap().head,
+        repo.git(&["rev-parse", "HEAD"]).trim(),
+        "Slice saw the commit"
+    );
+    wait(&mut rt, "the new commit without pressing again", |rt| {
+        shows(rt, "Second on topic")
+    });
+    assert!(!shows(&rt, "Loading commits"));
+}

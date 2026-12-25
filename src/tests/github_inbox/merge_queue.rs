@@ -1906,8 +1906,8 @@ fn personal_jev_merge_base(opened: Opened) {
     .unwrap();
     for tip in ["babe000", "babe001"] {
         fs::write(
-            format!("rest/repos_test_project_compare_{tip}...abc1234_per_page_1.json"),
-            json!({"merge_base_commit": {"sha": "f0rk000"}}).to_string(),
+            format!("rest/repos_test_project_compare_{tip}...abc1234_per_page_1&page_2.json"),
+            json!({"merge_base_commit": {"sha": "f0rk000"}, "commits": [], "files": []}).to_string(),
         )
         .unwrap();
         // At the base branch's tip (another pull request merged since) the file reads differently.
@@ -1962,7 +1962,7 @@ fn on_base(mut p: Value, sha: &str) -> Value {
 
 /// Makes GitHub's compare of `base...head` answer `err` (`None`: answer the merge base ba5e000).
 fn compare_fails_with(base: &str, head: &str, err: Option<&str>) {
-    let path = format!("rest/repos_test_project_compare_{base}...{head}_per_page_1.err");
+    let path = format!("rest/repos_test_project_compare_{base}...{head}_per_page_1&page_2.err");
     match err {
         Some(err) => fs::write(path, err).unwrap(),
         None => _ = fs::remove_file(path),
@@ -2116,4 +2116,177 @@ fn personal_jev_app_owned(opened: Opened) {
     tick(&mut rt);
     assert_eq!(reasons_of_steps(&rt, 42), ["Checked by the merge App"]);
     assert!(rt.find("queue/jev/42/Mine/rerun").is_none());
+}
+
+one!(
+    a_queue_read_shares_its_pull_requests_between_four_workers,
+    shared_between_workers
+);
+
+/// 20 pull requests: the workers find what reading them one at a time finds, with at most four `gh` calls at once, and
+/// a failed read leaves only its own pull request waiting.
+fn shared_between_workers(opened: Opened) {
+    fixture(Some(
+        "version: 1
+rules:
+  - name: One file
+    mode: ask
+    approvals: 0
+    when:
+      only_touches: [\"test.rs\"]
+",
+    ));
+    let head = |n: u32| match n {
+        42 => "abc1234".to_owned(),
+        n => format!("{n:07}"),
+    };
+    let many: Vec<(u32, Value)> = (42..62)
+        .map(|n| {
+            let mut p = on_base(pr(n, &head(n), "OPEN", &[], "SUCCESS"), "ba5e111");
+            let run = json!({"__typename": "CheckRun", "databaseId": n, "name": "Slice merge", "status": "COMPLETED",
+                "conclusion": "NEUTRAL", "title": "Ready", "summary": "Ready", "isRequired": false,
+                "checkSuite": {"databaseId": 9, "app": {"databaseId": 15368, "slug": "slice-merge-kk"}}});
+            // Every third door status is from ann, who doesn't maintain.
+            let poster = if n % 3 == 0 { "ann" } else { "kk" };
+            let door = json!({"__typename": "StatusContext", "context": "Slice / door", "state": "SUCCESS",
+                "description": "Two-way door", "createdAt": "2026-12-01T10:00:00Z", "isRequired": false,
+                "creator": {"__typename": "User", "login": poster}});
+            p["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .extend([run, door]);
+            let text = rules::app_report::write(&report(&head(n), 0.95, None));
+            fs::write(
+                format!("rest/repos_test_project_check-runs_{n}.json"),
+                json!({"id": n, "output": {"text": text}}).to_string(),
+            )
+            .unwrap();
+            // GitHub has no time yet for every other head.
+            let suites = if n % 2 == 0 { json!([]) } else { json!([{"created_at": "2026-12-01T09:00:00Z"}]) };
+            fs::write(
+                format!("rest/repos_test_project_commits_{}_check-suites_per_page_100.json", head(n)),
+                json!({"check_suites": suites}).to_string(),
+            )
+            .unwrap();
+            (n, p)
+        })
+        .collect();
+    prs(&many);
+    gql(
+        "ForcePushes",
+        json!({"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": []}}}}}),
+    );
+    for (login, role) in [("kk", "maintain"), ("ann", "write")] {
+        fs::write(
+            format!("rest/repos_test_project_collaborators_{login}_permission.json"),
+            json!({"permission": "write", "role_name": role}).to_string(),
+        )
+        .unwrap();
+    }
+    fs::write(
+        "rest/repos_test_project_pulls_45_files_per_page_100.err",
+        "gh: Server Error (HTTP 502)",
+    )
+    .unwrap();
+    slow_gh("0.05");
+    let mut rt = opened.rt;
+    connect(&mut rt);
+    let until = Instant::now() + Duration::from_secs(60);
+    while q(&rt).busy() {
+        assert!(Instant::now() < until, "stuck waiting for the merge queue");
+        std::thread::sleep(Duration::from_millis(5));
+        rt.frame(0.08);
+    }
+    run(&mut rt, 0.1);
+    assert_eq!(q(&rt).error, None);
+    let expected: Vec<(u32, Status)> = (42..62)
+        .map(|n| (n, if n == 45 { Status::Waiting } else { Status::Ready }))
+        .collect();
+    assert_eq!(statuses(&rt), expected);
+    // Only the queue asks for these; the inbox reads beside it.
+    let calls = gh_calls();
+    let (count, peak) = overlap(&calls, |e| e.contains("/compare/") || e.contains("/check-suites"));
+    let (roles, ..) = overlap(&calls, |e| e.contains("/collaborators/"));
+    println!(
+        "queue read: {} gh calls in all, {roles} about roles, {count} watched, peak {peak}",
+        calls.len() / 2
+    );
+    assert_eq!(count, 40);
+    assert!((2..=4).contains(&peak), "{peak} at once");
+    assert!(roles <= 8, "each worker asks about a poster once at most: {roles}");
+    fs::rename("gh-fixture", "gh").unwrap();
+    let repo = rt.state.github.live.as_ref().unwrap().repo.clone();
+    let [one_by_one, shared] = merge_queue::read_both_ways(&repo);
+    assert_eq!(shared, one_by_one);
+    let found = |fact: &str| shared.iter().filter(|line| line.starts_with(fact)).count();
+    assert_eq!(
+        ["files", "merge base", "since", "unknown", "maintainer", "text", "marks", "report"].map(found),
+        [19, 20, 10, 10, 2, 20, 20, 20]
+    );
+}
+
+one!(
+    a_panicking_worker_stops_the_read_and_keeps_the_queue,
+    worker_panics
+);
+
+/// One worker's panic is the whole read's: the queue says so, keeps its last verdicts and reads again on a refresh.
+fn worker_panics(opened: Opened) {
+    fixture(Some(RULES));
+    let mut rt = open(opened);
+    let before = statuses(&rt);
+    rt.update(|s, _| s.github.live.as_mut().unwrap().merge.read_that_panics());
+    wait(&mut rt);
+    assert_eq!(
+        q(&rt).error.as_deref(),
+        Some("The merge queue's read stopped. Refresh to try again.")
+    );
+    assert_eq!(statuses(&rt), before);
+    tick(&mut rt);
+    assert_eq!(q(&rt).error, None);
+}
+
+/// From now on each `gh` call takes `secs` longer and logs its start and end to `calls`.
+fn slow_gh(secs: &str) {
+    fs::rename("gh", "gh-fixture").unwrap();
+    script(
+        Path::new("gh"),
+        &format!(
+            "#!/bin/sh
+echo \"+ $6\" >> calls
+sleep {secs}
+code=0
+./gh-fixture \"$@\" || code=$?
+echo \"- $6\" >> calls
+exit $code
+"
+        ),
+    );
+}
+
+/// Each logged start (`true`) and end of a `gh` call, in order, and its endpoint.
+fn gh_calls() -> Vec<(bool, String)> {
+    fs::read_to_string("calls")
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let (mark, endpoint) = line.split_once(' ').unwrap();
+            (mark == "+", endpoint.to_owned())
+        })
+        .collect()
+}
+
+/// Of the calls whose endpoint is `watched`: how many, and the most at once.
+fn overlap(calls: &[(bool, String)], watched: impl Fn(&str) -> bool) -> (usize, usize) {
+    let (mut count, mut now, mut peak) = (0, 0, 0);
+    for (start, _) in calls.iter().filter(|(_, e)| watched(e)) {
+        if *start {
+            count += 1;
+            now += 1;
+            peak = peak.max(now);
+        } else {
+            now -= 1;
+        }
+    }
+    (count, peak)
 }

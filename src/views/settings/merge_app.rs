@@ -82,7 +82,7 @@ fn owner_input(ui: &MergeAppUi) -> Result<Option<String>, String> {
     }
     Login::parse(owner)
         .map(|l| Some(l.as_str().to_owned()))
-        .map_err(|_| "A GitHub account name has only letters, digits and -, at most 39.".to_owned())
+        .map_err(|_| "A GitHub account name has only letters, digits, - and _, at most 39.".to_owned())
 }
 
 /// The form's server, or why it can't be used. Empty: `Ok(None)`.

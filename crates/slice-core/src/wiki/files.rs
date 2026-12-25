@@ -1,13 +1,17 @@
 //! What a repository holds at one commit, read from Git's objects and never from the file system: a symbolic link
 //! can't lead out of the repository, and nothing uncommitted is seen.
 
-use super::Lines;
+use super::write::lines_hash;
+use super::{Lines, Source};
 use crate::Result;
 use crate::command::{failure, git, run};
 use crate::job::invisible;
 use crate::rules::glob::glob;
 use serde::{Deserialize, Serialize};
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 /// A larger file isn't read.
 const FILE_LIMIT: u64 = 2 * 1024 * 1024;
@@ -24,6 +28,15 @@ pub struct Files {
     paths: Vec<String>,
     /// Bytes, beside `paths`.
     sizes: Vec<u64>,
+    /// Older commits, as far as they were asked for. `None`: the repository doesn't have it.
+    past: RefCell<HashMap<String, Option<Rc<Past>>>>,
+}
+
+/// Another commit, seen from this one.
+struct Past {
+    files: Files,
+    /// The files renamed since, by their old name.
+    renamed: OnceCell<HashMap<String, String>>,
 }
 
 impl Files {
@@ -56,6 +69,7 @@ impl Files {
             commit: commit.to_owned(),
             paths,
             sizes,
+            past: RefCell::default(),
         })
     }
 
@@ -89,6 +103,10 @@ impl Files {
         skip.iter().filter(spares).cloned().collect()
     }
 
+    fn place(&self, path: &str) -> Option<usize> {
+        self.paths.binary_search_by(|p| p.as_str().cmp(path)).ok()
+    }
+
     pub fn paths(&self) -> &[String] {
         &self.paths
     }
@@ -99,7 +117,7 @@ impl Files {
 
     /// A file's text, invalid UTF-8 replaced. `None`: there is no such file, or it is binary or over 2 MiB.
     pub fn text(&self, path: &str) -> Option<String> {
-        let at = self.paths.binary_search_by(|p| p.as_str().cmp(path)).ok()?;
+        let at = self.place(path)?;
         if self.sizes[at] > FILE_LIMIT {
             return None;
         }
@@ -123,6 +141,86 @@ impl Files {
         }
         let message = git(&self.root, &["log", "-1", "--format=%B", &id]).ok()?;
         Some((id, message))
+    }
+
+    /// Whether every one of these lines stands as it did at its own commit: its file still has them, wherever they are now,
+    /// under any name. Lines that were gone there already are as they were while they are gone; they aren't once their
+    /// file comes back or goes. Sources that aren't lines of a file never change.
+    pub fn still_reads(&self, cited: &[Source]) -> bool {
+        cited.iter().filter_map(Source::lines).all(|lines| {
+            let now = self.stands(&self.followed(lines));
+            match self.past(&lines.commit) {
+                Some(then) => then.files.stands(lines) == now,
+                None => now == Some(true),
+            }
+        })
+    }
+
+    /// Whether the file of these lines has their text, anywhere. `None`: there is no such file.
+    fn stands(&self, lines: &Lines) -> Option<bool> {
+        self.place(&lines.path)?;
+        let text = self.text(&lines.path).unwrap_or_default();
+        let text: Vec<&str> = text.lines().collect();
+        let count = lines.end.saturating_sub(lines.start) as usize + 1;
+        Some(
+            text.windows(count)
+                .any(|some| lines_hash(&some.join("\n")) == lines.hash),
+        )
+    }
+
+    /// `lines` with the name that their file has here, when it was renamed since their commit.
+    pub fn followed(&self, lines: &Lines) -> Lines {
+        let mut lines = lines.clone();
+        if self.place(&lines.path).is_none()
+            && let Some(past) = self.past(&lines.commit)
+            && let Some(path) = past
+                .renamed
+                .get_or_init(|| self.renamed_since(&lines.commit))
+                .get(&lines.path)
+        {
+            lines.path.clone_from(path);
+        }
+        lines
+    }
+
+    fn past(&self, commit: &str) -> Option<Rc<Past>> {
+        let mut past = self.past.borrow_mut();
+        let read = || {
+            let files = Files::at(&self.root, commit).ok()?;
+            Some(Rc::new(Past {
+                files,
+                renamed: OnceCell::new(),
+            }))
+        };
+        past.entry(commit.to_owned()).or_insert_with(read).clone()
+    }
+
+    fn renamed_since(&self, commit: &str) -> HashMap<String, String> {
+        let args = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-status",
+            "-z",
+            "-M",
+            "--diff-filter=R",
+            commit,
+            &self.commit,
+        ];
+        let Some(list) = run(&self.root, &args, None)
+            .ok()
+            .filter(|list| list.status.success())
+        else {
+            return HashMap::new();
+        };
+        // "R087", the old name and the new one.
+        let list = String::from_utf8_lossy(&list.stdout);
+        let parts: Vec<&str> = list.split_terminator('\0').collect();
+        let (renames, _) = parts.as_chunks();
+        renames
+            .iter()
+            .map(|[_, old, new]| ((*old).to_owned(), (*new).to_owned()))
+            .collect()
     }
 
     /// Whether `words` stand together on one line of some text file.

@@ -233,12 +233,15 @@ fn the_default_branch_is_what_the_remote_says_it_is() {
     let (origin, repo, main) = behind();
     origin.git(&["switch", "-c", "trunk/new"]);
     let trunk = commit(&origin, "t.txt", "t\n");
-    // The clone's origin/HEAD wins, then what the remote says.
-    assert_eq!(made(&repo).unwrap(), ("main".into(), main.clone()));
-    repo.git(&["remote", "set-head", "origin", "--delete"]);
+    // The clone's origin/HEAD still says main, which is still there.
     assert_eq!(made(&repo).unwrap(), ("trunk/new".into(), trunk.clone()));
-    // A remote with a detached HEAD says nothing: main.
+    // A remote with a detached HEAD says nothing: what the clone remembers, else main.
+    origin.git(&["branch", "old", "main"]);
     origin.git(&["switch", "--detach"]);
+    repo.git(&["fetch"]);
+    repo.git(&["remote", "set-head", "origin", "old"]);
+    assert_eq!(made(&repo).unwrap(), ("old".into(), main.clone()));
+    repo.git(&["remote", "set-head", "origin", "--delete"]);
     assert_eq!(made(&repo).unwrap(), ("main".into(), main));
     // The remembered branch was renamed on the remote.
     origin.git(&["switch", "trunk/new"]);
@@ -590,4 +593,29 @@ fn a_test_never_uses_the_real_cache_folder() {
         );
     }
     assert!(find(&[]).is_err());
+}
+
+#[test]
+fn a_commit_asked_for_by_id_keeps_the_name_its_branch_has_on_the_remote() {
+    let origin = Repo::new();
+    commit(&origin, "a.txt", "one\n");
+    origin.git(&["branch", "-M", "master"]);
+    let repo = clone(&origin, &[]);
+    origin.git(&["branch", "-M", "main"]);
+    commit(&origin, "a.txt", "two\n");
+    let cache = Cache::new();
+    let before = snapshot(&repo.root);
+    let made = |at: Option<&str>| {
+        let copy = make(&repo.root, &cache.0, at).unwrap();
+        remove(&copy, &cache.0).unwrap();
+        (copy.branch, copy.commit)
+    };
+    let newest = made(None);
+    assert_eq!(newest.0, "main");
+    assert_eq!(made(Some(&newest.1)), newest);
+    // The old branch comes back beside the default one.
+    origin.git(&["branch", "master", "HEAD~1"]);
+    assert_eq!(made(None), newest);
+    assert_eq!(made(Some(&newest.1)), newest);
+    assert_same(&before, &repo.root);
 }

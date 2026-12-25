@@ -689,10 +689,10 @@ fn links_work_or_are_plain_text() {
         ),
     ];
     for (body, kept) in cases {
-        assert_eq!(links::keep_working(body, &["Release process"]), kept);
+        assert_eq!(links::keep_working(body, &["Release process"], &Before::default()), kept);
     }
     let code = "```\n[[Gone]] [x](y)\n```\n";
-    assert_eq!(links::keep_working(code, &[]), code);
+    assert_eq!(links::keep_working(code, &[], &Before::default()), code);
 }
 
 #[test]
@@ -708,7 +708,7 @@ fn a_command_the_repository_does_not_have_is_marked() {
         &request.copy.root,
     );
     let block = |lang: &str, line: &str| {
-        let marked = commands::mark(&format!("```{lang}\n{line}\n```\n"), &repository);
+        let marked = commands::mark(&format!("```{lang}\n{line}\n```\n"), &repository, &Before::default());
         marked[lang.len() + 4..marked.len() - 5].to_owned()
     };
     for known in [
@@ -750,7 +750,7 @@ fn a_command_the_repository_does_not_have_is_marked() {
         "nope \\\n  --x # Not checked"
     );
     assert_eq!(
-        commands::mark("```sh\nnope", &repository),
+        commands::mark("```sh\nnope", &repository, &Before::default()),
         "```sh\nnope # Not checked"
     );
 }

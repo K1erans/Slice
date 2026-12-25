@@ -5,16 +5,20 @@
 //!
 //! The order: the page job; citations ([`sources`]), links and commands, in code; the reasons the job declared, whose
 //! citations are corrected; the reason check, asked once more about what it left open; then every removal at once.
+//!
+//! An edit ([`super::revise`]) goes through the same checks, which leave alone what stood on the page before
+//! ([`Before`]).
 
+mod before;
 mod commands;
 mod comments;
 mod links;
-mod prompt;
+pub(super) mod prompt;
 mod quote;
-mod reply;
+pub(super) mod reply;
 mod shell;
 mod shorten;
-mod sources;
+pub(super) mod sources;
 
 use super::copy::CleanCopy;
 use super::files::Files;
@@ -22,7 +26,8 @@ use super::plan::{JobKind, JobUse, Planned, RunJob, Runner, Worked};
 use super::text::{self, Becomes, Change, Edited};
 use super::{Reason, Source, ask};
 use crate::job::{JobError, JobErrorKind, clean, error};
-use prompt::{Again, Ask};
+pub(super) use before::Before;
+use prompt::{Again, Ask, Scope};
 use reply::{Entry, Verdict};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -86,74 +91,141 @@ pub fn lines_hash(text: &str) -> String {
 /// Writes and checks one page. Each job is tried twice before the page fails; a usage limit, a sign-out or a cancel
 /// fails it at once.
 pub fn write(run: &mut RunJob, request: &PageRequest) -> Worked<WrittenPage> {
-    let mut jobs = Jobs {
+    let PageRequest {
+        copy, runner, skip, ..
+    } = request;
+    Jobs::work(
         run,
-        request,
-        unread: Vec::new(),
-        done: Vec::new(),
-    };
-    let result = Files::at(&request.copy.root, &request.copy.commit)
-        .map_err(|_| JobError {
-            kind: JobErrorKind::Failed,
-            message: "Slice can't read its copy of the repository.".into(),
-        })
-        .and_then(|files| {
-            jobs.unread = files.sparing_folders(&request.skip);
-            let repository = Repository::new(files.skipping(&request.skip), &request.copy.root);
-            checked_page(&mut jobs, &repository)
-        });
-    Worked {
-        result,
-        jobs: jobs.done,
-    }
+        copy,
+        runner,
+        skip,
+        Budget::EachQuestion,
+        |jobs, repository| checked_page(jobs, request, &repository),
+    )
 }
 
-fn checked_page(jobs: &mut Jobs, repository: &Repository) -> Result<WrittenPage, JobError> {
-    let request = jobs.request;
-    let mut draft = jobs.ask(JobKind::Page, prompt::page(request), |answer| {
-        Draft::new(reply::read(answer)?, request, repository)
-    })?;
-    draft.place_declared();
-
-    let mut check = |draft: &Draft, again: &[Again]| {
-        let ask = prompt::reason_check(&request.page.title, &draft.body, &draft.sources, again);
-        jobs.ask(JobKind::ReasonCheck, ask, |answer| {
-            Some(reply::read::<reply::ReasonCheck>(answer)?.checked)
-        })
-    };
-    let entries = check(&draft, &[])?;
-    let again = draft.hear(&entries);
-    if !again.is_empty() {
-        let asked: BTreeSet<i64> = again.iter().map(|a| a.number as i64).collect();
-        let mut entries = check(&draft, &again)?;
-        entries.retain(|entry| asked.contains(&entry.n));
-        draft.hear(&entries);
-    }
-    draft
+fn checked_page(
+    jobs: &mut Jobs,
+    request: &PageRequest,
+    repository: &Repository,
+) -> Result<WrittenPage, JobError> {
+    let titles: Vec<&str> = request
+        .others
+        .iter()
+        .map(|(title, _)| title.as_str())
+        .collect();
+    let (mut draft, gaps) = jobs.ask(
+        JobKind::Page,
+        |_| prompt::page(request),
+        |answer| {
+            let page: reply::Page = reply::read(answer).ok_or_else(String::new)?;
+            let mut sources = Sources::new(repository);
+            sources.declare_all(&page.sources);
+            let body = reply::body(&page.body).ok_or_else(String::new)?;
+            let mut draft = Draft::new(body, sources, Before::default(), &titles);
+            if draft.says_nothing() {
+                return Err(String::new());
+            }
+            draft.place_declared(&page.reasons, &page.unsourced);
+            Ok((draft, page.gaps))
+        },
+    )?;
+    draft.check_reasons(jobs, &request.page.title)?;
+    let checked = draft
         .finish()
-        .ok_or_else(|| error(request.runner.harness, JobErrorKind::InvalidOutput, None))
+        .filter(|page| !text::sentences(&page.body).is_empty());
+    let checked =
+        checked.ok_or_else(|| error(request.runner.harness, JobErrorKind::InvalidOutput, None))?;
+    let mut open: Vec<String> = Vec::new();
+    for gap in gaps.iter().map(|gap| clean(gap, 300)) {
+        if !gap.is_empty() && !open.contains(&gap) && open.len() < GAPS {
+            open.push(gap);
+        }
+    }
+    Ok(WrittenPage {
+        body: checked.body,
+        sources: checked.sources,
+        reasons: checked.reasons,
+        gaps: open,
+        removed: checked.removed,
+    })
 }
 
-/// Runs the page's jobs and keeps count of them.
-struct Jobs<'a, 'r> {
+/// How often jobs may be tried: [`ask::TRIES`] times for each question, or for each kind of job in all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Budget {
+    EachQuestion,
+    EachKind,
+}
+
+/// Runs a page's jobs and keeps count of them.
+pub(super) struct Jobs<'a, 'r> {
     run: &'a mut RunJob<'r>,
-    request: &'a PageRequest,
-    /// The globs of `request.skip` that a rule can keep the jobs from reading.
+    copy: &'a CleanCopy,
+    runner: &'a Runner,
+    /// The skipped globs that a rule can keep the jobs from reading.
     unread: Vec<String>,
+    budget: Budget,
     done: Vec<JobUse>,
 }
 
-impl Jobs<'_, '_> {
-    /// The first usable answer of two tries.
-    fn ask<T>(
+impl<'a, 'r> Jobs<'a, 'r> {
+    /// Does `work` with the repository at the copy's commit, without the files that `skip` matches.
+    pub(super) fn work<T>(
+        run: &'a mut RunJob<'r>,
+        copy: &'a CleanCopy,
+        runner: &'a Runner,
+        skip: &[String],
+        budget: Budget,
+        work: impl FnOnce(&mut Self, Repository) -> Result<T, JobError>,
+    ) -> Worked<T> {
+        let mut jobs = Jobs {
+            run,
+            copy,
+            runner,
+            unread: Vec::new(),
+            budget,
+            done: Vec::new(),
+        };
+        let result = Files::at(&copy.root, &copy.commit)
+            .map_err(|_| JobError {
+                kind: JobErrorKind::Failed,
+                message: "Slice can't read its copy of the repository.".into(),
+            })
+            .and_then(|files| {
+                jobs.unread = files.sparing_folders(skip);
+                let repository = Repository::new(files.skipping(skip), &copy.root);
+                work(&mut jobs, repository)
+            });
+        Worked {
+            result,
+            jobs: jobs.done,
+        }
+    }
+
+    /// How often a job of this kind may still be tried.
+    pub(super) fn tries(&self, kind: JobKind) -> usize {
+        match self.budget {
+            Budget::EachQuestion => ask::TRIES,
+            Budget::EachKind => {
+                ask::TRIES.saturating_sub(self.done.iter().filter(|job| job.kind == kind).count())
+            }
+        }
+    }
+
+    /// The first usable answer. `read` says what is wrong with another, and `ask` gets to tell the job.
+    pub(super) fn ask<T>(
         &mut self,
         kind: JobKind,
-        ask: Ask,
-        read: impl Fn(&Value) -> Option<T>,
+        ask: impl Fn(Option<&str>) -> Ask,
+        read: impl Fn(&Value) -> Result<T, String>,
     ) -> Result<T, JobError> {
-        let PageRequest { copy, runner, .. } = self.request;
-        let job = ask::job(runner, copy, self.unread.clone(), ask.prompt, ask.schema);
-        let worked = ask::ask(self.run, kind, &job, read);
+        let tries = self.tries(kind);
+        let job = |wrong: Option<&str>| {
+            let Ask { prompt, schema } = ask(wrong);
+            ask::job(self.runner, self.copy, self.unread.clone(), prompt, schema)
+        };
+        let worked = ask::ask_telling(self.run, kind, tries, job, read);
         self.done.extend(worked.jobs);
         worked.result
     }
@@ -193,14 +265,23 @@ impl Heard {
     }
 }
 
+/// What passed the checks.
+pub(super) struct Checked {
+    pub body: String,
+    /// Those the body cites. New ones are numbered as a reader meets them.
+    pub sources: BTreeMap<String, Source>,
+    /// Those of new sentences.
+    pub reasons: Vec<Reason>,
+    pub removed: Vec<Removed>,
+}
+
 /// A page on its way through the checks. Sentences are counted from 0 and keep their numbers until [`Draft::finish`].
-struct Draft<'a> {
-    body: String,
+pub(super) struct Draft<'a> {
+    pub body: String,
     sources: Sources<'a>,
-    /// The reasons the page job declared, and the sentences it had no source for.
-    declared: Vec<reply::Declared>,
-    unsourced: Vec<String>,
-    gaps: Vec<String>,
+    before: Before,
+    /// By sentence: it wasn't there before. Only these may be corrected or removed.
+    new: Vec<bool>,
     removed: Vec<Removed>,
     /// Sentences that must hear from the reason check, and what becomes of one that never does.
     open: BTreeMap<usize, RemovedWhy>,
@@ -210,35 +291,64 @@ struct Draft<'a> {
 }
 
 impl<'a> Draft<'a> {
-    /// The page job's answer with its citations, links and commands checked. `None` when no page is left.
-    fn new(page: reply::Page, request: &PageRequest, repository: &'a Repository) -> Option<Self> {
-        let mut sources = Sources::new(repository);
-        for source in &page.sources {
-            if let Ok(id) = u64::try_from(source.id) {
-                let lines = (source.start, source.end);
-                sources.declare(id, &source.kind, &source.path, lines, &source.commit);
-            }
-        }
+    /// `body` with the citations, links and commands checked that weren't there `before`. `titles`: the pages it may
+    /// link to.
+    pub(super) fn new(body: String, sources: Sources<'a>, before: Before, titles: &[&str]) -> Self {
         let mut draft = Draft {
-            body: reply::body(&page.body)?,
+            body,
             sources,
-            declared: page.reasons,
-            unsourced: page.unsourced,
-            gaps: page.gaps,
+            before,
+            new: Vec::new(),
             removed: Vec::new(),
             open: BTreeMap::new(),
             heard: BTreeMap::new(),
             placed: BTreeMap::new(),
         };
         draft.drop_lost_citations();
-        let titles: Vec<&str> = request
-            .others
-            .iter()
-            .map(|(title, _)| title.as_str())
-            .collect();
-        draft.body = links::keep_working(&draft.body, &titles);
-        draft.body = commands::mark(&draft.body, repository);
-        (!text::sentences(&draft.body).is_empty()).then_some(draft)
+        draft.body = links::keep_working(&draft.body, titles, &draft.before);
+        draft.body = commands::mark(&draft.body, draft.sources.repository, &draft.before);
+        draft.new = draft.before.new_sentences(&draft.body);
+        draft
+    }
+
+    pub(super) fn says_nothing(&self) -> bool {
+        self.new.is_empty()
+    }
+
+    fn is_new(&self, n: usize) -> bool {
+        self.new.get(n) == Some(&true)
+    }
+
+    /// The reason check, asked again about what it left open. Nothing new on the page: no job runs.
+    pub(super) fn check_reasons(&mut self, jobs: &mut Jobs, title: &str) -> Result<(), JobError> {
+        let new = self.new.iter().zip(1..).filter(|(new, _)| **new);
+        let new: Vec<usize> = new.map(|(_, number)| number).collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let check = |jobs: &mut Jobs, draft: &Draft, scope: Scope| {
+            jobs.ask(
+                JobKind::ReasonCheck,
+                |_| prompt::reason_check(title, &draft.body, &draft.sources, &scope),
+                |answer| {
+                    let check: Option<reply::ReasonCheck> = reply::read(answer);
+                    Ok(check.ok_or_else(String::new)?.checked)
+                },
+            )
+        };
+        let scope = match new.len() == self.new.len() {
+            true => Scope::Whole,
+            false => Scope::Only(new),
+        };
+        let entries = check(jobs, self, scope)?;
+        let again = self.hear(&entries);
+        if !again.is_empty() && jobs.tries(JobKind::ReasonCheck) > 0 {
+            let asked: BTreeSet<i64> = again.iter().map(|a| a.number as i64).collect();
+            let mut entries = check(jobs, self, Scope::Again(&again))?;
+            entries.retain(|entry| asked.contains(&entry.n));
+            self.hear(&entries);
+        }
+        Ok(())
     }
 
     /// Takes out markers without a source, and every statement that is left with none. A lead-in keeps its words: the
@@ -246,6 +356,7 @@ impl<'a> Draft<'a> {
     fn drop_lost_citations(&mut self) {
         let mut changes = BTreeMap::new();
         let mut first = 0;
+        let new = self.before.new_sentences(&self.body);
         let parts = text::parts(&self.body);
         for (i, part) in parts.iter().enumerate() {
             let numbers = first..first + part.sentences.len();
@@ -255,14 +366,25 @@ impl<'a> Draft<'a> {
             };
             let statement = &self.body[start.start..end.end];
             let ids = text::markers_in(statement);
-            if ids.is_empty() || ids.iter().any(|(_, id)| self.sources.get(id).is_some()) {
+            if ids.is_empty() || ids.iter().any(|(_, id)| self.sources.meant(id).is_some()) {
                 continue;
             }
-            let mut statement = text::plain(statement);
-            changes.extend(numbers.clone().map(|n| (n, gone())));
-            if text::is_lead_in(&self.body, &parts, i) {
+            // Its new sentences before byte `to`.
+            let whole = numbers.clone().all(|n| new[n]);
+            let said = |to: usize| {
+                let sentences = part.sentences.iter().zip(numbers.clone());
+                let ours = sentences.filter(|(s, n)| s.end <= to && new[*n]);
+                let ours: Vec<&str> = ours.map(|(s, _)| &self.body[s.clone()]).collect();
+                match whole {
+                    true => text::plain(&self.body[start.start..to]),
+                    false => text::plain(&ours.join(" ")),
+                }
+            };
+            let mut statement = said(end.end);
+            changes.extend(numbers.clone().filter(|n| new[*n]).map(|n| (n, gone())));
+            if new[numbers.end - 1] && text::is_lead_in(&self.body, &parts, i) {
                 let words = text::plain(&self.body[end.clone()]);
-                statement = text::plain(&self.body[start.start..end.start]);
+                statement = said(end.start);
                 let lead_in = Change {
                     becomes: Becomes::Text(words),
                     ..Change::default()
@@ -277,12 +399,7 @@ impl<'a> Draft<'a> {
                 });
             }
         }
-        let known = |id: &str| {
-            // "[^01]" names source 1 too.
-            let id = id.parse::<u64>().ok()?.to_string();
-            self.sources.get(&id).map(|_| id)
-        };
-        let edited = text::edit(&self.body, &changes);
+        let edited = text::edit_beside(&self.body, &changes, &old(&new));
         let sentences = text::sentences(&self.body);
         for (along, _) in edited.dropped {
             self.removed.push(Removed {
@@ -291,42 +408,47 @@ impl<'a> Draft<'a> {
                 why: RemovedWhy::SourceGone,
             });
         }
-        self.body = text::map_prose(&edited.body, |prose| text::map_markers(prose, known));
+        self.body = self.before.correct(&edited.body, |prose| {
+            text::map_markers(prose, |id| self.sources.meant(id))
+        });
     }
 
     /// Corrects the citation of every declared reason whose words stand near it. The others, and the sentences the job
     /// had no source for, are left open for the reason check.
-    fn place_declared(&mut self) {
+    pub(super) fn place_declared(&mut self, declared: &[reply::Declared], unsourced: &[String]) {
         let sentences = self.sentences();
-        for reason in std::mem::take(&mut self.declared) {
+        for reason in declared {
             let fits = |s: &String| shared_words(s, &reason.text);
             // The first of the best: `max_by_key` alone gives the last.
             let best = sentences
                 .iter()
                 .enumerate()
+                .filter(|(n, _)| self.is_new(*n))
                 .rev()
                 .max_by_key(|(_, s)| fits(s));
             let Some((n, _)) = best.filter(|(_, s)| fits(s).is_some()) else {
                 continue;
             };
-            match self.place(n, &reason.quote, &[reason.source.to_string()], "") {
+            let near: Vec<String> = self
+                .sources
+                .meant(&reason.source.to_string())
+                .into_iter()
+                .collect();
+            match self.place(n, &reason.quote, &near, "") {
                 Some(found) => self.placed.entry(n).or_default().push(found),
                 None => {
                     self.open.insert(n, RemovedWhy::QuoteNotFound);
                 }
             }
         }
-        for flagged in std::mem::take(&mut self.unsourced) {
+        for flagged in unsourced {
             // It may have copied two sentences at once, so every one that fits counts, unless one is the very same.
-            let fits: Vec<_> = sentences
-                .iter()
-                .map(|s| shared_words(s, &flagged))
-                .collect();
+            let fits: Vec<_> = sentences.iter().map(|s| shared_words(s, flagged)).collect();
             let same = fits.iter().flatten().any(|(same, _)| *same);
             for (n, _) in fits
                 .iter()
                 .enumerate()
-                .filter(|(_, fit)| fit.is_some_and(|f| f.0 || !same))
+                .filter(|(n, fit)| self.new[*n] && fit.is_some_and(|f| f.0 || !same))
             {
                 self.open.insert(n, RemovedWhy::ReasonNotStated);
             }
@@ -357,12 +479,11 @@ impl<'a> Draft<'a> {
     /// Takes in what the reason check said, and returns what it has to be asked again. After a second time, what is
     /// still open goes.
     fn hear(&mut self, entries: &[Entry]) -> Vec<Again> {
-        let count = self.sentences().len();
         let mut by_sentence: BTreeMap<usize, Vec<&Entry>> = BTreeMap::new();
         for entry in entries {
-            // An entry for a sentence that doesn't exist says nothing.
+            // An entry for a sentence that doesn't exist, or stood there before, says nothing.
             let n = usize::try_from(entry.n).ok().and_then(|n| n.checked_sub(1));
-            if let Some(n) = n.filter(|n| *n < count) {
+            if let Some(n) = n.filter(|n| self.is_new(*n)) {
                 by_sentence.entry(n).or_default().push(entry);
             }
         }
@@ -415,9 +536,10 @@ impl<'a> Draft<'a> {
         again
     }
 
-    /// The page without what nothing states. `None` when nothing is left of it.
-    fn finish(mut self) -> Option<WrittenPage> {
+    /// The page without what nothing states. `None`: it cites something that isn't there.
+    pub(super) fn finish(mut self) -> Option<Checked> {
         let old = self.sentences();
+        let stays = self::old(&self.new);
         for (n, why) in std::mem::take(&mut self.open) {
             let heard = self.heard.entry(n).or_default();
             match why {
@@ -473,7 +595,7 @@ impl<'a> Draft<'a> {
             if edited.is_some() && !cited {
                 break;
             }
-            let now = edited.insert(text::edit(&self.body, &changes));
+            let now = edited.insert(text::edit_beside(&self.body, &changes, &stays));
             let along = now
                 .dropped
                 .iter()
@@ -483,15 +605,33 @@ impl<'a> Draft<'a> {
         let edited = edited.expect("the loop ends after an edit");
         self.body = edited.body;
 
-        // Ids count up in the order a reader meets them.
+        // New ids count up in the order a reader meets them. The page's own stay.
+        let sources = &self.sources;
         let mut ids: BTreeMap<String, String> = BTreeMap::new();
-        self.body = text::map_prose(&self.body, |prose| {
+        let mut next = sources.first();
+        self.body = self.before.correct(&self.body, |prose| {
             text::map_markers(prose, |id| {
-                let next = (ids.len() + 1).to_string();
-                Some(ids.entry(id.to_owned()).or_insert(next).clone())
+                let new = ids.entry(id.to_owned()).or_insert_with(|| {
+                    if sources.is_old(id) {
+                        return id.to_owned();
+                    }
+                    let new = next.to_string();
+                    next = next.saturating_add(1);
+                    new
+                });
+                Some(new.clone())
             })
         });
-        let renumber = |text: &str| text::map_markers(text, |id| ids.get(id).cloned());
+        // The page's own that only old text cites: a reason may have widened one.
+        let used = text::cited(&self.body);
+        let old_ids = used.iter().filter(|id| sources.is_old(id));
+        ids.extend(old_ids.map(|id| (id.clone(), id.clone())));
+        let renumber = |text: &str| {
+            text::map_markers(text, |id| {
+                let old = sources.is_old(id).then(|| id.to_owned());
+                ids.get(id).cloned().or(old)
+            })
+        };
 
         let mut reasons: Vec<Reason> = Vec::new();
         for (n, now) in edited.sentences.iter().enumerate() {
@@ -534,19 +674,13 @@ impl<'a> Draft<'a> {
 
         let sources: Option<BTreeMap<String, Source>> = ids
             .iter()
-            .map(|(old, new)| Some((new.clone(), self.sources.stored(old)?)))
+            .filter(|(old, _)| !sources.is_old(old) || sources.get(old).is_some())
+            .map(|(old, new)| Some((new.clone(), sources.stored(old)?)))
             .collect();
-        let mut gaps: Vec<String> = Vec::new();
-        for gap in self.gaps.iter().map(|gap| clean(gap, 300)) {
-            if !gap.is_empty() && !gaps.contains(&gap) && gaps.len() < GAPS {
-                gaps.push(gap);
-            }
-        }
-        (!text::sentences(&self.body).is_empty()).then_some(WrittenPage {
+        Some(Checked {
             body: self.body,
             sources: sources?,
             reasons,
-            gaps,
             removed: self.removed,
         })
     }
@@ -557,6 +691,10 @@ impl<'a> Draft<'a> {
             .map(|s| self.body[s].to_owned())
             .collect()
     }
+}
+
+fn old(new: &[bool]) -> Vec<bool> {
+    new.iter().map(|new| !new).collect()
 }
 
 fn gone() -> Change {

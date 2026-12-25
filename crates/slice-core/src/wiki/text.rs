@@ -7,8 +7,9 @@
 
 mod edit;
 
-pub use edit::{Becomes, Change, Edited, edit, is_lead_in};
+pub use edit::{Becomes, Change, Edited, edit, edit_beside, is_lead_in};
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 /// How many paragraphs, list items and table rows of `body` have no source marker. Headings and code don't count.
@@ -130,6 +131,55 @@ pub fn sentences(body: &str) -> Vec<Range<usize>> {
     parts(body).into_iter().flat_map(|p| p.sentences).collect()
 }
 
+/// What a stretch of a body is, for comparing two bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnitKind {
+    Sentence,
+    /// A heading, or a table's heading row with its rule.
+    Heading,
+    /// A line in a code block.
+    CodeLine,
+    /// What stands between those: list signs, line breaks, code fences, rules.
+    Layout,
+}
+
+/// `body` cut into units: in order they are the body, byte for byte. None is empty.
+pub fn units(body: &str) -> Vec<(UnitKind, Range<usize>)> {
+    let mut out: Vec<(UnitKind, Range<usize>)> = Vec::new();
+    let mut from = 0;
+    let mut add = |kind, unit: Range<usize>| {
+        if from < unit.start {
+            out.push((UnitKind::Layout, from..unit.start));
+        }
+        from = unit.end;
+        if !unit.is_empty() {
+            out.push((kind, unit));
+        }
+    };
+    let trimmed = |span: Range<usize>| span.start..span.start + body[span].trim_end().len();
+    for part in parts(body) {
+        match part.kind {
+            Kind::Code => {
+                let mut at = part.span.start;
+                for line in body[part.span].split_inclusive('\n') {
+                    if !line.trim_start().starts_with("```") {
+                        add(UnitKind::CodeLine, trimmed(at..at + line.len()));
+                    }
+                    at += line.len();
+                }
+            }
+            Kind::Heading(_) | Kind::TableHead => add(UnitKind::Heading, trimmed(part.span)),
+            _ => {
+                for sentence in part.sentences {
+                    add(UnitKind::Sentence, sentence);
+                }
+            }
+        }
+    }
+    add(UnitKind::Layout, body.len()..body.len());
+    out
+}
+
 /// The ids sentence `n` (from 0) rests on: its own markers, or without one those of its paragraph, list or table,
 /// or of the line that introduces the list or table.
 pub fn leans_on(body: &str, n: usize) -> Vec<String> {
@@ -186,6 +236,13 @@ pub fn map_prose(body: &str, mut change: impl FnMut(&str) -> String) -> String {
             _ => change(&body[part.span]),
         })
         .collect()
+}
+
+/// The ids in the markers of `body`, code blocks left out.
+pub fn cited(body: &str) -> BTreeSet<String> {
+    let prose = parts(body).into_iter().filter(|p| p.kind != Kind::Code);
+    let ids = prose.flat_map(|p| markers_in(&body[p.span]));
+    ids.map(|(_, id)| id.to_owned()).collect()
 }
 
 /// `text` (no code blocks) with every marker's id replaced by what `id` gives; a marker it gives nothing for goes,

@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 /// A page is at most this many bytes.
-const BODY_LIMIT: usize = 200_000;
+pub const BODY_LIMIT: usize = 200_000;
 
 #[derive(Deserialize)]
 pub struct Page {

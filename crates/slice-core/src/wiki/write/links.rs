@@ -1,13 +1,15 @@
 //! Links that lead nowhere, or somewhere other than a web page, become plain text.
 
+use super::before::Before;
 use crate::wiki::link_name;
-use crate::wiki::text::{code_spans, map_prose, within};
+use crate::wiki::text::{code_spans, within};
 use std::ops::Range;
 
-/// `body` with only the links that work: `[[Page]]` to one of `titles`, and `[text](url)` to the web.
-pub fn keep_working(body: &str, titles: &[&str]) -> String {
+/// `body` with only the links that work, but for what stood there before: `[[Page]]` to one of `titles`, and
+/// `[text](url)` to the web.
+pub fn keep_working(body: &str, titles: &[&str], before: &Before) -> String {
     let names: Vec<String> = titles.iter().map(|t| link_name(t)).collect();
-    map_prose(body, |text| web_links(&page_links(text, &names)))
+    before.correct(body, |text| web_links(&page_links(text, &names)))
 }
 
 fn page_links(text: &str, names: &[String]) -> String {

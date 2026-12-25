@@ -78,7 +78,7 @@ fn system_cache(env: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
 }
 
 /// Fetches the default branch of the checkout at `repo` and copies it into `cache`. With `at`, a copy of that commit
-/// when the repository still has it. The copy is this process's until [`remove`].
+/// when the repository still has it: nothing is fetched then, but its branch is still the one the remote names. The copy is this process's until [`remove`].
 pub fn make(repo: &Path, cache: &Path, at: Option<&str>) -> Result<CleanCopy> {
     if at.is_some_and(|at| !full_id(at)) {
         return Err("That isn't a commit id.".into());
@@ -88,10 +88,7 @@ pub fn make(repo: &Path, cache: &Path, at: Option<&str>) -> Result<CleanCopy> {
     let remote = git.remote()?;
     // What can be known without a fetch, before anything is written.
     let known = match (&remote, at.and_then(|at| git.commit(at))) {
-        (Some(remote), Some(kept)) => {
-            let branch = git.remembered(remote).map_or_else(|| git.ask(remote), Ok)?;
-            Some((branch, kept))
-        }
+        (Some(remote), Some(kept)) => Some((git.default_branch(remote)?, kept)),
         (Some(_), None) => None,
         (None, kept) => {
             let branch = git.local()?;

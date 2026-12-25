@@ -1,24 +1,26 @@
 //! Commands a reader could copy: one that the repository doesn't have is marked.
 
+use super::before::Before;
 use super::shell::{self, End};
 use super::sources::Repository;
-use crate::wiki::text::{Kind, parts};
+use crate::wiki::text::{Kind, UnitKind, parts};
 use std::collections::HashMap;
 
 const MARK: &str = " # Not checked";
 
-/// `body` with [`MARK`] after every command of a shell code block that the repository doesn't contain.
-pub fn mark(body: &str, repository: &Repository) -> String {
+/// `body` with [`MARK`] after every command of a shell code block that the repository doesn't contain. A line that
+/// stood there before stays as it is: when a new command goes on into one, the mark gets a line of its own above it.
+pub fn mark(body: &str, repository: &Repository, before: &Before) -> String {
     parts(body)
         .into_iter()
         .map(|part| match part.kind {
-            Kind::Code => block(&body[part.span], repository),
+            Kind::Code => block(&body[part.span], repository, before),
             _ => body[part.span].to_owned(),
         })
         .collect()
 }
 
-fn block(source: &str, repository: &Repository) -> String {
+fn block(source: &str, repository: &Repository, before: &Before) -> String {
     let lines: Vec<&str> = source.split_inclusive('\n').collect();
     let language = lines[0].trim().trim_start_matches('`').to_lowercase();
     let prompts = lines[1..]
@@ -51,10 +53,23 @@ fn block(source: &str, repository: &Repository) -> String {
             let line = line.strip_prefix("$ ").unwrap_or(line);
             is_known(line.trim_end_matches('\\').trim(), repository)
         });
+        let stood = |line: &&str| before.had(UnitKind::CodeLine, line.trim_end());
+        let marked = lines[typed].trim_end().ends_with(MARK);
+        let mark = !known && !marked && !lines[i..=typed].iter().all(stood);
+        let above = mark && stood(&lines[typed]);
+        if above {
+            let (indent, end) = (
+                lines[i].len() - lines[i].trim_start().len(),
+                lines[i].trim_end().len(),
+            );
+            out.push_str(&lines[i][..indent]);
+            out.push_str(MARK.trim_start());
+            out.push_str(&lines[i][end..]);
+        }
         for (n, line) in lines.iter().enumerate().take(after).skip(i) {
             let text = line.trim_end();
             out.push_str(text);
-            if n == typed && !known && !text.ends_with(MARK) {
+            if n == typed && mark && !above {
                 out.push_str(MARK);
             }
             out.push_str(&line[text.len()..]);

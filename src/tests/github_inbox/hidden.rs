@@ -6,7 +6,7 @@ use crate::automations::engine;
 use crate::automations::store::Rules;
 use crate::automations::{Action, Event, Job, Rule};
 use crate::merge_queue::{self, MergeState};
-use crate::views::pull_requests::REFRESH_SECS;
+use crate::views::pull_requests::{REFRESH_SECS, send};
 
 /// A test running `body: fn(Opened)` in the fixture with the checkout opened locally: the refresh doesn't care where
 /// Git runs.
@@ -210,4 +210,24 @@ fn in_flight(opened: Opened) {
         Some(&MergeState::Merged)
     );
     assert!(requests().contains("/pulls/42/merge"), "{}", requests());
+}
+
+one!(a_write_still_reads_the_list_while_hidden, written);
+
+/// Hiding the window right after a write doesn't lose the one list read the write asked for.
+fn written(opened: Opened) {
+    let mut rt = logged(opened);
+    prs(&[
+        (46, pr(46, "4646464", "OPEN", &[], "SUCCESS")),
+        (42, pr(42, "@SHA@", "OPEN", &[], "SUCCESS")),
+    ]);
+    rt.update(|s, tx| send(s, 42, github::Action::Comment("Looks good".into()), tx));
+    rt.set_live_visible(false);
+    settle(&mut rt);
+    rt.frame(0.1);
+    land(&mut rt);
+    assert_eq!(rt.state.github.error, None);
+    let live = rt.state.github.live.as_ref().unwrap();
+    assert!(live.prs.iter().any(|p| p.number == 46));
+    assert_eq!(ten_minutes(&mut rt), 0, "and then it pauses");
 }

@@ -5,7 +5,7 @@
 
 use super::{Ui, ui_mut};
 use crate::merge_app::{Reading, SetUp, carried, outdated, version_line, viewer};
-use crate::state::{SettingsTab, State};
+use crate::state::{Route, SettingsTab, State};
 use crate::theme::{colors, ty};
 use crate::views::review::dialogs::posted::ago;
 use crate::{icons, ui};
@@ -14,10 +14,14 @@ use rune_kit::{
     Button, ButtonVariant, Callout, ControlSize, IconButton, IconButtonVariant, Kit, Switch,
 };
 use slice_core::merge_app::{AppName, EVERY_REPO, Entry, Event, Pauser, Status};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The History panel shows at most this many entries, newest first.
 pub(crate) const SHOWN: usize = 200;
+
+/// A status older than this (the page was away) isn't shown while it is read again. Longer than the minute between
+/// two inbox refreshes, so an open page keeps its line.
+const OLD: Duration = Duration::from_secs(90);
 
 /// The connected repository (`owner/name`) and the App that serves its owner, if this Slice set one up.
 fn served(s: &State) -> Option<(&str, &SetUp)> {
@@ -46,12 +50,20 @@ fn now(s: &State, app: &SetUp) -> i64 {
     )
 }
 
-/// After each inbox refresh: reads the App's status again, and its log while the History panel is open.
+/// When Auto-merge opens and after each inbox refresh while it shows: reads the App's status again, and its log
+/// while the History panel is open. Nothing off the page needs either, so there it reads nothing.
 pub(crate) fn refreshed(s: &mut State) {
+    if s.route != Route::AutoMerge {
+        return;
+    }
     let Some((repo, app)) = served(s) else {
         return;
     };
     let (repo, app) = (repo.to_owned(), app.app.clone());
+    if matches!(s.merge_apps.status.get(&app), Some(Reading::Read { at, .. }) if at.elapsed() > OLD)
+    {
+        s.merge_apps.status.remove(&app);
+    }
     s.merge_apps.refresh(&app);
     if s.prs_ui.auto_merge.live.log {
         s.merge_apps.read_log(&app, &repo);

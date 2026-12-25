@@ -5,7 +5,9 @@
 //! in the fixture directory (`@SHA@` becomes the head sha: `abc`, or `def` once a file
 //! `changed` exists). A mutation appends `GRAPHQL <field>` to `graphql-log` and its body to
 //! `graphql-bodies`, and answers `gql/<field>.json` or `{"data":{}}`. A file `reject` makes
-//! every write fail. A GET answers `rest/<endpoint, `/?=` as `_`>.json` when it exists. Lanes add tests in the submodules below with [`pair!`].
+//! every write fail. Each call appends `<method> <endpoint>`, or `<GraphQL operation or mutation field>`, to `fixture-calls`.
+//! While a file `hold-<operation>` exists, that query waits with the reply it already read.
+//! A GET answers `rest/<endpoint, `/?=` as `_`>.json` when it exists. Lanes add tests in the submodules below with [`pair!`].
 use super::*;
 use crate::github;
 use crate::views::pull_requests::{LineDraft, PrTab, ReviewKind};
@@ -34,6 +36,7 @@ macro_rules! pair {
 }
 
 mod checks;
+mod connect;
 mod detail;
 mod drafts;
 mod history;
@@ -52,6 +55,7 @@ mod guide_paired;
 mod guide_pr;
 mod open;
 mod threads;
+mod after_write;
 #[path = "automations_work.rs"] mod automations_work;
 #[path = "automations_engine.rs"] mod automations_engine;
 #[path = "github_inbox/merge_save.rs"] mod merge_save;
@@ -59,6 +63,7 @@ mod threads;
 mod automations_ui;
 #[path = "github_inbox/merge_queue.rs"] mod merge_queue;
 #[path = "github_inbox/editor_files.rs"] mod editor_files;
+#[path = "github_inbox/merge_app_status.rs"] mod merge_app_status;
 #[path = "github_inbox/review_settings.rs"] mod review_settings;
 mod hidden;
 
@@ -226,17 +231,25 @@ if test "$endpoint" = graphql; then
     trap 'rm -f "$body"' EXIT
     if grep -q '"query":"mutation' "$body"; then
         field=$(sed -n 's/.*"query":"mutation[^{]*{ *\([A-Za-z]*\).*/\1/p' "$body")
+        echo "$field" >> fixture-calls
         echo "GRAPHQL $field" >> graphql-log
         printf '%s\n' "$(cat "$body")" >> graphql-bodies
         if test -f reject; then echo "Permission denied" >&2; exit 1; fi
         if test -f "gql/$field.json"; then cat "gql/$field.json"; else echo '{"data":{}}'; fi
     else
         op=$(sed -n 's/.*"query":"query \([A-Za-z]*\).*/\1/p' "$body")
+        echo "$op" >> fixture-calls
         if ! test -f "gql/$op.json"; then echo "No fixture reply gql/$op.json" >&2; exit 1; fi
-        sed "s/@SHA@/$sha/g" "gql/$op.json"
+        # gql/<operation>.<n>.json, if there, answers for PR n alone.
+        one="gql/$op.$(sed -n 's/.*"n":\([0-9]*\).*/\1/p' "$body").json"
+        if ! test -f "$one"; then one="gql/$op.json"; fi
+        reply=$(sed "s/@SHA@/$sha/g" "$one")
+        while test -f "hold-$op"; do sleep 0.02; done
+        printf '%s\n' "$reply"
     fi
     exit
 fi
+echo "$method $endpoint" >> fixture-calls
 if test "$method" != GET; then
     test "$7 $8" = "--input -"
     cat > last-body

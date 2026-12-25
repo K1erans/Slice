@@ -397,6 +397,178 @@ fn a_missing_rules_file_gives_every_pull_request_a_neutral_check_and_merges_noth
     assert_eq!(stats.merges, 0);
 }
 
+/// Each pull request in `prs` with the check run the App last posted on its head, as GitHub lists it.
+fn with_posted(f: &Fixture, prs: &[Pr]) -> Vec<Pr> {
+    let posts = f.fake.requests_to("POST", "/repos/o/r/check-runs");
+    prs.iter()
+        .map(|p| {
+            let mut p = p.clone();
+            let head = json!(p.head());
+            if let Some(post) = posts.iter().rev().find(|r| r.json()["head_sha"] == head) {
+                let mut run = post.json();
+                run["id"] = json!(900);
+                run["app"] = json!({"slug": "slice-merge"});
+                p.runs = json!({"total_count": 1, "check_runs": [run]});
+            }
+            p
+        })
+        .collect()
+}
+
+/// The App can only say "No rules file" here, so it reads what that takes: the list, and each head's check runs.
+#[test]
+fn without_a_rules_file_a_settled_pass_reads_only_the_list_and_each_heads_check_runs() {
+    let prs: Vec<Pr> = (1..=5).map(pr).collect();
+    let mut f = fixture(None, &prs);
+    serve_tip(&f.fake, "c1");
+    f.poll();
+    serve(&f.fake, None, &with_posted(&f, &prs));
+    f.poll();
+    f.fake.clear_requests();
+    let before = f.poller.github.requests();
+    let stats = f.poll();
+    let after = f.poller.github.requests();
+    assert_eq!((stats.evaluations, stats.errors.len()), (0, 0));
+    let sent = after.sent - before.sent;
+    let charged = sent - (after.not_modified - before.not_modified);
+    let mut asked: Vec<String> = f
+        .fake
+        .requests()
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path_only()))
+        .collect();
+    asked.sort();
+    assert_eq!(
+        asked,
+        [
+            "GET /app/installations",
+            "GET /installation/repositories",
+            "GET /repos/o/r",
+            "GET /repos/o/r/commits/h1/check-runs",
+            "GET /repos/o/r/commits/h2/check-runs",
+            "GET /repos/o/r/commits/h3/check-runs",
+            "GET /repos/o/r/commits/h4/check-runs",
+            "GET /repos/o/r/commits/h5/check-runs",
+            "GET /repos/o/r/git/ref/heads/main",
+            "GET /repos/o/r/pulls",
+        ],
+        "{sent} sent, {charged} charged"
+    );
+    assert_eq!((sent, charged), (10, 0));
+}
+
+#[test]
+fn without_a_rules_file_every_pull_request_gets_the_same_check_report_and_log_line() {
+    let mut fork = pr(2);
+    fork.pull["head"]["repo"] = json!({"full_name": "someone/r"});
+    let prs = [pr(1).draft(), fork, pr(3).with_state("behind")];
+    let mut f = fixture_with(None, &prs, |c| {
+        let mut heads = HeadsSeen::load(&c.state_dir);
+        for n in 1..=3 {
+            heads.see(REPO, n, &format!("h{n}"), 1_000);
+        }
+        heads.save(&c.state_dir).expect("the heads file is written");
+    });
+    serve_settings(&f.fake, Some("bots: nonsense\n"));
+    assert!(f.poll().errors.is_empty());
+    let posts = f.fake.requests_to("POST", "/repos/o/r/check-runs");
+    let bodies: Vec<Value> = posts.iter().map(Request::json).collect();
+    let want: Vec<Value> = (1..=3)
+        .map(|n| {
+            json!({
+                "name": "Slice merge", "status": "completed", "conclusion": "neutral",
+                "head_sha": format!("h{n}"),
+                "output": {
+                    "title": "No rules file",
+                    "summary": "This repository has no `.github/slice-merge.yml` on its default branch, so the App \
+                                merges nothing here until one is added there.",
+                    "text": format!(
+                        "<!-- slice-merge-report v1 {{\"head\":\"h{n}\",\"head_seen\":1000,\"jev\":[]}} -->"
+                    ),
+                },
+            })
+        })
+        .collect();
+    assert_eq!(bodies, want);
+    let verdicts = f.log_kind("verdict");
+    let logged: Vec<_> = verdicts
+        .iter()
+        .map(|e| (e["pr"].clone(), e["head"].clone(), e["verdict"].clone()))
+        .collect();
+    let want: Vec<_> = (1..=3)
+        .map(|n| (json!(n), json!(format!("h{n}")), json!("none")))
+        .collect();
+    assert_eq!(logged, want);
+
+    // Nothing is posted or logged again: not on the next pass, not while paused, not after a restart.
+    serve(&f.fake, None, &with_posted(&f, &prs));
+    f.fake.clear_requests();
+    f.poll();
+    state::pause(&f.state(), Some(REPO), "kim", false, 5).expect("pause");
+    f.poll();
+    assert_eq!(f.log_kind("verdict").len(), 3);
+    let mut again = Poller::new(config_like(&f)).expect("the poller starts");
+    again.poll_once(None);
+    assert!(f.checks().is_empty(), "{:?}", f.checks());
+    assert!(f.updates(3).is_empty());
+}
+
+#[test]
+fn a_rules_file_added_later_is_read_and_judged_in_full_in_that_pass() {
+    let mut f = fixture(None, &[pr(1)]);
+    f.poll();
+    f.poll();
+    serve(&f.fake, Some(AUTO_DOCS), &[pr(1)]);
+    f.fake.clear_requests();
+    let stats = f.poll();
+    assert_eq!((stats.evaluations, stats.merges), (1, 1));
+    assert_eq!(f.merges(1).len(), 1);
+
+    // A broken one is judged too.
+    let mut f = fixture(None, &[pr(1)]);
+    f.poll();
+    serve(&f.fake, Some(BROKEN), &with_posted(&f, &[pr(1)]));
+    f.poll();
+    assert_eq!(f.checks().last().map(|c| c.1.as_str()), Some("failure"));
+}
+
+#[test]
+fn a_deleted_rules_file_is_said_on_the_next_pass_with_nothing_more_read() {
+    let mut f = fixture(Some(BROKEN), &[pr(1)]);
+    f.poll();
+    serve(&f.fake, None, &with_posted(&f, &[pr(1)]));
+    f.fake.clear_requests();
+    f.poll();
+    assert!(f.fake.requests_to("GET", "/repos/o/r/pulls/1").is_empty());
+    assert_eq!(
+        f.checks().last().map(|c| c.0.as_str()),
+        Some("No rules file")
+    );
+}
+
+/// When a head arrived decides which bot scores count for it, so it's recorded while there are no rules yet.
+#[test]
+fn a_head_is_first_seen_when_it_arrives_though_there_is_no_rules_file_yet() {
+    let mut f = fixture_with(None, &[pr(1)], |c| {
+        let mut heads = HeadsSeen::load(&c.state_dir);
+        heads.see(REPO, 1, "h1", 1_000);
+        heads.save(&c.state_dir).expect("the heads file is written");
+    });
+    f.poll();
+    // Kept while the head stays, into the pass that finds a rules file.
+    serve(&f.fake, Some(AUTO_APPROVED), &[pr(1)]);
+    f.poll();
+    assert_eq!(f.reports().last().and_then(|r| r.head_seen), Some(1_000));
+    // A new head counts from the pass that lists it.
+    let pushed = [pr(1).with_head("h1b")];
+    serve(&f.fake, None, &pushed);
+    f.poll();
+    assert!(head_recorded(&f, 1, "h1b"));
+    let report = f.reports().pop().expect("a report");
+    assert_eq!(report.head, "h1b");
+    assert!(report.head_seen.is_some_and(|at| at > 1_000));
+}
+
 #[test]
 fn a_broken_rules_file_fails_the_check_and_merges_nothing() {
     let mut f = fixture(Some(BROKEN), &[pr(1)]);
@@ -2267,6 +2439,115 @@ fn a_refused_merge_is_sent_again_after_ten_minutes_and_logged_once() {
             .count(),
         2
     );
+}
+
+/// Merges docs changes on its own once every review thread is resolved.
+const RESOLVED_DOCS: &str = "version: 1\nrules:\n  - name: Docs\n    mode: automatic\n    merge_method: squash\n    approvals: 0\n    when:\n      only_touches: [\"docs/**\"]\n      no_unresolved_threads: true\n";
+
+/// Five polls of pr(1), Ready under RESOLVED_DOCS, while bob's review with an unresolved thread arrives between the first
+/// poll's read and the read right before the merge, whose GraphQL query answers `recheck`. Per poll: the pull
+/// request's check run afterwards, the merges logged so far as `outcome`, and the GraphQL queries sent so far.
+fn polls_with_a_late_thread(recheck: u16, outcome: &str) -> Vec<(String, usize, usize)> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    let mut f = fixture(Some(RESOLVED_DOCS), &[pr(1)]);
+    let arrived = Arc::new(AtomicBool::new(false));
+    // The check run is posted between the two reads.
+    let flag = arrived.clone();
+    f.fake
+        .route_with("POST", "/repos/o/r/check-runs", move |_| {
+            flag.store(true, SeqCst);
+            Response::json(201, json!({"id": 900}))
+        });
+    // With an ETag, as GitHub: without one every read would look changed, and GraphQL be asked each time anyway.
+    let flag = arrived.clone();
+    f.fake
+        .route_with("GET", "/repos/o/r/pulls/1/reviews", move |req| {
+            let (tag, body) = match flag.load(SeqCst) {
+                false => ("\"none\"", json!([])),
+                true => (
+                    "\"bob\"",
+                    json!([{"id": 1, "user": {"login": "bob"}, "state": "COMMENTED", "body": "",
+                        "commit_id": "h1", "submitted_at": "2026-12-19T00:02:00Z"}]),
+                ),
+            };
+            let mut response = Response::json(200, body);
+            if req.header("if-none-match") == Some(tag) {
+                (response.status, response.body) = (304, String::new());
+            }
+            response.with_header("ETag", tag)
+        });
+    let queries = AtomicUsize::new(0);
+    f.fake.route_with("POST", "/graphql", move |_| {
+        let threads = match arrived.load(SeqCst) {
+            false => json!([]),
+            true => json!([{"isResolved": false}]),
+        };
+        let status = match queries.fetch_add(1, SeqCst) {
+            1 => recheck,
+            _ => 200,
+        };
+        Response::json(
+            status,
+            json!({"data": {"repository": {
+                "pullRequest": {
+                    "reviewDecision": null,
+                    "reviewThreads": {"nodes": threads, "pageInfo": {"hasNextPage": false}},
+                    "reviews": {"nodes": []},
+                    "timelineItems": {"nodes": []},
+                },
+                "object": {"statusCheckRollup": null},
+            }}}),
+        )
+    });
+    let polls = (0..5)
+        .map(|_| {
+            f.poll();
+            let merges = f.log_kind("merge");
+            (
+                f.checks().last().expect("a check run").0.clone(),
+                merges.iter().filter(|e| e["outcome"] == outcome).count(),
+                f.fake.requests_to("POST", "/graphql").len(),
+            )
+        })
+        .collect();
+    assert!(f.merges(1).is_empty(), "no merge was sent");
+    polls
+}
+
+/// The read right before the merge takes the changed replies, so the next poll gets only 304s: it must still judge the
+/// pull request as it is now, not on the GraphQL facts from before.
+#[test]
+fn the_poll_after_a_called_off_merge_judges_what_called_it_off() {
+    // The merge is called off by what that read saw, or because the read failed.
+    for (recheck, outcome) in [(200, "cancelled"), (502, "failed")] {
+        let blocked = "Blocked: 1 unresolved review thread";
+        let expected = [
+            ("Ready: merging with rule Docs", 1, 2),
+            (blocked, 1, 3),
+            (blocked, 1, 3),
+            (blocked, 1, 3),
+            (blocked, 1, 3),
+        ]
+        .map(|(title, logged, queries)| (title.to_string(), logged, queries));
+        assert_eq!(
+            polls_with_a_late_thread(recheck, outcome),
+            expected,
+            "{outcome}: (check run, merges logged, GraphQL queries) after each poll"
+        );
+    }
+}
+
+/// Reading GraphQL again after a refused merge finds nothing new, so it isn't a reason to send the merge again.
+#[test]
+fn a_refused_merge_costs_one_more_graphql_read_and_still_waits() {
+    let mut f = refusing(BASE_MOVED);
+    let mut asked = vec![];
+    for _ in 0..4 {
+        f.poll();
+        asked.push(f.fake.requests_to("POST", "/graphql").len());
+        assert_eq!(f.merges(1).len(), 1);
+    }
+    assert_eq!(asked, [2, 3, 3, 3]);
 }
 
 // ---- branch updates ----

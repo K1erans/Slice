@@ -286,6 +286,85 @@ fn pushed(opened: Opened) {
     fs::remove_file("changed").unwrap();
 }
 
+one!(
+    a_review_asked_for_again_starts_its_event,
+    asked_again_before_the_list
+);
+one!(
+    a_review_asked_for_again_after_a_failed_reload_starts_its_event,
+    asked_again_after_the_list
+);
+
+/// PR #42 without a review request, as GitHub returns it once the review is in.
+fn reviewed(op: &str) {
+    let mut reply = match op {
+        "PullRequest" => detail_reply(),
+        _ => list_reply(),
+    };
+    let repo = &mut reply["data"]["repository"];
+    let pr = match op {
+        "PullRequest" => &mut repo["pullRequest"],
+        _ => &mut repo["pullRequests"]["nodes"][0],
+    };
+    pr["reviewRequests"] = json!({"nodes": []});
+    gql(op, reply);
+}
+
+/// Connects with a ReviewRequested rule on, PR #42 already asking.
+fn asked(rt: &mut Runtime<State>) -> Fake {
+    let fake = Fake::install(rt);
+    connect(rt);
+    save(rt, vec![rule("asked", Event::ReviewRequested, vec![])]);
+    tick(rt);
+    assert!(fake.calls().is_empty(), "a baseline");
+    fake
+}
+
+fn submit_review(rt: &mut Runtime<State>) {
+    let review = github::Action::Review {
+        event: "COMMENT",
+        body: "Review".into(),
+        comments: vec![],
+    };
+    rt.update(|s, tx| crate::views::pull_requests::send(s, 42, review, tx));
+    settle(rt);
+}
+
+/// The review answers its request, and another comes before the list is read: the reload saw the first one gone, so
+/// the rule runs, without waiting for a refresh interval. A new pull request in that list starts its event too.
+fn asked_again_before_the_list(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = asked(&mut rt);
+    reviewed("PullRequest");
+    list(vec![row(8, "s8", |_| {})]);
+    submit_review(&mut rt);
+    wait(&mut rt, "both review requests", |s| done(s) == 2);
+    let mut heads = fake.heads();
+    heads.sort();
+    assert_eq!(heads, [(8, "s8".into()), (42, "abc".into())]);
+}
+
+/// The reload fails, so only the list read after it sees the request gone: one made before the next tick still counts.
+fn asked_again_after_the_list(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = asked(&mut rt);
+    fs::remove_file("gql/PullRequest.json").unwrap();
+    reviewed("PullRequests");
+    submit_review(&mut rt);
+    let until = Instant::now() + Duration::from_secs(10);
+    while rt.state.github.refreshing() {
+        assert!(Instant::now() < until, "stuck waiting for the list");
+        std::thread::sleep(Duration::from_millis(5));
+        rt.frame(0.01);
+    }
+    assert!(fake.calls().is_empty());
+    gql("PullRequest", detail_reply());
+    list(vec![]);
+    tick(&mut rt);
+    wait(&mut rt, "the review request", |s| done(s) == 1);
+    assert_eq!(fake.heads(), [(42, "abc".into())]);
+}
+
 one!(list_changes_start_their_events, list_events);
 
 /// Opened, ReviewRequested and ReadyForReview come from list changes; a request removed and made again on the same

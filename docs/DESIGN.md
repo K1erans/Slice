@@ -394,7 +394,8 @@ the diff gets nearly the whole window.
   **Resume**). A failed upgrade or send shows in coral under the line. With no App for the repository's
   owner the line reads "No merge App runs for acme, so automatic rules don't
   merge yet." with a Ghost **Set up merge App** that opens Settings → Merge
-  App. The line refreshes with every inbox refresh.
+  App. The line refreshes when the page opens and with every inbox refresh
+  while it shows.
 - **The paused banner** is a warning Callout above the queue's other callouts:
   "Auto-merge is paused for acme/slice" or "… for every repository", then
   "kk paused it 5 min ago." on the server's clock, then "The merge App doesn't

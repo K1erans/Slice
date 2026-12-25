@@ -305,6 +305,10 @@ pub(super) fn added(path: &str, content: Option<super::changes::Content>, budget
     let Some((bytes, cut)) = content else {
         return FileDiff::new(path, "Preview unavailable for this file.");
     };
+    // First: a preview cut inside a character would hide it.
+    if bytes.contains(&0) {
+        return FileDiff::new(path, BINARY);
+    }
     let text = match std::str::from_utf8(&bytes) {
         Ok(text) => text,
         // Cut inside a character, not a file that isn't UTF-8.
@@ -313,9 +317,6 @@ pub(super) fn added(path: &str, content: Option<super::changes::Content>, budget
         }
         Err(_) => return FileDiff::new(path, BINARY),
     };
-    if text.contains('\0') {
-        return FileDiff::new(path, BINARY);
-    }
     if text.is_empty() {
         return FileDiff::new(path, EMPTY);
     }

@@ -666,7 +666,7 @@ fn commits_base_is_never_an_option() {
 #[test]
 fn an_untracked_file_reads_as_it_does_once_staged() {
     let long = |n: usize| vec![b'x'; n];
-    let cases: [(&str, Vec<u8>); 11] = [
+    let cases: [(&str, Vec<u8>); 12] = [
         ("one line", b"one\n".into()),
         ("two lines", b"one\ntwo\n".into()),
         ("no newline at the end", b"one".into()),
@@ -677,6 +677,7 @@ fn an_untracked_file_reads_as_it_does_once_staged() {
         ("line under the limit", long(16 * 1024 - 1)),
         ("line at the limit", long(16 * 1024)),
         ("cut inside a character", ["abc", &"\u{65e5}\n".repeat(200_000)].concat().into()),
+        ("NUL, and cut inside a character", ["a\0b", &"\u{65e5}\n".repeat(200_000)].concat().into()),
         ("ends inside a character, one past the limit", [b"x\n".repeat(patches::FILE_BYTES / 2), vec![0xe6]].concat()),
     ];
     for (what, bytes) in cases {

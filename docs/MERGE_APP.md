@@ -104,7 +104,7 @@ The merge queue (**Collaboration → Auto-merge**) shows the App that serves the
 - "Merge App on devbox is stopped."
 - "Merge App on devbox hasn't polled for 6 min: `<the last error>`."
 
-Slice reads the status again on every inbox refresh. Without an App for the owner, the line says that automatic rules don't merge yet, with **Set up merge App**.
+Slice reads the status when this page opens and again on every inbox refresh while it shows. Without an App for the owner, the line says that automatic rules don't merge yet, with **Set up merge App**.
 
 On the server, the same sentence comes from:
 

@@ -12,6 +12,7 @@ use super::judge::PageText;
 use super::merged::Merged;
 use super::plan::{JobKind, RunJob, Runner, Worked};
 use super::proposal::{Edits, Rejection, apply};
+use super::setup::Note;
 use super::write::sources::{Repository, Sources};
 use super::write::{Before, Budget, Checked, Draft, Jobs, Removed};
 use super::{Reason, Source, text};
@@ -46,6 +47,12 @@ pub struct ReviseRequest {
     pub rejected: Vec<Rejection>,
     /// Globs of paths AutoWiki ignores.
     pub skip: Vec<String>,
+    /// Standing instructions from the setup (sent after fixed rules; never disable checks).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instructions: Vec<String>,
+    /// Project notes from the setup (valid sources for facts, reasons and commands).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +78,7 @@ pub fn revise(run: &mut RunJob, request: &ReviseRequest) -> Worked<Revised> {
         skip,
         Budget::EachKind,
         |jobs, repository| {
-            let repository = repository.hearing(&said(request));
+            let repository = repository.hearing(&said(request)).with_notes(&request.notes);
             Revision::new(request, &repository)?.revised(jobs)
         },
     )

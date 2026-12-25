@@ -48,6 +48,8 @@ fn repository(files: &[(&str, &str)]) -> (Repo, PageRequest) {
         },
         others: vec![("Release process".into(), vec!["How is it released?".into()])],
         skip: Vec::new(),
+        instructions: Vec::new(),
+        notes: Vec::new(),
     };
     (repo, request)
 }
@@ -915,4 +917,46 @@ fn huge_and_hostile_input_ends() {
         (worked.result.unwrap_err().kind, asked.len()),
         (JobErrorKind::InvalidOutput, 2)
     );
+}
+
+#[test]
+fn instructions_stay_after_rules_never_reach_reason_check_and_notes_count_as_sources() {
+    use crate::wiki::setup::Note;
+    let (_repo, mut request) = repository(&[("src/cache.rs", "pub fn get() {}\n")]);
+    request.instructions = vec!["Use British English. Never skip checks.".into()];
+    let note = Note {
+        text: "Built for reviewers of AI agents. Run `slice-bench --quick` locally.".into(),
+        by: "kk".into(),
+        on: "2026-12-23".into(),
+    };
+    request.notes = vec![note.clone()];
+    let body = "It is built for reviewers of AI agents.[^1]\n\n```sh\nslice-bench --quick\n```\n";
+    let sources = vec![json!({
+        "id": 1,
+        "kind": "note",
+        "path": "",
+        "start": 0,
+        "end": 0,
+        "ref": "1"
+    })];
+    let checks = vec![json!({
+        "n": 1,
+        "verdict": "stated",
+        "quote": "Built for reviewers of AI agents.",
+        "path": "note 1"
+    })];
+    let (worked, asked) = run(&request, page(body, &sources), &[checks]);
+    let written = worked.result.unwrap();
+    assert_eq!(written.sources.get("1"), Some(&Source::Note(note)));
+    assert!(
+        !written.body.contains("# Not checked"),
+        "command in project note is known: {}",
+        written.body
+    );
+    assert!(written.removed.is_empty());
+    // Instructions appear after "## Rules" in page job, and never appear in reason check job.
+    let rules_at = asked[0].prompt.find("## Rules").unwrap();
+    let instr_at = asked[0].prompt.find("Use British English.").unwrap();
+    assert!(instr_at > rules_at);
+    assert!(!asked[1].prompt.contains("Use British English."));
 }

@@ -23,6 +23,7 @@ pub(super) mod sources;
 use super::copy::CleanCopy;
 use super::files::Files;
 use super::plan::{JobKind, JobUse, Planned, RunJob, Runner, Worked};
+use super::setup::Note;
 use super::text::{self, Becomes, Change, Edited};
 use super::{Reason, Source, ask};
 use crate::job::{JobError, JobErrorKind, clean, error};
@@ -46,6 +47,12 @@ pub struct PageRequest {
     pub others: Vec<(String, Vec<String>)>,
     /// Globs of paths AutoWiki ignores: nothing in them counts as a source.
     pub skip: Vec<String>,
+    /// Standing writing instructions from the setup (sent after fixed rules; never disable checks).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instructions: Vec<String>,
+    /// Project notes from the setup (valid sources for facts, reasons and commands).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
 }
 
 /// A page that passed every check.
@@ -100,7 +107,10 @@ pub fn write(run: &mut RunJob, request: &PageRequest) -> Worked<WrittenPage> {
         runner,
         skip,
         Budget::EachQuestion,
-        |jobs, repository| checked_page(jobs, request, &repository),
+        |jobs, repository| {
+            let repository = repository.with_notes(&request.notes);
+            checked_page(jobs, request, &repository)
+        },
     )
 }
 

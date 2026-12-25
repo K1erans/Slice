@@ -10,7 +10,8 @@ use super::ask;
 use super::copy::CleanCopy;
 use super::merged::Merged;
 use super::plan::{JobKind, RunJob, Runner, Worked};
-use super::proposal::{Anchors, Rejected};
+use super::proposal::{Anchors, AskedQuestion, Rejected};
+use super::setup::Note;
 use super::{Page, PageId, Reason, Source, link_name};
 use crate::job::{JobError, JobErrorKind};
 use find::Found;
@@ -100,6 +101,15 @@ pub struct JudgeRequest {
     pub merged: Merged,
     /// Globs of paths AutoWiki ignores.
     pub skip: Vec<String>,
+    /// Standing instructions from the setup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instructions: Vec<String>,
+    /// Project notes from the setup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
+    /// Questions already asked (waiting, answered or skipped) so the judge never repeats them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asked: Vec<AskedQuestion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +127,9 @@ pub struct Judged {
     pub pages: Vec<PageCheck>,
     /// Pages the wiki should get. Always proposals.
     pub create: Vec<PlannedPage>,
+    /// Questions to ask a person (at most one per PR): missing reasons or a PR contradicting a project note.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<AskedQuestion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,21 +226,22 @@ pub fn judge(run: &mut RunJob, request: &JudgeRequest) -> Worked<Judged> {
         }
     };
     let mut jobs = Vec::new();
-    let result = checked(run, &mut found, &mut jobs).map(|create| Judged {
+    let result = checked(run, &mut found, &mut jobs).map(|(create, questions)| Judged {
         pages: found.checks,
         create,
+        questions,
     });
     Worked { result, jobs }
 }
 
-/// Fills in the checks of the pages `found`, and returns the pages to create.
+/// Fills in the checks of the pages `found`, and returns the pages to create and questions to ask.
 fn checked(
     run: &mut RunJob,
     found: &mut Found,
     jobs: &mut Vec<super::plan::JobUse>,
-) -> Result<Vec<PlannedPage>, JobError> {
+) -> Result<(Vec<PlannedPage>, Vec<AskedQuestion>), JobError> {
     if found.nothing() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let mut ask = |prompt: Result<String, String>| {
         let prompt = prompt.map_err(|message| JobError {
@@ -264,8 +278,9 @@ fn checked(
         }
     }
     let create = reply::create(&first, found);
+    let questions = reply::questions(&first, found);
     found.take(said);
-    Ok(create)
+    Ok((create, questions))
 }
 
 #[cfg(all(test, unix))]

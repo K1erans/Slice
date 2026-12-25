@@ -256,3 +256,190 @@ fn every_default_page_is_listed_once_under_a_known_group() {
         "ids are in people's setup files: never rename one"
     );
 }
+
+#[test]
+fn effective_setup_never_raises_limits_above_device() {
+    let device = Setup {
+        limits: Limits {
+            pages_per_update: 5,
+            updates_per_day: 3,
+        },
+        instructions: vec!["Device style.".into()],
+        ..Setup::default()
+    };
+    let repo = Setup {
+        limits: Limits {
+            pages_per_update: 40,
+            updates_per_day: 24,
+        },
+        instructions: vec!["Repo style.".into()],
+        ..Setup::default()
+    };
+    let out = effective(&device, Some(&repo));
+    assert_eq!(out.instructions, ["Repo style."]);
+    assert_eq!(out.limits.pages_per_update, 5);
+    assert_eq!(out.limits.updates_per_day, 3);
+
+    // Lower repo limits are respected.
+    let stricter = Setup {
+        limits: Limits {
+            pages_per_update: 2,
+            updates_per_day: 1,
+        },
+        ..repo
+    };
+    let out = effective(&device, Some(&stricter));
+    assert_eq!(out.limits.pages_per_update, 2);
+    assert_eq!(out.limits.updates_per_day, 1);
+}
+
+#[test]
+fn copy_leaves_notes_behind_and_share_controls_notes() {
+    let source = Setup {
+        instructions: vec!["Use British English.".into()],
+        notes: vec![Note {
+            text: "Source repo note.".into(),
+            by: "kk".into(),
+            on: "2026-12-23".into(),
+        }],
+        ..Setup::default()
+    };
+    let target = Setup {
+        notes: vec![Note {
+            text: "Target repo note.".into(),
+            by: "kk".into(),
+            on: "2026-12-24".into(),
+        }],
+        ..Setup::default()
+    };
+    let copied = copy_from(&target, &source);
+    assert_eq!(copied.instructions, ["Use British English."]);
+    assert_eq!(copied.notes, target.notes);
+
+    let without_notes = for_sharing(&source, false);
+    assert!(without_notes.notes.is_empty());
+    let with_notes = for_sharing(&source, true);
+    assert_eq!(with_notes.notes, source.notes);
+}
+
+#[test]
+fn custom_questions_sections_and_removal_round_trip() {
+    let mut setup = Setup::default();
+    add_question(&mut setup, "Safety", "Merging safely", "What prevents an unsafe PR?").unwrap();
+    add_question(&mut setup, "safety", "Merging safely", "What if rules can't be read?").unwrap();
+    assert_eq!(setup.groups.len(), 1);
+    assert_eq!(setup.groups[0].pages[0].questions.len(), 2);
+
+    let yaml = to_yaml(&setup).unwrap();
+    assert_eq!(parse(&yaml).unwrap(), setup);
+
+    assert!(remove_question(&mut setup, "Merging safely", "What prevents an unsafe PR?"));
+    assert_eq!(setup.groups[0].pages[0].questions.len(), 1);
+    assert!(remove_question(&mut setup, "Merging safely", "What if rules can't be read?"));
+    assert!(setup.groups.is_empty());
+}
+
+#[test]
+fn questions_for_you_cap_at_three_waiting_one_per_pr_and_never_return_when_skipped() {
+    use crate::wiki::{AskedQuestion, OpenQuestion, PageId, QuestionState, merge_asked};
+
+    let mut next = 1u64;
+    let mut id = || {
+        let out = PageId(next);
+        next += 1;
+        out
+    };
+    let mut list: Vec<OpenQuestion> = Vec::new();
+    let asked = vec![
+        AskedQuestion {
+            pr: Some(10),
+            question: "Why raise the timeout to 8 seconds?".into(),
+            page: None,
+        },
+        AskedQuestion {
+            pr: Some(10),
+            question: "Second question for the same PR?".into(),
+            page: None,
+        },
+        AskedQuestion {
+            pr: Some(11),
+            question: "Why drop the fallback?".into(),
+            page: None,
+        },
+        AskedQuestion {
+            pr: Some(12),
+            question: "Why pin the schema version?".into(),
+            page: None,
+        },
+        AskedQuestion {
+            pr: Some(13),
+            question: "Fourth waiting question should wait?".into(),
+            page: None,
+        },
+    ];
+    assert_eq!(merge_asked(&mut list, asked, &mut id, 100), 3);
+    assert_eq!(list.len(), 3);
+    assert_eq!(
+        list.iter().map(|q| q.pr).collect::<Vec<_>>(),
+        [Some(10), Some(11), Some(12)]
+    );
+
+    // Skip the first one: it never comes back, even though a slot is now free.
+    list[0].state = QuestionState::Skipped { at: 200 };
+    let again = vec![
+        AskedQuestion {
+            pr: Some(10),
+            question: "Why raise the timeout to 8 seconds?".into(),
+            page: None,
+        },
+        AskedQuestion {
+            pr: None,
+            question: "why raise the timeout to 8 seconds".into(),
+            page: None,
+        },
+        AskedQuestion {
+            pr: Some(13),
+            question: "Now there is room for PR 13?".into(),
+            page: None,
+        },
+    ];
+    assert_eq!(merge_asked(&mut list, again, &mut id, 300), 1);
+    assert_eq!(list.iter().filter(|q| q.waiting()).count(), 3);
+    assert!(list.iter().any(|q| q.pr == Some(13) && q.waiting()));
+}
+
+#[test]
+fn suggest_page_matches_existing_or_proposes_new_title() {
+    use crate::wiki::{Origin, Page, PageId, Question, Signed, Text};
+    let by = Signed {
+        name: "AutoWiki".into(),
+        initials: "A".into(),
+        at: 1,
+    };
+    let page = Page {
+        questions: vec![Question::Own("How does Guided review generate chapters?".into())],
+        ..Page::new(
+            PageId(42),
+            "Engineering",
+            0,
+            Text {
+                title: "Guided review".into(),
+                body: "Chapters walk through a pull request.".into(),
+                summary: String::new(),
+            },
+            by,
+            Origin::Person,
+        )
+    };
+    assert_eq!(
+        suggest_page("How does Guided review pick chapters?", &[page.clone()]),
+        PageSuggestion::Existing(PageId(42))
+    );
+    assert_eq!(
+        suggest_page("What prevents an unsafe PR from merging?", &[page]),
+        PageSuggestion::New {
+            title: "An unsafe PR from merging".into(),
+            group: "Engineering".into(),
+        }
+    );
+}

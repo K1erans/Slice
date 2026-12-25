@@ -47,6 +47,9 @@ fn request(repo: &Repo) -> PlanRequest {
         },
         off: vec![],
         skip: vec![],
+        groups: vec![],
+        instructions: vec![],
+        notes: vec![],
     }
 }
 
@@ -655,4 +658,46 @@ fn questions_are_stored_as_the_defaults_until_they_differ() {
     assert_eq!(page.stored_questions(), own);
     page.default = None;
     assert_eq!(page.stored_questions(), own);
+}
+
+#[test]
+fn custom_sections_and_questions_are_always_kept_in_the_outline() {
+    use crate::wiki::setup::{Group, OwnPage};
+    let repo = small();
+    let mut req = request(&repo);
+    req.groups = vec![Group {
+        name: "Safety".into(),
+        pages: vec![OwnPage {
+            title: "Merging safely".into(),
+            questions: vec!["What prevents an unsafe PR from merging?".into()],
+        }],
+    }];
+    req.instructions = vec!["Use British English.".into()];
+    // AI returns only Overview and omits our custom section.
+    let raw = json!({
+        "project_kind": "Rust tool",
+        "pages": [{
+            "id": "overview",
+            "default": "overview",
+            "title": "Overview",
+            "group": "Start here",
+            "questions": ["What does this project do?"],
+            "start_from": ["README.md"]
+        }],
+        "left_out": []
+    });
+    let (worked, asked) = planned(&req, vec![answer(raw)]);
+    assert!(asked[0].prompt.contains("Merging safely"));
+    assert!(asked[0].prompt.contains("Use British English."));
+    let outline = worked.result.unwrap();
+    let custom = outline
+        .pages
+        .iter()
+        .find(|p| p.title == "Merging safely")
+        .expect("custom page kept even when AI omitted it");
+    assert_eq!(custom.group, "Safety");
+    assert_eq!(
+        custom.questions,
+        ["What prevents an unsafe PR from merging?"]
+    );
 }

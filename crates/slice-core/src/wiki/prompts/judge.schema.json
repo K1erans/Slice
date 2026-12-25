@@ -62,11 +62,35 @@
     ],
     "additionalProperties": false
    }
+  },
+  "questions": {
+   "type": "array",
+   "items": {
+    "type": "object",
+    "properties": {
+     "pr": {
+      "type": "integer"
+     },
+     "question": {
+      "type": "string"
+     },
+     "page": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "pr",
+     "question",
+     "page"
+    ],
+    "additionalProperties": false
+   }
   }
  },
  "required": [
   "pages",
-  "create"
+  "create",
+  "questions"
  ],
  "additionalProperties": false
 }

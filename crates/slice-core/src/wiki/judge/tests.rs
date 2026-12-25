@@ -111,6 +111,9 @@ fn request(repo: &Repo, pages: Vec<PageText>) -> JudgeRequest {
         declined: Vec::new(),
         keep: Vec::new(),
         skip: Vec::new(),
+        instructions: Vec::new(),
+        notes: Vec::new(),
+        asked: Vec::new(),
     }
 }
 
@@ -241,7 +244,7 @@ fn fine() -> Vec<Value> {
 fn the_worked_example() {
     let (_repo, request) = worked_example();
     let (worked, asked) = run(&request, vec![reply(&fine(), &[])]);
-    let Judged { pages, create } = worked.result.unwrap();
+    let Judged { pages, create, .. } = worked.result.unwrap();
     assert_eq!(create, []);
     assert_eq!(
         checks(&pages),
@@ -754,6 +757,8 @@ fn a_reason_whose_comment_no_longer_holds_is_corrected_or_removed() {
             merged: request.merged.clone(),
             rejected: Vec::new(),
             skip: Vec::new(),
+            instructions: Vec::new(),
+            notes: Vec::new(),
         };
         let mut run = |job: JobRequest| {
             let edits = job.prompt.starts_with("# Update one wiki page");
@@ -894,4 +899,30 @@ fn a_change_taken_back_after_a_save_during_the_edit_job_lists_the_page() {
     let request = request(&repo, vec![page]);
     let check = Found::new(&request).unwrap().checks.remove(0);
     assert_eq!(check.listed, [Why::LinesChanged(LEDGER.into())]);
+}
+
+#[test]
+fn judge_returns_questions_capped_at_one_per_pr_and_skips_already_asked() {
+    use crate::wiki::AskedQuestion;
+    let (_repo, mut request) = worked_example();
+    request.asked = vec![AskedQuestion {
+        pr: Some(99),
+        question: "Already asked?".into(),
+        page: None,
+    }];
+    let mut raw = reply(&fine(), &[]);
+    raw.as_mut().unwrap().structured.as_mut().unwrap()["questions"] = json!([
+        {"pr": 1524, "question": "Why raise the timeout to 8 seconds?", "page": "1"},
+        {"pr": 1524, "question": "A second question on the same PR?", "page": ""},
+        {"pr": 99, "question": "Already asked?", "page": ""}
+    ]);
+    let (worked, asked) = run(&request, vec![raw]);
+    assert!(asked[0].prompt.contains("Already asked?"));
+    let judged = worked.result.unwrap();
+    assert_eq!(judged.questions.len(), 1);
+    assert_eq!(judged.questions[0].pr, Some(1524));
+    assert_eq!(
+        judged.questions[0].question,
+        "Why raise the timeout to 8 seconds?"
+    );
 }

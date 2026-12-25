@@ -120,6 +120,8 @@ fn world(body: &str) -> World {
         },
         rejected: Vec::new(),
         skip: Vec::new(),
+        instructions: Vec::new(),
+        notes: Vec::new(),
     };
     World {
         _repo: repo,

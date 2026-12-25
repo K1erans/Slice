@@ -424,3 +424,100 @@ impl Source {
         })
     }
 }
+
+/// The most unanswered questions AutoWiki keeps waiting at once.
+pub const MAX_WAITING_QUESTIONS: usize = 3;
+
+/// Lifecycle of a question AutoWiki asked a person. Answered and skipped ones stay remembered so the same PR or
+/// question is never asked again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionState {
+    Waiting,
+    Answered { at: u64 },
+    Skipped { at: u64 },
+}
+
+/// A question AutoWiki asked a person because something important is missing or a PR contradicts a project note.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenQuestion {
+    pub id: PageId,
+    /// The pull request that raised it, if any. At most one question per pull request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u32>,
+    pub question: String,
+    /// The page it relates to, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<PageId>,
+    pub at: u64,
+    pub state: QuestionState,
+}
+
+impl OpenQuestion {
+    pub fn waiting(&self) -> bool {
+        self.state == QuestionState::Waiting
+    }
+}
+
+/// A question the judge job wants to ask a person.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskedQuestion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<u32>,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<PageId>,
+}
+
+/// Normalized wording for comparing questions regardless of punctuation or case.
+pub fn question_key(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Merges newly asked questions into `existing`, enforcing:
+/// - at most [`MAX_WAITING_QUESTIONS`] waiting questions at a time
+/// - at most one question per pull request (across waiting, answered and skipped)
+/// - no duplicate wording (across waiting, answered and skipped)
+/// Returns how many new waiting questions were added.
+pub fn merge_asked(
+    existing: &mut Vec<OpenQuestion>,
+    asked: Vec<AskedQuestion>,
+    mut new_id: impl FnMut() -> PageId,
+    now: u64,
+) -> usize {
+    let mut waiting = existing.iter().filter(|q| q.waiting()).count();
+    let mut added = 0;
+    for one in asked {
+        if waiting >= MAX_WAITING_QUESTIONS {
+            break;
+        }
+        let text = one.question.split_whitespace().collect::<Vec<_>>().join(" ");
+        let key = question_key(&text);
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(pr) = one.pr
+            && existing.iter().any(|q| q.pr == Some(pr))
+        {
+            continue;
+        }
+        if existing.iter().any(|q| question_key(&q.question) == key) {
+            continue;
+        }
+        existing.push(OpenQuestion {
+            id: new_id(),
+            pr: one.pr,
+            question: text,
+            page: one.page,
+            at: now,
+            state: QuestionState::Waiting,
+        });
+        waiting += 1;
+        added += 1;
+    }
+    added
+}

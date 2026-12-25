@@ -38,7 +38,8 @@
        "code",
        "document",
        "pr",
-       "commit"
+       "commit",
+       "note"
       ]
      },
      "path": {

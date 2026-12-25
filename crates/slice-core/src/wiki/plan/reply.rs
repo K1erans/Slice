@@ -4,7 +4,7 @@
 use super::gather::Repository;
 use super::{FEATURE_LIMIT, LeftOut, Outline, PAGE_LIMIT, Planned, id_text};
 use crate::job::clean;
-use crate::wiki::setup::{DEFAULTS, DefaultId, DefaultPage};
+use crate::wiki::setup::{DEFAULTS, DefaultId, DefaultPage, Group};
 use crate::wiki::{GROUPS, NEW_GROUP, breaks_links, link_name};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -18,8 +18,14 @@ const QUESTION_LIMIT: usize = 6;
 const START_LIMIT: usize = 8;
 
 /// `None`: the answer holds no page that can be written.
-pub fn outline(reply: &Value, repository: &Repository, off: &[DefaultId]) -> Option<Outline> {
-    let pages = pages(reply, repository, off);
+pub fn outline(
+    reply: &Value,
+    repository: &Repository,
+    off: &[DefaultId],
+    custom: &[Group],
+) -> Option<Outline> {
+    let mut pages = pages(reply, repository, off, custom);
+    ensure_custom(&mut pages, custom);
     (!pages.is_empty()).then(|| Outline {
         project_kind: whole_words(&text(reply, "project_kind", usize::MAX), KIND_MAX),
         left_out: left_out(reply, &pages, off),
@@ -27,10 +33,21 @@ pub fn outline(reply: &Value, repository: &Repository, off: &[DefaultId]) -> Opt
     })
 }
 
-fn pages(reply: &Value, repository: &Repository, off: &[DefaultId]) -> Vec<Planned> {
+fn pages(
+    reply: &Value,
+    repository: &Repository,
+    off: &[DefaultId],
+    custom: &[Group],
+) -> Vec<Planned> {
     let mut pages: Vec<Planned> = Vec::new();
     let mut names = HashSet::new();
     let mut groups: Vec<String> = GROUPS.map(String::from).to_vec();
+    for g in custom {
+        let trimmed = g.name.trim();
+        if !trimmed.is_empty() && !groups.iter().any(|k| k.eq_ignore_ascii_case(trimmed)) {
+            groups.push(trimmed.to_owned());
+        }
+    }
     let mut features = 0;
     for item in list(reply, "pages") {
         if pages.len() == PAGE_LIMIT {
@@ -76,6 +93,42 @@ fn pages(reply: &Value, repository: &Repository, off: &[DefaultId]) -> Vec<Plann
         });
     }
     pages
+}
+
+/// Ensures every custom section/page from the setup is present in the outline with all of its questions.
+fn ensure_custom(pages: &mut Vec<Planned>, custom: &[Group]) {
+    for group in custom {
+        let group_name = group.name.trim();
+        if group_name.is_empty() {
+            continue;
+        }
+        for own in &group.pages {
+            let key = link_name(&own.title);
+            if key.is_empty() || breaks_links(&own.title) {
+                continue;
+            }
+            if let Some(existing) = pages.iter_mut().find(|p| link_name(&p.title) == key) {
+                existing.group = group_name.to_owned();
+                for q in &own.questions {
+                    if !existing
+                        .questions
+                        .iter()
+                        .any(|have| have.eq_ignore_ascii_case(q))
+                    {
+                        existing.questions.push(q.clone());
+                    }
+                }
+            } else {
+                pages.push(Planned {
+                    default: None,
+                    title: own.title.clone(),
+                    group: group_name.to_owned(),
+                    questions: own.questions.clone(),
+                    start_from: Vec::new(),
+                });
+            }
+        }
+    }
 }
 
 /// The default page called `name`, by its id or its title.

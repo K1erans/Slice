@@ -27,6 +27,9 @@ use std::ops::RangeInclusive;
 /// The only setup file version this model reads.
 pub const VERSION: u32 = 1;
 
+/// Where a shared wiki setup lives on the repository's default branch.
+pub const WIKI_SETUP_PATH: &str = ".github/slice-wiki.yml";
+
 const PAGES_PER_UPDATE: RangeInclusive<u32> = 1..=40;
 const UPDATES_PER_DAY: RangeInclusive<u32> = 1..=24;
 
@@ -77,7 +80,7 @@ pub struct Limits {
 }
 
 /// The user's own pages under one heading of the page list.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     /// Unique in its file, ignoring case and surrounding spaces.
     pub name: String,
@@ -85,7 +88,7 @@ pub struct Group {
     pub pages: Vec<OwnPage>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnPage {
     /// Unique in its file, as links match names.
     pub title: String,
@@ -544,6 +547,276 @@ fn unknown_version(version: &Spanned<u32>) -> ParseError {
             version.value
         ),
     )
+}
+
+/// Where a new custom question should land.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageSuggestion {
+    /// Add the question to an existing page.
+    Existing(super::PageId),
+    /// Start a new page under `group`.
+    New { title: String, group: String },
+}
+
+/// The effective setup for a repository: when an approved repository file exists, it wins over the device copy,
+/// except limits can never be raised above the device's own limits.
+pub fn effective(device: &Setup, repo: Option<&Setup>) -> Setup {
+    let Some(repo) = repo else {
+        return device.clone();
+    };
+    let mut out = repo.clone();
+    out.limits.pages_per_update = repo.limits.pages_per_update.min(device.limits.pages_per_update);
+    out.limits.updates_per_day = repo.limits.updates_per_day.min(device.limits.updates_per_day);
+    out
+}
+
+/// Copies questions, instructions and update settings from `source` onto `target`, keeping `target`'s project notes.
+pub fn copy_from(target: &Setup, source: &Setup) -> Setup {
+    Setup {
+        notes: target.notes.clone(),
+        ..source.clone()
+    }
+}
+
+/// A copy of `setup` ready to share into `.github/slice-wiki.yml`. Notes are included only when `include_notes` is
+/// true.
+pub fn for_sharing(setup: &Setup, include_notes: bool) -> Setup {
+    let mut out = setup.clone();
+    if !include_notes {
+        out.notes.clear();
+    }
+    out
+}
+
+/// Content hash of a setup file, used to tell whether a repository's `.github/slice-wiki.yml` has been approved or
+/// changed since.
+pub fn hash(yaml: &str) -> String {
+    blake3::hash(yaml.as_bytes()).to_hex().to_string()
+}
+
+/// Adds a standing instruction, trimming and deduplicating case-insensitively. Returns true when added.
+pub fn add_instruction(setup: &mut Setup, text: &str) -> bool {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty()
+        || setup
+            .instructions
+            .iter()
+            .any(|old| old.eq_ignore_ascii_case(&text))
+    {
+        return false;
+    }
+    setup.instructions.push(text);
+    true
+}
+
+/// Adds a project note if its text, author and date are valid and not already present. Returns true when added.
+pub fn add_note(setup: &mut Setup, note: Note) -> bool {
+    let text = note.text.trim().to_owned();
+    let by = note.by.trim().to_owned();
+    if text.is_empty()
+        || by.is_empty()
+        || !is_date(&note.on)
+        || setup.notes.iter().any(|old| old.text.trim() == text)
+    {
+        return false;
+    }
+    setup.notes.push(Note {
+        text,
+        by,
+        on: note.on,
+    });
+    true
+}
+
+/// Adds `question` under `(group_name, title)` in `setup.groups`. Reuses an existing section (by case-insensitive name)
+/// and page (by link name), or creates them.
+pub fn add_question(
+    setup: &mut Setup,
+    group_name: &str,
+    title: &str,
+    question: &str,
+) -> Result<(), String> {
+    let group_name = group_name.trim();
+    let title = title.trim();
+    let question = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    if group_name.is_empty() {
+        return Err("A section needs a name.".into());
+    }
+    if title.is_empty() {
+        return Err("A page needs a title.".into());
+    }
+    if super::breaks_links(title) {
+        return Err("A title can't contain [[, ]] or |.".into());
+    }
+    if question.is_empty() {
+        return Err("A question can't be blank.".into());
+    }
+    let key = super::link_name(title);
+    // If a page with this title already lives in any section, add the question there so no duplicate title is written.
+    for group in &mut setup.groups {
+        if let Some(page) = group
+            .pages
+            .iter_mut()
+            .find(|p| super::link_name(&p.title) == key)
+        {
+            if !page
+                .questions
+                .iter()
+                .any(|q| q.eq_ignore_ascii_case(&question))
+            {
+                page.questions.push(question);
+            }
+            return Ok(());
+        }
+    }
+    let new_page = OwnPage {
+        title: title.to_owned(),
+        questions: vec![question],
+    };
+    if let Some(group) = setup
+        .groups
+        .iter_mut()
+        .find(|g| g.name.trim().eq_ignore_ascii_case(group_name))
+    {
+        group.pages.push(new_page);
+    } else {
+        setup.groups.push(Group {
+            name: group_name.to_owned(),
+            pages: vec![new_page],
+        });
+    }
+    Ok(())
+}
+
+/// Removes `question` from the custom page titled `title`. Drops the page if no questions remain, and drops the section
+/// if no pages remain. Returns true when removed.
+pub fn remove_question(setup: &mut Setup, title: &str, question: &str) -> bool {
+    let key = super::link_name(title);
+    let target = question.trim();
+    let mut removed = false;
+    for group in &mut setup.groups {
+        for page in &mut group.pages {
+            if super::link_name(&page.title) == key {
+                let before = page.questions.len();
+                page.questions.retain(|q| !q.trim().eq_ignore_ascii_case(target));
+                removed |= page.questions.len() < before;
+            }
+        }
+        group.pages.retain(|p| !p.questions.is_empty());
+    }
+    setup.groups.retain(|g| !g.pages.is_empty());
+    removed
+}
+
+/// Suggests an existing page or a new page title and group for a custom `question`.
+pub fn suggest_page(question: &str, pages: &[super::Page]) -> PageSuggestion {
+    let wanted = keywords(question);
+    let mut best: Option<(usize, super::PageId)> = None;
+    for page in pages.iter().filter(|p| p.archived.is_none()) {
+        let title_words = keywords_set(page.title());
+        let q_words: HashSet<String> = page
+            .questions
+            .iter()
+            .flat_map(|q| q.words())
+            .flat_map(|w| keywords(&w))
+            .collect();
+        let body_lower = page.body().to_lowercase();
+        let mut score = 0usize;
+        for kw in &wanted {
+            if title_words.contains(kw) {
+                score += 3;
+            } else if q_words.contains(kw) {
+                score += 2;
+            } else if body_lower.contains(kw.as_str()) {
+                score += 1;
+            }
+        }
+        if score >= 3 && best.is_none_or(|(s, _)| score > s) {
+            best = Some((score, page.id));
+        }
+    }
+    if let Some((_, id)) = best {
+        return PageSuggestion::Existing(id);
+    }
+    PageSuggestion::New {
+        title: title_from_question(question),
+        group: super::GROUPS[1].to_owned(),
+    }
+}
+
+fn keywords(text: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "how", "what", "why", "when", "where", "which", "who", "does", "the", "and", "for", "with",
+        "from", "this", "that", "are", "can", "into", "about", "our", "your", "there", "have",
+        "has", "been", "not", "all", "any", "elsewhere",
+    ];
+    let mut out = Vec::new();
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        let lower = word.to_lowercase();
+        if lower.len() >= 3 && !STOP.contains(&lower.as_str()) && !out.contains(&lower) {
+            out.push(lower);
+        }
+    }
+    out
+}
+
+fn keywords_set(text: &str) -> HashSet<String> {
+    keywords(text).into_iter().collect()
+}
+
+fn title_from_question(question: &str) -> String {
+    let trimmed = question.trim().trim_end_matches(['?', '.', '!']).trim();
+    let lower = trimmed.to_lowercase();
+    let prefixes = [
+        "how does ",
+        "how do we ",
+        "how do i ",
+        "how do ",
+        "how is ",
+        "how are ",
+        "what does ",
+        "what is ",
+        "what are ",
+        "what prevents ",
+        "what happens when ",
+        "what ",
+        "why does ",
+        "why do ",
+        "why is ",
+        "why ",
+        "where is ",
+        "where are ",
+        "where ",
+    ];
+    let rest = prefixes
+        .iter()
+        .find_map(|p| lower.starts_with(p).then(|| trimmed[p.len()..].trim()))
+        .filter(|r| !r.is_empty())
+        .unwrap_or(trimmed);
+    let mut clean: String = rest
+        .chars()
+        .filter(|c| !matches!(c, '[' | ']' | '|'))
+        .collect();
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    clean = words.join(" ");
+    if clean.len() > 48 {
+        let cut = clean
+            .char_indices()
+            .take_while(|(i, _)| *i <= 48)
+            .map(|(i, _)| i)
+            .last()
+            .unwrap_or(0);
+        let prefix = &clean[..cut];
+        clean = prefix
+            .rsplit_once(' ')
+            .map_or(prefix, |(head, _)| head)
+            .to_owned();
+    }
+    let mut chars = clean.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "Custom topic".to_owned(),
+    }
 }
 
 #[cfg(test)]

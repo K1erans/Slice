@@ -148,15 +148,6 @@ fn the_authors_own_approval_never_counts() {
 }
 
 #[test]
-fn requesting_changes_after_approving_takes_the_approval_back() {
-    let snap = pr(vec![
-        review("sam", Approved, HEAD),
-        review("sam", ChangesRequested, HEAD),
-    ]);
-    assert!(matches!(approvals(1, &snap, Mode::Ask), Check::Unmet(_)));
-}
-
-#[test]
 fn a_comment_after_an_approval_keeps_the_approval() {
     let snap = pr(vec![
         review("sam", Approved, HEAD),

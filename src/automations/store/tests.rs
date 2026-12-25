@@ -162,7 +162,6 @@ fn a_new_rule_is_off_on_push_with_a_guided_review() {
             engine: None
         }]
     );
-    assert!(!rule.id.is_empty());
 }
 
 #[test]

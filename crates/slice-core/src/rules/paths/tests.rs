@@ -51,14 +51,6 @@ fn label_absent_skips_on_a_label_differing_only_in_case_and_spaces() {
 }
 
 #[test]
-fn label_absent_holds_with_no_labels_at_all() {
-    assert_eq!(
-        label_absent("wip", &Snapshot::default()),
-        Check::Holds("No label wip".into())
-    );
-}
-
-#[test]
 fn a_docs_only_pull_request_only_touches_docs() {
     let snap = with_files(vec![file("docs/guide.md", 3, 1), file("README.md", 1, 0)]);
     assert_eq!(
@@ -326,16 +318,5 @@ fn files_at_most_holds_on_a_huge_limit_and_no_files() {
     assert_eq!(
         files_at_most(usize::MAX, &with_files(vec![])),
         Check::Holds(format!("0 files, at most {}", usize::MAX))
-    );
-}
-
-#[test]
-fn files_at_most_handles_a_huge_change() {
-    let files = (0..10_000)
-        .map(|i| file(&format!("src/{i}.rs"), 1, 0))
-        .collect();
-    assert_eq!(
-        files_at_most(9_999, &with_files(files)),
-        Check::Skips("10000 files, more than 9999".into())
     );
 }

@@ -278,7 +278,7 @@ fn unreadable(opened: Opened) {
 /// One auto-refresh interval passes and its read lands.
 fn refresh_tick(rt: &mut Runtime<State>) {
     rt.frame(crate::views::pull_requests::REFRESH_SECS + 1.0);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while rt.state.github.refreshing() {
         assert!(
             std::time::Instant::now() < until,

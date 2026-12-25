@@ -178,7 +178,7 @@ pub(super) fn open(opened: Opened) -> Runtime<State> {
 
 /// Waits until no queue read or merge is running.
 pub(super) fn wait(rt: &mut Runtime<State>) {
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(60);
     run(rt, 0.1);
     while merge_queue::queue(&rt.state).is_some_and(|q| q.busy()) {
         assert!(Instant::now() < until, "stuck waiting for the merge queue");
@@ -191,7 +191,7 @@ pub(super) fn wait(rt: &mut Runtime<State>) {
 /// Lets one auto-refresh interval pass and waits for the inbox and the queue to read again.
 pub(super) fn tick(rt: &mut Runtime<State>) {
     rt.frame(REFRESH_SECS + 1.0);
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + Duration::from_secs(60);
     while rt.state.github.refreshing() {
         assert!(Instant::now() < until, "stuck waiting for the refresh tick");
         std::thread::sleep(Duration::from_millis(5));

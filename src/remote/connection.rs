@@ -80,6 +80,14 @@ impl Shared {
         state.waiting.clear();
     }
 
+    /// Gives the reader up to [`EXIT`] to end the connection with what the host sent.
+    fn wait_for_end(&self) {
+        let start = Instant::now();
+        while lock(&self.state).ended.is_none() && start.elapsed() < EXIT {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn kill(&self) {
         let _ = lock(&self.child).kill();
     }
@@ -119,6 +127,8 @@ impl Connection {
         std::thread::spawn(move || {
             for frame in queue {
                 if protocol::write_frame(&mut stdin, &frame).is_err() {
+                    // The output may say why the input closed, so the reader goes first.
+                    writer.wait_for_end();
                     writer.end(End::Closed);
                     writer.kill();
                     break;

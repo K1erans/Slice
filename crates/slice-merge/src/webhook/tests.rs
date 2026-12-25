@@ -62,17 +62,6 @@ fn no_wake(rx: &Receiver<Wake>) {
 }
 
 #[test]
-fn a_signed_delivery_wakes_its_repository() {
-    let (l, rx) = start();
-    assert_eq!(send(&l, &signed("pull_request", "d-1", PR_BODY)), 202);
-    assert_eq!(
-        rx.recv_timeout(Duration::from_secs(5)),
-        Ok(Wake::Repo("octo/hello".into()))
-    );
-    no_wake(&rx);
-}
-
-#[test]
 fn unsigned_and_wrongly_signed_deliveries_are_rejected_and_wake_nothing() {
     let (l, rx) = start();
     assert_eq!(

@@ -341,8 +341,10 @@ fn a_timeout_is_retried_then_an_error() {
         start.elapsed()
     );
     let jev = fake(vec![Reply::Hang, Reply::Answer(|_| 0.9)]);
+    // Shorter than the hang, but long enough for a busy machine to answer the retry.
+    let wait = Duration::from_secs(3);
     assert_eq!(
-        hasty(KEY, &ask("a", "b", ""), &jev.base).unwrap(),
+        grade_within(KEY, &ask("a", "b", ""), &jev.base, wait).unwrap(),
         Grade::Match
     );
 }

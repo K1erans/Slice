@@ -587,9 +587,12 @@ fn switch_mid_post(opened: Opened) {
     assert_eq!(bodies(&first), ["**Blocking:** Name it fresh"]);
 
     // Back on PR 42 (its parked state, older than its file, returns): Posted ✓, the comment
-    // with what it became, nothing to send again.
+    // with what it became, nothing to send again. Picking 42 loads it.
+    rt.state.github.live.as_mut().unwrap().selected = None;
+    rt.update(|s, tx| crate::views::pull_requests::filter(s, crate::state::PrFilter::All, tx));
+    settle(&mut rt);
+    assert_eq!(rt.state.github.live.as_ref().unwrap().selected, Some(42));
     rt.state.prs_ui = parked;
-    rt.state.github.live.as_mut().unwrap().selected = Some(42);
     rt.update(|s, tx| job::open(s, ReviewTarget::PullRequest(42), tx));
     wait(&mut rt, "the guide again", job::ready_shown);
     let r = rt.state.review.as_ref().unwrap();

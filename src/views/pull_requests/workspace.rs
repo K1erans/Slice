@@ -6,7 +6,7 @@ use std::{collections::BTreeSet, thread::JoinHandle};
 use super::{PrTab, PullRequestsUi, ReviewKind};
 use crate::github::{Action, Method, Repo, Result};
 use crate::local::Location;
-use crate::state::{PrFilter, PullRequest, State};
+use crate::state::{PrFilter, PrState, PullRequest, State};
 
 #[derive(Default)]
 pub struct Workspace {
@@ -28,6 +28,8 @@ pub struct Workspace {
     /// The auto-refresh read in flight, with the `runs` it started under.
     tick: Option<(u64, JoinHandle<Result<Fresh>>)>,
     next_tick: Option<f64>,
+    /// A write reloaded only its PR: the list alone is read as soon as no job runs.
+    list_due: bool,
     /// Clock time of the last successful read of the list.
     loaded_at: f64,
     /// Jobs started so far; a tick that sees a job start after it discards its read.
@@ -41,6 +43,7 @@ pub const REFRESH_SECS: f64 = 60.0;
 type Fresh = (Vec<PullRequest>, Option<(PullRequest, String)>);
 
 pub const SENDING: &str = "Sending to GitHub…";
+const LOADING: &str = "Loading conversation and files…";
 
 pub struct Live {
     pub repo: Repo,
@@ -72,6 +75,8 @@ pub enum Dialog {
 enum Reply {
     Inbox(Repo, Vec<PullRequest>, BTreeSet<u32>),
     Detail(PullRequest, String),
+    /// The selected PR, read again after a write to it.
+    Reloaded(PullRequest, String),
     Sent(Option<u32>, Sent),
     /// A PR fetched by number, maybe absent from the list.
     Opened(PullRequest, String),
@@ -170,7 +175,7 @@ pub fn select(s: &mut State, n: Option<u32>, tx: &mut Tx) {
     switch(s, n);
     let (Some(live), Some(n)) = (&s.github.live, n) else { return };
     let repo = live.repo.clone();
-    s.github.start("Loading conversation and files…", tx, move || {
+    s.github.start(LOADING, tx, move || {
         let (pr, sha) = repo.detail(n)?;
         Ok(Reply::Detail(pr, sha))
     });
@@ -312,6 +317,19 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             select(s, n, tx);
         }
         Ok(Reply::Detail(pr, sha)) => apply_detail(s, pr, sha),
+        Ok(Reply::Reloaded(pr, sha)) => {
+            let (n, open) = (pr.number, matches!(pr.state, PrState::Open | PrState::Draft));
+            apply_detail(s, pr, sha);
+            // A review just answered its request: seen now, a new request counts even before the list is read.
+            crate::automations::engine::refreshed(s, tx);
+            // Merged or closed elsewhere: on to the first listed PR, as a full reload does.
+            if !open && let Some(live) = &mut s.github.live {
+                live.prs.retain(|p| p.number != n);
+                let filter = live.filter;
+                let next = super::listed(s, filter).first().map(|p| p.number);
+                select(s, next, tx);
+            }
+        }
         Ok(Reply::Sent(created, what)) => {
             s.github.dialog = None;
             let msg = match what {
@@ -357,7 +375,17 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 live.filter = PrFilter::All;
             }
             // A refresh failure must never invite a second write.
-            connect(s, tx);
+            if matches!(what, Sent::Close | Sent::Merge | Sent::Create | Sent::Push) {
+                connect(s, tx);
+            } else {
+                // The write changed only the selected PR. `tick` reads the list once that PR is back.
+                let (repo, selected) = (live.repo.clone(), live.selected);
+                s.github.list_due = true;
+                switch(s, selected);
+                if let Some(n) = selected {
+                    s.github.start(LOADING, tx, move || repo.detail(n).map(|(pr, sha)| Reply::Reloaded(pr, sha)));
+                }
+            }
         }
         Ok(Reply::Opened(..)) => unreachable!(),
         Ok(Reply::Dirty(n, files)) => s.github.dialog = Some(Dialog::CheckOut(n, files)),
@@ -382,6 +410,7 @@ impl Workspace {
     /// The list was just read: the data is fresh and the next tick is a full interval away.
     fn refreshed(&mut self, now: f64) {
         self.stale = None;
+        self.list_due = false;
         self.loaded_at = now;
         self.next_tick = Some(now + REFRESH_SECS);
     }
@@ -390,10 +419,11 @@ impl Workspace {
 /// Auto-refresh: while the connected Pull requests page shows, or the connected repository has
 /// an enabled automation, re-read the open PRs and the selected PR every [`REFRESH_SECS`] on a
 /// worker thread, without the busy state. A tick that finds a job running skips; a read
-/// overtaken by a user's job is dropped.
+/// overtaken by a user's job is dropped. After a write that reloaded only its PR, the list alone is
+/// read as soon as no job runs, on any page, again if a job overtakes it.
 pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let on_page = matches!(s.route, crate::state::Route::PullRequests(_) | crate::state::Route::AutoMerge);
-    let showing = on_page || crate::automations::engine::active(s);
+    let showing = on_page || s.github.list_due || crate::automations::engine::active(s);
     let g = &mut s.github;
     if !showing || g.live.is_none() {
         g.next_tick = None;
@@ -407,25 +437,27 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let (runs, job) = g.tick.take().unwrap();
         let result = job.join().unwrap_or_else(|_| Err("GitHub worker stopped.".into()));
         if runs != g.runs {
+            tx.wake_at(now + 0.05);
             return false;
         }
         match result {
-            Ok((prs, None)) if !on_page => {
-                keep_detail(s, prs, now);
-                crate::automations::engine::refreshed(s, tx);
-                crate::merge_queue::refreshed(s);
-            }
             Ok((prs, detail)) => {
-                merge(s, prs, detail, now);
+                match detail {
+                    Some(detail) => merge(s, prs, detail, now),
+                    None => keep_detail(s, prs, now, on_page),
+                }
                 crate::automations::engine::refreshed(s, tx);
                 crate::merge_queue::refreshed(s);
             }
-            Err(_) => s.github.stale = Some(format!("Last updated {}", crate::views::review::dialogs::posted::ago(now - s.github.loaded_at))),
+            Err(_) => {
+                s.github.list_due = false;
+                s.github.stale = Some(format!("Last updated {}", crate::views::review::dialogs::posted::ago(now - s.github.loaded_at)));
+            }
         }
         return true;
     }
     let due = *g.next_tick.get_or_insert((g.loaded_at + REFRESH_SECS).max(now));
-    if now < due {
+    if now < due && (!g.list_due || g.busy()) {
         tx.wake_at(due);
         return false;
     }
@@ -435,8 +467,8 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         return false;
     }
     let live = g.live.as_ref().unwrap();
-    // Off the page only automations read the inbox, and they need the list alone.
-    let (repo, selected) = (live.repo.clone(), live.selected.filter(|_| on_page));
+    // Off the page only automations read the inbox, and they need the list alone. After a write the detail is fresh.
+    let (repo, selected) = (live.repo.clone(), live.selected.filter(|_| on_page && !g.list_due));
     g.tick = Some((
         g.runs,
         std::thread::spawn(move || {
@@ -453,46 +485,50 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// then show the selected PR's detail the way a reload does. While a dialog is open, a new
 /// head waits for the first tick after it closes: the selected PR keeps the sha and files
 /// the reviewer is confirming against, so a moved head is refused rather than written.
-fn merge(s: &mut State, mut prs: Vec<PullRequest>, detail: Option<(PullRequest, String)>, now: f64) {
+fn merge(s: &mut State, mut prs: Vec<PullRequest>, (pr, sha): (PullRequest, String), now: f64) {
     s.github.refreshed(now);
     let Some(live) = &mut s.github.live else { return };
-    let held = s.github.dialog.is_some() && detail.as_ref().is_some_and(|(_, sha)| live.sha.as_ref() != Some(sha));
+    let held = s.github.dialog.is_some() && live.sha.as_ref() != Some(&sha);
     if let Some(n) = live.selected
         && let Some(old) = live.prs.iter().find(|p| p.number == n)
     {
         match prs.iter_mut().find(|p| p.number == n) {
             // The detailed row stays until its fresh detail replaces it, so a new head is
             // compared against the files the reviewer saw.
-            Some(row) if held || detail.is_some() => *row = old.clone(),
-            Some(_) => {}
+            Some(row) => *row = old.clone(),
             None => prs.push(old.clone()),
         }
     }
     live.prs = prs;
-    if let Some((pr, sha)) = detail
-        && !held
-    {
+    if !held {
         apply_detail(s, pr, sha);
     }
 }
 
-/// Replace the open-PR rows from a list read off the page. The selected PR keeps what only its detail read gives,
-/// until the page reads it again.
-fn keep_detail(s: &mut State, mut prs: Vec<PullRequest>, now: f64) {
+/// Replace the open-PR rows from a list read alone. The selected PR keeps what only its detail read gives, until the
+/// page reads it again: at once when the list shows it moved on since.
+fn keep_detail(s: &mut State, mut prs: Vec<PullRequest>, now: f64, on_page: bool) {
     s.github.refreshed(now);
     let Some(live) = &mut s.github.live else { return };
     if let Some(n) = live.selected
         && let Some(old) = live.prs.iter().find(|p| p.number == n)
     {
-        match prs.iter_mut().find(|p| p.number == n) {
+        let moved = match prs.iter_mut().find(|p| p.number == n) {
             Some(row) => {
                 row.comments = old.comments.clone();
                 row.files = old.files.clone();
                 row.check_runs = old.check_runs.clone();
                 row.readiness = old.readiness.clone();
                 row.threads = old.threads.clone();
+                (&row.head_sha, &row.base) != (&old.head_sha, &old.base)
             }
-            None => prs.push(old.clone()),
+            None => {
+                prs.push(old.clone());
+                matches!(old.state, PrState::Open | PrState::Draft)
+            }
+        };
+        if moved && on_page {
+            s.github.next_tick = Some(now);
         }
     }
     live.prs = prs;

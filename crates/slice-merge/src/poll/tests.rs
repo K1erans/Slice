@@ -1058,6 +1058,185 @@ fn wakes_for_one_repository_poll_it_at_most_once_per_two_seconds() {
     assert_eq!(lists(&f), base + 3);
 }
 
+/// Pull requests 1 to `count`, all Ready under [`AUTO_DOCS`]. Each merge moves `main`, and then GitHub reports the
+/// others' mergeability as `unknown` for the next `unknown_reads(number)` reads.
+fn ready_together(
+    count: u64,
+    unknown_reads: impl Fn(u64) -> usize + Copy + Send + Sync + 'static,
+) -> Fixture {
+    let prs: Vec<Pr> = (1..=count).map(pr).collect();
+    let f = fixture(Some(AUTO_DOCS), &prs);
+    serve_settings(&f.fake, Some("{}\n"));
+    // The pull requests merged so far, and how often each open one was read since the last merge.
+    let state = Arc::new(std::sync::Mutex::new((vec![], HashMap::new())));
+    let reply = |req: &Request, tag: String, body: Value| {
+        let status = match req.header("if-none-match") == Some(tag.as_str()) {
+            true => 304,
+            false => 200,
+        };
+        let mut reply = Response::json(status, body);
+        if status == 304 {
+            reply.body.clear();
+        }
+        reply.headers.push(("ETag".into(), tag));
+        reply
+    };
+    let (shared, all) = (state.clone(), prs.clone());
+    f.fake.route_with("GET", "/repos/o/r/pulls", move |req| {
+        let merged = &shared.lock().unwrap().0;
+        let open = all.iter().filter(|p| !merged.contains(&p.number));
+        let list = open
+            .map(|p| json!({"number": p.number, "head": {"sha": p.head()}}))
+            .collect();
+        reply(req, format!("\"{merged:?}\""), Value::Array(list))
+    });
+    for p in prs {
+        let n = p.number;
+        for merges in 1..count {
+            let compare = format!("/repos/o/r/compare/b{merges}...h{n}");
+            f.fake
+                .route("GET", &compare, 200, json!({"files": p.files}));
+        }
+        let shared = state.clone();
+        f.fake
+            .route_with("GET", &format!("/repos/o/r/pulls/{n}"), move |req| {
+                let (merged, reads) = &mut *shared.lock().unwrap();
+                let read = reads.entry(n).or_insert(0);
+                *read += 1;
+                let merges = merged.len();
+                let known = merges == 0 || *read > unknown_reads(n);
+                let mut p = p.clone();
+                p.pull["base"]["sha"] = json!(format!("b{merges}"));
+                p = p.with_state(if known { "clean" } else { "unknown" });
+                reply(req, format!("\"{n} {merges} {known}\""), p.pull)
+            });
+        let shared = state.clone();
+        f.fake
+            .route_with("PUT", &format!("/repos/o/r/pulls/{n}/merge"), move |_| {
+                let (merged, reads) = &mut *shared.lock().unwrap();
+                merged.push(n);
+                reads.clear();
+                Response::json(200, json!({"merged": true}))
+            });
+        let comments = format!("/repos/o/r/issues/{n}/comments");
+        f.fake.route("POST", &comments, 201, json!({"id": 3}));
+    }
+    f
+}
+
+/// Runs `step` until a pass that lists the installations again: the next full pass. The repository's early polls
+/// before it.
+fn early_polls(f: &mut Fixture) -> usize {
+    let lists = |f: &Fixture, path: &str| f.fake.requests_to("GET", path).len();
+    let full = lists(f, "/app/installations");
+    let before = lists(f, "/repos/o/r/pulls");
+    while lists(f, "/app/installations") == full {
+        f.poller.step();
+    }
+    lists(f, "/repos/o/r/pulls") - before - 1
+}
+
+#[test]
+fn a_merge_that_cancels_others_polls_the_repository_again_after_the_gap() {
+    // GitHub settles mergeability on the first poll after the merge, then only on the second.
+    for (unknown_reads, polls) in [(1, 2), (2, 4)] {
+        let mut f = ready_together(3, move |_| unknown_reads);
+        f.fake.clear_requests();
+        let start = Instant::now();
+        let due = start + f.poller.interval;
+        let mut merges = f.poller.step().merges;
+        assert_eq!(merges, 1);
+        for _ in 0..polls {
+            merges += f.poller.step().merges;
+        }
+        assert_eq!(merges, 3, "{unknown_reads}");
+        let took = start.elapsed();
+        assert!(took >= WAKE_GAP * polls, "{took:?}");
+        assert!(took < f.poller.interval, "{took:?}");
+        assert!(f.poller.woken.is_empty(), "nothing is left to merge");
+        let next = f.poller.next_full.saturating_duration_since(due);
+        assert!(
+            next < WAKE_GAP,
+            "the next full pass is pushed back {next:?}"
+        );
+        // Each merge came right after its own re-check, whose last read is GraphQL.
+        let requests = f.fake.requests();
+        for n in 1..=3 {
+            let merge = format!("/repos/o/r/pulls/{n}/merge");
+            let at = requests.iter().position(|r| r.path == merge).unwrap();
+            let graphql = &requests[at - 1];
+            assert_eq!(graphql.path, "/graphql", "#{n}");
+            assert_eq!(graphql.json()["variables"]["number"], json!(n));
+        }
+    }
+}
+
+#[test]
+fn a_single_merge_causes_no_early_poll() {
+    let mut f = ready_together(1, |_| 1);
+    f.poller.interval = Duration::from_secs(3);
+    assert_eq!(f.poller.step().merges, 1);
+    assert_eq!(early_polls(&mut f), 0);
+
+    // Nor does one beside a pull request that wasn't going to merge.
+    let mut f = ready_together(2, |_| 1);
+    f.fake.route(
+        "GET",
+        "/repos/o/r/pulls/2",
+        200,
+        pr(2).with_state("unknown").pull,
+    );
+    f.poller.interval = Duration::from_secs(3);
+    assert_eq!(f.poller.step().merges, 1);
+    assert_eq!(early_polls(&mut f), 0);
+}
+
+#[test]
+fn a_mergeability_that_stays_unknown_is_retried_three_times() {
+    let mut f = ready_together(2, |_| usize::MAX);
+    f.poller.interval = Duration::from_secs(12);
+    assert_eq!(f.poller.step().merges, 1);
+    assert_eq!(early_polls(&mut f), 1 + UNKNOWN_RETRIES);
+    assert!(f.poller.woken.is_empty(), "the full pass starts no more");
+    assert!(f.merges(2).is_empty());
+}
+
+#[test]
+fn a_cancelled_merge_still_unknown_is_retried_after_another_one_merges() {
+    // #3 merges on the first early poll; #2 needs the full number of retries after that.
+    let mut f = ready_together(3, |n| if n == 2 { UNKNOWN_RETRIES } else { 1 });
+    assert_eq!(f.poller.step().merges, 1);
+    assert_eq!(f.poller.step().merges, 1);
+    assert_eq!((f.merges(2).len(), f.merges(3).len()), (0, 1));
+    for _ in 0..UNKNOWN_RETRIES {
+        assert_eq!(f.poller.step().merges, 0);
+    }
+    assert_eq!(f.poller.step().merges, 1);
+    assert_eq!(f.merges(2).len(), 1);
+}
+
+#[test]
+fn a_pause_stops_the_merges_and_the_early_polls_after_a_merge() {
+    // Paused between the first merge and the early poll.
+    let mut f = ready_together(3, |_| 1);
+    assert_eq!(f.poller.step().merges, 1);
+    state::pause(&f.state(), Some(REPO), "kk", false, 1_766_000_000).unwrap();
+    assert_eq!(f.poller.step().merges, 0);
+    assert!(f.merges(2).is_empty() && f.merges(3).is_empty());
+    assert!(f.poller.woken.is_empty());
+
+    // Paused right after the first merge: the pause cancels the others, so there's nothing to poll again for.
+    let mut f = ready_together(3, |_| 1);
+    let state = f.state();
+    f.fake
+        .route_with("POST", "/repos/o/r/issues/1/comments", move |_| {
+            state::pause(&state, Some(REPO), "kk", false, 1_766_000_000).unwrap();
+            Response::json(201, json!({"id": 3}))
+        });
+    assert_eq!(f.poller.step().merges, 1);
+    assert!(f.poller.woken.is_empty());
+}
+
 #[test]
 fn a_merge_that_keeps_failing_is_logged_once_until_its_text_changes() {
     let mut f = fixture(Some(AUTO_DOCS), &[pr(1)]);

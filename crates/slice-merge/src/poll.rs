@@ -21,6 +21,9 @@
 //! [`Poller::run`] polls everything every interval, and a repository early when a webhook delivery or a finished Jev
 //! score sends a [`Wake`] for it. Wakes never put off the next full pass, and wake-driven polls of one repository are
 //! at least [`WAKE_GAP`] apart: wakes in between wait and are polled together.
+//!
+//! A merge moves the base branch, which cancels the merges after it in the same pass. That repository is polled again
+//! [`WAKE_GAP`] later, and up to [`UNKNOWN_RETRIES`] times more while GitHub works out whether they can still merge.
 
 use crate::Wake;
 use crate::act::{self, Merge, Situation, method_name};
@@ -63,6 +66,8 @@ pub struct PollStats {
 const UNREADABLE_PAUSE: &str = "an unreadable pause file";
 /// The least time between two wake-driven polls of one repository (or two wake-driven full passes).
 const WAKE_GAP: Duration = Duration::from_secs(2);
+/// How many more early polls a cancelled merge gets while GitHub is still checking whether it can merge.
+const UNKNOWN_RETRIES: usize = 3;
 /// How long a merge GitHub refused waits before it is sent again with nothing changed.
 const RETRY_REFUSED: Duration = Duration::from_secs(10 * 60);
 /// What Jev's results say when the pull request changes more files than GitHub lists.
@@ -86,8 +91,11 @@ pub struct Poller {
     next_full: Instant,
     /// Repositories woken and not polled yet ([`EVERY_REPO`]: a full pass was asked for).
     woken: BTreeSet<String>,
-    /// Repositories (or [`EVERY_REPO`]) polled on a wake less than [`WAKE_GAP`] ago -> when.
+    /// Repositories (or [`EVERY_REPO`]) polled on a wake, or polled with a merge that cancelled others, less than
+    /// [`WAKE_GAP`] ago -> when.
     polled: HashMap<String, Instant>,
+    /// Repositories polled again early because a merge cancelled others.
+    cancelled: HashMap<String, Cancelled>,
     /// `owner/name` -> installation, from the last full pass.
     installations: HashMap<String, u64>,
     /// (`owner/name`, number) -> what was last judged and done.
@@ -98,6 +106,21 @@ pub struct Poller {
     limited: HashMap<u64, i64>,
     /// When the App first saw each open pull request's head.
     heads: HeadsSeen,
+}
+
+/// The merges in one repository that an earlier merge cancelled.
+#[derive(Default)]
+struct Cancelled {
+    prs: BTreeSet<u64>,
+    /// Early polls left after the one already asked for.
+    retries: usize,
+}
+
+/// How a merge the App set out to make ended, when that decides whether to poll the repository again early.
+enum Tried {
+    Merged,
+    /// The pull request, read again right before the merge, wasn't Ready any more.
+    Cancelled,
 }
 
 /// What the poller remembers about one open pull request.
@@ -171,6 +194,7 @@ impl Poller {
             next_full: Instant::now(),
             woken: BTreeSet::new(),
             polled: HashMap::new(),
+            cancelled: HashMap::new(),
             github,
             apps,
             bot_login: info.bot_login,
@@ -242,7 +266,8 @@ impl Poller {
 
     /// Waits for the next poll that is due and runs it: the full pass once the interval is up, else the repositories
     /// woken (every repository on [`Wake::All`] or a repository whose installation isn't known yet) once
-    /// [`WAKE_GAP`] has passed since their last wake-driven poll. Wakes that arrive meanwhile are polled together.
+    /// [`WAKE_GAP`] has passed since [`Poller::polled`] says they were polled. Wakes that arrive meanwhile are polled
+    /// together.
     fn step(&mut self) -> PollStats {
         loop {
             let now = Instant::now();
@@ -360,6 +385,7 @@ impl Poller {
     }
 
     fn poll_repo(&mut self, repo: &str, installation: u64, now: i64, stats: &mut PollStats) {
+        let before = self.cancelled.remove(repo).unwrap_or_default();
         if let Some(until) = self.waiting(installation, now) {
             // Already logged by the repository that hit the limit: one error per episode.
             stats
@@ -404,6 +430,8 @@ impl Poller {
                 || read.errors.iter().any(|(e, _)| *e == n)
         });
         let files = (&read.rules, &read.settings);
+        let mut merged = false;
+        let mut cancelled = BTreeSet::new();
         for mut pr in read.prs {
             // GitHub's time can predate the head's arrival on this pull request (a fast-forward onto a commit pushed
             // elsewhere first); the App's own first sighting can't. That sighting is the clock now, after the read,
@@ -413,7 +441,33 @@ impl Poller {
                 .heads
                 .see(repo, pr.number, &pr.snapshot.head, crate::now());
             pr.snapshot.head_since = pr.snapshot.head_since.max(Some(seen));
-            self.judge(repo, &token, files, &pause, pr, seen, stats);
+            let number = pr.number;
+            let unknown = pr.snapshot.mergeable == Mergeable::Unknown;
+            let again = before.prs.contains(&number);
+            match self.judge(repo, &token, files, &pause, pr, seen, stats) {
+                Some(Tried::Merged) => merged = true,
+                Some(Tried::Cancelled) if merged || again => {
+                    cancelled.insert(number);
+                }
+                None if unknown && again => {
+                    cancelled.insert(number);
+                }
+                _ => {}
+            }
+        }
+        let retries = match merged {
+            true => Some(UNKNOWN_RETRIES),
+            false => before.retries.checked_sub(1),
+        };
+        if let Some(retries) = retries
+            && !cancelled.is_empty()
+            && matches!(pause, Ok(None))
+        {
+            self.woken.insert(repo.to_string());
+            self.polled.insert(repo.to_string(), Instant::now());
+            let prs = cancelled;
+            self.cancelled
+                .insert(repo.to_string(), Cancelled { prs, retries });
         }
         if let Err(e) = self.heads.save(&self.config.state_dir) {
             let mut last = self.errors.remove(HEADS_PLACE);
@@ -435,7 +489,7 @@ impl Poller {
         pr: PrRead,
         seen_at: i64,
         stats: &mut PollStats,
-    ) {
+    ) -> Option<Tried> {
         let PrRead {
             number,
             mut snapshot,
@@ -461,6 +515,7 @@ impl Poller {
         let id = (repo.to_string(), number);
         let mut seen = self.prs.remove(&id).unwrap_or_default();
         let retry_due = seen.retry.is_some_and(|at| Instant::now() >= at);
+        let mut tried = None;
         if seen.key.as_ref() != Some(&key) || retry_due {
             stats.evaluations += 1;
             seen.retry = None;
@@ -472,6 +527,7 @@ impl Poller {
                 own_check,
                 report: &report,
                 seen: &mut seen,
+                tried: &mut tried,
                 stats,
             };
             if pr.act(&key) {
@@ -481,6 +537,7 @@ impl Poller {
             }
         }
         self.prs.insert(id, seen);
+        tried
     }
 
     /// Jev's results for the statements of every shared rule that applies and asks Jev; none when no rule asks.
@@ -594,6 +651,7 @@ struct Judging<'a> {
     /// What every check run posted for this head tells Slice.
     report: &'a AppReport,
     seen: &'a mut Seen,
+    tried: &'a mut Option<Tried>,
     stats: &'a mut PollStats,
 }
 
@@ -754,7 +812,10 @@ impl Judging<'_> {
         );
         let decision = match again {
             Ok(Ok(pr)) => self.judge_again(key, pr),
-            Ok(Err(why)) => return cancel(why),
+            Ok(Err(why)) => {
+                *self.tried = Some(Tried::Cancelled);
+                return cancel(why);
+            }
             Err(e) => {
                 let message = format!("Can't read {repo}#{number} again before merging it: {e}");
                 if self.action_failed(head, message) {
@@ -764,6 +825,7 @@ impl Judging<'_> {
             }
         };
         if let Some(why) = not_ready(&decision, rule) {
+            *self.tried = Some(Tried::Cancelled);
             return cancel(why);
         }
         let met: Vec<String> = decision
@@ -782,6 +844,7 @@ impl Judging<'_> {
         }
         match merged {
             Ok(Merge::Merged) => {
+                *self.tried = Some(Tried::Merged);
                 eprintln!("slice-merge: merged {repo}#{number} at {head} ({method_name})");
                 let body = act::merge_comment(&rule.name, method, head, &met);
                 log("merged", String::new(), met);

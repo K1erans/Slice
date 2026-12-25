@@ -69,6 +69,19 @@ pub struct Live {
     pub merge: crate::merge_queue::MergeQueue,
 }
 
+impl Live {
+    /// The read of PR `n`'s detail someone waits for: all at once when its row says which head and base to expect.
+    fn read_detail(&self, n: u32) -> impl FnOnce() -> Result<(PullRequest, String)> + Send + 'static {
+        let repo = self.repo.clone();
+        let row = self.prs.iter().find(|p| p.number == n && !p.head_sha.is_empty());
+        let row = row.map(|p| (p.head_sha.clone(), p.base.clone()));
+        move || match row {
+            Some((head, base)) => repo.detail_listed(n, &head, &base),
+            None => repo.detail(n),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Dialog {
     Review(u32),
@@ -183,13 +196,10 @@ pub fn select(s: &mut State, n: Option<u32>, tx: &mut Tx) {
     if s.github.busy() {
         return;
     }
+    let read = s.github.live.as_ref().zip(n).map(|(live, n)| live.read_detail(n));
     switch(s, n);
-    let (Some(live), Some(n)) = (&s.github.live, n) else { return };
-    let repo = live.repo.clone();
-    s.github.start(LOADING, tx, move || {
-        let (pr, sha) = repo.detail(n)?;
-        Ok(Reply::Detail(pr, sha))
-    });
+    let Some(read) = read else { return };
+    s.github.start(LOADING, tx, move || read().map(|(pr, sha)| Reply::Detail(pr, sha)));
 }
 
 pub fn filter(s: &mut State, f: PrFilter, tx: &mut Tx) {
@@ -396,11 +406,12 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 connect(s, tx);
             } else {
                 // The write changed only the selected PR. `tick` reads the list once that PR is back.
-                let (repo, selected) = (live.repo.clone(), live.selected);
+                let selected = live.selected;
+                let read = selected.map(|n| live.read_detail(n));
                 s.github.list_due = true;
                 switch(s, selected);
-                if let Some(n) = selected {
-                    s.github.start(LOADING, tx, move || repo.detail(n).map(|(pr, sha)| Reply::Reloaded(pr, sha)));
+                if let Some(read) = read {
+                    s.github.start(LOADING, tx, move || read().map(|(pr, sha)| Reply::Reloaded(pr, sha)));
                 }
             }
         }

@@ -265,6 +265,32 @@ fn together<A: Send, B: Send, C: Send>(
     })
 }
 
+/// [`Repo::detail`]'s reads put together, with errors in that order. `meta` gives the REST pull request as it was after
+/// the files were read: the last check that they are of the head and base GraphQL named.
+fn whole(
+    n: u32,
+    (mut pr, sha, changed): (PullRequest, String, Option<u64>),
+    files: Result<Vec<FileDiff>>,
+    comments: Result<Vec<Value>>,
+    reviews: Result<Vec<Value>>,
+    meta: impl FnOnce() -> Result<Value>,
+) -> Result<(PullRequest, String)> {
+    pr.files = files?;
+    if changed.is_some_and(|count| count != pr.files.len() as u64) {
+        return Err("GitHub returned an incomplete file list. Review this PR on GitHub.".into());
+    }
+    // Inline review comments live in `threads`; the timeline keeps the rest.
+    let mut feed = comments?;
+    feed.extend(reviews?);
+    feed.sort_by(|a, b| timestamp(a).cmp(timestamp(b)));
+    pr.comments = feed.iter().filter_map(comment).collect();
+    let meta = meta()?;
+    if number(&meta)? != n || meta["head"]["sha"] != sha.as_str() || meta["base"]["ref"] != pr.base.as_str() {
+        return Err("This pull request changed while loading. Refresh to load the latest version.".into());
+    }
+    Ok((pr, sha))
+}
+
 pub(crate) fn slug(url: &str) -> Result<String> {
     let error = "Choose a Git checkout with a github.com origin (HTTPS or SSH).";
     let rest = ["https://github.com/", "git@github.com:", "ssh://git@github.com/"]
@@ -408,9 +434,8 @@ impl Repo {
     /// from GraphQL; files, top-level comments and review verdicts from REST. Fails if the
     /// head moved while reading.
     pub fn detail(&self, n: u32) -> Result<(PullRequest, String)> {
-        let data = read(graphql::DETAIL, self.variables(Some(n)))?;
-        let (mut pr, sha, changed) = graphql::detail(&data, &self.login, n)?;
         let endpoint = format!("repos/{}/pulls/{n}", self.name);
+        let first = self.summary_of(n)?;
         // Together, not in turn: the head check below covers all three, so it stays last. Errors
         // are taken in this order, whichever read ends first.
         let (files, comments, reviews) = together(
@@ -418,20 +443,36 @@ impl Repo {
             || list(&format!("repos/{}/issues/{n}/comments", self.name)),
             || list(&format!("{endpoint}/reviews")),
         );
-        pr.files = files?;
-        if changed.is_some_and(|count| count != pr.files.len() as u64) {
-            return Err("GitHub returned an incomplete file list. Review this PR on GitHub.".into());
+        whole(n, first, files, comments, reviews, || get(&endpoint))
+    }
+
+    /// [`Repo::detail`] for a PR whose list row named `head` and `base` before this call: all reads start at once.
+    /// The files belong to them because GitHub named the same two before the files (the row) and after them (the
+    /// check, which starts when the files end). GraphQL can answer on either side of the files, so when it names others
+    /// the files are read again, and checked again, as `detail` does.
+    pub fn detail_listed(&self, n: u32, head: &str, base: &str) -> Result<(PullRequest, String)> {
+        let endpoint = format!("repos/{}/pulls/{n}", self.name);
+        let ((first, checked), comments, reviews) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| self.summary_of(n));
+            let (checked, comments, reviews) = together(
+                || files(&endpoint).map(|files| (files, get(&endpoint))),
+                || list(&format!("repos/{}/issues/{n}/comments", self.name)),
+                || list(&format!("{endpoint}/reviews")),
+            );
+            let first = first.join().unwrap_or_else(|_| Err("GitHub worker stopped.".into()));
+            ((first, checked), comments, reviews)
+        });
+        let first = first?;
+        if first.1 != head || first.0.base != base {
+            return whole(n, first, files(&endpoint), comments, reviews, || get(&endpoint));
         }
-        // Inline review comments live in `threads`; the timeline keeps the rest.
-        let mut feed = comments?;
-        feed.extend(reviews?);
-        feed.sort_by(|a, b| timestamp(a).cmp(timestamp(b)));
-        pr.comments = feed.iter().filter_map(comment).collect();
-        let meta = get(&endpoint)?;
-        if number(&meta)? != n || meta["head"]["sha"] != sha.as_str() || meta["base"]["ref"] != pr.base.as_str() {
-            return Err("This pull request changed while loading. Refresh to load the latest version.".into());
-        }
-        Ok((pr, sha))
+        let (files, meta) = checked?;
+        whole(n, first, Ok(files), comments, reviews, || meta)
+    }
+
+    /// What GraphQL gives of PR `n`, its head sha and how many files it changes.
+    fn summary_of(&self, n: u32) -> Result<(PullRequest, String, Option<u64>)> {
+        graphql::detail(&read(graphql::DETAIL, self.variables(Some(n)))?, &self.login, n)
     }
 
     /// PR `n`'s changed files with their patches, as [`Repo::detail`] reads them, at head commit `head`. REST GETs

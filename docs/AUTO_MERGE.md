@@ -341,7 +341,7 @@ A new binary crate reads its config: App ID, key path, state folder and polling 
 - Done when: `slice-merge check` prints the installations and repositories it can see, with no key material in logs or error messages.
 
 **AM-22 · Poller**
-Every polling interval (30 s by default), list each installed repository's open PRs, rules file, reviews, checks, statuses and comments. Use conditional requests, and only re-evaluate PRs whose state changed.
+Every polling interval (30 s by default), list each installed repository's open PRs, rules file, reviews, checks, statuses and comments. Skip archived repositories, which GitHub makes read-only. Use conditional requests, and only re-evaluate PRs whose state changed.
 - Done when: a fixture GitHub test shows one evaluation per change, and an unchanged repository costs only "not modified" responses.
 - Depends on AM-21 and AM-03.
 

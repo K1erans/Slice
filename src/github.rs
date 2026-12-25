@@ -966,10 +966,17 @@ mod tests {
         let path_gh = make_gh(&path_bin);
         let cmd = gh_command_with(Some(path_bin.as_os_str()), Some(home.as_os_str()));
         assert_eq!(cmd.get_program(), path_gh.as_os_str(), "PATH wins over fallback");
-        // A non-executable file for the current user (e.g. 0641) is skipped for a later runnable candidate.
-        std::fs::set_permissions(&path_gh, std::fs::Permissions::from_mode(0o641)).unwrap();
+        // A file with no execute bits is unconditionally rejected in favor of fallback_gh.
+        std::fs::set_permissions(&path_gh, std::fs::Permissions::from_mode(0o644)).unwrap();
         let cmd = gh_command_with(Some(path_bin.as_os_str()), Some(home.as_os_str()));
-        if cmd.get_program() != path_gh.as_os_str() {
+        assert_eq!(cmd.get_program(), fallback_gh.as_os_str());
+        // A file executable only by others (0641) is skipped whenever the OS refuses execution.
+        std::fs::set_permissions(&path_gh, std::fs::Permissions::from_mode(0o641)).unwrap();
+        let can_exec = Command::new(&path_gh).output().is_ok();
+        let cmd = gh_command_with(Some(path_bin.as_os_str()), Some(home.as_os_str()));
+        if can_exec {
+            assert_eq!(cmd.get_program(), path_gh.as_os_str());
+        } else {
             assert_eq!(cmd.get_program(), fallback_gh.as_os_str());
         }
     }

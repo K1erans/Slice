@@ -360,7 +360,12 @@ fn activate(s: &mut State, location: Location, tx: &mut Tx) {
     let mut save_error = None;
     if let Some(dir) = crate::theme::store::config_dir() {
         let repos_path = dir.join("repositories.json");
-        if local.repos_blocked && !repos_path.exists() {
+        if local.repos_blocked
+            && matches!(
+                std::fs::symlink_metadata(&repos_path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            )
+        {
             local.repos_blocked = false;
         }
         if local.repos_blocked {

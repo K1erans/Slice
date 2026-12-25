@@ -227,6 +227,7 @@ pub fn save_rules(s: &mut State, rules: store::Rules) -> Result<(), String> {
             Ok(disk) if disk != store::Rules::default() => {
                 rt.rules = disk;
                 repo.rules_blocked = None;
+                crate::views::pull_requests::automations::close_editor(s);
                 return Err(
                     "Reloaded the saved automations from rules.json. Review them and save again."
                         .into(),

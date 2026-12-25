@@ -390,10 +390,12 @@ impl Workspace {
 /// Auto-refresh: while the connected Pull requests page shows, or the connected repository has
 /// an enabled automation, re-read the open PRs and the selected PR every [`REFRESH_SECS`] on a
 /// worker thread, without the busy state. A tick that finds a job running skips; a read
-/// overtaken by a user's job is dropped.
+/// overtaken by a user's job is dropped. While the window is hidden only an enabled automation
+/// starts reads; an overdue one starts as the window shows again.
 pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let on_page = matches!(s.route, crate::state::Route::PullRequests(_) | crate::state::Route::AutoMerge);
-    let showing = on_page || crate::automations::engine::active(s);
+    let active = crate::automations::engine::active(s);
+    let showing = on_page || active;
     let g = &mut s.github;
     if !showing || g.live.is_none() {
         g.next_tick = None;
@@ -425,6 +427,10 @@ pub fn tick(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         return true;
     }
     let due = *g.next_tick.get_or_insert((g.loaded_at + REFRESH_SECS).max(now));
+    if !active && !tx.window_visible() {
+        // The due time stays, and Rune polls once when the window shows again.
+        return false;
+    }
     if now < due {
         tx.wake_at(due);
         return false;

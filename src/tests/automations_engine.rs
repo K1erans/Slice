@@ -585,6 +585,20 @@ fn off_page(opened: Opened) {
     );
 }
 
+one!(a_push_runs_a_rule_while_the_window_is_hidden, hidden_push);
+
+/// The refresh pauses in a hidden window only without an enabled rule, so a push still starts one there.
+fn hidden_push(opened: Opened) {
+    let mut rt = opened.rt;
+    let fake = Fake::install(&mut rt);
+    connect(&mut rt);
+    save(&mut rt, vec![rule("push", Event::Pushed, vec![])]);
+    rt.set_live_visible(false);
+    push(&mut rt);
+    wait(&mut rt, "the push to run its rule", |s| done(s) == 1);
+    assert_eq!(fake.heads(), [(42, "def".into())]);
+}
+
 one!(preview_and_saved_rules, preview);
 
 /// The preview judges every inbox PR without the event; saved rules come back after a reconnect.

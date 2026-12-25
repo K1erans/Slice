@@ -5,7 +5,7 @@
 //! in the fixture directory (`@SHA@` becomes the head sha: `abc`, or `def` once a file
 //! `changed` exists). A mutation appends `GRAPHQL <field>` to `graphql-log` and its body to
 //! `graphql-bodies`, and answers `gql/<field>.json` or `{"data":{}}`. A file `reject` makes
-//! every write fail. Each call appends `<method> <endpoint>`, or `<GraphQL operation or mutation field>`, to `calls`.
+//! every write fail. Each call appends `<method> <endpoint>`, or `<GraphQL operation or mutation field>`, to `fixture-calls`.
 //! While a file `hold-<operation>` exists, that query waits with the reply it already read.
 //! A GET answers `rest/<endpoint, `/?=` as `_`>.json` when it exists. Lanes add tests in the submodules below with [`pair!`].
 use super::*;
@@ -225,14 +225,14 @@ if test "$endpoint" = graphql; then
     trap 'rm -f "$body"' EXIT
     if grep -q '"query":"mutation' "$body"; then
         field=$(sed -n 's/.*"query":"mutation[^{]*{ *\([A-Za-z]*\).*/\1/p' "$body")
-        echo "$field" >> calls
+        echo "$field" >> fixture-calls
         echo "GRAPHQL $field" >> graphql-log
         printf '%s\n' "$(cat "$body")" >> graphql-bodies
         if test -f reject; then echo "Permission denied" >&2; exit 1; fi
         if test -f "gql/$field.json"; then cat "gql/$field.json"; else echo '{"data":{}}'; fi
     else
         op=$(sed -n 's/.*"query":"query \([A-Za-z]*\).*/\1/p' "$body")
-        echo "$op" >> calls
+        echo "$op" >> fixture-calls
         if ! test -f "gql/$op.json"; then echo "No fixture reply gql/$op.json" >&2; exit 1; fi
         reply=$(sed "s/@SHA@/$sha/g" "gql/$op.json")
         while test -f "hold-$op"; do sleep 0.02; done
@@ -240,7 +240,7 @@ if test "$endpoint" = graphql; then
     fi
     exit
 fi
-echo "$method $endpoint" >> calls
+echo "$method $endpoint" >> fixture-calls
 if test "$method" != GET; then
     test "$7 $8" = "--input -"
     cat > last-body

@@ -58,7 +58,7 @@ pair!(
 
 /// The calls since the last [`forget`], without the merge queue's own background reads.
 fn calls() -> Vec<String> {
-    let log = fs::read_to_string("calls").unwrap_or_default();
+    let log = fs::read_to_string("fixture-calls").unwrap_or_default();
     let queue = |c: &str| c.contains("/contents/") || c.starts_with("MergeQueue");
     log.lines()
         .filter(|c| !queue(c))
@@ -68,7 +68,7 @@ fn calls() -> Vec<String> {
 
 /// The merge queue reads since the last [`forget`]: the fixture has no rules file reply, so each stops at that call.
 fn queue_reads() -> usize {
-    let log = fs::read_to_string("calls").unwrap_or_default();
+    let log = fs::read_to_string("fixture-calls").unwrap_or_default();
     log.lines().filter(|c| c.contains("/contents/")).count()
 }
 
@@ -97,7 +97,7 @@ fn then_list(mut calls: Vec<&str>) -> Vec<&str> {
 }
 
 fn forget() {
-    let _ = fs::remove_file("calls");
+    let _ = fs::remove_file("fixture-calls");
 }
 
 /// Replies to the detail query with PR #42 as `edit` leaves it.
@@ -194,7 +194,19 @@ fn only_its_pr(opened: Opened) {
         rt.update(|s, tx| send(s, 42, action, tx));
         idle(&mut rt);
         assert_eq!(rt.state.github.error, None);
-        assert_eq!(calls(), then_list([write, DETAIL.to_vec()].concat()));
+        // The files, comments and reviews may be read in any order.
+        let paged_in_order = |mut calls: Vec<String>| {
+            let paged = |c: &String| c.ends_with("?per_page=100");
+            let from = calls.iter().position(paged).unwrap();
+            let to = calls.iter().rposition(paged).unwrap();
+            calls[from..=to].sort();
+            calls
+        };
+        let expected = then_list([write, DETAIL.to_vec()].concat());
+        assert_eq!(
+            paged_in_order(calls()),
+            paged_in_order(expected.into_iter().map(String::from).collect())
+        );
         assert_eq!(queue_reads(), 1);
         let live = rt.state.github.live.as_ref().unwrap();
         assert!(live.sha.is_some());

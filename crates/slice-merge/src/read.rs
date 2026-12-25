@@ -4,7 +4,8 @@
 //! ETag, so a missing rules or review settings file is remembered with the commit it's missing at, and not asked for
 //! again until the default branch moves ([`Reader::file`]). GraphQL fills what
 //! REST lacks (review decision, unresolved threads, reviewers' write access, required checks, force pushes onto the
-//! head), once per pull request whose REST reads changed, or 10 minutes after its last GraphQL read.
+//! head), once per pull request whose REST reads changed, whose last read failed partway or that was read again before a
+//! merge, or 10 minutes after its last GraphQL read.
 //!
 //! Without a rules file there is nothing to judge, only a check run saying so: then a pull request is just its head
 //! commit from the list and the App's own check run ([`PrReader::head_only`]).
@@ -110,6 +111,12 @@ impl Reader {
     /// A reader with nothing remembered.
     pub fn new() -> Reader {
         Reader::default()
+    }
+
+    /// Forgets pull request `n`'s GraphQL facts, so its next read asks for them. For after a [`recheck`]: that took
+    /// any changed REST reply, and the next poll would see it as unchanged.
+    pub fn forget(&mut self, repo: &str, n: u64) {
+        self.graphql.remove(&(repo.to_string(), n));
     }
 
     /// Reads `repo` (`owner/name`) as an installation. `bot_login` is the App's (`<slug>[bot]`), to tell its own check
@@ -382,13 +389,16 @@ impl PrReader<'_> {
         )
     }
 
-    /// The rest of [`PrReader::pr`], from `pull`, the `/pulls/{n}` reply.
+    /// The rest of [`PrReader::pr`], from `pull`, the `/pulls/{n}` reply. When it fails before the GraphQL facts are
+    /// known to be current, `cache` forgets them: a changed REST reply it already took is unchanged to the next read.
     fn pr_from(
         &mut self,
         cache: &mut HashMap<(String, u64), (i64, graphql::Extras)>,
         n: u64,
         pull: Reply,
     ) -> Result<PrRead, Error> {
+        let key = (self.repo.to_string(), n);
+        let known = cache.remove(&key);
         let base = format!("/repos/{}", self.repo);
         let head = self.head(n, &pull.body)?;
         let base_sha = rest::text(&pull.body["base"]["sha"]).trim();
@@ -427,15 +437,18 @@ impl PrReader<'_> {
         let statuses = all(format!("{base}/commits/{head}/statuses?per_page=100"))?;
         let suites = all(format!("{base}/commits/{head}/check-suites?per_page=100"))?;
 
-        let key = (self.repo.to_string(), n);
-        let due = cache.get(&key).is_none_or(|(at, extras)| {
-            fresh || self.now - at >= GRAPHQL_EVERY || extras.head.as_deref() != Some(head.as_str())
+        let known = known.filter(|(at, extras)| {
+            !fresh && self.now - at < GRAPHQL_EVERY && extras.head.as_deref() == Some(head.as_str())
         });
-        if due {
-            let extras = graphql::read(self.gh, self.auth, self.repo, n, &head)?;
-            cache.insert(key.clone(), (self.now, extras));
-        }
-        let (_, extras) = &cache[&key];
+        let current = match known {
+            Some(known) => known,
+            None => (
+                self.now,
+                graphql::read(self.gh, self.auth, self.repo, n, &head)?,
+            ),
+        };
+        // Before the role lookups: one that keeps failing mustn't cost a GraphQL query per poll.
+        let (_, extras) = &*cache.entry(key).or_insert(current);
 
         let statuses = rest::newest_statuses(&statuses);
         let mut maintainers = HashMap::new();

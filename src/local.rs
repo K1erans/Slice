@@ -254,9 +254,11 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             let repos = std::mem::take(&mut s.repos);
             let accounts = std::mem::take(&mut s.accounts);
             let merge_apps = std::mem::take(&mut s.merge_apps);
+            let connectors = take_connectors(s);
             *s = *demo;
             s.accounts = accounts;
             s.merge_apps = merge_apps;
+            s.connectors = connectors;
             s.settings = settings;
             s.repos = repos;
             local.target = None;
@@ -273,6 +275,14 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             tx,
         );
     }
+}
+
+/// The connectors belong to this Slice, not the repository. A send is about the repository being
+/// left, so it stays behind.
+fn take_connectors(s: &mut State) -> crate::connectors::Connectors {
+    let mut connectors = std::mem::take(&mut s.connectors);
+    connectors.send = None;
+    connectors
 }
 
 fn save_draft(s: &mut State) {
@@ -296,6 +306,7 @@ fn activate(s: &mut State, location: Location) {
     fresh.accounts = std::mem::take(&mut s.accounts);
     // The merge Apps belong to this Slice, not the repository: a setup, upgrade or removal in progress carries on.
     fresh.merge_apps = std::mem::take(&mut s.merge_apps);
+    fresh.connectors = take_connectors(s);
     fresh.settings = s.settings.clone();
     fresh.diff_mode = s.diff_mode;
     fresh.sidebar_visible = s.sidebar_visible;

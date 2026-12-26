@@ -86,9 +86,9 @@ impl Cache {
         }
         text.push_str("\n}\n");
         if let Some(dir) = path.parent() {
-            crate::state::create_dir(dir).map_err(fail)?;
+            slice_app_kit::fs::create_dir(dir).map_err(fail)?;
         }
-        crate::state::replace(path, text.as_bytes()).map_err(fail)
+        slice_app_kit::fs::replace(path, text.as_bytes()).map_err(fail)
     }
 }
 

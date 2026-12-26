@@ -1,5 +1,23 @@
 use super::*;
 
+const SPEC: AppSpec = AppSpec {
+    program: "slice-merge",
+    label: "merge App",
+    bin: slice_core::merge_app::BIN,
+    staging: slice_core::merge_app::STAGING,
+    prev_bin: "slice-merge.prev",
+    dir_name: "slice-merge",
+    config_env: "SLICE_MERGE_CONFIG",
+    api_url_env: "SLICE_MERGE_API_URL",
+    tools_env: "SLICE_MERGE_TOOLS",
+    watch_env: "SLICE_MERGE_WATCH_SECS",
+    unit_prefix: "slice-merge-",
+    unit_description: "Slice merge App",
+    launchd_prefix: "dev.slice.merge.",
+    default_app: "slice-merge",
+    setup_again: "Start Set up merge App again.",
+};
+
 fn job(home: &str) -> Job {
     Job {
         app: AppName::parse("octo").unwrap(),
@@ -11,7 +29,7 @@ fn job(home: &str) -> Job {
 
 #[test]
 fn the_unit_runs_the_binary_with_the_apps_config_and_restarts_it() {
-    let text = unit(&job("/home/u")).unwrap();
+    let text = unit(&SPEC, &job("/home/u")).unwrap();
     assert_eq!(
         text,
         "[Unit]\nDescription=Slice merge App octo\n\n[Service]\n\
@@ -22,7 +40,7 @@ fn the_unit_runs_the_binary_with_the_apps_config_and_restarts_it() {
 
 #[test]
 fn unit_paths_with_spaces_percent_and_dollar_are_quoted_and_escaped() {
-    let text = unit(&job("/home/my user/100%/$x")).unwrap();
+    let text = unit(&SPEC, &job("/home/my user/100%/$x")).unwrap();
     assert!(
         text.contains("ExecStart=\"/home/my user/100%%/$$x/.local/share/slice/merge/slice-merge\" --config \"/home/my user/100%%/$$x/"),
         "{text}"
@@ -39,16 +57,16 @@ fn paths_a_service_file_cant_hold_are_refused() {
         "/home/a\u{7f}b",
         "relative",
     ] {
-        let e = unit(&job(home)).unwrap_err();
+        let e = unit(&SPEC, &job(home)).unwrap_err();
         assert!(e.contains("character"), "{home:?}: {e}");
-        assert!(plist(&job(home)).is_err(), "{home:?}");
+        assert!(plist(&SPEC, &job(home)).is_err(), "{home:?}");
     }
-    assert!(unit(&job("/home/ünï cödé")).is_ok());
+    assert!(unit(&SPEC, &job("/home/ünï cödé")).is_ok());
 }
 
 #[test]
 fn the_plist_keeps_the_agent_alive_and_logs_to_the_state_folder_with_xml_escaped() {
-    let text = plist(&job("/Users/a&b <c>")).unwrap();
+    let text = plist(&SPEC, &job("/Users/a&b <c>")).unwrap();
     for part in [
         "<string>dev.slice.merge.octo</string>",
         "<string>/Users/a&amp;b &lt;c&gt;/.local/share/slice/merge/slice-merge</string>",

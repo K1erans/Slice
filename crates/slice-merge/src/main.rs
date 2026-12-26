@@ -22,7 +22,7 @@
 //! its service is here). A failed `install` that spent GitHub's code also prints [`install::Failure::report`] on
 //! stdout.
 
-use slice_merge::{auth, config, install, now, poll, service, setup, state, status};
+use slice_merge::{SPEC, auth, build, config, install, now, poll, service, setup, state, status};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -107,7 +107,14 @@ fn run(mut args: Vec<String>) -> Result<(), Failed> {
     let command = parse(&args)?;
     match command {
         Command::Install if explicit.is_none() && app.is_none() => {
-            let status = install::run(std::io::stdin().lock()).map_err(|failure| {
+            let status = install::run(
+                &SPEC,
+                std::io::stdin().lock(),
+                parse_meta,
+                env!("CARGO_PKG_VERSION"),
+                build(),
+            )
+            .map_err(|failure| {
                 if let Some(report) = failure.report() {
                     println!("{report}");
                 }
@@ -120,10 +127,18 @@ fn run(mut args: Vec<String>) -> Result<(), Failed> {
             return Ok(());
         }
         Command::Setup { port, owner } if explicit.is_none() && app.is_none() => {
-            return Ok(setup::run(port, owner)?);
+            return Ok(setup::run(
+                &SPEC,
+                port,
+                owner,
+                slice_core::merge_app::form_page,
+                parse_meta,
+                env!("CARGO_PKG_VERSION"),
+                build(),
+            )?);
         }
         Command::Apps if explicit.is_none() && app.is_none() => {
-            let apps: Vec<_> = install::listed()
+            let apps: Vec<_> = install::listed(&SPEC)
                 .into_iter()
                 .map(|l| {
                     serde_json::json!({
@@ -145,10 +160,10 @@ fn run(mut args: Vec<String>) -> Result<(), Failed> {
     if let (Command::Uninstall, Some(app)) = (&command, &app) {
         // No config needed: a broken or missing one is no reason to keep the App's service or key here.
         let dir = config::app_dir(app);
-        if std::fs::symlink_metadata(&dir).is_err() && !service::installed(app) {
+        if std::fs::symlink_metadata(&dir).is_err() && !service::installed(&SPEC, app) {
             return Err(Failed::NoSuchApp(app.clone()));
         }
-        match install::uninstall(app, &service::Tools::system())? {
+        match install::uninstall(&SPEC, app, &service::Tools::system(&SPEC))? {
             Some(aside) => println!(
                 "Stopped {app} and moved its folder to {}. Delete the App on GitHub too.",
                 aside.display()
@@ -168,7 +183,14 @@ fn run(mut args: Vec<String>) -> Result<(), Failed> {
     let config = config::load(&config::path(explicit.as_deref(), app.as_ref())?);
     if let Command::Upgrade = command {
         // Upgrade runs with the App's config broken too: the other Apps still get the build.
-        let status = install::upgrade(app.as_ref(), config, &service::Tools::system())?;
+        let status = install::upgrade(
+            &SPEC,
+            app.as_ref(),
+            config.map(meta_of),
+            env!("CARGO_PKG_VERSION"),
+            build(),
+            &service::Tools::system(&SPEC),
+        )?;
         println!(
             "{}",
             serde_json::to_string(&status).map_err(|e| e.to_string())?
@@ -176,6 +198,18 @@ fn run(mut args: Vec<String>) -> Result<(), Failed> {
         return Ok(());
     }
     Ok(run_command(command, config?)?)
+}
+
+fn meta_of(c: config::Config) -> install::ConfigMeta {
+    install::ConfigMeta {
+        app_id: c.app_id,
+        state_dir: c.state_dir,
+        interval_secs: c.interval_secs,
+    }
+}
+
+fn parse_meta(text: &str) -> Result<install::ConfigMeta, String> {
+    config::parse(text).map(meta_of)
 }
 
 /// Runs a command that needs the App's config.
@@ -190,7 +224,16 @@ fn run_command(command: Command, config: config::Config) -> Result<(), String> {
         }
         Command::Run => poll::Poller::new(config)?.run(),
         Command::Status { json } => {
-            let status = status::read(&config, now());
+            let status = status::read_with(
+                &SPEC,
+                config.app_id,
+                &config.state_dir,
+                config.interval_secs,
+                env!("CARGO_PKG_VERSION"),
+                build(),
+                now(),
+                &service::Tools::system(&SPEC),
+            );
             if json {
                 println!(
                     "{}",
@@ -205,7 +248,16 @@ fn run_command(command: Command, config: config::Config) -> Result<(), String> {
             Ok(())
         }
         Command::Check => {
-            print!("{}", auth::check(&config, now())?);
+            print!(
+                "{}",
+                auth::check(
+                    config.app_id,
+                    &config.key_path,
+                    &config.api_url,
+                    SPEC.program,
+                    now(),
+                )?
+            );
             Ok(())
         }
         Command::Pause {

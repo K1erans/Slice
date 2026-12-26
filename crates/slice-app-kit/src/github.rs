@@ -1,4 +1,4 @@
-//! GitHub's REST and GraphQL APIs, as the merge App or one of its installations.
+//! GitHub's REST and GraphQL APIs, as a self-hosted Slice GitHub App or one of its installations.
 //!
 //! One [`Github`] per process. Every GET is conditional: the client keeps each URL's ETag and body, sends
 //! `If-None-Match`, and serves the kept body when GitHub answers 304 Not Modified, which costs nothing against the
@@ -145,11 +145,17 @@ pub struct Stats {
 }
 
 impl Github {
-    /// A client for `base`, such as `https://api.github.com`. Redirects are not followed.
+    /// A client for `base`, such as `https://api.github.com`, with the default user agent. Redirects are not
+    /// followed.
     pub fn new(base: &str) -> Github {
+        Github::with_user_agent(base, "slice-app")
+    }
+
+    /// A client for `base` sending `user_agent` as its `User-Agent` header. Redirects are not followed.
+    pub fn with_user_agent(base: &str, user_agent: &str) -> Github {
         Github {
             base: base.trim_end_matches('/').to_string(),
-            agent: agent(TIMEOUT),
+            agent: agent(user_agent, TIMEOUT),
             cache: Mutex::new(Cache::default()),
             limits: Mutex::new(HashMap::new()),
             sent: AtomicU64::new(0),
@@ -411,9 +417,9 @@ impl Github {
     }
 }
 
-/// An HTTP agent with the App's TLS setup: rustls on ring, webpki roots, no redirects, HTTP errors as replies, and
-/// `timeout` for each whole request. For Jev, which isn't GitHub; GitHub goes through [`Github`].
-pub fn agent(timeout: Duration) -> ureq::Agent {
+/// An HTTP agent with Slice's TLS setup: rustls on ring, webpki roots, no redirects, HTTP errors as replies,
+/// `user_agent` as its `User-Agent`, and `timeout` for each whole request.
+pub fn agent(user_agent: &str, timeout: Duration) -> ureq::Agent {
     // ring, not aws-lc: it builds for static musl without cmake, and it is the crate the JWT and webhook
     // signatures already use. rustls deprecates its ring provider only for lacking post-quantum key exchange.
     #[allow(deprecated)]
@@ -423,7 +429,7 @@ pub fn agent(timeout: Duration) -> ureq::Agent {
         .max_redirects(0)
         .max_redirects_will_error(false)
         .timeout_global(Some(timeout))
-        .user_agent("slice-merge")
+        .user_agent(user_agent)
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .unversioned_rustls_crypto_provider(provider)
@@ -648,7 +654,7 @@ fn json(text: &str) -> Result<Value, Error> {
 }
 
 /// An error status with GitHub's `message` from `body`, or an empty message when it sent none.
-pub(crate) fn status_error(status: u16, body: &Value) -> Error {
+pub fn status_error(status: u16, body: &Value) -> Error {
     let message = body["message"].as_str().unwrap_or_default().to_string();
     Error::Status { status, message }
 }

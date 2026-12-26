@@ -1,17 +1,17 @@
-//! AM-36: `slice-merge setup`, the terminal version of Slice's Set up merge App, run on the server itself.
+//! Terminal setup (`<program> setup`), run on the server itself.
 //!
-//! It first checks the server as `slice-merge install` does ([`crate::install::preflight`]), then asks for the owner
-//! (a user or an organization) on the terminal, binds [`slice_core::merge_app::Callback`] on
-//! 127.0.0.1:`port`, and prints the URL to open, with the `ssh -L <port>:127.0.0.1:<port> <server>` line for a
-//! browser on another machine. When GitHub redirects back, it exchanges the code over HTTPS
-//! ([`slice_core::merge_app::conversion_path`]), installs the App with [`crate::install::install`] (this binary is
-//! copied to its place), prints the status and the install page ([`slice_core::merge_app::install_url`]).
+//! It first checks the server as `<program> install` does (`install::preflight`), then asks for the owner
+//! (a user or an organization) on the terminal, binds [`slice_core::merge_app::Callback`] on `127.0.0.1:<port>`, and
+//! prints the URL to open, with the `ssh -L <port>:127.0.0.1:<port> <server>` line for a browser on another machine.
+//! When GitHub redirects back, it exchanges the code over HTTPS ([`slice_core::merge_app::conversion_path`]),
+//! installs the App with [`crate::install::install`], and prints the status and the install page
+//! ([`slice_core::merge_app::install_url`]).
 
-use crate::github::{Auth, Github};
+use crate::AppSpec;
+use crate::github::{Auth, Github, status_error};
+use crate::install::ConfigMeta;
 use crate::service::Tools;
-use slice_core::merge_app::{
-    Callback, Created, Login, Owner, conversion_path, form_page, install_url,
-};
+use slice_core::merge_app::{Build, Callback, Created, Login, Owner, conversion_path, install_url};
 use std::io::{BufRead, Write};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
@@ -19,19 +19,28 @@ use std::time::{Duration, Instant};
 #[cfg(test)]
 mod tests;
 
-/// GitHub's API, unless [`API_URL_VAR`] names another (a test's fake GitHub).
+/// GitHub's API, unless `$<spec.api_url_env>` names another (a test's fake GitHub).
 const API_URL: &str = "https://api.github.com";
-/// Overrides [`API_URL`]: `https://`, or plain `http://` to this machine only, as in config.json's `api_url`.
-const API_URL_VAR: &str = "SLICE_MERGE_API_URL";
 /// How long setup waits for GitHub's redirect.
 const WAIT: Duration = Duration::from_secs(3600);
 
-/// Runs the setup on this terminal for `owner`, asking for it when `None`.
-pub fn run(port: u16, owner: Option<Owner>) -> Result<(), String> {
-    let api = Github::new(&api_url(std::env::var(API_URL_VAR).ok())?);
+/// Runs the terminal setup for `spec` and `owner`, asking for the owner when `None`.
+pub fn run(
+    spec: &AppSpec,
+    port: u16,
+    owner: Option<Owner>,
+    form_page: impl Fn(&Owner, &str, &str) -> String,
+    validate_config: impl Fn(&str) -> Result<ConfigMeta, String>,
+    version: &str,
+    build: Option<Build>,
+) -> Result<(), String> {
+    let api = Github::with_user_agent(
+        &api_url(spec, std::env::var(spec.api_url_env).ok())?,
+        spec.program,
+    );
     // What would stop the install, checked before GitHub's page opens and its code is spent.
-    let tools = Tools::system();
-    crate::install::preflight(&tools)?;
+    let tools = Tools::system(spec);
+    crate::install::preflight(spec, &tools)?;
     let owner = match owner {
         Some(owner) => owner,
         None => ask_owner(&mut std::io::stdin().lock())?,
@@ -41,8 +50,9 @@ pub fn run(port: u16, owner: Option<Owner>) -> Result<(), String> {
     let host = host();
     let page = form_page(&owner, &callback.redirect_url(), callback.state());
     println!(
-        "Open {} in a browser to create the merge App for {}.",
+        "Open {} in a browser to create the {} for {}.",
         callback.start_url(),
+        spec.label,
         owner.login
     );
     println!(
@@ -52,12 +62,21 @@ pub fn run(port: u16, owner: Option<Owner>) -> Result<(), String> {
     );
     println!("Waiting up to an hour for GitHub (Ctrl+C stops).");
     let code = callback.wait(&page, Instant::now() + WAIT, &AtomicBool::new(false))?;
-    let created = convert(&api, &code, "Run slice-merge setup again.").map_err(|e| e.error)?;
+    let again = format!("Run {} setup again.", spec.program);
+    let created = convert(&api, &code, &again).map_err(|e| e.error)?;
     println!(
         "GitHub created the App {}. Installing it here.",
         created.name
     );
-    let status = crate::install::install(&created.bundle(), &code, &tools)?;
+    let status = crate::install::install(
+        spec,
+        &created.bundle(),
+        &code,
+        &tools,
+        &validate_config,
+        version,
+        build,
+    )?;
     drop(created);
     println!("{}", status.sentence(&host));
     println!(
@@ -68,14 +87,18 @@ pub fn run(port: u16, owner: Option<Owner>) -> Result<(), String> {
 }
 
 /// The API to exchange the code with: `var` when set (checked like config.json's `api_url`), else GitHub's.
-fn api_url(var: Option<String>) -> Result<String, String> {
+fn api_url(spec: &AppSpec, var: Option<String>) -> Result<String, String> {
     let Some(url) = var.filter(|v| !v.is_empty()) else {
         return Ok(API_URL.into());
     };
-    let probe = serde_json::json!({"app_id": 1, "key_path": "-", "state_dir": "-", "api_url": url});
-    crate::config::parse(&probe.to_string())
-        .map(|_| url)
-        .map_err(|_| format!("{API_URL_VAR} must start with https:// (plain http:// only for 127.0.0.1, [::1] or localhost)."))
+    if crate::fs::safe_url(&url) {
+        Ok(url)
+    } else {
+        Err(format!(
+            "{} must start with https:// (plain http:// only for 127.0.0.1, [::1] or localhost).",
+            spec.api_url_env
+        ))
+    }
 }
 
 /// Asks for the owner's login and whether it's an organization.
@@ -105,14 +128,17 @@ fn prompt(input: &mut impl BufRead, question: &str) -> Result<String, String> {
 }
 
 /// Exchanges GitHub's one-time manifest `code` for the new App, key included, at GitHub's API (or
-/// [`API_URL_VAR`]'s). `slice-merge install` uses this for the code Slice sends; `again` ends the sentence for a code
-/// GitHub refuses, saying how to start over.
-pub(crate) fn exchange(code: &str, again: &str) -> Result<Created, Unexchanged> {
+/// `$<spec.api_url_env>`'s). `<program> install` uses this for the code Slice sends; `again` ends the sentence for a
+/// code GitHub refuses, saying how to start over.
+pub(crate) fn exchange(spec: &AppSpec, code: &str, again: &str) -> Result<Created, Unexchanged> {
     let unspent = |error| Unexchanged {
         error,
         spent: false,
     };
-    let api = Github::new(&api_url(std::env::var(API_URL_VAR).ok()).map_err(unspent)?);
+    let api = Github::with_user_agent(
+        &api_url(spec, std::env::var(spec.api_url_env).ok()).map_err(unspent)?,
+        spec.program,
+    );
     convert(&api, code, again)
 }
 
@@ -144,7 +170,7 @@ fn convert(api: &Github, code: &str, again: &str) -> Result<Created, Unexchanged
             true,
         )),
         status => {
-            let error = crate::github::status_error(status, &reply.body);
+            let error = status_error(status, &reply.body);
             Err(fail(
                 scrub(format!("GitHub didn't create the App: {error}.")),
                 false,

@@ -1,6 +1,7 @@
 //! Slice's Git layer: reads a checkout into a snapshot and applies actions to it.
 //! It has no UI, so the same code runs in the app and in `slice-server` on another host.
 pub mod actions;
+pub mod api_bot;
 mod command;
 pub mod context;
 pub mod exec;

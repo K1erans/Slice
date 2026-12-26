@@ -3504,6 +3504,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "pulldown-cmark",
+ "roxmltree",
  "serde",
  "serde-saphyr",
  "serde_json",

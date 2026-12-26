@@ -1,0 +1,413 @@
+//! Deterministic code search, lockfile/manifest auto-discovery, installed SDK version lookup, and call-site
+//! verification. Works identically on local checkouts, remote hosts, and `slice-api`'s cached default-branch trees.
+
+use crate::api_bot::change::CallSite;
+use crate::api_bot::presets::{PRESETS, presets_for_package};
+use crate::rules::glob::glob;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+/// One deterministic grep hit in a repository file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchMatch {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+
+/// One external API suggested by scanning a repository's manifests, lockfiles, and `.env.example`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredApi {
+    pub id: String,
+    pub name: String,
+    pub preset: Option<String>,
+    pub reason: String,
+    pub detected_pin: Option<String>,
+    pub detected_sdk_version: Option<String>,
+}
+
+const MAX_FILE_BYTES: usize = 512 * 1024;
+const MAX_MATCHES: usize = 100;
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "vendor",
+    ".venv",
+    "venv",
+    "__pycache__",
+];
+
+/// Searches a directory tree on disk for any of `targets`, honoring optional `scope` globs.
+pub fn search_tree(root: &Path, targets: &[String], scope: &[String]) -> Vec<SearchMatch> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let files = collect_text_files(root, scope);
+    search_files(&files, targets, scope)
+}
+
+/// Searches in-memory `(relative_path, content)` pairs for any of `targets`, honoring optional `scope` globs.
+pub fn search_files(
+    files: &[(String, String)],
+    targets: &[String],
+    scope: &[String],
+) -> Vec<SearchMatch> {
+    let needles: Vec<String> = targets
+        .iter()
+        .map(|t| t.trim())
+        .filter(|t| t.len() >= 3)
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    if needles.is_empty() {
+        return Vec::new();
+    }
+
+    let mut matches = Vec::new();
+    for (rel, content) in files {
+        if !scope.is_empty() && !scope.iter().any(|g| glob(g, rel)) {
+            continue;
+        }
+        if is_lock_or_noise(rel) {
+            continue;
+        }
+        for (idx, line) in content.lines().enumerate() {
+            let lower = line.to_ascii_lowercase();
+            if needles.iter().any(|n| lower.contains(n)) {
+                matches.push(SearchMatch {
+                    path: rel.clone(),
+                    line: idx + 1,
+                    text: line.trim().chars().take(200).collect(),
+                });
+                if matches.len() >= MAX_MATCHES {
+                    return matches;
+                }
+            }
+        }
+    }
+    matches
+}
+
+/// Deterministically scans `root` for known external APIs from package manifests, lockfiles, `.env.example`, and
+/// known API base URLs in source files.
+pub fn discover_from_tree(root: &Path) -> Vec<DiscoveredApi> {
+    let versions = installed_sdk_versions(root);
+    let mut found: BTreeMap<String, DiscoveredApi> = BTreeMap::new();
+
+    // 1. Match installed packages against the preset catalog.
+    for (pkg, ver) in &versions {
+        for preset in presets_for_package(pkg) {
+            found
+                .entry(preset.slug.to_string())
+                .or_insert_with(|| DiscoveredApi {
+                    id: preset.slug.to_string(),
+                    name: preset.name.to_string(),
+                    preset: Some(preset.slug.to_string()),
+                    reason: format!("Detected package `{pkg}` ({ver})"),
+                    detected_pin: None,
+                    detected_sdk_version: Some(ver.clone()),
+                });
+        }
+    }
+
+    // 2. Scan source files & .env.example for known preset base URLs.
+    let files = collect_text_files(root, &[]);
+    for preset in PRESETS {
+        if found.contains_key(preset.slug) {
+            continue;
+        }
+        for (rel, content) in &files {
+            if is_lock_or_noise(rel) {
+                continue;
+            }
+            if let Some(host) = preset.base_urls.iter().find(|h| content.contains(*h)) {
+                found.insert(
+                    preset.slug.to_string(),
+                    DiscoveredApi {
+                        id: preset.slug.to_string(),
+                        name: preset.name.to_string(),
+                        preset: Some(preset.slug.to_string()),
+                        reason: format!("Detected `{host}` in `{rel}`"),
+                        detected_pin: None,
+                        detected_sdk_version: None,
+                    },
+                );
+                break;
+            }
+        }
+    }
+
+    found.into_values().collect()
+}
+
+/// Extracts `package_name -> version` from common manifests & lockfiles at `root`.
+pub fn installed_sdk_versions(root: &Path) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+
+    // package.json
+    if let Ok(text) = fs::read_to_string(root.join("package.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        for section in ["dependencies", "peerDependencies", "optionalDependencies"] {
+            if let Some(map) = val.get(section).and_then(|v| v.as_object()) {
+                for (name, ver) in map {
+                    if let Some(s) = ver.as_str() {
+                        out.insert(name.clone(), s.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // Cargo.toml (simple line parser for `[dependencies]` section)
+    if let Ok(text) = fs::read_to_string(root.join("Cargo.toml")) {
+        let mut in_deps = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                in_deps = trimmed == "[dependencies]" || trimmed == "[workspace.dependencies]";
+                continue;
+            }
+            if in_deps && let Some((k, v)) = trimmed.split_once('=') {
+                let name = k.trim();
+                let val = v.trim();
+                if let Some(ver) = extract_quoted_version(val) {
+                    out.insert(name.to_string(), ver);
+                }
+            }
+        }
+    }
+
+    // pyproject.toml / requirements.txt
+    for file in ["pyproject.toml", "requirements.txt"] {
+        if let Ok(text) = fs::read_to_string(root.join(file)) {
+            for line in text.lines() {
+                let trimmed = line.trim().trim_matches(['"', '\'', ',']);
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                for sep in ["==", ">=", "~=", "<=", "!="] {
+                    if let Some((pkg, ver)) = trimmed.split_once(sep) {
+                        let pkg = pkg.trim().split('[').next().unwrap_or("").trim();
+                        let ver = ver.trim().split([',', ';', ' ']).next().unwrap_or("").trim();
+                        if !pkg.is_empty()
+                            && pkg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                            && !ver.is_empty()
+                        {
+                            out.entry(pkg.to_string()).or_insert_with(|| ver.to_string());
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // go.mod
+    if let Ok(text) = fs::read_to_string(root.join("go.mod")) {
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 && parts[0].contains('.') && parts[1].starts_with('v') {
+                out.insert(parts[0].to_string(), parts[1].to_string());
+            }
+        }
+    }
+
+    out
+}
+
+/// Verifies that every AI-returned [`CallSite`] actually exists at `root` and clamps/populates its excerpt from the
+/// real file lines (matching AutoWiki's deterministic source verification).
+pub fn verify_call_sites(root: &Path, sites: Vec<CallSite>) -> Vec<CallSite> {
+    let mut verified = Vec::new();
+    let mut seen = BTreeSet::new();
+    for site in sites {
+        if site.path.starts_with('/') || site.path.split('/').any(|s| s == "..") {
+            continue;
+        }
+        let full = root.join(&site.path);
+        let Ok(text) = fs::read_to_string(&full) else {
+            continue;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.is_empty() || site.start_line == 0 || site.start_line > lines.len() {
+            continue;
+        }
+        let end = site.end_line.max(site.start_line).min(lines.len());
+        let key = (site.path.clone(), site.start_line, end);
+        if !seen.insert(key) {
+            continue;
+        }
+        let excerpt = lines[site.start_line - 1..end]
+            .iter()
+            .take(8)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
+        verified.push(CallSite {
+            path: site.path,
+            start_line: site.start_line,
+            end_line: end,
+            excerpt,
+        });
+    }
+    verified
+}
+
+fn extract_quoted_version(val: &str) -> Option<String> {
+    if let Some(rest) = val.strip_prefix('"') {
+        return rest.split('"').next().map(str::to_string);
+    }
+    if let Some(at) = val.find("version") {
+        let after = &val[at + "version".len()..];
+        if let Some(q) = after.find('"') {
+            return after[q + 1..].split('"').next().map(str::to_string);
+        }
+    }
+    None
+}
+
+fn is_lock_or_noise(rel: &str) -> bool {
+    let file = rel.rsplit('/').next().unwrap_or(rel);
+    matches!(
+        file,
+        "package-lock.json"
+            | "yarn.lock"
+            | "pnpm-lock.yaml"
+            | "Cargo.lock"
+            | "poetry.lock"
+            | "uv.lock"
+            | "go.sum"
+            | "Gemfile.lock"
+    )
+}
+
+fn collect_text_files(root: &Path, scope: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    walk_dir(root, root, scope, &mut out);
+    out
+}
+
+fn walk_dir(root: &Path, dir: &Path, scope: &[String], out: &mut Vec<(String, String)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if ft.is_dir() {
+            if SKIP_DIRS.contains(&name_str.as_ref()) {
+                continue;
+            }
+            walk_dir(root, &entry.path(), scope, out);
+        } else if ft.is_file() {
+            let path = entry.path();
+            let Ok(rel_path) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            if !scope.is_empty() && !scope.iter().any(|g| glob(g, &rel)) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() as usize > MAX_FILE_BYTES {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&path) {
+                out.push((rel, text));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "slice-api-bot-test-{}-{name}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn discovers_sdks_and_base_urls_and_searches_within_scope() {
+        let dir = TempDir::new("discover");
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"dependencies": {"stripe": "^17.2.0", "resend": "4.1.0"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("src/billing")).unwrap();
+        fs::write(
+            dir.path().join("src/billing/tokens.ts"),
+            "export async function create() {\n  return fetch('https://api.openai.com/v1/tokens');\n}\n",
+        )
+        .unwrap();
+
+        let found = discover_from_tree(dir.path());
+        let slugs: Vec<&str> = found.iter().map(|d| d.id.as_str()).collect();
+        assert!(slugs.contains(&"stripe"), "{slugs:?}");
+        assert!(slugs.contains(&"resend"), "{slugs:?}");
+        assert!(slugs.contains(&"openai"), "{slugs:?}");
+
+        let hits = search_tree(
+            dir.path(),
+            &["/v1/tokens".into()],
+            &["src/billing/**".into()],
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "src/billing/tokens.ts");
+        assert_eq!(hits[0].line, 2);
+
+        let verified = verify_call_sites(
+            dir.path(),
+            vec![
+                CallSite {
+                    path: "src/billing/tokens.ts".into(),
+                    start_line: 2,
+                    end_line: 2,
+                    excerpt: String::new(),
+                },
+                CallSite {
+                    path: "src/nonexistent.ts".into(),
+                    start_line: 1,
+                    end_line: 1,
+                    excerpt: String::new(),
+                },
+            ],
+        );
+        assert_eq!(verified.len(), 1);
+        assert!(verified[0].excerpt.contains("/v1/tokens"));
+    }
+}

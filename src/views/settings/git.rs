@@ -8,7 +8,6 @@ use rune_kit::{Callout, Field, Kit, Select, SelectAppearance, TextInput};
 use super::{group, page_title, setting_row, setting_row_later, switch, switch_later};
 use crate::state::*;
 
-const BRANCHES: &[&str] = &["main", "master", "trunk", "develop"];
 const SELECT_BRANCH: &str = "settings/git/default-branch";
 /// Width of the right-hand controls.
 pub(super) const CONTROL_W: f32 = 240.0;
@@ -29,6 +28,36 @@ pub(super) fn apply_identity(s: &mut State, _tx: &mut Tx) {
     if email_error(s).is_none() {
         s.settings.git_email = s.settings_ui.git_email.text.trim().to_owned();
     }
+}
+
+/// Persist the clone folder once editing settles (Enter, blur, tab switch, navigation,
+/// Done or quit), avoiding an fsync on every keystroke and keeping memory aligned with the
+/// saved default.
+pub(super) fn flush_clone_dir(s: &mut State) {
+    if !s.settings_ui.clone_dir_dirty {
+        return;
+    }
+    s.settings_ui.clone_dir_dirty = false;
+    let trimmed = s.settings_ui.clone_dir.text.trim();
+    let next = if trimmed.is_empty()
+        || trimmed.len() > crate::prefs::CLONE_DIR_MAX
+        || trimmed.contains(['\n', '\r', '\0'])
+    {
+        crate::prefs::DEFAULT_CLONE_DIR.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    if s.settings_ui.clone_dir.text != next {
+        s.settings_ui.clone_dir = rune::TextEdit::new(&next);
+    }
+    if s.settings.clone_dir != next {
+        s.settings.clone_dir = next;
+    }
+    s.settings.save_prefs();
+}
+
+fn apply_clone_dir(s: &mut State, _tx: &mut Tx) {
+    flush_clone_dir(s);
 }
 
 pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -79,7 +108,7 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         ],
     );
 
-    let branch = Select::new(SELECT_BRANCH, BRANCHES)
+    let branch = Select::new(SELECT_BRANCH, crate::prefs::DEFAULT_BRANCHES)
         .current(Some(st.default_branch.as_str()))
         .label("Default branch")
         .appearance(SelectAppearance::Field)
@@ -92,6 +121,7 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_close(|s: &mut State| s.settings_ui.open_select = None)
         .on_choose(|s: &mut State, v: &str, _: &mut Tx| {
             s.settings.default_branch = v.to_owned();
+            s.settings.save_prefs();
             s.settings_ui.open_select = None;
         })
         .build(k, layer);
@@ -102,9 +132,21 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .text_style(crate::theme::ty::MONO)
         .width(Some(CONTROL_W))
         .on_edit(|s: &mut State| &mut s.settings_ui.clone_dir)
-        .on_change(|s: &mut State, _: &mut Tx| s.settings.clone_dir = s.settings_ui.clone_dir.text.trim().to_owned())
+        .on_change(|s: &mut State, _: &mut Tx| {
+            s.settings.clone_dir = s.settings_ui.clone_dir.text.trim().to_owned();
+            s.settings_ui.clone_dir_dirty = true;
+        })
+        .on_submit(apply_clone_dir)
+        .on_blur(apply_clone_dir)
         .build(k)
         .key("settings/git/clone-dir");
+
+    let has_remote = s.local.target.as_ref().is_some_and(|t| t.remote.is_some());
+    let running = s.local.auto_fetch.running_for(s.local.location());
+    let auto_fetch_help = s
+        .local
+        .auto_fetch
+        .settings_helper(st.auto_fetch, has_remote, running);
 
     let repos = group(
         "settings/git/repositories",
@@ -124,13 +166,16 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 Some("Where Add repository → Clone puts new clones."),
                 clone_dir,
             ),
-            setting_row_later(
-                k,
+            setting_row(
                 "settings/git/auto-fetch-row",
                 "Fetch automatically",
                 None,
-                Some("Fetch origin in the background every 5 minutes."),
-                switch_later(k, "settings/git/auto-fetch", "Fetch automatically", st.auto_fetch),
+                Some(&auto_fetch_help),
+                switch(k, "settings/git/auto-fetch", "Fetch automatically", st.auto_fetch, |s| {
+                    s.settings.auto_fetch = !s.settings.auto_fetch;
+                    s.settings.save_prefs();
+                    crate::local::auto_fetch::toggled(s);
+                }),
             ),
         ],
     );

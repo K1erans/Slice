@@ -1599,6 +1599,7 @@ mod remote_tests {
                 remote: Some("origin".into()),
                 upstream: Some("origin/topic".into()),
                 stamp: String::new(),
+                local_stamp: String::new(),
                 detached: false,
             });
             s.github.path = TextEdit::default();

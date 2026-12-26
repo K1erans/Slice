@@ -23,6 +23,7 @@ mod mock;
 mod mock_context;
 mod mock_guide;
 mod mock_autowiki;
+mod prefs;
 mod private_file;
 mod remote;
 mod slots;
@@ -112,6 +113,7 @@ fn main() {
     if !scene { slice_core::wiki::copy::sweep_in_background(); }
     rune::App::new(if scene { spec() } else { startup_spec() }).chrome(chrome()).on_quit(|s, _| {
         // The guide's memory first: a pull request's lives in its inbox record, which the inbox flush writes.
+        views::settings::flush(s);
         views::review::job::remember::flush(s);
         views::pull_requests::flush(s);
         views::autowiki::drafts::flush(s);

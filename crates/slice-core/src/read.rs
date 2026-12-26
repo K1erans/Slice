@@ -47,11 +47,43 @@ pub fn target(path: &Path) -> Result<Target> {
     Ok(probe(path, false)?.0.target)
 }
 
+pub(super) struct Stamps {
+    full: blake3::Hasher,
+    local: blake3::Hasher,
+}
+
+impl Stamps {
+    fn new() -> Self {
+        Self {
+            full: blake3::Hasher::new(),
+            local: blake3::Hasher::new(),
+        }
+    }
+
+    pub(super) fn update(&mut self, bytes: &[u8]) -> &mut Self {
+        self.full.update(bytes);
+        self.local.update(bytes);
+        self
+    }
+
+    pub(super) fn update_remote(&mut self, bytes: &[u8]) -> &mut Self {
+        self.full.update(bytes);
+        self
+    }
+
+    fn finish(self) -> (String, String) {
+        (
+            self.full.finalize().to_hex().to_string(),
+            self.local.finalize().to_hex().to_string(),
+        )
+    }
+}
+
 fn probe(path: &Path, preview_stashes: bool) -> Result<(Snapshot, HashSet<String>)> {
     let top = git(path, &["rev-parse", "--show-toplevel"])?;
     let root = PathBuf::from(top.strip_suffix('\n').unwrap_or(&top));
-    let mut stamp = blake3::Hasher::new();
-    let status = changes::status(&root, &mut stamp)?;
+    let mut stamps = Stamps::new();
+    let status = changes::status(&root, &mut stamps)?;
     let mut target = Target {
         root,
         head: status.head,
@@ -60,9 +92,10 @@ fn probe(path: &Path, preview_stashes: bool) -> Result<(Snapshot, HashSet<String
         remote: None,
         upstream: None,
         stamp: String::new(),
+        local_stamp: String::new(),
     };
-    let (name, email) = config(&mut target, &mut stamp)?;
-    let (mut branches, tags) = refs(&mut target, &mut stamp)?;
+    let (name, email) = config(&mut target, &mut stamps)?;
+    let (mut branches, tags) = refs(&mut target, &mut stamps)?;
     let current = if target.detached || target.head.is_empty() {
         branches.insert(
             0,
@@ -84,8 +117,8 @@ fn probe(path: &Path, preview_stashes: bool) -> Result<(Snapshot, HashSet<String
             .position(|b| b.name == target.branch)
             .ok_or("The checked out branch changed. Refresh to try again.")?
     };
-    let stashes = stashes(&target.root, &mut stamp, preview_stashes)?;
-    let operation = operation(&target.root, &mut stamp)?;
+    let stashes = stashes(&target.root, &mut stamps, preview_stashes)?;
+    let operation = operation(&target.root, &mut stamps)?;
     let merge = (operation.is_some() || status.entries.iter().any(|e| e.conflict)).then(|| {
         MergeInProgress {
             from: operation.unwrap_or_else(|| "Unmerged changes".into()),
@@ -93,7 +126,9 @@ fn probe(path: &Path, preview_stashes: bool) -> Result<(Snapshot, HashSet<String
             files: Vec::new(),
         }
     });
-    target.stamp = stamp.finalize().to_hex().to_string();
+    let (stamp, local_stamp) = stamps.finish();
+    target.stamp = stamp;
+    target.local_stamp = local_stamp;
     Ok((
         Snapshot {
             target,
@@ -111,7 +146,7 @@ fn probe(path: &Path, preview_stashes: bool) -> Result<(Snapshot, HashSet<String
     ))
 }
 
-fn config(target: &mut Target, stamp: &mut blake3::Hasher) -> Result<(String, String)> {
+fn config(target: &mut Target, stamp: &mut Stamps) -> Result<(String, String)> {
     let result = run(
         &target.root,
         &[
@@ -187,7 +222,7 @@ const REFS: &str = concat!(
     "%(if:equals=tag)%(objecttype)%(then)%(contents)%(end)%00"
 );
 
-fn refs(target: &mut Target, stamp: &mut blake3::Hasher) -> Result<(Vec<Branch>, Vec<Tag>)> {
+fn refs(target: &mut Target, stamp: &mut Stamps) -> Result<(Vec<Branch>, Vec<Tag>)> {
     let output = git(&target.root, &["for-each-ref", REFS])?;
     let mut branches = Vec::new();
     let mut tags = Vec::new();
@@ -210,8 +245,13 @@ fn refs(target: &mut Target, stamp: &mut blake3::Hasher) -> Result<(Vec<Branch>,
         else {
             return Err("Unexpected Git reference format.".into());
         };
-        for field in &fields[..6] {
-            stamp.update(field.as_bytes()).update(&[0]);
+        let fetch_owned = reference.starts_with("refs/remotes/") || reference.starts_with("refs/tags/");
+        for (idx, field) in fields[..6].iter().enumerate() {
+            if fetch_owned || idx == 5 {
+                stamp.update_remote(field.as_bytes()).update_remote(&[0]);
+            } else {
+                stamp.update(field.as_bytes()).update(&[0]);
+            }
         }
         if !symref.is_empty() {
             continue;
@@ -220,6 +260,7 @@ fn refs(target: &mut Target, stamp: &mut blake3::Hasher) -> Result<(Vec<Branch>,
             tags.push(Tag {
                 name: name.into(),
                 sha: if peeled.is_empty() { sha } else { peeled }.into(),
+                oid: sha.into(),
                 message: message.trim_end().into(),
                 tagger: tagger.into(),
                 age: age.into(),
@@ -266,7 +307,7 @@ fn refs(target: &mut Target, stamp: &mut blake3::Hasher) -> Result<(Vec<Branch>,
     Ok((branches, tags))
 }
 
-fn operation(root: &Path, stamp: &mut blake3::Hasher) -> Result<Option<String>> {
+fn operation(root: &Path, stamp: &mut Stamps) -> Result<Option<String>> {
     let dir = git(root, &["rev-parse", "--absolute-git-dir"])?;
     let dir = Path::new(dir.strip_suffix('\n').unwrap_or(&dir));
     // Flags like skip-worktree can change without any porcelain status
@@ -296,7 +337,7 @@ fn operation(root: &Path, stamp: &mut blake3::Hasher) -> Result<Option<String>> 
     Ok(operation)
 }
 
-fn stashes(root: &Path, stamp: &mut blake3::Hasher, preview: bool) -> Result<Vec<Stash>> {
+fn stashes(root: &Path, stamp: &mut Stamps, preview: bool) -> Result<Vec<Stash>> {
     let list = git(root, &["stash", "list", "-z", "--format=%H%x00%gs%x00%cr"])?;
     let mut fields = list.split_terminator('\0');
     let mut stashes = Vec::new();

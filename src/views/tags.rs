@@ -533,6 +533,7 @@ fn create(s: &mut State, tx: &mut Tx) {
     }
     let tag = Tag {
         name: name.clone(),
+        oid: sha.clone(),
         sha: sha.clone(),
         message: s.tags_ui.message.text.trim().to_owned(),
         tagger: s.account.login.clone(),

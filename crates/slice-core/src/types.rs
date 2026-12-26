@@ -13,7 +13,26 @@ pub struct Target {
     pub remote: Option<String>,
     pub upstream: Option<String>,
     pub stamp: String,
+    /// Digest of everything `git fetch` leaves untouched (working-tree file bytes including
+    /// binary and oversized files, index, config, local branches, stashes and merge state).
+    /// Empty only when an older remote server omits it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub local_stamp: String,
     pub detached: bool,
+}
+
+impl Target {
+    /// True when every non-fetch part of the checkout is identical to `other`.
+    pub fn same_local_state(&self, other: &Self) -> bool {
+        !self.local_stamp.is_empty()
+            && self.local_stamp == other.local_stamp
+            && self.root == other.root
+            && self.head == other.head
+            && self.branch == other.branch
+            && self.detached == other.detached
+            && self.remote == other.remote
+            && self.upstream == other.upstream
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
@@ -201,6 +220,9 @@ pub struct Stash {
 pub struct Tag {
     pub name: String,
     pub sha: String,
+    /// Raw `refs/tags/<name>` object ID (tag object for annotated tags, commit for lightweight).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub oid: String,
     /// Annotated tag message ("" for lightweight).
     pub message: String,
     pub tagger: String,

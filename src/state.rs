@@ -366,6 +366,10 @@ impl Settings {
         crate::theme::store::save_layout(self.layout, self.compact_files, self.review_layout);
     }
 
+    pub fn save_prefs(&self) {
+        crate::prefs::save(self);
+    }
+
     /// The chosen theme, or the stock one when it no longer exists.
     pub fn theme(&self) -> &crate::theme::Theme {
         self.custom_themes
@@ -544,13 +548,14 @@ impl State {
             merge: None,
             merge_apps: crate::merge_app::MergeApps::load(),
             settings: {
-                // Themes are real settings: the ones made in Settings → Appearance, from disk.
+                // Themes and user preferences are real settings from disk.
                 let mut st = crate::mock::settings();
                 (st.layout, st.compact_files, st.review_layout) = crate::theme::store::load_layout();
                 st.custom_themes = crate::theme::store::load_custom();
                 if let Some(id) = crate::theme::store::load_active() {
                     st.theme_id = id;
                 }
+                crate::prefs::apply(&mut st);
                 st
             },
             connectors: crate::connectors::Connectors::load(),
@@ -681,6 +686,7 @@ impl State {
     }
 
     pub fn navigate(&mut self, route: Route) {
+        views::settings::flush(self);
         self.route = route;
     }
 

@@ -505,6 +505,7 @@ pub(super) fn open_real(s: &mut State) {
         remote: Some("origin".into()),
         upstream: Some("origin/kk/idempotent-ledger".into()),
         stamp: String::new(),
+        local_stamp: String::new(),
         detached: false,
     });
 }

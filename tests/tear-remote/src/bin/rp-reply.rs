@@ -78,6 +78,7 @@ fn target(root: &str) -> Target {
         remote: None,
         upstream: None,
         stamp: String::new(),
+        local_stamp: String::new(),
         detached: false,
     }
 }

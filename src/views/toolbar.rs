@@ -112,7 +112,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.route == Route::Branch(s.current_branch)
         && matches!(s.next_action(), NextAction::Push(_) | NextAction::Pull(_) | NextAction::Publish)
     {
-        return bar;
+        return bar.children(fetch_status(s, k));
     }
     if matches!(s.route, Route::PullRequests(_)) {
         return bar
@@ -122,9 +122,9 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     if !s.local.busy() && let Some(t)=&s.local.target {
         if t.remote.is_none() {return bar.child(text("No remote").font(ty::META).color(m.fg_muted));}
-        if t.detached || t.head.is_empty() {return bar;}
+        if t.detached || t.head.is_empty() {return bar.children(fetch_status(s, k));}
     }
-    bar.child(sync_button(s, k))
+    bar.children(fetch_status(s, k)).child(sync_button(s, k))
 }
 
 /// Whether a diff is on screen right now (so the Split | Unified toggle applies).
@@ -169,6 +169,8 @@ fn branch_switcher(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         }))
         .child(rune::icon(&icons::CHEVRON_DOWN, 14.0).color(m.fg_faint));
     let mut trigger = skin_button(k, ButtonVariant::Ghost, "toolbar/branch", "Current branch", size::BUTTON_H, content)
+        .min_w(0.0)
+        .shrink()
         .max_w(300.0)
         .help(format!("Switch branch · {}", s.branch().name));
     if open {
@@ -317,6 +319,66 @@ fn sync_is_primary(s: &State) -> bool {
     }
 }
 
+fn fetch_status(s: &State, k: &Kit) -> Option<El> {
+    if s.local.progress == Some("Fetching…") {
+        return None;
+    }
+    let remote = s.local.target.as_ref()?.remote.as_deref()?;
+    let running = s.local.auto_fetch.running_for(s.local.location());
+    let (label, failed) = s.local.auto_fetch.toolbar_status(s.settings.auto_fetch, running)?;
+    let narrow = s.toolbar_ui.width > 0.0
+        && s.toolbar_ui.width < if shows_diff(s) { 860.0 } else { 700.0 };
+    if !failed && narrow {
+        return None;
+    }
+    let m = colors();
+    let can_retry = failed && !s.local.busy();
+    let tip = s
+        .local
+        .auto_fetch
+        .tooltip(remote, s.settings.auto_fetch, running, can_retry)
+        .unwrap_or_default();
+    if failed {
+        let mut pill = row()
+            .key("toolbar/fetch-status")
+            .h(24.0)
+            .px(if narrow { 5.0 } else { 6.0 })
+            .gap(5.0)
+            .center_y()
+            .radius(size::RADIUS_SM)
+            .help(tip)
+            .child(rune::icon(&icons::CIRCLE_ALERT, 13.0).color(m.warning));
+        if !narrow {
+            pill = pill.child(text(label).font(ty::META).color(m.warning));
+        }
+        if can_retry {
+            pill = k
+                .focus_ring(
+                    pill.hover_fill(m.hover)
+                        .press_fill(m.muted)
+                        .role("button")
+                        .label("Fetch failed — click to retry")
+                        .focusable(true)
+                        .press_on_return(),
+                    2.0,
+                    1.0,
+                )
+                .on_press(fetch);
+        } else {
+            pill = pill.label("Fetch failed");
+        }
+        Some(pill)
+    } else {
+        Some(
+            text(label)
+                .key("toolbar/fetch-status")
+                .font(ty::META)
+                .color(m.fg_muted)
+                .help(tip),
+        )
+    }
+}
+
 fn sync_button(s: &State, k: &Kit) -> El {
     let m = colors();
     let sync = s.sync_state();
@@ -325,7 +387,11 @@ fn sync_button(s: &State, k: &Kit) -> El {
     let mut look = sync_look(&sync);
     if let Some(t)=&s.local.target && let Some(remote)=&t.remote {
         look.title=look.title.replace("origin",remote);
-        look.meta=format!("{remote}/{}",t.upstream.as_ref().unwrap_or(&t.branch));
+        let base = format!("{remote}/{}",t.upstream.as_ref().unwrap_or(&t.branch));
+        look.meta = match (&sync, s.local.auto_fetch.last_fetched_age()) {
+            (SyncState::Idle { .. }, Some(age)) => format!("{base} · Last fetched {age}"),
+            _ => base,
+        };
     }
 
     let (kit, variant) = if busy {
@@ -448,6 +514,46 @@ pub fn scene_toast(s: &mut State) {
     let until = f64::MAX;
     s.toasts.push(Toast { id: 900, message: "Pushed 1 commit to origin".into(), is_error: false, until });
     s.toasts.push(Toast { id: 901, message: "Pull first: origin has 2 new commits".into(), is_error: true, until });
+}
+
+fn scene_local_target(s: &mut State) {
+    s.local.target = Some(crate::local::Target {
+        root: "/home/kk/Code/ledger".into(),
+        branch: s.branch().name.clone(),
+        head: "0123456789abcdef".into(),
+        remote: Some("origin".into()),
+        upstream: Some(s.branch().name.clone()),
+        stamp: String::new(),
+        local_stamp: String::new(),
+        detached: false,
+    });
+}
+
+/// Real repository with a recent automatic fetch.
+pub fn scene_fetch_ok(s: &mut State) {
+    scene_local_target(s);
+    s.settings.auto_fetch = true;
+    s.local.auto_fetch.set_scene(
+        0.0,
+        crate::local::auto_fetch::LastFetch::Ok {
+            at: -120.0,
+            summary: "up to date".into(),
+        },
+    );
+}
+
+/// Real repository whose automatic fetch failed offline and is scheduled to retry.
+pub fn scene_fetch_failed(s: &mut State) {
+    scene_local_target(s);
+    s.settings.auto_fetch = true;
+    s.local.auto_fetch.set_scene(
+        0.0,
+        crate::local::auto_fetch::LastFetch::Failed {
+            at: -60.0,
+            error: "Could not resolve host: github.com".into(),
+            retry_at: Some(120.0),
+        },
+    );
 }
 
 /// "Demo" after the page title, when the repository is a demo and the sidebar's picker

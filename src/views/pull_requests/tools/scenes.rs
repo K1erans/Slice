@@ -161,6 +161,7 @@ pub fn local(s: &mut State) {
         remote: None,
         upstream: None,
         stamp: String::new(),
+        local_stamp: String::new(),
         detached: false,
     });
     let files: Vec<FileDiff> = s.changes.iter().map(|c| c.diff.clone()).collect();

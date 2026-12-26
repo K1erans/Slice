@@ -1,4 +1,4 @@
-use super::patches;
+use super::{Stamps, patches};
 use crate::{Entry, Result, git};
 use crate::{FileDiff, FileStatus};
 use std::{
@@ -16,7 +16,7 @@ pub(super) struct Status {
     pub unreadable: HashSet<String>,
 }
 
-pub(super) fn status(root: &Path, stamp: &mut blake3::Hasher) -> Result<Status> {
+pub(super) fn status(root: &Path, stamp: &mut Stamps) -> Result<Status> {
     // Porcelain v2 carries the full index OID and mode for each changed path.
     // The worktree side has no OID, so digest its actual bytes separately.
     let status = git(
@@ -31,7 +31,13 @@ pub(super) fn status(root: &Path, stamp: &mut blake3::Hasher) -> Result<Status> 
             "--ignore-submodules=none",
         ],
     )?;
-    stamp.update(status.as_bytes());
+    for record in status.split_terminator('\0') {
+        if record.starts_with("# branch.ab ") {
+            stamp.update_remote(record.as_bytes()).update_remote(&[0]);
+        } else {
+            stamp.update(record.as_bytes()).update(&[0]);
+        }
+    }
     let mut records = status.split_terminator('\0');
     let (mut head, mut branch) = (None, None);
     let mut entries: Vec<Entry> = Vec::new();
@@ -139,7 +145,7 @@ pub(super) fn status(root: &Path, stamp: &mut blake3::Hasher) -> Result<Status> 
 pub(super) fn digest_file(
     root: &Path,
     path: &str,
-    stamp: &mut blake3::Hasher,
+    stamp: &mut Stamps,
     budget: usize,
 ) -> Result<Option<Vec<u8>>> {
     Ok(digest_entry(root, path, stamp, budget, false)?.0.map(|(bytes, _)| bytes))
@@ -153,7 +159,7 @@ pub(super) type Content = (Vec<u8>, bool);
 fn digest_worktree_file(
     root: &Path,
     path: &str,
-    stamp: &mut blake3::Hasher,
+    stamp: &mut Stamps,
     budget: usize,
 ) -> Result<(Option<Content>, bool)> {
     digest_entry(root, path, stamp, budget, true)
@@ -162,7 +168,7 @@ fn digest_worktree_file(
 fn digest_entry(
     root: &Path,
     path: &str,
-    stamp: &mut blake3::Hasher,
+    stamp: &mut Stamps,
     budget: usize,
     allow_unreadable: bool,
 ) -> Result<(Option<Content>, bool)> {

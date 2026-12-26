@@ -513,6 +513,7 @@ pub fn tags() -> Vec<Tag> {
     // someone whose initials History already shows (kk KK, sam SM, priya PR).
     let t = |name: &str, sha: String, message: &str, tagger: &str, age: &str, pushed: bool| Tag {
         name: name.into(),
+        oid: sha.clone(),
         sha,
         message: message.into(),
         tagger: tagger.into(),
@@ -579,7 +580,7 @@ pub fn settings() -> Settings {
         git_email: "kk@users.noreply.github.com".into(),
         default_branch: "main".into(),
         clone_dir: "~/Code".into(),
-        auto_fetch: true,
+        auto_fetch: false,
         confirm_discard: true,
         confirm_force_push: true,
         diff_font_size: 12,

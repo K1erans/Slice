@@ -893,6 +893,7 @@ pub fn scene_start(s: &mut State) {
         remote: Some("origin".into()),
         upstream: Some("origin/kk/refund-retries".into()),
         stamp: String::new(),
+        local_stamp: String::new(),
         detached: false,
     });
     s.autowiki.pages.clear();

@@ -17,7 +17,7 @@ while IFS= read -r path; do
     crates/slice-server/*) server=1 slice=1 ;;
     scripts/affected-tests.sh) core=1 app_kit=1 api=1 merge=1 app=1 server=1 slice=1 ;;
     # No test in the workspace reads these.
-    docs/* | scripts/* | tests/tear-remote/* | AGENTS.md | GLOSSARY.md | .gitignore | .github/workflows/macos.yml) ;;
+    docs/* | scripts/* | tests/tear-remote/* | tests/tear-api-bot/* | tests/tear-server-apps/* | AGENTS.md | GLOSSARY.md | .gitignore | .github/workflows/macos.yml) ;;
     *) core=1 app_kit=1 api=1 merge=1 app=1 server=1 slice=1 ;;
   esac
 done

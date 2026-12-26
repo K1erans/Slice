@@ -745,6 +745,9 @@ impl MergeApps {
         self.status.remove(app);
         self.logs.retain(|(a, _), _| a != app);
         self.keep_updating_branches.remove(app);
+        if self.upgrade_error.as_ref().is_some_and(|(a, _)| a == app) {
+            self.upgrade_error = None;
+        }
         if let Err(e) = self.save() {
             self.remove_error = Some((
                 app.clone(),
@@ -757,8 +760,14 @@ impl MergeApps {
         self.removed = Some(gone);
     }
 
-    /// Refreshes status for every Merge App installed on `host` (e.g. after a shared `slice-app` upgrade).
+    /// Refreshes status for every Merge App installed on `host` (e.g. after a shared `slice-app` upgrade)
+    /// and clears any stale upgrade error for an App on that host.
     pub fn refresh_host(&mut self, host: &Host) {
+        if let Some((err_app, _)) = &self.upgrade_error
+            && self.host(err_app).as_ref() == Some(host)
+        {
+            self.upgrade_error = None;
+        }
         let apps: Vec<AppName> = self
             .list
             .iter()

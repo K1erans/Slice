@@ -331,29 +331,68 @@ fn create(s: &mut State) {
     }
 }
 
+/// Picks which active App on `host` should drive a server-wide `slice-app` upgrade:
+/// prefer an outdated running App (so we never unexpectedly start a stopped peer or stumble on a broken peer),
+/// then any outdated App, then any running App, then any active App.
+pub(crate) fn pick_upgrade_target(s: &State, host: &Host) -> Option<(AppKind, AppName)> {
+    let candidates = s
+        .merge_apps
+        .list
+        .iter()
+        .filter(|a| &a.host == host && a.replaced_by.is_none())
+        .map(|a| (AppKind::Merge, a))
+        .chain(
+            s.api_apps
+                .list
+                .iter()
+                .filter(|a| &a.host == host && a.replaced_by.is_none())
+                .map(|a| (AppKind::ApiBot, a)),
+        );
+    let mut best: Option<(u8, AppKind, AppName)> = None;
+    for (kind, a) in candidates {
+        let rank = match read_status(s, kind, &a.app) {
+            Some(st) if outdated(st) && st.service == Service::Running => 0,
+            Some(st) if outdated(st) => 1,
+            Some(st) if st.service == Service::Running => 2,
+            _ => 3,
+        };
+        if best.as_ref().is_none_or(|(r, _, _)| rank < *r) {
+            best = Some((rank, kind, a.app.clone()));
+            if rank == 0 {
+                break;
+            }
+        }
+    }
+    best.map(|(_, kind, app)| (kind, app))
+}
+
 /// Upgrades the shared `slice-app` binary on `host` once, restarting every running Slice App on that server.
 fn upgrade_host(s: &mut State, host: &Host) {
     if any_busy(s) {
         return;
     }
-    if let Some(app) = s
-        .merge_apps
-        .list
-        .iter()
-        .find(|a| &a.host == host && a.replaced_by.is_none())
-        .map(|a| a.app.clone())
-    {
-        s.merge_apps.upgrade(&app);
+    let Some((kind, app)) = pick_upgrade_target(s, host) else {
         return;
-    }
-    if let Some(app) = s
-        .api_apps
-        .list
-        .iter()
-        .find(|a| &a.host == host && a.replaced_by.is_none())
-        .map(|a| a.app.clone())
+    };
+    if let Some((err_app, _)) = &s.merge_apps.upgrade_error
+        && s.merge_apps
+            .list
+            .iter()
+            .any(|a| &a.app == err_app && &a.host == host)
     {
-        s.api_apps.upgrade(&app);
+        s.merge_apps.upgrade_error = None;
+    }
+    if let Some((err_app, _)) = &s.api_apps.upgrade_error
+        && s.api_apps
+            .list
+            .iter()
+            .any(|a| &a.app == err_app && &a.host == host)
+    {
+        s.api_apps.upgrade_error = None;
+    }
+    match kind {
+        AppKind::Merge => s.merge_apps.upgrade(&app),
+        AppKind::ApiBot => s.api_apps.upgrade(&app),
     }
 }
 
@@ -580,7 +619,7 @@ fn server_header(s: &State, host: &Host, k: &Kit) -> El {
     let outdated_st = statuses.iter().copied().find(|st| outdated(st));
     let representative = outdated_st.or_else(|| statuses.first().copied());
     let this_upgrading = upgrading_host(s, host);
-    let upgrade_btn = (outdated_st.is_some() || this_upgrading).then(|| {
+    let upgrade_btn = outdated_st.is_some().then(|| {
         let label = if this_upgrading {
             "Upgrading…".to_owned()
         } else {

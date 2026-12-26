@@ -1184,3 +1184,55 @@ fn server_apps_groups_merge_and_api_bot_under_one_host_with_single_upgrade_and_s
     assert_eq!(rt.state.settings_ui.server_apps.setup_kind, AppKind::ApiBot);
     assert_eq!(rt.state.settings_ui.server_apps.host.text, "devbox");
 }
+
+#[test]
+fn server_apps_upgrade_picks_outdated_running_target_clears_cross_family_error_and_finish_install_stays_scoped() {
+    use crate::views::settings::server_apps::{self as page, AppKind};
+    let mut rt = app();
+    let host = Host::parse("devbox").unwrap();
+    let merge = set_up("acme", "slice-merge-acme", "devbox");
+    let api = set_up("acme", "slice-api-acme", "devbox");
+    let mut stopped_merge = status(&merge);
+    stopped_merge.service = Service::Stopped;
+    let mut outdated_api = status(&api);
+    outdated_api.version = "0.0.9".into();
+    outdated_api.build = Some(slice_core::merge_app::Build {
+        number: 412,
+        sha: "abc1234".into(),
+    });
+    rt.update(|s, _| {
+        s.merge_apps.list = vec![merge.clone()];
+        s.api_apps.list = vec![api.clone()];
+        s.merge_apps.status.insert(merge.app.clone(), read(stopped_merge));
+        s.api_apps.status.insert(api.app.clone(), read(outdated_api));
+        // Stale error on Merge App from an earlier failed attempt on devbox.
+        s.merge_apps.upgrade_error = Some((merge.app.clone(), "Earlier error".into()));
+    });
+    open(&mut rt);
+
+    // 1. Target picker prefers the outdated running API Bot App over the stopped Merge App.
+    assert_eq!(
+        page::pick_upgrade_target(&rt.state, &host),
+        Some((AppKind::ApiBot, api.app.clone()))
+    );
+
+    // 2. Refreshing host on the peer family clears any stale host upgrade_error on Merge App.
+    rt.update(|s, _| s.merge_apps.refresh_host(&host));
+    assert!(rt.state.merge_apps.upgrade_error.is_none());
+
+    // 3. When no App on devbox is outdated, clicking Finish install on a stopped current App does NOT
+    // spawn a bogus server-header Upgrade button.
+    rt.update(|s, _| {
+        s.api_apps.status.insert(api.app.clone(), read(status(&api)));
+        s.merge_apps.upgrading = Some(merge.app.clone());
+    });
+    run(&mut rt, 0.1);
+    assert!(
+        rt.find("settings/server-apps/server/devbox/upgrade").is_none(),
+        "Finish install on a current-but-stopped App must not spawn a server-header Upgrade button"
+    );
+    assert_eq!(
+        text_at(&rt, "settings/server-apps/app/slice-merge-acme/finish").as_deref(),
+        Some("Finishing…")
+    );
+}

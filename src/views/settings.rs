@@ -102,9 +102,15 @@ pub fn open(s: &mut State, tab: SettingsTab) {
 }
 
 fn switch_tab(s: &mut State, tab: SettingsTab) {
+    flush(s);
     s.settings_ui.open_select = None;
     sync_edits(s);
     s.route = Route::Settings(tab);
+}
+
+/// Flushes any buffered Settings edits (such as the clone folder) to disk.
+pub fn flush(s: &mut State) {
+    git::flush_clone_dir(s);
 }
 
 /// Load the text edits from `s.settings` (after outside changes, or to drop unsaved edits).
@@ -139,6 +145,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
 
 /// Done: back to where Settings was opened from.
 fn done(s: &mut State) {
+    flush(s);
     s.settings_ui.open_select = None;
     let back = s.settings_ui.back.take().unwrap_or(Route::Changes);
     s.route = back;
@@ -148,6 +155,7 @@ fn done(s: &mut State) {
 fn set_font_size(s: &mut State, v: Option<f64>) {
     if let Some(v) = v {
         s.settings.diff_font_size = (v.round() as u32).clamp(DIFF_FONT_MIN, DIFF_FONT_MAX);
+        s.settings.save_prefs();
     }
 }
 
@@ -523,7 +531,8 @@ fn appearance(s: &State, k: &Kit) -> El {
                     None,
                     Some("Draws spaces as · and tabs as → in diffs."),
                     switch(k, "settings/appearance/whitespace", "Show whitespace", s.settings.show_whitespace, |s| {
-                        s.settings.show_whitespace = !s.settings.show_whitespace
+                        s.settings.show_whitespace = !s.settings.show_whitespace;
+                        s.settings.save_prefs();
                     }),
                 ),
                 setting_block("settings/appearance/sample-row", "Preview", None, None, sample),
@@ -877,12 +886,70 @@ mod tests {
         let mut rt = app();
         rt.update(|s, _| open(s, SettingsTab::Git));
         run(&mut rt, 0.2);
-        for key in ["settings/git/auto-fetch", "settings/git/confirm-force-push"] {
-            assert!(rt.find(key).is_some());
-            rt.click(key);
-        }
-        assert!(rt.state.settings.auto_fetch);
+        assert!(rt.find("settings/git/confirm-force-push").is_some());
+        rt.click("settings/git/confirm-force-push");
         assert!(rt.state.settings.confirm_force_push);
+    }
+
+    #[test]
+    fn git_auto_fetch_is_opt_in_and_toggles() {
+        let mut rt = app();
+        assert!(!rt.state.settings.auto_fetch, "opt-in by default");
+        rt.update(|s, _| open(s, SettingsTab::Git));
+        run(&mut rt, 0.2);
+        assert!(rt.find("settings/git/auto-fetch").is_some());
+        rt.click("settings/git/auto-fetch");
+        run(&mut rt, 0.1);
+        assert!(rt.state.settings.auto_fetch);
+        rt.click("settings/git/auto-fetch");
+        run(&mut rt, 0.1);
+        assert!(!rt.state.settings.auto_fetch);
+    }
+
+    #[test]
+    fn settings_persist_across_restart_through_ui() {
+        if std::env::var_os("SLICE_PREFS_RESTART_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args(["--exact", "views::settings::tests::settings_persist_across_restart_through_ui", "--nocapture"])
+                .env("SLICE_PREFS_RESTART_CHILD", "1")
+                .env("SLICE_INBOX_FIXTURE", "1")
+                .env("SLICE_CONFIG_DIR", dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "child failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        // Session 1: change settings through the UI.
+        let mut rt = App::new(crate::spec()).headless_runtime((1440.0, 1400.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.update(|s, _| open(s, SettingsTab::Git));
+        run(&mut rt, 0.2);
+        choose(&mut rt, "settings/git/default-branch", 2); // trunk
+        rt.state.settings_ui.clone_dir = TextEdit::new("  /srv/clones  ");
+        rt.click("settings/git/auto-fetch");
+        run(&mut rt, 0.1);
+        rt.click("settings/tab/appearance");
+        run(&mut rt, 0.2);
+        set_font_size(&mut rt.state, Some(15.0));
+        rt.click("settings/appearance/whitespace");
+        run(&mut rt, 0.1);
+        rt.click("settings/done");
+        run(&mut rt, 0.1);
+
+        // Session 2: fresh State::new() reloads every persisted setting from disk.
+        let restarted = State::new();
+        assert_eq!(restarted.settings.default_branch, "trunk");
+        assert_eq!(restarted.settings.clone_dir, "/srv/clones");
+        assert!(restarted.settings.auto_fetch);
+        assert_eq!(restarted.settings.diff_font_size, 15);
+        assert!(restarted.settings.show_whitespace);
     }
 
     #[test]

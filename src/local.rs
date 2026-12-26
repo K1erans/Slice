@@ -2,6 +2,7 @@
 //! Only complete snapshots replace the repository state shown in the window.
 #[cfg(test)]
 mod actions_tests;
+pub mod auto_fetch;
 mod backend;
 #[cfg(test)]
 mod remote_tests;
@@ -57,6 +58,10 @@ pub struct Workspace {
     stats_job: Option<StatsJob>,
     /// A batch failed: stop reading until the next refresh (cards just omit their stats).
     stats_failed: bool,
+    /// Opt-in background fetch state and worker. Never blocks manual Git actions.
+    pub auto_fetch: auto_fetch::AutoFetch,
+    /// Foreground jobs started so far; a background fetch overtaken by one discards its read.
+    runs: u64,
 }
 
 type StatsJob = (Location, Vec<String>, JoinHandle<Result<HashMap<String, Vec<FileStat>>>>);
@@ -184,6 +189,7 @@ impl Workspace {
         tx: &mut Tx,
         job: impl FnOnce() -> Reply + Send + 'static,
     ) {
+        self.runs += 1;
         self.progress = Some(label);
         self.error = None;
         self.job = Some(std::thread::spawn(job));
@@ -278,6 +284,8 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             local.location = None;
             local.entries.clear();
             local.error = None;
+            local.runs += 1;
+            local.auto_fetch.reset();
             s.local = local;
         }
         s.active_repo = i;
@@ -381,6 +389,7 @@ fn activate(s: &mut State, location: Location, tx: &mut Tx) {
         }
     }
     local.location = Some(location);
+    local.auto_fetch.reset();
     let mut previous = std::mem::replace(s, fresh);
     if local.demo.is_none() {
         previous.add_repo_ui = Default::default();
@@ -484,6 +493,64 @@ fn replace(s: &mut State, snap: Snapshot) {
     }
 }
 
+fn entries_match(a: &[Entry], b: &[Entry]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.path == b.path
+                && a.status == b.status
+                && a.conflict == b.conflict
+                && a.staged.as_ref().map(|d| &d.unified) == b.staged.as_ref().map(|d| &d.unified)
+                && a.unstaged.as_ref().map(|d| &d.unified) == b.unstaged.as_ref().map(|d| &d.unified)
+        })
+}
+
+/// Applies a background fetch's snapshot without disturbing open dialogs, menus, expanded
+/// diffs, or unsaved form text. Only updates `local.target` when HEAD, branch and working-tree
+/// entries are unchanged, so Slice's external-edit guard stays intact if files changed outside.
+pub(super) fn replace_quiet(s: &mut State, snap: Snapshot) {
+    let same_head = s.local.target.as_ref().is_some_and(|t| {
+        t.head == snap.target.head
+            && t.branch == snap.target.branch
+            && t.detached == snap.target.detached
+    }) && s.merge.is_none()
+        && snap.merge.is_none();
+    if !same_head {
+        return;
+    }
+    let same_entries = entries_match(&s.local.entries, &snap.changes);
+    let selected = if let Route::Branch(i) = s.route {
+        s.branches.get(i).map(|b| b.name.clone())
+    } else {
+        None
+    };
+    let loaded_patch = s.local.patch.as_ref().and_then(|(sha, _)| {
+        s.commits
+            .iter()
+            .find(|c| &c.sha == sha && !c.files.is_empty())
+            .map(|c| (sha.clone(), c.files.clone()))
+    });
+    if same_entries {
+        s.local.target = Some(snap.target);
+        s.stashes = snap.stashes;
+    }
+    s.branches = snap.branches;
+    s.current_branch = snap.current;
+    s.commits = snap.commits;
+    if let Some((sha, files)) = loaded_patch
+        && let Some(c) = s.commits.iter_mut().find(|c| c.sha == sha)
+    {
+        c.files = files;
+    }
+    fill_stats(s);
+    s.tags = snap.tags;
+    if matches!(s.route, Route::Branch(_)) {
+        let i = selected
+            .and_then(|name| s.branches.iter().position(|b| b.name == name))
+            .unwrap_or(s.current_branch);
+        s.route = Route::Branch(i);
+    }
+}
+
 // Git normally walks up to the next checkout if a nested .git disappears.
 // Never retarget an already opened workspace by discovery.
 fn reload(backend: &Backend, root: &Path) -> Result<Snapshot> {
@@ -530,9 +597,37 @@ pub fn dispatch(s: &mut State, action: Action, tx: &mut Tx) {
         Action::Commit(_) => "Committing…",
         _ => "Updating…",
     };
+    // Wait for any in-flight background fetch before running a foreground Git action so
+    // the two never race on `.git` locks or invalidate `Target.stamp` underneath the user.
+    let prev_bg_fetch = s.local.auto_fetch.take_in_flight();
+    let expected_entries = prev_bg_fetch.as_ref().map(|_| s.local.entries.clone());
+    let expected_merge = s.merge.is_some();
+    let allow_ref_advance = match &action {
+        Action::Push | Action::Publish => false,
+        Action::Merge(name) if name.starts_with(actions::REMOTE_PREFIX) => false,
+        _ => true,
+    };
     s.local.start(label, tx, move || {
+        let mut target = t;
+        if let Some(prev) = prev_bg_fetch
+            && let Ok(auto_fetch::BgReply::Ok(bg_snap)) = prev.join()
+            && allow_ref_advance
+            && bg_snap.target.root == target.root
+            && bg_snap.target.head == target.head
+            && bg_snap.target.branch == target.branch
+            && bg_snap.target.detached == target.detached
+            && bg_snap.target.remote == target.remote
+            && bg_snap.target.upstream == target.upstream
+            && bg_snap.merge.is_some() == expected_merge
+            && expected_entries
+                .as_deref()
+                .is_some_and(|old| entries_match(old, &bg_snap.changes))
+        {
+            // Only remote-tracking refs moved during the background fetch; adopt its fresh stamp.
+            target = bg_snap.target;
+        }
         let backend = location.backend();
-        let result = backend.apply(&t, &action);
+        let result = backend.apply(&target, &action);
         Reply::Refresh(reload(&backend, location.path()), Some((action, result)))
     });
 }
@@ -597,7 +692,7 @@ fn completion(s: &mut State, op: Action, tx: &mut Tx) {
 }
 
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    poll_stats(s, now, tx) | poll_jobs(s, now, tx)
+    poll_stats(s, now, tx) | poll_jobs(s, now, tx) | auto_fetch::poll(s, now, tx)
 }
 
 /// Copy cached stats onto the loaded commits.
@@ -686,6 +781,8 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 {
                     errors.push("Your Git configuration overrides the saved identity. Check the effective author in Settings → Git.".to_owned());
                 }
+                let is_fetch_op = matches!(op, Some((Action::Fetch | Action::Pull, _)));
+                let is_fetch_only = matches!(op, Some((Action::Fetch, _)));
                 if let Some((op, result)) = op {
                     match result {
                         Err(e) => errors.push(e),
@@ -698,6 +795,11 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     Err(e) if errors.contains(&e) => {}
                     Err(e) => errors.push(format!("Refresh failed. {e}")),
                     Ok(snapshot) => replace(s, snapshot),
+                }
+                if is_fetch_op && errors.is_empty() {
+                    auto_fetch::record_manual_ok(s, now);
+                } else if is_fetch_only && let Some(err) = errors.first() {
+                    auto_fetch::record_manual_err(s, now, err);
                 }
             }
             Ok(Reply::Patch(sha, files)) => {

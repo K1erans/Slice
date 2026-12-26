@@ -579,7 +579,7 @@ pub fn settings() -> Settings {
         git_email: "kk@users.noreply.github.com".into(),
         default_branch: "main".into(),
         clone_dir: "~/Code".into(),
-        auto_fetch: true,
+        auto_fetch: false,
         confirm_discard: true,
         confirm_force_push: true,
         diff_font_size: 12,

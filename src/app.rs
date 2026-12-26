@@ -87,6 +87,8 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("toolbar-push-primary", views::toolbar::scene_push_primary),
     ("toolbar-idle", views::toolbar::scene_idle),
     ("toolbar-toast", views::toolbar::scene_toast),
+    ("toolbar-fetch-ok", views::toolbar::scene_fetch_ok),
+    ("toolbar-fetch-failed", views::toolbar::scene_fetch_failed),
     ("changes-empty", views::changes::scene_empty),
     ("changes-menu", views::changes::scene_menu),
     ("changes-discard-dialog", views::changes::scene_discard_dialog),

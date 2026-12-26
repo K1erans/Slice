@@ -137,6 +137,7 @@ The mock interactions below describe the demo workspace.
 <!-- 2026-12-14: "remove this I dont like this bar … by making the logos and text smaller" -->
 - Ctrl+\ temporarily hides or shows navigation. The palette button opens Appearance.
 - Workspace layout, review layout and file density persist in the Slice config directory in `layout`.
+  Clone folder, default branch, diff font size, whitespace preference and automatic background fetch persist in `settings.json`.
   The scenes `layout-sidebar`, `layout-rail`, `layout-tabs` and `changes-compact`
   preview these options. The toolbar spans the list and detail only.
 - **Fit every page to the window from 960×600 up.** `app::view` mounts each page
@@ -252,6 +253,14 @@ rsvg-convert -s <(echo '#apricot { display: none !important } #blue-hour { displ
   included changes). Mock ops mutate state (push → ahead 0, commits.unpushed =
   false; pull → behind 0 and prepend fake commits; fetch → last_fetched "just
   now", sometimes reveals behind 1). Ctrl+P / Ctrl+⇧+P / Ctrl+⇧+T.
+- **Fetch automatically** (Settings → Git, off by default) fetches the open
+  repository's remote in the background every 5 minutes while the window is
+  visible, pausing while hidden and retrying with backoff (30 s, 1 min, 2 min,
+  5 min) when offline without error toasts. Manual fetch (`Ctrl+⇧+T` and the
+  sync button) always stays available. Beside the sync button, a muted
+  **Fetched …** label (or gold clickable **Fetch failed · retrying** to retry
+  now) shows the last result; Settings → Git shows the same status in its helper
+  text. Scenes: `toolbar-fetch-ok`, `toolbar-fetch-failed`.
 - Overlays module also renders toasts (bottom-centre stack, raised bg,
   border, radius 8, shadow; error = danger icon) from `state.toasts`.
 

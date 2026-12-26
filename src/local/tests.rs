@@ -773,3 +773,251 @@ fn unreadable_repositories_file_blocks_writes_and_stays_intact() {
     assert!(path.is_dir());
     assert!(!dir.path().join("repositories.json.bad").exists());
 }
+
+fn wait_auto_fetch(rt: &mut Runtime<State>) {
+    let start = std::time::Instant::now();
+    for _ in 0..4 {
+        rt.frame(0.05);
+    }
+    while rt.state.local.auto_fetch.running() {
+        assert!(start.elapsed().as_secs() < 60, "background fetch timed out");
+        std::thread::sleep(std::time::Duration::from_millis(6));
+        rt.frame(0.05);
+    }
+    for _ in 0..3 {
+        rt.frame(0.05);
+    }
+}
+
+/// Sets up a local checkout tracked against a bare remote, plus a peer clone that can push commits.
+fn repo_with_remote() -> (Repo, Repo, Repo) {
+    let host = Repo::new();
+    host.git(&["init", "--bare", "-b", "main", "remote.git"]);
+    let remote_url = host.root.join("remote.git");
+
+    let peer = Repo::new();
+    peer.git(&["remote", "add", "origin", remote_url.to_str().unwrap()]);
+    fs::write(peer.root.join("notes.txt"), "v1\n").unwrap();
+    peer.git(&["add", "notes.txt"]);
+    peer.git(&["commit", "-m", "initial"]);
+    peer.git(&["push", "-u", "origin", "main"]);
+
+    let local_dest = host.root.join("local");
+    let local_root = Open::Clone {
+        url: remote_url.display().to_string(),
+        dest: local_dest,
+    }
+    .prepare()
+    .unwrap();
+    let local = Repo { root: local_root };
+    local.git(&["config", "user.name", "Tester"]);
+    local.git(&["config", "user.email", "tester@example.test"]);
+    (host, peer, local)
+}
+
+#[test]
+fn background_fetch_is_opt_in_and_manual_fetch_stays_available() {
+    let (_host, peer, local) = repo_with_remote();
+    let mut rt = open_local(&local);
+    assert!(!rt.state.settings.auto_fetch, "opt-in by default");
+
+    // Push a commit from the peer while auto-fetch is off.
+    fs::write(peer.root.join("notes.txt"), "v2\n").unwrap();
+    peer.git(&["commit", "-am", "second"]);
+    peer.git(&["push", "origin", "main"]);
+
+    // Even well past the 5-minute interval, nothing fetches in the background when off.
+    rt.frame(auto_fetch::INTERVAL_SECS + 10.0);
+    wait_auto_fetch(&mut rt);
+    assert_eq!(rt.state.branch().behind, 0);
+    assert_eq!(rt.state.local.auto_fetch.last, auto_fetch::LastFetch::Never);
+    assert!(rt.find("toolbar/fetch-status").is_none());
+
+    // Manual fetch still works and records a visible last result.
+    click(&mut rt, "toolbar/sync");
+    assert_eq!(rt.state.branch().behind, 1);
+    assert!(matches!(
+        rt.state.local.auto_fetch.last,
+        auto_fetch::LastFetch::Ok { ref summary, .. } if summary == "1 commit to pull"
+    ));
+    assert!(rt.find("toolbar/fetch-status").is_some(), "last fetch result shown");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("toolbar/fetch-status")
+                && e.text.as_deref().is_some_and(|t| t.contains("Fetched"))),
+        "toolbar shows Fetched status"
+    );
+}
+
+#[test]
+fn background_fetch_updates_quietly_retries_offline_and_pauses_while_hidden() {
+    let (host, peer, local) = repo_with_remote();
+    let mut rt = open_local(&local);
+
+    // Enable Fetch automatically in Settings → Git.
+    click(&mut rt, "sidebar/settings");
+    click(&mut rt, "settings/tab/git");
+    click(&mut rt, "settings/git/auto-fetch");
+    assert!(rt.state.settings.auto_fetch);
+    click(&mut rt, "settings/done");
+
+    // First background fetch runs promptly and succeeds.
+    wait_auto_fetch(&mut rt);
+    assert!(matches!(
+        rt.state.local.auto_fetch.last,
+        auto_fetch::LastFetch::Ok { ref summary, .. } if summary == "up to date"
+    ));
+    assert!(rt.find("toolbar/fetch-status").is_some());
+
+    // Push a new commit while the window is hidden: fetch must pause until visible again.
+    fs::write(peer.root.join("notes.txt"), "v2\n").unwrap();
+    peer.git(&["commit", "-am", "remote commit"]);
+    peer.git(&["push", "origin", "main"]);
+
+    rt.set_live_visible(false);
+    rt.frame(auto_fetch::INTERVAL_SECS + 5.0);
+    wait_auto_fetch(&mut rt);
+    assert_eq!(rt.state.branch().behind, 0, "hidden window pauses background fetch");
+
+    // Open a file menu to verify background fetch does not wipe view-local UI state.
+    rt.state.changes_ui.menu = Some(("notes.txt".into(), None));
+    rt.set_live_visible(true);
+    rt.frame(0.05);
+    wait_auto_fetch(&mut rt);
+    assert_eq!(rt.state.branch().behind, 1, "overdue fetch runs on return");
+    assert_eq!(
+        rt.state.changes_ui.menu.as_ref().map(|(p, _)| p.as_str()),
+        Some("notes.txt"),
+        "background fetch leaves open UI alone when worktree is unchanged"
+    );
+
+    // Simulate going offline by pointing origin at a missing path.
+    let real_remote = host.root.join("remote.git");
+    let broken_remote = host.root.join("offline-missing.git");
+    local.git(&["remote", "set-url", "origin", broken_remote.to_str().unwrap()]);
+    let toasts_before = rt.state.toasts.len();
+
+    rt.frame(auto_fetch::INTERVAL_SECS + 5.0);
+    wait_auto_fetch(&mut rt);
+    assert_eq!(
+        rt.state.toasts.len(),
+        toasts_before,
+        "offline background fetch must not spam error toasts"
+    );
+    assert!(matches!(
+        rt.state.local.auto_fetch.last,
+        auto_fetch::LastFetch::Failed { retry_at: Some(_), .. }
+    ));
+    assert!(rt.find("toolbar/fetch-status").is_some(), "failed status visible");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("toolbar/fetch-status")
+                && e.label.as_deref().is_some_and(|l| l.contains("Fetch failed"))),
+        "toolbar shows Fetch failed status"
+    );
+
+    // Second commit arrives while offline, then network returns before retry fires.
+    fs::write(peer.root.join("notes.txt"), "v3\n").unwrap();
+    peer.git(&["commit", "-am", "after reconnect"]);
+    peer.git(&["push", "origin", "main"]);
+    local.git(&["remote", "set-url", "origin", real_remote.to_str().unwrap()]);
+
+    // Before the 30 s retry window expires, it has not retried yet.
+    rt.frame(10.0);
+    wait_auto_fetch(&mut rt);
+    assert!(matches!(
+        rt.state.local.auto_fetch.last,
+        auto_fetch::LastFetch::Failed { .. }
+    ));
+
+    // Once the retry window elapses, it recovers automatically and picks up the new commit.
+    rt.frame(auto_fetch::RETRY_SECS[0]);
+    wait_auto_fetch(&mut rt);
+    assert!(matches!(
+        rt.state.local.auto_fetch.last,
+        auto_fetch::LastFetch::Ok { ref summary, .. } if summary == "2 commits to pull"
+    ));
+    assert_eq!(rt.state.branch().behind, 2);
+}
+
+#[test]
+fn background_fetch_preserves_ui_on_external_edits_and_supports_click_retry_and_concurrent_pull() {
+    let (host, peer, local) = repo_with_remote();
+    let mut rt = open_local(&local);
+    rt.state.settings.auto_fetch = true;
+    auto_fetch::toggled(&mut rt.state);
+    wait_auto_fetch(&mut rt);
+
+    // 1. Multi-step offline backoff and manual retry by clicking the failed status pill.
+    let real_remote = host.root.join("remote.git");
+    let broken_remote = host.root.join("missing-offline.git");
+    local.git(&["remote", "set-url", "origin", broken_remote.to_str().unwrap()]);
+
+    // Failure #1 -> 30 s retry.
+    rt.frame(auto_fetch::INTERVAL_SECS + 5.0);
+    wait_auto_fetch(&mut rt);
+    assert!(matches!(rt.state.local.auto_fetch.last, auto_fetch::LastFetch::Failed { .. }));
+
+    // Failure #2 -> 60 s retry (advancing 35 s should NOT trigger #3).
+    rt.frame(auto_fetch::RETRY_SECS[0] + 1.0);
+    wait_auto_fetch(&mut rt);
+    local.git(&["remote", "set-url", "origin", real_remote.to_str().unwrap()]);
+    rt.frame(auto_fetch::RETRY_SECS[0] + 5.0);
+    wait_auto_fetch(&mut rt);
+    assert!(
+        matches!(rt.state.local.auto_fetch.last, auto_fetch::LastFetch::Failed { .. }),
+        "second failure backs off to 60 s"
+    );
+
+    // Clicking the toolbar failed status pill triggers a manual fetch right away.
+    click(&mut rt, "toolbar/fetch-status");
+    assert!(matches!(rt.state.local.auto_fetch.last, auto_fetch::LastFetch::Ok { .. }));
+
+    // 2. Concurrent manual Pull while a background fetch is in flight does not fail on stamp.
+    fs::write(peer.root.join("notes.txt"), "v2\n").unwrap();
+    peer.git(&["commit", "-am", "concurrent pull commit"]);
+    peer.git(&["push", "origin", "main"]);
+    rt.frame(auto_fetch::INTERVAL_SECS + 1.0);
+    assert!(rt.state.local.auto_fetch.running(), "background fetch started");
+    rt.update(|s, tx| dispatch(s, Action::Pull, tx));
+    settle(&mut rt);
+    assert_eq!(rt.state.local.error, None, "pull succeeds after joining in-flight background fetch");
+    assert_eq!(rt.state.branch().behind, 0);
+    assert_eq!(fs::read_to_string(local.root.join("notes.txt")).unwrap(), "v2\n");
+
+    // 3. External file edit during background fetch must NOT wipe open UI or bypass Slice's guard.
+    fs::write(peer.root.join("notes.txt"), "v3\n").unwrap();
+    peer.git(&["commit", "-am", "external edit remote commit"]);
+    peer.git(&["push", "origin", "main"]);
+    fs::write(local.root.join("notes.txt"), "edited outside Slice\n").unwrap();
+    rt.state.changes_ui.confirm_discard = Some("notes.txt".into());
+    rt.state.changes_ui.menu = Some(("notes.txt".into(), None));
+
+    rt.frame(auto_fetch::INTERVAL_SECS + 1.0);
+    wait_auto_fetch(&mut rt);
+    assert_eq!(rt.state.branch().behind, 1, "behind count updated");
+    assert_eq!(
+        rt.state.changes_ui.confirm_discard.as_deref(),
+        Some("notes.txt"),
+        "open discard dialog kept"
+    );
+    assert_eq!(
+        rt.state.changes_ui.menu.as_ref().map(|(p, _)| p.as_str()),
+        Some("notes.txt"),
+        "open file menu kept"
+    );
+    // Attempting to commit without refreshing must still fail the external-edit guard.
+    rt.update(|s, tx| dispatch(s, Action::Commit("stale".into()), tx));
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .local
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("changed outside Slice")),
+        "external-edit guard stayed intact: {:?}",
+        rt.state.local.error
+    );
+}

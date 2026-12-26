@@ -238,6 +238,14 @@ pub(super) fn record_manual_ok(s: &mut State, now: f64) {
     s.last_fetched = "just now".into();
 }
 
+/// Schedules the next automatic fetch a full interval from `now` without updating `last`
+/// (used when a joined background fetch succeeded but the foreground snapshot reload failed).
+pub(super) fn defer_next(s: &mut State, now: f64) {
+    let af = &mut s.local.auto_fetch;
+    af.now = now;
+    af.next_due = s.settings.auto_fetch.then_some(now + INTERVAL_SECS);
+}
+
 /// Records a failed manual Fetch so the visible status reflects it (and retries if auto-fetch is on).
 pub(super) fn record_manual_err(s: &mut State, now: f64, err: &str) {
     let af = &mut s.local.auto_fetch;

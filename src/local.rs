@@ -845,8 +845,9 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 } else if !manual_fetch_op {
                     match fetched {
                         Some(Ok(())) if snapshot_ok => auto_fetch::record_manual_ok(s, now),
+                        Some(Ok(())) => auto_fetch::defer_next(s, now),
                         Some(Err(err)) => auto_fetch::record_manual_err(s, now, &err),
-                        _ => {}
+                        None => {}
                     }
                 }
             }

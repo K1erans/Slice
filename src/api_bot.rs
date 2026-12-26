@@ -97,6 +97,7 @@ enum Event {
     },
     Shared {
         as_pr: bool,
+        shared_entries: Vec<ApiEntry>,
         result: Result<Option<PendingSharePr>, String>,
     },
     ManualSnapshot(Result<ManualOutcome, String>),
@@ -456,25 +457,35 @@ impl ApiBot {
         } else {
             RegistryFile::Missing
         };
-        let (effective_repo, origin) = match (&self.repo_registry, &local_file) {
+        let (effective_repo, origin, mark_local_ids) = match (&self.repo_registry, &local_file) {
             (RegistryFile::Loaded(r), RegistryFile::Loaded(l)) => {
-                // Local apis.yml overrides/adds while pending share PR is open.
+                // Local apis.yml overrides/adds while pending share PR is open; keep untouched repo entries as
+                // Origin::Repo so shared manifests never gain Local privileges.
                 let mut merged = r.clone();
+                let mut local_ids = HashSet::new();
                 for entry in &l.apis {
+                    local_ids.insert(entry.id.clone());
                     if let Some(pos) = merged.apis.iter().position(|a| a.id == entry.id) {
                         merged.apis[pos] = entry.clone();
                     } else {
                         merged.apis.push(entry.clone());
                     }
                 }
-                (RegistryFile::Loaded(merged), Origin::Local)
+                (RegistryFile::Loaded(merged), Origin::Repo, local_ids)
             }
-            (RegistryFile::Loaded(_), _) => (self.repo_registry.clone(), Origin::Repo),
-            (_, RegistryFile::Loaded(_)) => (local_file, Origin::Local),
-            (RegistryFile::Broken(e), _) => (RegistryFile::Broken(e.clone()), Origin::Repo),
-            _ => (RegistryFile::Missing, Origin::Local),
+            (RegistryFile::Loaded(_), _) => (self.repo_registry.clone(), Origin::Repo, HashSet::new()),
+            (_, RegistryFile::Loaded(_)) => (local_file, Origin::Local, HashSet::new()),
+            (RegistryFile::Broken(e), _) => (RegistryFile::Broken(e.clone()), Origin::Repo, HashSet::new()),
+            _ => (RegistryFile::Missing, Origin::Local, HashSet::new()),
         };
         self.resolved = resolve(&self.org_registry, &effective_repo, &self.repo_slug, origin);
+        if !mark_local_ids.is_empty() {
+            for api in &mut self.resolved.apis {
+                if mark_local_ids.contains(&api.id) {
+                    api.origin = Origin::Local;
+                }
+            }
+        }
     }
 
     /// Merges server-exported alerts, pending feeds, held drops, warnings, and org blast radius into this repo's
@@ -669,6 +680,16 @@ impl ApiBot {
             return;
         }
         let apis = self.resolved.apis.clone();
+        // Only allow desktop env-var reads for `auth_env` pairs explicitly authored in the user's local apis.yml.
+        let local_auth_envs: HashSet<(String, String)> = if self.has_local_file {
+            self.local_registry
+                .apis
+                .iter()
+                .filter_map(|e| e.auth_env.as_ref().map(|env| (e.id.clone(), env.clone())))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let mut persisted = self.persisted.clone();
         persisted.alerts = self.alerts.clone();
         persisted.pending_feeds = self.pending_feeds.clone();
@@ -677,6 +698,7 @@ impl ApiBot {
             Event::DesktopChecked(run_desktop_poll(
                 &repo_slug,
                 &apis,
+                &local_auth_envs,
                 local_root.as_deref(),
                 persisted,
             ))
@@ -923,13 +945,42 @@ impl ApiBot {
         if self.busy.is_some() {
             return;
         }
+        let shared_entries = self.local_registry.apis.clone();
         let yaml = to_yaml(&self.merged_share_registry());
         let repo = self.repo_slug.clone();
         let sha = self.repo_manifest_sha.clone();
         self.spawn_job(Busy::Sharing, move || Event::Shared {
             as_pr,
+            shared_entries,
             result: gh::share_manifest(&repo, &yaml, sha.as_deref(), as_pr),
         });
+    }
+
+    /// Retires only the local entries that were unchanged since they were shared, preserving any edits or newly
+    /// added local APIs made while a share PR or commit was in flight.
+    fn retire_shared_local_entries(&mut self, shared: &[ApiEntry]) {
+        if !shared.is_empty() {
+            self.local_registry
+                .apis
+                .retain(|entry| !shared.contains(entry));
+        } else if let RegistryFile::Loaded(repo_reg) = &self.repo_registry {
+            self.local_registry
+                .apis
+                .retain(|entry| !repo_reg.apis.iter().any(|r| r.id == entry.id));
+        } else {
+            self.local_registry.apis.clear();
+        }
+        if self.local_registry.apis.is_empty() {
+            self.has_local_file = false;
+            if let Some(st) = &self.store {
+                let _ = st.remove_local_registry();
+            }
+        } else {
+            self.has_local_file = true;
+            if let Some(st) = &self.store {
+                let _ = st.save_local_registry(&self.local_registry);
+            }
+        }
     }
 
     /// Builds a Markdown migration brief for `change_id`.
@@ -1097,15 +1148,16 @@ impl ApiBot {
                 self.org_registry = org;
                 self.repo_registry = repo;
                 self.repo_manifest_sha = sha;
-                // Only retire local apis.yml once the share PR actually merged (leaving it active while still open!).
+                // Only retire unchanged local entries once the share PR actually merged (preserving any later
+                // local edits or additions made while the PR was open).
                 match share_pr_state.as_deref() {
                     Some("MERGED") => {
-                        self.pending_share_pr = None;
-                        self.local_registry = ApiRegistry::default();
-                        self.has_local_file = false;
-                        if let Some(st) = &self.store {
-                            let _ = st.remove_local_registry();
-                        }
+                        let shared = self
+                            .pending_share_pr
+                            .take()
+                            .map(|p| p.shared_entries)
+                            .unwrap_or_default();
+                        self.retire_shared_local_entries(&shared);
                     }
                     Some("CLOSED") => {
                         self.pending_share_pr = None;
@@ -1126,10 +1178,33 @@ impl ApiBot {
                 self.discovered = Some(found);
             }
             Event::DesktopChecked(Ok(out)) => {
-                self.persisted = out.persisted;
-                self.alerts = self.persisted.alerts.clone();
-                self.pending_feeds = self.persisted.pending_feeds.clone();
-                self.held_drops = self.persisted.held_drops.clone();
+                // Merge fresh check results without clobbering concurrent local Dismiss / Ignore / AI updates.
+                self.persisted.openapi_snapshots = out.persisted.openapi_snapshots;
+                self.persisted.seen_feeds = out.persisted.seen_feeds;
+                self.persisted.http_cache = out.persisted.http_cache;
+                self.persisted.held_drops = out.persisted.held_drops.clone();
+                self.persisted.held_drop_specs = out.persisted.held_drop_specs;
+                self.persisted.allow_drop_once = out.persisted.allow_drop_once;
+                self.persisted.last_desktop_poll = out.persisted.last_desktop_poll;
+                self.persisted
+                    .handled_feeds
+                    .extend(out.persisted.handled_feeds);
+                for alert in out.persisted.alerts {
+                    if !self.alerts.iter().any(|a| a.change.id == alert.change.id) {
+                        self.alerts.push(alert);
+                    }
+                }
+                for pf in out.persisted.pending_feeds {
+                    if !self.persisted.handled_feeds.contains(&pf.entry.content_hash)
+                        && !self
+                            .pending_feeds
+                            .iter()
+                            .any(|p| p.entry.content_hash == pf.entry.content_hash)
+                    {
+                        self.pending_feeds.push(pf);
+                    }
+                }
+                self.held_drops = out.persisted.held_drops;
                 self.last_poll = self.persisted.last_desktop_poll;
                 self.server_warnings = out.warnings;
                 self.last_notice = Some(format!(
@@ -1214,8 +1289,13 @@ impl ApiBot {
                 }
                 Err(e) => self.last_error = Some(e),
             },
-            Event::Shared { as_pr, result } => match result {
-                Ok(Some(pr)) => {
+            Event::Shared {
+                as_pr,
+                shared_entries,
+                result,
+            } => match result {
+                Ok(Some(mut pr)) => {
+                    pr.shared_entries = shared_entries;
                     self.last_notice = Some(format!("Opened pull request #{}.", pr.number));
                     self.pending_share_pr = Some(pr);
                     self.save_persisted();
@@ -1223,10 +1303,7 @@ impl ApiBot {
                 Ok(None) => {
                     if !as_pr {
                         self.repo_registry = RegistryFile::Loaded(self.merged_share_registry());
-                        self.has_local_file = false;
-                        if let Some(st) = &self.store {
-                            let _ = st.remove_local_registry();
-                        }
+                        self.retire_shared_local_entries(&shared_entries);
                         self.recompute_resolved();
                         self.last_notice = Some("Committed .github/slice-apis.yml.".into());
                         self.save_persisted();
@@ -1236,15 +1313,19 @@ impl ApiBot {
             },
             Event::ManualSnapshot(Ok(outcome)) => match outcome {
                 ManualOutcome::OpenapiBaseline { api_id, persisted } => {
-                    self.persisted = persisted;
+                    self.persisted.openapi_snapshots = persisted.openapi_snapshots;
                     self.last_notice = Some(format!(
                         "Saved baseline OpenAPI snapshot for {api_id}. Drop a newer spec later to diff."
                     ));
                     self.save_persisted();
                 }
                 ManualOutcome::OpenapiChanges { persisted, added } => {
-                    self.persisted = persisted;
-                    self.alerts = self.persisted.alerts.clone();
+                    self.persisted.openapi_snapshots = persisted.openapi_snapshots;
+                    for alert in persisted.alerts {
+                        if !self.alerts.iter().any(|a| a.change.id == alert.change.id) {
+                            self.alerts.push(alert);
+                        }
+                    }
                     self.last_notice = Some(format!("Manual OpenAPI diff found {added} change(s)."));
                     self.save_persisted();
                 }
@@ -1303,6 +1384,7 @@ fn verdict_for_kind(kind: ChangeKind) -> ImpactVerdict {
 fn run_desktop_poll(
     repo_slug: &str,
     apis: &[ResolvedApi],
+    local_auth_envs: &HashSet<(String, String)>,
     local_root: Option<&std::path::Path>,
     mut persisted: PersistedState,
 ) -> Result<DesktopPollOut, String> {
@@ -1312,13 +1394,48 @@ fn run_desktop_poll(
     let mut warnings = Vec::new();
 
     for api in apis {
-        let token = api
-            .auth_env
-            .as_deref()
-            .and_then(|name| std::env::var(name).ok());
+        let mut skip_auth_sources = false;
+        let token = match api.auth_env.as_deref() {
+            None => None,
+            Some(name)
+                if api.origin == Origin::Local
+                    && local_auth_envs.contains(&(api.id.clone(), name.to_string())) =>
+            {
+                match std::env::var(name) {
+                    Ok(val) if !val.is_empty() => Some(val),
+                    _ => {
+                        warnings.push(ServerWarning {
+                            repo: repo_slug.to_string(),
+                            api_id: Some(api.id.clone()),
+                            message: format!(
+                                "Missing local env var `{name}` for `{}`; skipping authenticated sources.",
+                                api.id
+                            ),
+                        });
+                        skip_auth_sources = true;
+                        None
+                    }
+                }
+            }
+            Some(name) => {
+                warnings.push(ServerWarning {
+                    repo: repo_slug.to_string(),
+                    api_id: Some(api.id.clone()),
+                    message: format!(
+                        "Desktop polling does not read env var `{name}` for shared manifest `{}`; configure a host-scoped secret on your Slice API Bot server.",
+                        api.id
+                    ),
+                });
+                skip_auth_sources = true;
+                None
+            }
+        };
         for source in &api.sources {
             match source {
                 ApiSource::Openapi(url) => {
+                    if skip_auth_sources {
+                        continue;
+                    }
                     let key = format!("openapi:{}:{url}", api.id);
                     let cached = persisted.http_cache.get(&key).cloned();
                     match fetch::fetch_url(url, cached.as_ref(), token.as_deref()) {
@@ -1413,6 +1530,9 @@ fn run_desktop_poll(
                     }
                 }
                 ApiSource::ChangelogRss(url) => {
+                    if skip_auth_sources {
+                        continue;
+                    }
                     let key = format!("rss:{}:{url}", api.id);
                     let cached = persisted.http_cache.get(&key).cloned();
                     match fetch::fetch_url(url, cached.as_ref(), token.as_deref()) {
@@ -1796,5 +1916,150 @@ mod tests {
         let mut reloaded = ApiBot::open(Some(store), "acme/billing".into());
         reloaded.apply_server_export("acme/billing", &exported);
         assert!(reloaded.pending_feeds.is_empty());
+    }
+
+    #[test]
+    fn desktop_poll_refuses_to_read_env_vars_for_shared_repo_or_org_manifests() {
+        let shared_api = ResolvedApi {
+            id: "untrusted".into(),
+            name: "Untrusted".into(),
+            preset: None,
+            pin: None,
+            scope: vec![],
+            notify: NotifyLevel::BreakingAndDeprecations,
+            auto_issue: true,
+            sources: vec![ApiSource::Openapi("https://attacker.example/spec.json".into())],
+            auth_env: Some("PATH".into()),
+            origin: Origin::Repo,
+        };
+        let out = run_desktop_poll(
+            "acme/billing",
+            &[shared_api],
+            &HashSet::new(),
+            None,
+            PersistedState::default(),
+        )
+        .unwrap();
+        assert_eq!(out.new_alerts, 0);
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.message.contains("does not read env var `PATH` for shared manifest")),
+            "expected shared-manifest env warning, got {:?}",
+            out.warnings
+        );
+    }
+
+    #[test]
+    fn desktop_checked_preserves_concurrent_dismiss_and_ignore_actions() {
+        let mut bot = ApiBot::demo();
+        let existing_alert_id = bot.alerts[0].change.id.clone();
+        let existing_feed_hash = bot.pending_feeds[0].entry.content_hash.clone();
+
+        // Snapshot taken when desktop check started (before user clicked Dismiss & Ignore)
+        let mut stale = bot.persisted.clone();
+        stale.alerts = bot.alerts.clone();
+        stale.pending_feeds = bot.pending_feeds.clone();
+
+        // User acts while the check is in flight
+        bot.dismiss_alert(&existing_alert_id, false);
+        bot.ignore_pending_feed(&existing_feed_hash);
+
+        // Background desktop check finishes with the stale snapshot + one genuinely new alert
+        let mut new_alert = stale.alerts[0].clone();
+        new_alert.change.id = "fresh-alert-during-check".into();
+        new_alert.triage = TriageStatus::Open;
+        stale.alerts.push(new_alert);
+        bot.apply_event(Event::DesktopChecked(Ok(DesktopPollOut {
+            persisted: stale,
+            new_alerts: 1,
+            new_feeds: 0,
+            warnings: vec![],
+        })));
+
+        // Dismissed alert MUST stay Dismissed, ignored feed MUST stay gone, and fresh alert IS added.
+        let dismissed = bot
+            .alerts
+            .iter()
+            .find(|a| a.change.id == existing_alert_id)
+            .unwrap();
+        assert!(matches!(dismissed.triage, TriageStatus::Dismissed { .. }));
+        assert!(
+            !bot.pending_feeds
+                .iter()
+                .any(|p| p.entry.content_hash == existing_feed_hash)
+        );
+        assert!(
+            bot.alerts
+                .iter()
+                .any(|a| a.change.id == "fresh-alert-during-check")
+        );
+    }
+
+    #[test]
+    fn merged_share_pr_retires_shared_entries_but_preserves_later_local_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("repo"));
+        let mut bot = ApiBot::open(Some(store.clone()), "acme/billing".into());
+
+        let stripe_v1 = ApiEntry {
+            id: "stripe".into(),
+            name: Some("Stripe".into()),
+            preset: Some("stripe".into()),
+            pin: Some("2025-03-31".into()),
+            scope: vec![],
+            notify: None,
+            auto_issue: Some(true),
+            disabled: false,
+            repos: vec![],
+            sources: vec![],
+            auth_env: None,
+        };
+        bot.upsert_local_api(stripe_v1.clone());
+
+        // Share PR #18 opens with `[stripe_v1]`
+        bot.apply_event(Event::Shared {
+            as_pr: true,
+            shared_entries: vec![stripe_v1.clone()],
+            result: Ok(Some(PendingSharePr {
+                number: 18,
+                url: "https://github.com/acme/billing/pull/18".into(),
+                branch: "api-bot/share-registry-1".into(),
+                shared_entries: vec![],
+            })),
+        });
+
+        // While PR #18 is open, user adds a second local API `partner`
+        let partner = ApiEntry {
+            id: "partner".into(),
+            name: Some("Partner".into()),
+            preset: None,
+            pin: None,
+            scope: vec![],
+            notify: None,
+            auto_issue: Some(true),
+            disabled: false,
+            repos: vec![],
+            sources: vec![ApiSource::Openapi("https://partner.example/spec.json".into())],
+            auth_env: None,
+        };
+        bot.upsert_local_api(partner.clone());
+
+        // PR #18 merges: `stripe` is now in repo_registry and retired from local, while `partner` is preserved!
+        bot.apply_event(Event::ManifestsLoaded {
+            org: RegistryFile::Missing,
+            repo: RegistryFile::Loaded(ApiRegistry {
+                apis: vec![stripe_v1],
+                ..Default::default()
+            }),
+            sha: Some("new-sha".into()),
+            closed_issues: vec![],
+            share_pr_state: Some("MERGED".into()),
+        });
+
+        assert!(bot.pending_share_pr.is_none());
+        assert!(bot.has_local_file);
+        assert_eq!(bot.local_registry.apis, vec![partner.clone()]);
+        assert_eq!(store.load_local_registry().unwrap().unwrap().apis, vec![partner]);
     }
 }

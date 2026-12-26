@@ -9,7 +9,7 @@ use crate::local::Location;
 use crate::remote::api_app::PendingFeedEntry;
 use serde::{Deserialize, Serialize};
 use slice_core::api_bot::{
-    AlertRecord, ApiRegistry, CanonicalSpec, SuspiciousDrop, parse_registry, to_yaml,
+    AlertRecord, ApiEntry, ApiRegistry, CanonicalSpec, SuspiciousDrop, parse_registry, to_yaml,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,10 @@ pub struct PendingSharePr {
     pub number: u64,
     pub url: String,
     pub branch: String,
+    /// Snapshot of the local entries submitted in this PR so merging retires only what was shared and preserves
+    /// any later local edits or additions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_entries: Vec<ApiEntry>,
 }
 
 /// Conditional HTTP metadata cached for desktop fallback polling.
@@ -148,13 +152,14 @@ mod tests {
             auth_env: None,
         });
         store.save_local_registry(&reg).unwrap();
-        assert_eq!(store.load_local_registry().unwrap(), Some(reg));
+        assert_eq!(store.load_local_registry().unwrap(), Some(reg.clone()));
 
         let state = PersistedState {
             pending_share_pr: Some(PendingSharePr {
                 number: 18,
                 url: "https://github.com/acme/billing/pull/18".into(),
                 branch: "api-bot/share-registry".into(),
+                shared_entries: reg.apis.clone(),
             }),
             ..Default::default()
         };

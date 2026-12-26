@@ -6,13 +6,40 @@ use serde::{Deserialize, Serialize};
 use slice_app_kit::github::{self, Auth, Github, Token};
 use slice_core::api_bot::{is_blocked_ip, safe_spec_url};
 use std::collections::BTreeMap;
-use std::net::ToSocketAddrs;
 use std::time::Duration;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 /// Maximum external spec/feed response size: 25 MiB (covers large specs like Stripe's).
 pub const MAX_SPEC_BYTES: u64 = 25 << 20;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 5;
+
+/// DNS resolver that validates every resolved IP against [`is_blocked_ip`] and hands the exact verified socket
+/// addresses directly to `ureq`'s connector, eliminating TOCTOU DNS rebinding.
+#[derive(Debug, Default)]
+struct PublicDnsResolver;
+
+impl Resolver for PublicDnsResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let addrs = DefaultResolver::default().resolve(uri, config, timeout)?;
+        if addrs.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        if let Some(blocked) = addrs.iter().find(|a| is_blocked_ip(a.ip())) {
+            return Err(ureq::Error::Other(Box::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing private/loopback IP {}", blocked.ip()),
+            ))));
+        }
+        Ok(addrs)
+    }
+}
 
 /// Conditional HTTP metadata cached per URL across polls.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,9 +60,9 @@ pub enum FetchOutcome {
     },
 }
 
-/// Fetches an external URL safely (HTTPS-only unless `allow_loopback`, DNS-checked against RFC1918/link-local/
-/// loopback IPs when `!allow_loopback`, max 25 MiB, max 5 validated redirects, conditional `ETag`/`If-Modified-Since`).
-/// Auth tokens are sent only to the initial host and scrubbed from every error.
+/// Fetches an external URL safely (HTTPS-only unless `allow_loopback`, DNS-validated directly inside the socket
+/// resolver against RFC1918/link-local/loopback IPs when `!allow_loopback`, max 25 MiB, max 5 validated redirects,
+/// conditional `ETag`/`If-Modified-Since`). Auth tokens are sent only to the initial host and scrubbed from errors.
 pub fn fetch_url(
     url: &str,
     cache: Option<&HttpCacheEntry>,
@@ -45,10 +72,12 @@ pub fn fetch_url(
     if !safe_spec_url(url, allow_loopback) {
         return Err(format!("Refusing unsafe URL `{url}` (must be public https://)"));
     }
-    if !allow_loopback {
-        check_public_dns(url)?;
-    }
-    let agent = github::agent(SPEC.program, FETCH_TIMEOUT);
+    let config = github::agent_config(SPEC.program, FETCH_TIMEOUT);
+    let agent = if allow_loopback {
+        ureq::Agent::new_with_config(config)
+    } else {
+        ureq::Agent::with_parts(config, DefaultConnector::default(), PublicDnsResolver)
+    };
     let initial_host = url_host(url);
     let mut current = url.to_string();
 
@@ -93,9 +122,6 @@ pub fn fetch_url(
             let next = resolve_redirect(&current, loc)?;
             if !safe_spec_url(&next, allow_loopback) {
                 return Err(format!("Refusing unsafe redirect from {url} to `{next}`"));
-            }
-            if !allow_loopback {
-                check_public_dns(&next)?;
             }
             current = next;
             continue;
@@ -171,38 +197,6 @@ pub fn fetch_github_releases(
     Ok((reply.body, reply.fresh))
 }
 
-fn check_public_dns(url: &str) -> Result<(), String> {
-    let authority = url
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(url)
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default();
-    let host_port = if authority.contains(':') && !authority.ends_with(']') {
-        authority.to_string()
-    } else {
-        format!("{authority}:443")
-    };
-    let addrs = host_port
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed for {url}: {e}"))?;
-    let mut any = false;
-    for addr in addrs {
-        any = true;
-        if is_blocked_ip(addr.ip()) {
-            return Err(format!(
-                "Refusing private/loopback IP {} resolved for {url}",
-                addr.ip()
-            ));
-        }
-    }
-    if !any {
-        return Err(format!("No IP addresses resolved for {url}"));
-    }
-    Ok(())
-}
-
 fn url_host(url: &str) -> String {
     let after = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     after
@@ -227,3 +221,28 @@ fn resolve_redirect(base: &str, loc: &str) -> Result<String, String> {
 
 /// Builds a map of `source_key -> HttpCacheEntry` from persisted state.
 pub type HttpCacheMap = BTreeMap<String, HttpCacheEntry>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_dns_resolver_blocks_loopback_and_private_ips() {
+        let cfg = github::agent_config("test", Duration::from_secs(5));
+        for target in [
+            "https://127.0.0.1/spec.json",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/internal.yaml",
+            "https://[::1]/spec.json",
+        ] {
+            let uri: ureq::http::Uri = target.parse().unwrap();
+            let err = PublicDnsResolver
+                .resolve(&uri, &cfg, NextTimeout::default())
+                .expect_err(target);
+            assert!(
+                err.to_string().contains("Refusing private/loopback IP"),
+                "unexpected error for {target}: {err}"
+            );
+        }
+    }
+}

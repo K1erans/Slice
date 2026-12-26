@@ -8,7 +8,7 @@ use crate::fetch::fetch_github_file;
 use serde::{Deserialize, Serialize};
 use slice_app_kit::fs::{create_dir, replace};
 use slice_app_kit::github::{Auth, Github, Token};
-use slice_core::api_bot::SdkEcosystem;
+use slice_core::api_bot::{SdkEcosystem, parse_go_mod};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -92,14 +92,8 @@ impl RepoTreeCache {
                     }
                 }
             } else if file == "go.mod" {
-                for line in content.lines() {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 2 && parts[0].contains('.') && parts[1].starts_with('v') {
-                        // Normalize Go major module suffix (`/v79`) so `github.com/stripe/stripe-go/v79` matches
-                        // `github.com/stripe/stripe-go`.
-                        let base = strip_go_major_suffix(parts[0]).to_string();
-                        out.insert((SdkEcosystem::Go, base), parts[1].to_string());
-                    }
+                for (base, ver) in parse_go_mod(content) {
+                    out.insert((SdkEcosystem::Go, base), ver);
                 }
             }
         }
@@ -113,17 +107,6 @@ impl RepoTreeCache {
             .map(|((_, pkg), ver)| (pkg, ver))
             .collect()
     }
-}
-
-fn strip_go_major_suffix(module: &str) -> &str {
-    if let Some((prefix, last)) = module.rsplit_once('/')
-        && let Some(digits) = last.strip_prefix('v')
-        && !digits.is_empty()
-        && digits.chars().all(|c| c.is_ascii_digit())
-    {
-        return prefix;
-    }
-    module
 }
 
 /// Loads the cached tree for `repo` if its stored `head_sha` matches the live default-branch SHA; otherwise refreshes
@@ -289,11 +272,19 @@ mod tests {
                     "services/ai/requirements.txt".into(),
                     "openai==1.50.0\n".into(),
                 ),
+                (
+                    "services/go/go.mod".into(),
+                    "module acme/go\nrequire github.com/stripe/stripe-go/v79 v79.0.0\n".into(),
+                ),
             ],
         };
         let vers = cache.sdk_versions();
         assert_eq!(vers.get("stripe").map(String::as_str), Some("^14.2.0"));
         assert_eq!(vers.get("async-stripe").map(String::as_str), Some("0.34.0"));
         assert_eq!(vers.get("openai").map(String::as_str), Some("1.50.0"));
+        assert_eq!(
+            vers.get("github.com/stripe/stripe-go").map(String::as_str),
+            Some("v79.0.0")
+        );
     }
 }

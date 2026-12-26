@@ -532,9 +532,13 @@ pub fn diff_openapi(
             diff_request_fields(&mut ctx, new_op, media, old_fields, new_fields);
         }
         if old_op.request_bodies.is_empty() && !new_op.request_bodies.is_empty() {
+            let empty = BTreeMap::new();
             for (media, new_fields) in &new_op.request_bodies {
                 for (name, f) in new_fields {
-                    if f.required {
+                    if f.required
+                        && new_op.request_body_required
+                        && !has_new_optional_ancestor(name, &empty, new_fields)
+                    {
                         ctx.push_op(
                             new_op,
                             Some(name),
@@ -651,6 +655,27 @@ impl DiffCtx<'_> {
     }
 }
 
+fn has_new_optional_ancestor(
+    name: &str,
+    old_fields: &BTreeMap<String, Field>,
+    new_fields: &BTreeMap<String, Field>,
+) -> bool {
+    for (idx, ch) in name.char_indices() {
+        if ch != '.' {
+            continue;
+        }
+        let prefix = &name[..idx];
+        let parent = prefix.strip_suffix("[]").unwrap_or(prefix);
+        if parent.is_empty() {
+            continue;
+        }
+        if !old_fields.contains_key(parent) && new_fields.get(parent).is_some_and(|f| !f.required) {
+            return true;
+        }
+    }
+    false
+}
+
 fn diff_request_fields(
     ctx: &mut DiffCtx<'_>,
     op: &Operation,
@@ -661,15 +686,17 @@ fn diff_request_fields(
     let op_key = format!("{} {}", op.method, op.path);
     for (name, new_f) in new_fields {
         match old_fields.get(name) {
-            None if new_f.required => ctx.push_op(
-                op,
-                Some(name),
-                ChangeKind::Breaking,
-                format!("req:{op_key}:{media}:{name}:req_added"),
-                format!("Required request field `{name}` added to `{op_key}`"),
-                "absent",
-                format!("required {name}: {}", new_f.field_type),
-            ),
+            None if new_f.required && !has_new_optional_ancestor(name, old_fields, new_fields) => {
+                ctx.push_op(
+                    op,
+                    Some(name),
+                    ChangeKind::Breaking,
+                    format!("req:{op_key}:{media}:{name}:req_added"),
+                    format!("Required request field `{name}` added to `{op_key}`"),
+                    "absent",
+                    format!("required {name}: {}", new_f.field_type),
+                )
+            }
             None => ctx.push_op(
                 op,
                 Some(name),
@@ -1504,5 +1531,110 @@ paths:
         assert!(summaries.iter().any(|s| s.contains("Auth requirements changed")), "{summaries:?}");
         // Relaxed enum (`code`: enum [a, b] -> unrestricted string) must NOT emit a breaking alert!
         assert!(!summaries.iter().any(|s| s.contains("code")), "relaxed enum falsely alerted: {summaries:?}");
+    }
+
+    #[test]
+    fn adding_optional_object_or_array_with_required_children_is_additive_not_breaking() {
+        let old = parse_openapi(
+            r#"{
+              "openapi": "3.0.3",
+              "paths": {
+                "/v1/orders": {
+                  "post": {
+                    "requestBody": {
+                      "required": true,
+                      "content": {
+                        "application/json": {
+                          "schema": {
+                            "type": "object",
+                            "required": ["amount"],
+                            "properties": {
+                              "amount": { "type": "integer" },
+                              "existing_meta": {
+                                "type": "object",
+                                "properties": { "tag": { "type": "string" } }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "responses": { "200": {} }
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let new = parse_openapi(
+            r#"{
+              "openapi": "3.0.3",
+              "paths": {
+                "/v1/orders": {
+                  "post": {
+                    "requestBody": {
+                      "required": true,
+                      "content": {
+                        "application/json": {
+                          "schema": {
+                            "type": "object",
+                            "required": ["amount"],
+                            "properties": {
+                              "amount": { "type": "integer" },
+                              "customer": {
+                                "type": "object",
+                                "required": ["id"],
+                                "properties": {
+                                  "id": { "type": "string" }
+                                }
+                              },
+                              "items": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "required": ["sku"],
+                                  "properties": { "sku": { "type": "string" } }
+                                }
+                              },
+                              "existing_meta": {
+                                "type": "object",
+                                "required": ["owner"],
+                                "properties": {
+                                  "tag": { "type": "string" },
+                                  "owner": { "type": "string" }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "responses": { "200": {} }
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+        let DiffOutcome::Changes(changes) =
+            diff_openapi("api", "OpenAPI", &old, &new, 100, false)
+        else {
+            panic!("expected changes");
+        };
+        let breaking: Vec<&str> = changes
+            .iter()
+            .filter(|c| c.kind == ChangeKind::Breaking)
+            .map(|c| c.summary.as_str())
+            .collect();
+        // Brand-new optional `customer.id` and `items[].sku` must NOT be breaking!
+        assert!(
+            !breaking.iter().any(|s| s.contains("customer.id") || s.contains("items[].sku")),
+            "optional object/array children falsely flagged as breaking: {breaking:?}"
+        );
+        // Existing object `existing_meta` gaining required `owner` MUST still be breaking!
+        assert!(
+            breaking.iter().any(|s| s.contains("existing_meta.owner")),
+            "expected existing_meta.owner breaking change: {breaking:?}"
+        );
     }
 }

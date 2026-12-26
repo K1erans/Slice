@@ -526,14 +526,16 @@ impl Poller {
         for source in &api.sources {
             match source {
                 ApiSource::Openapi(url) => {
-                    let bearer = authorize_bearer(
+                    let Ok(bearer) = authorize_bearer(
                         repo,
                         api,
                         url,
                         secrets_map,
                         secret_scopes,
                         &mut state.warnings,
-                    );
+                    ) else {
+                        continue;
+                    };
                     let key = format!("openapi:{url}:{auth_suffix}");
                     if !pass_fetches.contains_key(&key) {
                         let cached = state.http_cache.get(&key).cloned();
@@ -626,14 +628,16 @@ impl Poller {
                     );
                 }
                 ApiSource::ChangelogRss(url) => {
-                    let bearer = authorize_bearer(
+                    let Ok(bearer) = authorize_bearer(
                         repo,
                         api,
                         url,
                         secrets_map,
                         secret_scopes,
                         &mut state.warnings,
-                    );
+                    ) else {
+                        continue;
+                    };
                     let key = format!("rss:{url}:{auth_suffix}");
                     if !pass_fetches.contains_key(&key) {
                         let cached = state.http_cache.get(&key).cloned();
@@ -660,7 +664,7 @@ impl Poller {
                     }
                     match pass_fetches.get(&key) {
                         Some(PassFetch::RssReady) => {
-                            let repo_key = format!("{repo}|{key}");
+                            let repo_key = format!("{repo}|{}|{key}", api.id);
                             let entries = state
                                 .recent_feeds
                                 .get(&key)
@@ -716,7 +720,7 @@ impl Poller {
                     }
                     match pass_fetches.get(&key) {
                         Some(PassFetch::SdkReady) => {
-                            let repo_key = format!("{repo}|{key}");
+                            let repo_key = format!("{repo}|{}|{key}", api.id);
                             let releases = state
                                 .recent_releases
                                 .get(&key)
@@ -957,25 +961,16 @@ impl Poller {
             _ => return,
         };
 
-        let repo_key = format!("{repo}|{key}");
+        let repo_key = format!("{repo}|{}|{key}", api.id);
         let drop_id = drop_key_id(key);
 
-        // Day-0 baseline for this repo: record snapshot without alerting.
-        let Some(old_spec) = state
-            .repo_snapshots
-            .get(&repo_key)
-            .or_else(|| state.openapi_snapshots.get(key))
-            .cloned()
-        else {
+        // Day-0 baseline for this repo + API: record snapshot without alerting (never diff against another
+        // repository's earlier snapshot).
+        let Some(old_spec) = state.repo_snapshots.get(&repo_key).cloned() else {
             state.openapi_snapshots.insert(key.to_string(), new_spec.clone());
             state.repo_snapshots.insert(repo_key, new_spec);
             return;
         };
-
-        if !state.repo_snapshots.contains_key(&repo_key) {
-            // Migrate legacy state or initialize repo baseline when source was previously fetched.
-            state.repo_snapshots.insert(repo_key.clone(), old_spec.clone());
-        }
 
         if old_spec == new_spec {
             state.held_drops.remove(&drop_id);
@@ -1068,8 +1063,8 @@ impl Poller {
     }
 }
 
-/// Enforces host/repo secret scoping so a repository writer can never exfiltrate another API's server secret by
-/// pointing `auth_env` at an attacker-controlled HTTPS URL.
+/// Enforces host/repo secret scoping so a repository writer can never exfiltrate another API's server secret or
+/// consume another repository's cached authenticated fetch when authorization fails.
 fn authorize_bearer<'a>(
     repo: &str,
     api: &ResolvedApi,
@@ -1077,8 +1072,10 @@ fn authorize_bearer<'a>(
     secrets_map: &'a BTreeMap<String, String>,
     scopes: &BTreeMap<String, SecretScope>,
     warnings: &mut Vec<ServerWarning>,
-) -> Option<&'a str> {
-    let env_name = api.auth_env.as_deref()?;
+) -> Result<Option<&'a str>, ()> {
+    let Some(env_name) = api.auth_env.as_deref() else {
+        return Ok(None);
+    };
     let Some(tok) = secrets_map.get(env_name) else {
         warnings.push(ServerWarning {
             repo: repo.to_string(),
@@ -1088,7 +1085,7 @@ fn authorize_bearer<'a>(
                 api.id
             ),
         });
-        return None;
+        return Err(());
     };
     let target_host = url_authority(url);
     match scopes.get(env_name) {
@@ -1103,7 +1100,7 @@ fn authorize_bearer<'a>(
                         "Refused to send secret `{env_name}` for `{repo}` (secret is scoped to `{allowed_repo}`)."
                     ),
                 });
-                return None;
+                return Err(());
             }
             if let Some(allowed_host) = &scope.host
                 && !allowed_host.eq_ignore_ascii_case(&target_host)
@@ -1115,7 +1112,7 @@ fn authorize_bearer<'a>(
                         "Refused to send secret `{env_name}` to `{target_host}` (secret is scoped to `{allowed_host}`)."
                     ),
                 });
-                return None;
+                return Err(());
             }
             if scope.host.is_none() && api.origin != Origin::Org {
                 warnings.push(ServerWarning {
@@ -1125,7 +1122,7 @@ fn authorize_bearer<'a>(
                         "Refused to send unscoped secret `{env_name}` from repo manifest `{repo}` (bind with `--host {target_host}`)."
                     ),
                 });
-                return None;
+                return Err(());
             }
         }
         None if api.origin != Origin::Org => {
@@ -1136,11 +1133,11 @@ fn authorize_bearer<'a>(
                     "Refused to send unscoped secret `{env_name}` from repo manifest `{repo}` (bind with `--host {target_host}`)."
                 ),
             });
-            return None;
+            return Err(());
         }
         None => {}
     }
-    Some(tok.as_str())
+    Ok(Some(tok.as_str()))
 }
 
 fn url_authority(url: &str) -> String {

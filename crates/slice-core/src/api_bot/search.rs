@@ -209,15 +209,68 @@ pub fn installed_sdk_versions(root: &Path) -> BTreeMap<String, String> {
 
     // go.mod
     if let Ok(text) = fs::read_to_string(root.join("go.mod")) {
-        for line in text.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 && parts[0].contains('.') && parts[1].starts_with('v') {
-                out.insert(parts[0].to_string(), parts[1].to_string());
-            }
+        for (module, ver) in parse_go_mod(&text) {
+            out.insert(module, ver);
         }
     }
 
     out
+}
+
+/// Parses `require` entries from a `go.mod` file, supporting both `require (...)` blocks and single-line
+/// `require module vX.Y.Z` directives while ignoring `replace`/`exclude`/`retract` directives and comments.
+/// Strips Go major-version path suffixes (`/v2`, `/v79`) so module paths match preset bindings.
+pub fn parse_go_mod(content: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut in_require_block = false;
+    for raw_line in content.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_require_block {
+            if line == ")" {
+                in_require_block = false;
+                continue;
+            }
+            push_go_mod_dep(&mut out, line);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("require") {
+            let after_kw = rest.trim_start();
+            if let Some(after_open) = after_kw.strip_prefix('(') {
+                if let Some((inside, _)) = after_open.split_once(')') {
+                    push_go_mod_dep(&mut out, inside);
+                } else {
+                    in_require_block = true;
+                }
+            } else if rest.starts_with(char::is_whitespace) {
+                push_go_mod_dep(&mut out, after_kw);
+            }
+        }
+    }
+    out
+}
+
+fn push_go_mod_dep(out: &mut Vec<(String, String)>, text: &str) {
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() >= 2 && parts[0].contains('.') && parts[1].starts_with('v') {
+        out.push((
+            strip_go_major_suffix(parts[0]).to_string(),
+            parts[1].to_string(),
+        ));
+    }
+}
+
+fn strip_go_major_suffix(module: &str) -> &str {
+    if let Some((prefix, last)) = module.rsplit_once('/')
+        && let Some(digits) = last.strip_prefix('v')
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+    {
+        return prefix;
+    }
+    module
 }
 
 /// Verifies that every AI-returned [`CallSite`] actually exists inside `root` (never following symlinks outside
@@ -462,5 +515,30 @@ mod tests {
             );
             assert!(escaped.is_empty(), "symlink escape must be rejected");
         }
+    }
+
+    #[test]
+    fn parse_go_mod_handles_single_line_and_block_requires() {
+        let gomod = "\
+module example.com/billing
+
+go 1.23
+
+require github.com/stripe/stripe-go/v79 v79.0.0
+
+require (
+    github.com/openai/openai-go v0.1.0 // indirect
+)
+
+replace github.com/ignored/mod v1.0.0 => ./local
+";
+        let deps = parse_go_mod(gomod);
+        assert_eq!(
+            deps,
+            vec![
+                ("github.com/stripe/stripe-go".into(), "v79.0.0".into()),
+                ("github.com/openai/openai-go".into(), "v0.1.0".into()),
+            ]
+        );
     }
 }

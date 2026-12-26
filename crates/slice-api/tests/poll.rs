@@ -398,8 +398,8 @@ fn per_api_pause_and_missing_secret_and_partial_install_warnings() {
 
     setup_installation(&gh, &["acme/app"]);
     let manifest = format!(
-        "version: 1\napis:\n  - id: paused_api\n    sources:\n      - openapi: {}/spec.json\n  - id: private_api\n    auth_env: PARTNER_TOKEN\n    sources:\n      - openapi: {}/spec.json\n      - git_spec:\n          repo: acme/uninstalled-specs\n          path: openapi.yaml\n",
-        vendor.base_url, vendor.base_url
+        "version: 1\napis:\n  - id: paused_api\n    sources:\n      - openapi: {}/spec.json\n  - id: public_api\n    sources:\n      - openapi: {}/spec.json\n  - id: private_api\n    auth_env: PARTNER_TOKEN\n    sources:\n      - openapi: {}/spec.json\n      - git_spec:\n          repo: acme/uninstalled-specs\n          path: openapi.yaml\n",
+        vendor.base_url, vendor.base_url, vendor.base_url
     );
     route_file(&gh, "acme/app", ".github/slice-apis.yml", &manifest);
     route_repo_tree(&gh, "acme/app", "sha1", &[("src/x.ts", "fetch('/x')")]);
@@ -430,7 +430,7 @@ fn per_api_pause_and_missing_secret_and_partial_install_warnings() {
             .iter()
             .any(|w| w.message.contains("acme/uninstalled-specs"))
     );
-    // Paused API was skipped -> vendor server was only hit once (by private_api)
+    // Paused API and unauthorized private_api were both skipped -> vendor server hit once (by public_api)
     assert_eq!(vendor.seen_auth.lock().unwrap().len(), 1);
 }
 
@@ -575,5 +575,156 @@ fn unscoped_secret_cannot_be_exfiltrated_by_repo_manifest() {
             .unwrap()
             .iter()
             .any(|h| h.1.as_deref() == Some("Bearer super-secret-token"))
+    );
+}
+
+#[test]
+fn denied_repo_cannot_read_approved_repos_cached_private_spec_or_feed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gh = FakeGithub::start();
+    let vendor = VendorServer::start();
+
+    let spec_v1 = r#"{"openapi":"3.0.3","paths":{"/v1/secret":{"post":{"responses":{"200":{}}}}}}"#;
+    let spec_v2 = r#"{"openapi":"3.0.3","paths":{"/v1/secret":{"post":{"deprecated":true,"responses":{"200":{}}}}}}"#;
+    let rss_v1 = r#"<?xml version="1.0"?><rss><channel><item><guid>1</guid><title>Init</title><description>Base</description></item></channel></rss>"#;
+    let rss_v2 = r#"<?xml version="1.0"?><rss><channel><item><guid>2</guid><title>Private note</title><description>Secret roadmap</description></item><item><guid>1</guid><title>Init</title><description>Base</description></item></channel></rss>"#;
+    vendor.set("/private.json", "application/json", spec_v1);
+    vendor.set("/private.xml", "application/xml", rss_v1);
+
+    setup_installation(&gh, &["acme/approved", "acme/denied"]);
+    let manifest = format!(
+        "version: 1\napis:\n  - id: partner\n    auth_env: PARTNER_SECRET\n    sources:\n      - openapi: {}/private.json\n      - changelog_rss: {}/private.xml\n    auto_issue: false\n",
+        vendor.base_url, vendor.base_url
+    );
+    for repo in ["acme/approved", "acme/denied"] {
+        route_file(&gh, repo, ".github/slice-apis.yml", &manifest);
+        route_repo_tree(&gh, repo, "sha1", &[("src/a.ts", "fetch('/v1/secret')")]);
+        gh.route(
+            "GET",
+            &format!("/repos/{repo}/issues?state=all&labels=api-bot&per_page=100"),
+            200,
+            json!([]),
+        );
+    }
+
+    let cfg = make_config(&tmp, &gh.url);
+    let host = vendor.base_url.strip_prefix("http://").unwrap();
+    slice_api::secrets::set_scoped(
+        &cfg.effective_secrets_path(),
+        "PARTNER_SECRET",
+        "top-secret",
+        Some(host),
+        Some("acme/approved"),
+    )
+    .unwrap();
+
+    let poller = Poller::new(cfg).unwrap();
+    poller.poll_once(1_700_000_000).unwrap();
+
+    vendor.set("/private.json", "application/json", spec_v2);
+    vendor.set("/private.xml", "application/xml", rss_v2);
+    let s2 = poller.poll_once(1_700_003_600).unwrap();
+
+    assert_eq!(s2.alerts.get("acme/approved").map(Vec::len), Some(1));
+    assert_eq!(s2.pending_feeds.get("acme/approved").map(Vec::len), Some(1));
+    // Denied repo MUST NOT receive cached private spec diffs or private RSS entries!
+    assert!(!s2.alerts.contains_key("acme/denied"));
+    assert!(!s2.pending_feeds.contains_key("acme/denied"));
+    assert!(
+        s2.warnings
+            .iter()
+            .any(|w| w.repo == "acme/denied" && w.message.contains("Refused to send secret"))
+    );
+}
+
+#[test]
+fn two_apis_sharing_same_source_in_one_repo_both_process_updates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gh = FakeGithub::start();
+    let vendor = VendorServer::start();
+
+    let spec_v1 = r#"{"openapi":"3.0.3","paths":{"/v1/tokens":{"post":{"responses":{"200":{}}}}}}"#;
+    let spec_v2 = r#"{"openapi":"3.0.3","paths":{"/v1/tokens":{"post":{"deprecated":true,"responses":{"200":{}}}}}}"#;
+    vendor.set("/shared.json", "application/json", spec_v1);
+
+    setup_installation(&gh, &["acme/app"]);
+    let manifest = format!(
+        "version: 1\napis:\n  - id: billing_api\n    scope: [src/billing/**]\n    sources:\n      - openapi: {}/shared.json\n    auto_issue: false\n  - id: checkout_api\n    scope: [src/checkout/**]\n    sources:\n      - openapi: {}/shared.json\n    auto_issue: false\n",
+        vendor.base_url, vendor.base_url
+    );
+    route_file(&gh, "acme/app", ".github/slice-apis.yml", &manifest);
+    route_repo_tree(
+        &gh,
+        "acme/app",
+        "sha1",
+        &[
+            ("src/billing/pay.ts", "fetch('/v1/tokens')"),
+            ("src/checkout/cart.ts", "fetch('/v1/tokens')"),
+        ],
+    );
+    gh.route(
+        "GET",
+        "/repos/acme/app/issues?state=all&labels=api-bot&per_page=100",
+        200,
+        json!([]),
+    );
+
+    let poller = Poller::new(make_config(&tmp, &gh.url)).unwrap();
+    poller.poll_once(1_700_000_000).unwrap();
+
+    vendor.set("/shared.json", "application/json", spec_v2);
+    let s2 = poller.poll_once(1_700_003_600).unwrap();
+    let alerts = s2.alerts.get("acme/app").unwrap();
+    assert!(alerts.iter().any(|a| a.change.api_id == "billing_api"));
+    assert!(alerts.iter().any(|a| a.change.api_id == "checkout_api"));
+}
+
+#[test]
+fn new_repo_joining_after_upstream_change_takes_silent_day_zero_baseline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gh = FakeGithub::start();
+    let vendor = VendorServer::start();
+
+    let spec_v1 = r#"{"openapi":"3.0.3","paths":{"/v1/tokens":{"post":{"responses":{"200":{}}}}}}"#;
+    let spec_v2 = r#"{"openapi":"3.0.3","paths":{"/v1/tokens":{"post":{"deprecated":true,"responses":{"200":{}}}}}}"#;
+    vendor.set("/api.json", "application/json", spec_v1);
+
+    let org_manifest = format!(
+        "version: 1\napis:\n  - id: stripe\n    sources:\n      - openapi: {}/api.json\n    auto_issue: false\n",
+        vendor.base_url
+    );
+    setup_installation(&gh, &["acme/.github", "acme/existing"]);
+    route_file(&gh, "acme/.github", ".github/slice-apis.yml", &org_manifest);
+    gh.route("GET", "/repos/acme/existing/contents/.github/slice-apis.yml", 404, json!({}));
+    route_repo_tree(&gh, "acme/existing", "sha1", &[("src/a.ts", "fetch('/v1/tokens')")]);
+    gh.route(
+        "GET",
+        "/repos/acme/existing/issues?state=all&labels=api-bot&per_page=100",
+        200,
+        json!([]),
+    );
+
+    let poller = Poller::new(make_config(&tmp, &gh.url)).unwrap();
+    poller.poll_once(1_700_000_000).unwrap();
+
+    // Upstream updates AND a brand-new repo joins the installation before Poll 2!
+    vendor.set("/api.json", "application/json", spec_v2);
+    setup_installation(&gh, &["acme/.github", "acme/existing", "acme/newcomer"]);
+    gh.route("GET", "/repos/acme/newcomer/contents/.github/slice-apis.yml", 404, json!({}));
+    route_repo_tree(&gh, "acme/newcomer", "sha1", &[("src/b.ts", "fetch('/v1/tokens')")]);
+    gh.route(
+        "GET",
+        "/repos/acme/newcomer/issues?state=all&labels=api-bot&per_page=100",
+        200,
+        json!([]),
+    );
+
+    let s2 = poller.poll_once(1_700_003_600).unwrap();
+    // Existing repo sees the v1 -> v2 deprecation; newcomer takes a silent Day-0 baseline of v2!
+    assert_eq!(s2.alerts.get("acme/existing").map(Vec::len), Some(1));
+    assert!(
+        !s2.alerts.contains_key("acme/newcomer"),
+        "newcomer received old alerts: {:?}",
+        s2.alerts.get("acme/newcomer")
     );
 }

@@ -339,6 +339,7 @@ pub fn share_manifest(
         number,
         url,
         branch,
+        shared_entries: Vec::new(),
     }))
 }
 

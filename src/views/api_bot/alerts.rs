@@ -326,7 +326,7 @@ fn active_selection(s: &State) -> Option<AlertSelection> {
 pub fn detail(s: &State, k: &Kit) -> El {
     let Some(sel) = active_selection(s) else {
         return ui::empty_state(
-            "api-bot/detail-empty",
+            "api-bot/empty",
             EmptyKind::Detail,
             &icons::BOT,
             if s.api_bot.resolved.apis.is_empty() {

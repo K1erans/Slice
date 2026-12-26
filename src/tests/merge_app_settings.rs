@@ -1236,3 +1236,196 @@ fn server_apps_upgrade_picks_outdated_running_target_clears_cross_family_error_a
         Some("Finishing…")
     );
 }
+
+#[test]
+fn running_healthy_api_bot_row_exposes_stop_and_remove_with_confirmation_while_healthy_merge_row_does_not() {
+    use crate::views::settings::server_apps as page;
+    let mut rt = app();
+    rt.update(|s, _| page::scene_multi_app(s));
+    run(&mut rt, 0.2);
+
+    let merge_remove = "settings/server-apps/app/slice-merge-acme/remove";
+    let api_remove = "settings/server-apps/app/slice-api-acme/remove";
+    assert!(
+        rt.find(merge_remove).is_none(),
+        "healthy running Merge App keeps existing behavior (no remove button)"
+    );
+    assert_eq!(
+        text_at(&rt, api_remove).as_deref(),
+        Some("Stop and remove from server…"),
+        "running healthy API Bot App must remain removable"
+    );
+
+    // Clicking Stop and remove opens the confirmation dialog for the API Bot App.
+    rt.click(api_remove);
+    run(&mut rt, 0.1);
+    assert!(
+        rt.find("settings/server-apps/confirm-remove/confirm")
+            .is_some()
+    );
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|t| t.contains("Then it no longer polls APIs or files issues.")),
+        "{:?}",
+        texts(&rt)
+    );
+
+    // Cancel closes the confirmation dialog without removing.
+    rt.click("settings/server-apps/confirm-remove/cancel");
+    run(&mut rt, 0.1);
+    assert!(
+        rt.find("settings/server-apps/confirm-remove/confirm")
+            .is_none()
+    );
+    assert!(rt.state.settings_ui.server_apps.confirm_remove.is_none());
+
+    // Confirm closes the confirmation dialog and dispatches removal.
+    rt.click(api_remove);
+    run(&mut rt, 0.1);
+    rt.click("settings/server-apps/confirm-remove/confirm");
+    run(&mut rt, 0.1);
+    assert!(rt.state.settings_ui.server_apps.confirm_remove.is_none());
+}
+
+#[test]
+fn running_setup_on_either_family_is_never_hidden_by_finished_or_failed_setup_on_the_other() {
+    use crate::views::settings::server_apps as page;
+    let mut rt = app();
+    rt.update(|s, _| page::scene_multi_app(s));
+    run(&mut rt, 0.2);
+
+    let host = Host::parse("devbox").unwrap();
+
+    // 1. Finished/failed Merge setup + running API Bot setup => API Bot setup card is shown.
+    rt.update(|s, _| {
+        s.merge_apps.setup = Some(Setup {
+            owner: "acme".into(),
+            host: host.clone(),
+            step: Step::Failed("Earlier merge error.".into()),
+        });
+        s.api_apps.setup = Some(Setup {
+            owner: "acme".into(),
+            host: host.clone(),
+            step: Step::Creating {
+                url: "http://127.0.0.1:49152/api".into(),
+            },
+        });
+    });
+    run(&mut rt, 0.1);
+    assert!(
+        rt.find("settings/server-apps/step/creating").is_some(),
+        "running API Bot setup must win over failed Merge setup"
+    );
+    assert!(shows(&rt, "Creating the API Bot App for acme on GitHub"));
+
+    // 2. Clicking "Set up again" on the API Bot row clears a non-running Merge setup.
+    rt.update(|s, _| {
+        s.api_apps.setup = None;
+        s.merge_apps.setup = Some(Setup {
+            owner: "acme".into(),
+            host: host.clone(),
+            step: Step::Failed("Old merge failure.".into()),
+        });
+    });
+    run(&mut rt, 0.1);
+    assert!(rt.find("settings/server-apps/step/failed").is_some());
+    rt.click("settings/server-apps/app/slice-api-acme/again");
+    run(&mut rt, 0.1);
+    assert!(
+        rt.state.merge_apps.setup.is_none(),
+        "starting API Bot setup must clear stale non-running Merge setup"
+    );
+
+    // 3. Vice versa: failed API Bot setup + running Merge setup => Merge setup card is shown.
+    rt.update(|s, _| {
+        s.api_apps.setup = Some(Setup {
+            owner: "acme".into(),
+            host: host.clone(),
+            step: Step::Failed("Earlier API error.".into()),
+        });
+        s.merge_apps.setup = Some(Setup {
+            owner: "acme".into(),
+            host: host.clone(),
+            step: Step::Preparing,
+        });
+    });
+    run(&mut rt, 0.1);
+    assert!(
+        rt.find("settings/server-apps/step/preparing").is_some(),
+        "running Merge setup must win over failed API Bot setup"
+    );
+    assert!(shows(&rt, "Getting devbox ready"));
+
+    // 4. Clicking "Set up again" on the Merge row clears a non-running API Bot setup.
+    rt.update(|s, _| {
+        s.merge_apps.setup = None;
+        s.api_apps.setup = Some(Setup {
+            owner: "acme".into(),
+            host: host.clone(),
+            step: Step::Failed("Old API failure.".into()),
+        });
+    });
+    run(&mut rt, 0.1);
+    rt.click("settings/server-apps/app/slice-merge-acme/again");
+    run(&mut rt, 0.1);
+    assert!(
+        rt.state.api_apps.setup.is_none(),
+        "starting Merge setup must clear stale non-running API Bot setup"
+    );
+}
+
+#[test]
+fn pick_upgrade_target_prefers_current_running_app_over_outdated_stopped_peer() {
+    use crate::views::settings::server_apps::{self as page, AppKind};
+    let mut rt = app();
+    let host = Host::parse("devbox").unwrap();
+    let merge = set_up("acme", "slice-merge-acme", "devbox");
+    let api = set_up("acme", "slice-api-acme", "devbox");
+
+    // Case A: outdated+stopped Merge App alongside current+running API Bot App -> pick running API Bot.
+    let mut outdated_stopped_merge = status(&merge);
+    outdated_stopped_merge.version = "0.0.9".into();
+    outdated_stopped_merge.build = Some(slice_core::merge_app::Build {
+        number: 412,
+        sha: "abc1234".into(),
+    });
+    outdated_stopped_merge.service = Service::Stopped;
+
+    rt.update(|s, _| {
+        s.merge_apps.list = vec![merge.clone()];
+        s.api_apps.list = vec![api.clone()];
+        s.merge_apps
+            .status
+            .insert(merge.app.clone(), read(outdated_stopped_merge));
+        s.api_apps.status.insert(api.app.clone(), read(status(&api)));
+    });
+    assert_eq!(
+        page::pick_upgrade_target(&rt.state, &host),
+        Some((AppKind::ApiBot, api.app.clone())),
+        "must pick current+running API Bot so stopped Merge App stays stopped"
+    );
+
+    // Case B: current+running Merge App alongside outdated+stopped API Bot App -> pick running Merge App.
+    let mut outdated_stopped_api = status(&api);
+    outdated_stopped_api.version = "0.0.9".into();
+    outdated_stopped_api.build = Some(slice_core::merge_app::Build {
+        number: 412,
+        sha: "abc1234".into(),
+    });
+    outdated_stopped_api.service = Service::Stopped;
+
+    rt.update(|s, _| {
+        s.merge_apps
+            .status
+            .insert(merge.app.clone(), read(status(&merge)));
+        s.api_apps
+            .status
+            .insert(api.app.clone(), read(outdated_stopped_api));
+    });
+    assert_eq!(
+        page::pick_upgrade_target(&rt.state, &host),
+        Some((AppKind::Merge, merge.app.clone())),
+        "must pick current+running Merge App so stopped API Bot stays stopped"
+    );
+}

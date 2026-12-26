@@ -311,14 +311,31 @@ pub(crate) fn prefill(s: &mut State) {
     }
 }
 
+fn setup_running(setup: &Setup) -> bool {
+    matches!(
+        setup.step,
+        Step::Preparing | Step::Creating { .. } | Step::Deploying
+    )
+}
+
 fn start_setup(s: &mut State, kind: AppKind, owner: String, host: Host) {
     if any_busy(s) {
         return;
     }
     s.settings_ui.server_apps.setup_kind = kind;
     match kind {
-        AppKind::Merge => s.merge_apps.start_setup(owner, host),
-        AppKind::ApiBot => s.api_apps.start_setup(owner, host),
+        AppKind::Merge => {
+            if !s.api_apps.busy() {
+                s.api_apps.setup = None;
+            }
+            s.merge_apps.start_setup(owner, host);
+        }
+        AppKind::ApiBot => {
+            if !s.merge_apps.busy() {
+                s.merge_apps.setup = None;
+            }
+            s.api_apps.start_setup(owner, host);
+        }
     }
 }
 
@@ -332,8 +349,8 @@ fn create(s: &mut State) {
 }
 
 /// Picks which active App on `host` should drive a server-wide `slice-app` upgrade:
-/// prefer an outdated running App (so we never unexpectedly start a stopped peer or stumble on a broken peer),
-/// then any outdated App, then any running App, then any active App.
+/// prefer a running App (outdated running first, then current running) ahead of stopped Apps so upgrading a host
+/// never unexpectedly starts a stopped peer, then any outdated App, then any active App.
 pub(crate) fn pick_upgrade_target(s: &State, host: &Host) -> Option<(AppKind, AppName)> {
     let candidates = s
         .merge_apps
@@ -352,8 +369,8 @@ pub(crate) fn pick_upgrade_target(s: &State, host: &Host) -> Option<(AppKind, Ap
     for (kind, a) in candidates {
         let rank = match read_status(s, kind, &a.app) {
             Some(st) if outdated(st) && st.service == Service::Running => 0,
-            Some(st) if outdated(st) => 1,
-            Some(st) if st.service == Service::Running => 2,
+            Some(st) if st.service == Service::Running => 1,
+            Some(st) if outdated(st) => 2,
             _ => 3,
         };
         if best.as_ref().is_none_or(|(r, _, _)| rank < *r) {
@@ -814,8 +831,9 @@ fn app_row(s: &State, kind: AppKind, a: &SetUp, k: &Kit) -> El {
     }
 
     let finish = finish_install_button(s, kind, a, status, k, &key);
-    let remove = matches!(status_reading(s, kind, &a.app), Some(Reading::Failed(_)))
-        .then(|| remove_button(s, kind, a, k, &key));
+    let show_remove = kind == AppKind::ApiBot
+        || matches!(status_reading(s, kind, &a.app), Some(Reading::Failed(_)));
+    let remove = show_remove.then(|| remove_button(s, kind, a, k, &key));
 
     let controls = row()
         .flex_wrap()
@@ -1576,12 +1594,25 @@ pub(crate) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if let Some((kind, app)) = &s.settings_ui.server_apps.confirm_remove {
         confirm_remove(s, *kind, app, k, layer);
     }
-    let active_setup = s
-        .merge_apps
-        .setup
-        .as_ref()
-        .map(|setup| (AppKind::Merge, setup))
-        .or_else(|| s.api_apps.setup.as_ref().map(|setup| (AppKind::ApiBot, setup)));
+    let active_setup = [
+        s.merge_apps
+            .setup
+            .as_ref()
+            .map(|setup| (AppKind::Merge, setup)),
+        s.api_apps
+            .setup
+            .as_ref()
+            .map(|setup| (AppKind::ApiBot, setup)),
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|(kind, setup)| {
+        (
+            setup_running(setup),
+            *kind == s.settings_ui.server_apps.setup_kind,
+            *kind == AppKind::Merge,
+        )
+    });
     let setup = match active_setup {
         Some((kind, setup)) => vec![step(s, kind, setup, k)],
         None => form(s, k),

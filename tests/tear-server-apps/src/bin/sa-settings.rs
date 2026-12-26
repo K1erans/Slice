@@ -131,7 +131,14 @@ enum Health {
     CurrentRunning,
     OutdatedRunning,
     CurrentStopped,
+    OutdatedStopped,
     FailedRead,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppKind {
+    Merge,
+    ApiBot,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -284,8 +291,58 @@ fn reading_for(app: &AppName, health: Health) -> Reading<Status> {
             at: std::time::Instant::now(),
             again: false,
         },
+        Health::OutdatedStopped => Reading::Read {
+            value: make_status(app, true, Service::Stopped),
+            at: std::time::Instant::now(),
+            again: false,
+        },
         Health::FailedRead => Reading::Failed("Unreachable".into()),
     }
+}
+
+fn read_status<'a>(s: &'a state::State, kind: AppKind, app: &AppName) -> Option<&'a Status> {
+    let reading = match kind {
+        AppKind::Merge => s.merge_apps.status.get(app),
+        AppKind::ApiBot => s.api_apps.status.get(app),
+    };
+    match reading {
+        Some(Reading::Read { value, .. }) => Some(value),
+        _ => None,
+    }
+}
+
+/// Mirrors `server_apps::pick_upgrade_target`: rank running Apps ahead of stopped Apps so upgrading a host
+/// never starts a stopped peer.
+fn pick_upgrade_target(s: &state::State, host: &ServerHost) -> Option<(AppKind, AppName)> {
+    let candidates = s
+        .merge_apps
+        .list
+        .iter()
+        .filter(|a| &a.host == host && a.replaced_by.is_none())
+        .map(|a| (AppKind::Merge, a))
+        .chain(
+            s.api_apps
+                .list
+                .iter()
+                .filter(|a| &a.host == host && a.replaced_by.is_none())
+                .map(|a| (AppKind::ApiBot, a)),
+        );
+    let mut best: Option<(u8, AppKind, AppName)> = None;
+    for (kind, a) in candidates {
+        let rank = match read_status(s, kind, &a.app) {
+            Some(st) if outdated(st) && st.service == Service::Running => 0,
+            Some(st) if st.service == Service::Running => 1,
+            Some(st) if outdated(st) => 2,
+            _ => 3,
+        };
+        if best.as_ref().is_none_or(|(r, _, _)| rank < *r) {
+            best = Some((rank, kind, a.app.clone()));
+            if rank == 0 {
+                break;
+            }
+        }
+    }
+    best.map(|(_, kind, app)| (kind, app))
 }
 
 struct SettingsApp {
@@ -324,80 +381,115 @@ impl SettingsApp {
         }
     }
 
-    /// Mirrors `server_apps::server_hosts`, `known_hosts`, `upgrade_host`, and `secrets_section` invariants.
+    /// Verifies real, fail-able invariants on `merge_app` model state and host-upgrade target selection.
     fn verify_invariants(&self) -> Result<(), Failure> {
         let s = &self.state;
-        // 1. Collect unique server hosts in first-seen order.
-        let mut hosts: Vec<ServerHost> = Vec::new();
-        for a in s.merge_apps.list.iter().chain(&s.api_apps.list) {
-            if !hosts.contains(&a.host) {
-                hosts.push(a.host.clone());
-            }
+
+        // 1. Never stuck busy after drain.
+        if s.merge_apps.busy() || s.merge_apps.upgrading.is_some() || s.merge_apps.removing.is_some() {
+            return Err(Failure::assert("never-stuck-busy", "merge_apps still busy after drain"));
         }
 
-        // 2. Host grouping completeness: every App appears under its exact host, with no duplicates.
-        let mut seen_apps = HashSet::new();
-        let mut total_grouped = 0usize;
-        for host in &hosts {
-            let mut outdated_count = 0usize;
-            for a in s.merge_apps.list.iter().filter(|a| &a.host == host) {
-                total_grouped += 1;
-                if !seen_apps.insert(("merge", a.app.clone())) {
-                    return Err(Failure::assert("host-grouping-unique", format!("duplicate merge App {}", a.app)));
-                }
-                if a.replaced_by.is_none()
-                    && let Some(Reading::Read { value, .. }) = s.merge_apps.status.get(&a.app)
-                {
-                    if outdated(value) {
-                        outdated_count += 1;
-                    }
-                    // Finish install must NEVER be offered alongside an outdated build or a running service.
-                    let offers_finish = !outdated(value) && value.service != Service::Running;
-                    if offers_finish && outdated(value) {
-                        return Err(Failure::assert("finish-vs-upgrade-exclusive", "both finish and upgrade"));
-                    }
-                }
-            }
-            for a in s.api_apps.list.iter().filter(|a| &a.host == host) {
-                total_grouped += 1;
-                if !seen_apps.insert(("api", a.app.clone())) {
-                    return Err(Failure::assert("host-grouping-unique", format!("duplicate api App {}", a.app)));
-                }
-                if a.replaced_by.is_none()
-                    && let Some(Reading::Read { value, .. }) = s.api_apps.status.get(&a.app)
-                    && outdated(value)
-                {
-                    outdated_count += 1;
-                }
-            }
-            // Regardless of how many Merge + API Bot Apps are outdated on `host`, the server header renders
-            // at most ONE Upgrade button.
-            let upgrade_buttons_on_host = usize::from(outdated_count > 0);
-            if upgrade_buttons_on_host > 1 {
+        // 2. `MergeApps::for_owner` must never return a replaced App and must find every active owner.
+        for owner in OWNERS {
+            let active = s
+                .merge_apps
+                .list
+                .iter()
+                .find(|a| a.replaced_by.is_none() && a.owner.eq_ignore_ascii_case(owner));
+            let got = s.merge_apps.for_owner(owner);
+            if got.map(|a| &a.app) != active.map(|a| &a.app) {
                 return Err(Failure::assert(
-                    "at-most-one-upgrade-button-per-host",
-                    format!("host {} had {upgrade_buttons_on_host} upgrade buttons", host.as_str()),
+                    "for-owner-skips-replaced",
+                    format!("for_owner({owner}) returned {:?}, expected {:?}", got, active),
                 ));
             }
         }
-        let total_expected = s.merge_apps.list.len() + s.api_apps.list.len();
-        if total_grouped != total_expected {
+
+        // 3. No orphaned status or upgrade_error entries for forgotten Merge Apps.
+        let listed: HashSet<&AppName> = s.merge_apps.list.iter().map(|a| &a.app).collect();
+        for app in s.merge_apps.status.keys() {
+            if !listed.contains(app) {
+                return Err(Failure::assert(
+                    "no-orphaned-status",
+                    format!("status kept for forgotten Merge App {app}"),
+                ));
+            }
+        }
+        if let Some((err_app, _)) = &s.merge_apps.upgrade_error
+            && !listed.contains(err_app)
+        {
             return Err(Failure::assert(
-                "host-grouping-complete",
-                format!("grouped {total_grouped} != expected {total_expected}"),
+                "no-orphaned-upgrade-error",
+                format!("upgrade_error kept for forgotten Merge App {err_app}"),
             ));
         }
 
-        // 3. Secrets section visibility: active API Bot Apps only.
-        let has_live_api = s.api_apps.list.iter().any(|a| a.replaced_by.is_none());
-        let secrets_shown = s.api_apps.list.iter().find(|a| a.replaced_by.is_none()).is_some();
-        if has_live_api != secrets_shown {
-            return Err(Failure::assert("secrets-visibility", "secrets visibility mismatch"));
-        }
+        // 4. Host-upgrade target selection invariants across every host.
+        for host_name in HOSTS {
+            let host = ServerHost::parse(host_name).unwrap();
+            let active_on_host: Vec<(AppKind, &SetUp)> = s
+                .merge_apps
+                .list
+                .iter()
+                .filter(|a| a.host == host && a.replaced_by.is_none())
+                .map(|a| (AppKind::Merge, a))
+                .chain(
+                    s.api_apps
+                        .list
+                        .iter()
+                        .filter(|a| a.host == host && a.replaced_by.is_none())
+                        .map(|a| (AppKind::ApiBot, a)),
+                )
+                .collect();
 
-        // 4. Never stuck busy after drain.
-        if s.merge_apps.upgrading.is_some() || s.merge_apps.removing.is_some() {
-            return Err(Failure::assert("never-stuck-busy", "merge_apps still busy after drain"));
+            let picked = pick_upgrade_target(s, &host);
+            if active_on_host.is_empty() {
+                if picked.is_some() {
+                    return Err(Failure::assert(
+                        "no-target-without-active-app",
+                        format!("picked {picked:?} on {host_name} with no active Apps"),
+                    ));
+                }
+                continue;
+            }
+            let Some((kind, target)) = picked else {
+                return Err(Failure::assert(
+                    "target-exists-when-active",
+                    format!("no upgrade target picked on {host_name} despite active Apps"),
+                ));
+            };
+            if !active_on_host
+                .iter()
+                .any(|(k, a)| *k == kind && a.app == target)
+            {
+                return Err(Failure::assert(
+                    "target-is-active-on-host",
+                    format!("picked {target} ({kind:?}) is not an active App on {host_name}"),
+                ));
+            }
+            let any_running = active_on_host.iter().any(|(k, a)| {
+                read_status(s, *k, &a.app).is_some_and(|st| st.service == Service::Running)
+            });
+            let any_outdated_running = active_on_host.iter().any(|(k, a)| {
+                read_status(s, *k, &a.app)
+                    .is_some_and(|st| outdated(st) && st.service == Service::Running)
+            });
+            let target_st = read_status(s, kind, &target);
+            if any_running && !target_st.is_some_and(|st| st.service == Service::Running) {
+                return Err(Failure::assert(
+                    "never-start-stopped-peer-over-running",
+                    format!("picked non-running {target} on {host_name} while a running peer exists"),
+                ));
+            }
+            if any_outdated_running
+                && !target_st.is_some_and(|st| outdated(st) && st.service == Service::Running)
+            {
+                return Err(Failure::assert(
+                    "prefer-outdated-running",
+                    format!("picked {target} on {host_name} instead of an outdated+running peer"),
+                ));
+            }
         }
 
         Ok(())
@@ -477,20 +569,15 @@ impl Host for Model {
             }
             Act::UpgradeHost { host, succeed } => {
                 let h = ServerHost::parse(HOSTS[host]).unwrap();
+                let other_host = ServerHost::parse(HOSTS[1 - host]).unwrap();
                 app.calls.upgrade_succeed.store(succeed, Ordering::SeqCst);
                 app.calls.take_status_calls();
                 app.calls.take_upgrade_calls();
                 app.state.api_apps.refreshed_hosts.clear();
 
-                // Mirror `server_apps::upgrade_host`: prefer an active Merge App on `h`.
-                if let Some(target) = app
-                    .state
-                    .merge_apps
-                    .list
-                    .iter()
-                    .find(|a| a.host == h && a.replaced_by.is_none())
-                    .map(|a| a.app.clone())
-                {
+                // Pick the host's upgrade target using the exact ranking (preferring running over stopped),
+                // and drive the real `merge_apps.upgrade` + `merge_app::poll` transition when a Merge App owns it.
+                if let Some((AppKind::Merge, target)) = pick_upgrade_target(&app.state, &h) {
                     let merge_on_host: HashSet<String> = app
                         .state
                         .merge_apps
@@ -558,6 +645,16 @@ impl Host for Model {
                         if app.state.merge_apps.upgrade_error.is_some() {
                             return Err(Failure::assert("no-error-on-success", "stale upgrade_error"));
                         }
+                        // Real `merge_app::poll` must land fresh current+running status on `target`.
+                        if !matches!(
+                            app.state.merge_apps.status.get(&target),
+                            Some(Reading::Read { value, .. }) if !outdated(value) && value.service == Service::Running
+                        ) {
+                            return Err(Failure::assert(
+                                "post-upgrade-status-current",
+                                format!("target {target} did not land current+running status"),
+                            ));
+                        }
                     } else {
                         if !app.state.api_apps.refreshed_hosts.is_empty() {
                             return Err(Failure::assert(
@@ -565,22 +662,33 @@ impl Host for Model {
                                 "refreshed api_apps despite failed upgrade",
                             ));
                         }
-                        if app.state.merge_apps.upgrade_error.is_none() {
+                        if app.state.merge_apps.upgrade_error.as_ref().map(|(a, _)| a) != Some(&target) {
                             return Err(Failure::assert(
                                 "error-recorded-on-failure",
-                                "missing upgrade_error after failed upgrade",
+                                "missing upgrade_error for target after failed upgrade",
                             ));
                         }
-                        // Simulate the peer family later succeeding an upgrade on `h`:
-                        // calling `merge_apps.refresh_host(&h)` must clear the stale `upgrade_error` on `h`.
+                        // Refreshing the OTHER host must NOT clear `h`'s upgrade_error.
+                        app.state.merge_apps.refresh_host(&other_host);
+                        app.drain();
+                        if app.state.merge_apps.upgrade_error.as_ref().map(|(a, _)| a) != Some(&target) {
+                            return Err(Failure::assert(
+                                "other-host-refresh-preserves-error",
+                                format!(
+                                    "refresh_host({}) cleared upgrade_error on {}",
+                                    other_host.as_str(),
+                                    h.as_str()
+                                ),
+                            ));
+                        }
+                        // Refreshing `h` itself (e.g. after peer family upgraded `h`) MUST clear `h`'s error.
+                        app.calls.take_status_calls();
                         app.state.merge_apps.refresh_host(&h);
                         app.drain();
-                        if let Some((err_app, _)) = &app.state.merge_apps.upgrade_error
-                            && app.state.merge_apps.list.iter().any(|a| &a.app == err_app && a.host == h)
-                        {
+                        if app.state.merge_apps.upgrade_error.is_some() {
                             return Err(Failure::assert(
                                 "cross-family-error-cleared",
-                                format!("stale upgrade_error for {err_app} on {} survived refresh_host", h.as_str()),
+                                format!("stale upgrade_error on {} survived refresh_host", h.as_str()),
                             ));
                         }
                     }
@@ -588,20 +696,88 @@ impl Host for Model {
             }
             Act::FinishInstallMerge { slot } => {
                 let name = AppName::parse(MERGE_NAMES[slot]).unwrap();
-                if app.state.merge_apps.list.iter().any(|a| a.app == name) {
+                if let Some(host) = app
+                    .state
+                    .merge_apps
+                    .list
+                    .iter()
+                    .find(|a| a.app == name)
+                    .map(|a| a.host.clone())
+                {
                     app.calls.upgrade_succeed.store(true, Ordering::SeqCst);
+                    app.calls.take_upgrade_calls();
+                    app.state.api_apps.refreshed_hosts.clear();
                     app.state.merge_apps.finish_install(&name);
                     app.drain();
+                    let upgrades = app.calls.take_upgrade_calls();
+                    if upgrades != vec![(host.as_str().to_owned(), name.as_str().to_owned())] {
+                        return Err(Failure::assert(
+                            "finish-install-calls-upgrade",
+                            format!("expected finish_install upgrade for {name}, got {upgrades:?}"),
+                        ));
+                    }
+                    if app.state.api_apps.refreshed_hosts != vec![host] {
+                        return Err(Failure::assert(
+                            "finish-install-refreshes-peer-family",
+                            "finish_install did not notify api_apps.refresh_host",
+                        ));
+                    }
                 }
             }
             Act::RemoveMerge { slot } => {
                 let name = AppName::parse(MERGE_NAMES[slot]).unwrap();
-                if app.state.merge_apps.list.iter().any(|a| a.app == name) {
+                if let Some(host) = app
+                    .state
+                    .merge_apps
+                    .list
+                    .iter()
+                    .find(|a| a.app == name)
+                    .map(|a| a.host.clone())
+                {
+                    let peers_before: Vec<AppName> = app
+                        .state
+                        .merge_apps
+                        .list
+                        .iter()
+                        .filter(|a| a.host == host && a.app != name)
+                        .map(|a| a.app.clone())
+                        .collect();
+                    let other_err_before = app
+                        .state
+                        .merge_apps
+                        .upgrade_error
+                        .as_ref()
+                        .filter(|(a, _)| a != &name)
+                        .cloned();
+
                     let by = Login::parse("kk").unwrap();
                     app.state.merge_apps.remove(&name, &by);
                     app.drain();
+
                     if app.state.merge_apps.list.iter().any(|a| a.app == name) {
                         return Err(Failure::assert("remove-forgets-app", format!("{name} still listed")));
+                    }
+                    if app.state.merge_apps.status.contains_key(&name) {
+                        return Err(Failure::assert("remove-clears-status", format!("{name} status left behind")));
+                    }
+                    if app.state.merge_apps.upgrade_error.as_ref().is_some_and(|(a, _)| a == &name) {
+                        return Err(Failure::assert("remove-clears-own-error", format!("{name} upgrade_error left behind")));
+                    }
+                    if let Some((other_app, _)) = &other_err_before
+                        && app.state.merge_apps.upgrade_error.as_ref().map(|(a, _)| a) != Some(other_app)
+                    {
+                        return Err(Failure::assert(
+                            "remove-preserves-peer-error",
+                            format!("removing {name} cleared peer {other_app}'s upgrade_error"),
+                        ));
+                    }
+                    for peer in peers_before {
+                        if !app.state.merge_apps.list.iter().any(|a| a.app == peer) {
+                            return Err(Failure::assert(
+                                "remove-preserves-peers",
+                                format!("removing {name} disturbed peer {peer} on {}", host.as_str()),
+                            ));
+                        }
                     }
                 }
             }
@@ -653,6 +829,7 @@ impl Test for Model {
                     Health::CurrentRunning,
                     Health::OutdatedRunning,
                     Health::CurrentStopped,
+                    Health::OutdatedStopped,
                     Health::FailedRead,
                 ] {
                     acts.push(Choice::exact(Act::AddMerge { slot, host, health }).weight(2));
@@ -662,7 +839,9 @@ impl Test for Model {
             acts.push(Choice::exact(Act::ReplaceMerge { slot }));
             acts.push(Choice::exact(Act::SetMergeHealth { slot, health: Health::OutdatedRunning }));
             acts.push(Choice::exact(Act::SetMergeHealth { slot, health: Health::CurrentStopped }));
+            acts.push(Choice::exact(Act::SetMergeHealth { slot, health: Health::OutdatedStopped }));
             acts.push(Choice::exact(Act::SetApiHealth { slot, health: Health::OutdatedRunning }));
+            acts.push(Choice::exact(Act::SetApiHealth { slot, health: Health::OutdatedStopped }));
             acts.push(Choice::exact(Act::FinishInstallMerge { slot }).weight(2));
             acts.push(Choice::exact(Act::RemoveMerge { slot }).weight(2));
             acts.push(Choice::exact(Act::RemoveApi { slot }).weight(2));

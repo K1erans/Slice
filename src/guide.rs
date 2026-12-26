@@ -18,6 +18,7 @@ pub mod noise;
 pub mod prefs;
 pub mod prompt;
 pub mod send;
+pub mod tests_mode;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -810,9 +811,11 @@ impl Review {
 }
 
 /// Where test files go (`--tests`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TestsMode {
     /// One folded "Tests" card at the end (default).
+    #[default]
     Last,
     /// Left out of the guide.
     Hide,

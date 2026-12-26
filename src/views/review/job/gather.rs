@@ -8,7 +8,7 @@ use slice_core::harness::Harness;
 
 use super::{Gathered, HERE, Owned, Runner};
 use crate::guide::send::{self, Inputs, Outgoing, Subject};
-use crate::guide::{ReviewTarget, doors, format};
+use crate::guide::{ReviewTarget, TestsMode, doors, format};
 use crate::jobs::{self, Revision, Store};
 use crate::local::{Entry, Location, Target};
 use crate::state::*;
@@ -28,6 +28,7 @@ struct Ask {
     pr: Option<(Owned, Vec<FileDiff>)>,
     read_plan: bool,
     instructions: String,
+    tests: TestsMode,
     runner: Runner,
     store: Option<Store>,
 }
@@ -166,6 +167,7 @@ pub(super) fn begin_gathering(
         instructions: instructions
             .map(str::to_owned)
             .unwrap_or_else(|| s.settings.guide.instructions.clone()),
+        tests: s.settings.guide.tests,
         runner: runner.clone(),
         store,
     };
@@ -180,6 +182,7 @@ pub(super) fn gather_pr(
     change: PrChange,
     read_plan: bool,
     instructions: String,
+    tests: TestsMode,
     runner: Runner,
     store: Option<Store>,
 ) -> Result<Gathered, String> {
@@ -197,6 +200,7 @@ pub(super) fn gather_pr(
         pr: Some(change.subject()),
         read_plan,
         instructions,
+        tests,
         runner,
         store,
     })
@@ -285,9 +289,23 @@ fn gather(ask: Ask) -> Result<Gathered, String> {
     };
     let paths: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
     let context = backend.context(&ask.root, &ask.branch, &paths, ask.read_plan)?;
-    let outgoing = prepare(&subject, &files, &context, &ask.instructions, &ask.runner);
+    let outgoing = prepare(
+        &subject,
+        &files,
+        &context,
+        &ask.instructions,
+        ask.tests,
+        &ask.runner,
+    );
     let key = key_of(&outgoing);
-    let change_key = change_key(&subject, &files, &context, &ask.instructions, &ask.runner);
+    let change_key = change_key(
+        &subject,
+        &files,
+        &context,
+        &ask.instructions,
+        ask.tests,
+        &ask.runner,
+    );
     let (cached, cached_key) = ask
         .store
         .as_ref()
@@ -325,6 +343,7 @@ pub(super) fn prepare(
     files: &[FileDiff],
     context: &RepoContext,
     instructions: &str,
+    tests: TestsMode,
     runner: &Runner,
 ) -> Outgoing {
     let subject = match subject {
@@ -351,6 +370,7 @@ pub(super) fn prepare(
         files,
         context,
         instructions,
+        tests,
         harness: runner.harness,
         model: runner.model.as_deref(),
         effort: runner.effort.as_deref(),
@@ -375,6 +395,7 @@ fn change_key(
     files: &[FileDiff],
     context: &RepoContext,
     instructions: &str,
+    tests: TestsMode,
     runner: &Runner,
 ) -> String {
     let mut subject = subject.clone();
@@ -383,7 +404,7 @@ fn change_key(
     };
     title.clear();
     body.clear();
-    key_of(&prepare(&subject, files, context, instructions, runner))
+    key_of(&prepare(&subject, files, context, instructions, tests, runner))
 }
 
 /// The local changes' revision: what the patch says, so the same edits are the same guide.
@@ -409,11 +430,13 @@ pub(super) fn refreshed(s: &State, gathered: &Gathered) -> Option<Gathered> {
         .instructions
         .as_deref()
         .unwrap_or(&s.settings.guide.instructions);
+    let tests = s.settings.guide.tests;
     let o = &gathered.outgoing;
     if o.harness == runner.harness
         && o.model == runner.model
         && o.effort == runner.effort
         && o.place == runner.place
+        && o.tests == tests
         && gathered.instructions == instructions
     {
         return None;
@@ -423,6 +446,7 @@ pub(super) fn refreshed(s: &State, gathered: &Gathered) -> Option<Gathered> {
         &gathered.files,
         &gathered.context,
         instructions,
+        tests,
         runner,
     );
     Some(Gathered {
@@ -438,6 +462,7 @@ pub(super) fn refreshed(s: &State, gathered: &Gathered) -> Option<Gathered> {
             &gathered.files,
             &gathered.context,
             instructions,
+            tests,
             runner,
         ),
         cached_key: None,
@@ -464,7 +489,7 @@ pub(super) fn empty_gathered() -> Gathered {
     let subject = Owned::LocalChanges {
         branch: String::new(),
     };
-    let outgoing = prepare(&subject, &[], &context, "", &runner);
+    let outgoing = prepare(&subject, &[], &context, "", TestsMode::Last, &runner);
     Gathered {
         files: Vec::new(),
         revision: Revision::LocalChanges {
@@ -505,6 +530,7 @@ mod tests {
             pr: None,
             read_plan: false,
             instructions: String::new(),
+            tests: TestsMode::Last,
             runner: Runner {
                 harness: Harness::Claude,
                 model: None,

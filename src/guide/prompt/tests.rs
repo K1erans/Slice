@@ -2,6 +2,7 @@
 use slice_core::context::{Plan, RepoContext};
 use slice_core::harness::Harness;
 
+use crate::guide::TestsMode;
 use crate::guide::send::{Changed, Inputs, Outgoing, Subject, prepare};
 use crate::state::FileDiff;
 
@@ -44,6 +45,7 @@ fn send(
         files,
         context,
         instructions,
+        tests: TestsMode::Last,
         harness: Harness::Claude,
         model: Some("sonnet"),
         effort: None,
@@ -456,5 +458,38 @@ fn guide_outgoing_names_where_and_how_it_runs() {
     assert_eq!(out.harness, Harness::Claude);
     assert_eq!(out.model.as_deref(), Some("sonnet"));
     assert_eq!(out.effort, None);
+    assert_eq!(out.tests, TestsMode::Last);
     assert_eq!(out.place, "This computer");
+}
+
+#[test]
+fn guide_tests_mode_selects_the_matching_instruction() {
+    let files = [diff("src/a.rs", 2, 0)];
+    let ctx = context();
+    let run = |tests| {
+        prepare(Inputs {
+            subject: Subject::LocalChanges { branch: "feature" },
+            files: &files,
+            context: &ctx,
+            instructions: "",
+            tests,
+            harness: Harness::Claude,
+            model: Some("sonnet"),
+            effort: None,
+            place: "This computer",
+        })
+    };
+    let last = run(TestsMode::Last);
+    let hide = run(TestsMode::Hide);
+    let inline = run(TestsMode::Inline);
+
+    assert!(last.prompt.contains("The reviewer reads tests separately, after the guide."));
+    assert!(!last.prompt.contains("The reviewer does not review tests."));
+
+    assert!(hide.prompt.contains("The reviewer does not review tests."));
+    assert!(!hide.prompt.contains("The reviewer reads tests separately, after the guide."));
+
+    assert!(!inline.prompt.contains("The reviewer reads tests separately, after the guide."));
+    assert!(!inline.prompt.contains("The reviewer does not review tests."));
+    assert!(!inline.prompt.contains("Put every test file"));
 }

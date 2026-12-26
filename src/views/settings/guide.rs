@@ -13,7 +13,7 @@ use rune_kit::{
 };
 use slice_core::harness::Harness;
 
-use super::{group, later_badge, page_title, setting_block, setting_block_ext, setting_row, setting_row_later, switch};
+use super::{group, page_title, setting_block, setting_row, setting_row_later, switch};
 use crate::guide::prefs::{self, CLAUDE_EFFORTS, CODEX_EFFORTS};
 use crate::guide::{GuideSettings, HarnessChoice, TestsMode};
 use crate::jev::KeyStore;
@@ -222,26 +222,27 @@ fn instructions_row(s: &State, k: &Kit) -> El {
 }
 
 fn tests_group(s: &State, k: &Kit) -> El {
-    // Kit radios (arrow keys, focus, disabled state) in place of hand-rolled cards.
-    let mut cards = RadioGroup::new().surface(RadioSurface::Layer1).disabled(true);
+    let mut cards = RadioGroup::new().surface(RadioSurface::Layer1);
     for &(mode, slug, title, desc) in TESTS {
         cards = cards.item(
             RadioItem::new(format!("{title}  ·  --tests {slug}"), s.settings.guide.tests == mode)
                 .description(desc)
-                .on_select(move |s: &mut State| s.settings.guide.tests = mode),
+                .on_select(move |s: &mut State| {
+                    s.settings.guide.tests = mode;
+                    save(s);
+                }),
         );
     }
     let cards = cards.build(k).label("Where test files go").key("settings/guide/tests");
     group(
         "settings/guide/tests-group",
         "Tests",
-        vec![setting_block_ext(
+        vec![setting_block(
             "settings/guide/tests-row",
             "Where test files go",
             Some("--tests"),
             Some("Test helpers (fakes, mocks, harnesses, testing/ folders) count as tests."),
             cards,
-            Some(later_badge(k)),
         )],
     )
 }

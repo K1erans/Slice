@@ -11,7 +11,7 @@ use super::gather::{content_hash, key_of, prepare};
 use super::{
     Blocked, Gathered, HERE, Owned, Phase, Runner, Running, Session, engine_label, explain,
 };
-use crate::guide::{RealGuide, ReviewTarget, doors};
+use crate::guide::{RealGuide, ReviewTarget, TestsMode, doors};
 use crate::jobs::Revision;
 use crate::remote::Host;
 use crate::state::*;
@@ -32,7 +32,14 @@ fn scene_gathered(s: &State, runner: &Runner) -> Gathered {
         branch: s.branch().name.clone(),
     };
     let instructions = String::new();
-    let outgoing = prepare(&subject, &files, &context, &instructions, runner);
+    let outgoing = prepare(
+        &subject,
+        &files,
+        &context,
+        &instructions,
+        TestsMode::Last,
+        runner,
+    );
     Gathered {
         revision: Revision::LocalChanges {
             hash: content_hash(&files),

@@ -72,64 +72,7 @@ pub fn is_default_generated(path: &str) -> bool {
     GENERATED_NAMES.contains(&name) || GENERATED_SUFFIXES.iter().any(|s| name.len() > s.len() && name.ends_with(s))
 }
 
-const CODE_EXT: &[&str] = &[
-    "js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "rb", "py", "go", "rs", "java", "kt", "kts", "swift", "cs",
-    "fs", "ex", "exs", "php", "scala", "dart", "groovy", "clj", "cljs", "cljc", "lua", "erl", "hs", "ml", "jl", "r",
-    "c", "cc", "cpp", "h", "hpp", "m", "mm", "vue", "svelte",
-];
-
-fn is_code_ext(ext: &str) -> bool {
-    CODE_EXT.contains(&ext.to_ascii_lowercase().as_str())
-}
-
-const TEST_FOLDERS: &[&str] = &[
-    "__tests__", "__snapshots__", "__fixtures__", "__mocks__", "test", "tests", "spec", "e2e", "fixtures", "testdata",
-    "testfixtures",
-];
-
-fn is_test_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".snap") && lower.len() > 5 {
-        return true;
-    }
-    if lower == "conftest.py" || lower == "tests.py" || (lower.starts_with("test_") && lower.ends_with(".py")) {
-        return true;
-    }
-    if !lower.starts_with('.') && lower.contains(".stories.") {
-        return true;
-    }
-    let parts: Vec<&str> = lower.split('.').collect();
-    if parts.len() >= 3 && !lower.starts_with('.') {
-        let ext = parts[parts.len() - 1];
-        let marker = parts[parts.len() - 2];
-        if is_code_ext(ext) && ["test", "spec", "cy", "e2e", "test-d"].contains(&marker) {
-            return true;
-        }
-    }
-    if parts.len() >= 2 && is_code_ext(parts[parts.len() - 1]) {
-        let stem = &lower[..lower.len() - parts[parts.len() - 1].len() - 1];
-        if stem.len() > 5 && stem.ends_with("_test") {
-            return true;
-        }
-    }
-    false
-}
-
-/// Is the path a test, by its name or a test folder above it?
-pub fn is_test_path(path: &str) -> bool {
-    let mut segments: Vec<&str> = path.split('/').collect();
-    let name = segments.pop().unwrap_or("");
-    if is_test_name(name) {
-        return true;
-    }
-    segments.iter().enumerate().any(|(i, seg)| {
-        let lower = seg.to_ascii_lowercase();
-        TEST_FOLDERS.contains(&lower.as_str())
-            || lower.ends_with(".tests") && lower.len() > 6
-            || lower.ends_with(".unittests") && lower.len() > 10
-            || (i > 0 && segments[i - 1] == "src" && seg.len() > 4 && seg.ends_with("Test") && seg.starts_with(|c: char| c.is_ascii_lowercase()))
-    })
-}
+pub use crate::guide::tests_mode::is_test_path;
 
 /// Is the path documentation, by its extension, its name or a docs folder above it?
 pub fn is_docs_path(path: &str) -> bool {

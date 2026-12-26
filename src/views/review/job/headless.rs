@@ -9,7 +9,7 @@ use slice_core::job::{JobError, JobErrorKind, JobOutput, JobRequest, Policy};
 
 use super::gather::{PrChange, gather_pr};
 use super::{Gathered, LIMIT_SECS, Owned, Runner, explain, tools_runner, unix_now};
-use crate::guide::{DoorKind, Guide, format};
+use crate::guide::{DoorKind, Guide, TestsMode, format};
 use crate::jobs::{JobKind, JobRecord, JobStatus, Store, Trigger};
 use crate::local::{Backend, Location};
 
@@ -18,9 +18,10 @@ pub(crate) struct Inputs {
     /// The connected inbox's checkout.
     pub location: Location,
     pub change: PrChange,
-    /// The guide settings: read the coding tool's plan, and the standing instructions.
+    /// The guide settings: read the coding tool's plan, standing instructions and test placement.
     pub read_plan: bool,
     pub instructions: String,
+    pub tests: TestsMode,
     pub runner: Runner,
     /// This computer's harness tools.
     pub tools: harness::Tools,
@@ -72,11 +73,16 @@ pub(super) fn parse(g: &Gathered, result: Result<JobOutput, JobError>) -> Result
         .cloned()
         .collect();
     result.and_then(|out| {
-        format::parse(out.structured.as_ref(), &out.text, &valid, &o.skipped).map_err(|message| {
-            JobError {
-                kind: JobErrorKind::InvalidOutput,
-                message,
-            }
+        format::parse(
+            out.structured.as_ref(),
+            &out.text,
+            &valid,
+            &o.skipped,
+            o.tests,
+        )
+        .map_err(|message| JobError {
+            kind: JobErrorKind::InvalidOutput,
+            message,
         })
     })
 }
@@ -146,6 +152,7 @@ pub(crate) fn guide(
         i.change,
         i.read_plan,
         i.instructions,
+        i.tests,
         i.runner,
         i.store.clone(),
     )
@@ -234,6 +241,7 @@ pub(crate) fn tools_setup(i: Inputs, sensitive: Vec<String>) -> Result<crate::ai
         i.change,
         i.read_plan,
         i.instructions,
+        i.tests,
         i.runner,
         i.store.clone(),
     )?;

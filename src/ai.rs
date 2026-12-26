@@ -258,6 +258,7 @@ pub fn prepare(setup: &Setup, tool: Tool, rules: &[String]) -> Plan {
             files: &setup.files,
             context: &setup.context,
             instructions: &instructions,
+            tests: crate::guide::TestsMode::Last,
             harness: setup.runner.harness,
             model: setup.runner.model.as_deref(),
             effort: setup.runner.effort.as_deref(),

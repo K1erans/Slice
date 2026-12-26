@@ -1315,3 +1315,96 @@ fn regenerate_sends_the_typed_instructions() {
         "ZZZ-MIGRATION-FIRST"
     );
 }
+
+#[test]
+fn test_placement_changes_prompt_separates_tests_and_splits_the_cache() {
+    let repo = Repo::new();
+    fs::write(repo.root.join("src.rs"), "fn a() {}\n").unwrap();
+    fs::create_dir_all(repo.root.join("tests")).unwrap();
+    fs::write(repo.root.join("tests/a_test.rs"), "fn t() {}\n").unwrap();
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-m", "base"]);
+    fs::write(repo.root.join("src.rs"), "fn a() { retry(); }\n").unwrap();
+    fs::write(repo.root.join("tests/a_test.rs"), "fn t() { assert!(true); }\n").unwrap();
+
+    let answer = json!({
+        "title": "Add retry",
+        "intent": "Retries once.",
+        "sections": [
+            {
+                "title": "Retry logic",
+                "overview": "Retries on transient failure.",
+                "diffs": [{ "file": "src.rs", "summary": "Adds retry." }],
+                "door": { "kind": "two-way", "reason": "Easy to undo.", "blastRadius": "Small", "ramifications": "" }
+            },
+            {
+                "title": "Tests",
+                "overview": "Before: unchecked. After: retry test passes.",
+                "diffs": [{ "file": "tests/a_test.rs", "summary": "Covers retry." }],
+                "door": { "kind": "two-way", "reason": "Test only.", "blastRadius": "Minimal", "ramifications": "" }
+            }
+        ],
+        "unplacedFiles": []
+    });
+    let fake = Fake::new(&answer);
+    let mut rt = open_with(&repo, &fake);
+
+    // 1. Default (Last): summary card refreshes when setting changes, and Last puts tests in the Tests card.
+    idle_card(&mut rt);
+    assert_eq!(card(&rt.state).outgoing.tests, crate::guide::TestsMode::Last);
+    assert!(card(&rt.state).outgoing.prompt.contains("The reviewer reads tests separately"));
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "last guide", job::ready_shown);
+    let g = rt.state.review.as_ref().unwrap().guide.as_ref().unwrap();
+    assert_eq!(g.sections.len(), 1);
+    assert_eq!(g.tests.len(), 1);
+    assert_eq!(g.tests[0].file, "tests/a_test.rs");
+    assert_eq!(g.tests_overview, "Before: unchecked. After: retry test passes.");
+    assert_eq!(fake.runs(), 1);
+
+    // 2. Switching to Hide changes the cache key and prompt, and drops tests from the guide.
+    rt.update(|s, tx| {
+        s.settings.guide.tests = crate::guide::TestsMode::Hide;
+        s.review_ui.real = None;
+        s.review = None;
+        job::open(s, ReviewTarget::LocalChanges, tx);
+    });
+    wait(&mut rt, "hide card", |s| phase_is(s, |p| matches!(p, Phase::Idle(_))));
+    assert!(card(&rt.state).outgoing.prompt.contains("The reviewer does not review tests."));
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "hide guide", job::ready_shown);
+    let g = rt.state.review.as_ref().unwrap().guide.as_ref().unwrap();
+    assert_eq!(g.sections.len(), 1);
+    assert!(g.tests.is_empty());
+    assert!(g.unplaced.is_empty());
+    assert_eq!(fake.runs(), 2);
+
+    // 3. Reopening Hide hits the cache; switching to Inline misses the cache and refreshes
+    // an open Idle card in place, then keeps the Tests chapter inline.
+    rt.update(|s, tx| {
+        s.review_ui.real = None;
+        s.review = None;
+        job::open(s, ReviewTarget::LocalChanges, tx);
+    });
+    wait(&mut rt, "reopened cached hide", job::ready_shown);
+    assert_eq!(fake.runs(), 2, "Hide guide was cached");
+
+    rt.update(|s, tx| {
+        s.review_ui.real = None;
+        s.review = None;
+        s.settings.guide.tests = crate::guide::TestsMode::Last;
+        job::open(s, ReviewTarget::LocalChanges, tx);
+    });
+    wait(&mut rt, "last idle card", |s| phase_is(s, |p| matches!(p, Phase::Idle(_))));
+    assert!(card(&rt.state).outgoing.prompt.contains("The reviewer reads tests separately"));
+    rt.update(|s, _| s.settings.guide.tests = crate::guide::TestsMode::Inline);
+    rt.frame(0.05);
+    assert_eq!(card(&rt.state).outgoing.tests, crate::guide::TestsMode::Inline);
+    assert!(!card(&rt.state).outgoing.prompt.contains("Put every test file"));
+    click(&mut rt, "review/guide/generate");
+    wait(&mut rt, "inline guide", job::ready_shown);
+    let g = rt.state.review.as_ref().unwrap().guide.as_ref().unwrap();
+    assert_eq!(g.sections.len(), 2);
+    assert!(g.tests.is_empty());
+    assert_eq!(fake.runs(), 3);
+}

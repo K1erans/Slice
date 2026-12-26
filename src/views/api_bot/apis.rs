@@ -11,7 +11,7 @@ use slice_core::api_bot::{ApiEntry, ApiSource, Origin, ResolvedApi, to_yaml};
 use super::{editor::ApiEditor, primary_btn, viewer_login};
 use crate::icons;
 use crate::local::Location;
-use crate::state::{SettingsTab, State};
+use crate::state::State;
 use crate::theme::{colors, size, ty};
 use crate::ui::{self, EmptyKind};
 
@@ -547,7 +547,10 @@ fn api_detail_card(s: &State, api: &ResolvedApi, k: &Kit) -> El {
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut State| {
-                            crate::views::settings::open(s, SettingsTab::ApiApp);
+                            crate::views::settings::open_server_apps(
+                                s,
+                                crate::views::settings::server_apps::AppKind::ApiBot,
+                            );
                         })
                         .build(k),
                 ),

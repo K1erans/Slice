@@ -29,7 +29,7 @@ fn app() -> Runtime<State> {
 }
 
 fn open(rt: &mut Runtime<State>) {
-    rt.update(|s, _| crate::views::settings::open(s, SettingsTab::MergeApp));
+    rt.update(|s, _| crate::views::settings::open(s, SettingsTab::ServerApps));
     run(rt, 0.2);
 }
 
@@ -94,7 +94,7 @@ fn with_setup(rt: &mut Runtime<State>, step: Step) {
 }
 
 fn field(rt: &Runtime<State>) -> (String, String) {
-    let ui = &rt.state.settings_ui.merge_app;
+    let ui = &rt.state.settings_ui.server_apps;
     (ui.owner.text.clone(), ui.host.text.clone())
 }
 
@@ -106,12 +106,12 @@ fn with_no_app_the_page_says_so_and_offers_the_form() {
     let mut rt = app();
     open(&mut rt);
     assert!(
-        rt.find("settings/merge-app/empty").is_some(),
+        rt.find("settings/server-apps/empty").is_some(),
         "{:?}",
         texts(&rt)
     );
-    assert!(rt.find("settings/merge-app/owner").is_some());
-    assert!(rt.find("settings/merge-app/create").is_some());
+    assert!(rt.find("settings/server-apps/owner").is_some());
+    assert!(rt.find("settings/server-apps/create").is_some());
     assert_eq!(
         field(&rt),
         (String::new(), String::new()),
@@ -138,8 +138,8 @@ fn fields_typed_by_hand_survive_leaving_and_opening_the_page() {
         "an empty server takes the known one"
     );
     rt.update(|s, _| {
-        s.settings_ui.merge_app.owner = TextEdit::new("someone-else");
-        s.settings_ui.merge_app.host = TextEdit::new("other-box");
+        s.settings_ui.server_apps.owner = TextEdit::new("someone-else");
+        s.settings_ui.server_apps.host = TextEdit::new("other-box");
     });
     rt.update(|s, _| crate::views::settings::open(s, SettingsTab::Git));
     run(&mut rt, 0.2);
@@ -167,7 +167,7 @@ fn servers_of_remote_repositories_are_offered_once_each_and_fill_the_field() {
     });
     open(&mut rt);
     let choices: Vec<String> = (0..6)
-        .filter_map(|i| text_at(&rt, &format!("settings/merge-app/host-choice/{i}")))
+        .filter_map(|i| text_at(&rt, &format!("settings/server-apps/host-choice/{i}")))
         .collect();
     assert_eq!(
         choices,
@@ -179,7 +179,7 @@ fn servers_of_remote_repositories_are_offered_once_each_and_fill_the_field() {
         "build-01",
         "an empty server takes the first one"
     );
-    rt.click("settings/merge-app/host-choice/1");
+    rt.click("settings/server-apps/host-choice/1");
     run(&mut rt, 0.1);
     assert_eq!(field(&rt).1, "devbox");
 }
@@ -199,15 +199,15 @@ fn many_servers_offer_at_most_six_choices() {
         }
     });
     open(&mut rt);
-    assert!(rt.find("settings/merge-app/host-choice/5").is_some());
-    assert!(rt.find("settings/merge-app/host-choice/6").is_none());
+    assert!(rt.find("settings/server-apps/host-choice/5").is_some());
+    assert!(rt.find("settings/server-apps/host-choice/6").is_none());
 }
 
 #[test]
 fn a_bad_server_or_owner_says_why_and_create_does_nothing() {
     let mut rt = app();
     open(&mut rt);
-    rt.click("settings/merge-app/host");
+    rt.click("settings/server-apps/host");
     run(&mut rt, 0.1);
     type_text(&mut rt, "dev box");
     assert!(
@@ -215,27 +215,27 @@ fn a_bad_server_or_owner_says_why_and_create_does_nothing() {
         "{:?}",
         texts(&rt)
     );
-    rt.update(|s, _| s.settings_ui.merge_app.host = TextEdit::new("h".repeat(300)));
+    rt.update(|s, _| s.settings_ui.server_apps.host = TextEdit::new("h".repeat(300)));
     run(&mut rt, 0.1);
     assert!(shows(&rt, "A host can't be longer than 255 characters."));
-    rt.update(|s, _| s.settings_ui.merge_app.host = TextEdit::new("-oProxyCommand=x"));
+    rt.update(|s, _| s.settings_ui.server_apps.host = TextEdit::new("-oProxyCommand=x"));
     run(&mut rt, 0.1);
     assert!(shows(&rt, "A host can't start with “-”."));
 
-    rt.click("settings/merge-app/owner");
+    rt.click("settings/server-apps/owner");
     run(&mut rt, 0.1);
     type_text(&mut rt, "-acme");
     let owner_error = "A GitHub account name has only letters, digits, - and _, at most 39.";
     assert!(shows(&rt, owner_error));
-    rt.update(|s, _| s.settings_ui.merge_app.owner = TextEdit::new("a".repeat(40)));
+    rt.update(|s, _| s.settings_ui.server_apps.owner = TextEdit::new("a".repeat(40)));
     run(&mut rt, 0.1);
     assert!(shows(&rt, owner_error), "too long");
-    rt.update(|s, _| s.settings_ui.merge_app.owner = TextEdit::new("acme/slice"));
+    rt.update(|s, _| s.settings_ui.server_apps.owner = TextEdit::new("acme/slice"));
     run(&mut rt, 0.1);
     assert!(shows(&rt, owner_error), "a repository isn't an owner");
 
     // Pressing Create with a bad field starts nothing (the model would panic until lane M lands; it stays untouched).
-    rt.click("settings/merge-app/create");
+    rt.click("settings/server-apps/create");
     run(&mut rt, 0.1);
     assert!(rt.state.merge_apps.setup.is_none());
 }
@@ -245,15 +245,15 @@ fn empty_and_space_only_fields_show_no_error_and_create_does_nothing() {
     let mut rt = app();
     open(&mut rt);
     rt.update(|s, _| {
-        s.settings_ui.merge_app.owner = TextEdit::new("   ");
-        s.settings_ui.merge_app.host = TextEdit::new("");
+        s.settings_ui.server_apps.owner = TextEdit::new("   ");
+        s.settings_ui.server_apps.host = TextEdit::new("");
     });
     run(&mut rt, 0.1);
     assert!(
         !shows(&rt, "Enter a host."),
         "no error before anything is typed"
     );
-    rt.click("settings/merge-app/create");
+    rt.click("settings/server-apps/create");
     run(&mut rt, 0.1);
     assert!(rt.state.merge_apps.setup.is_none());
 }
@@ -262,8 +262,8 @@ fn empty_and_space_only_fields_show_no_error_and_create_does_nothing() {
 fn padded_fields_are_accepted() {
     let mut rt = app();
     rt.update(|s, _| {
-        s.settings_ui.merge_app.owner = TextEdit::new("  acme ");
-        s.settings_ui.merge_app.host = TextEdit::new(" kk@devbox  ");
+        s.settings_ui.server_apps.owner = TextEdit::new("  acme ");
+        s.settings_ui.server_apps.host = TextEdit::new(" kk@devbox  ");
     });
     open(&mut rt);
     let all = texts(&rt);
@@ -282,7 +282,7 @@ fn an_owner_that_already_has_an_app_says_setup_again_makes_a_new_app_and_keeps_t
         let a = set_up("Acme", "slice-merge-acme", "devbox");
         s.merge_apps.status.insert(a.app.clone(), read(status(&a)));
         s.merge_apps.list = vec![a];
-        s.settings_ui.merge_app.owner = TextEdit::new("acme");
+        s.settings_ui.server_apps.owner = TextEdit::new("acme");
     });
     open(&mut rt);
     assert!(shows(
@@ -319,7 +319,7 @@ fn each_app_shows_its_status_sentence_loading_or_error() {
         s.merge_apps.list.push(c);
     });
     run(&mut rt, 0.1);
-    let status_of = |name: &str| text_at(&rt, &format!("settings/merge-app/app/{name}/status"));
+    let status_of = |name: &str| text_at(&rt, &format!("settings/server-apps/app/{name}/status"));
     assert_eq!(status_of("slice-merge-kk"), Some(sentence));
     assert_eq!(
         status_of("slice-merge-acme").as_deref(),
@@ -329,7 +329,9 @@ fn each_app_shows_its_status_sentence_loading_or_error() {
         status_of("slice-merge-labs").as_deref(),
         Some("The merge App isn't installed on devbox.")
     );
-    assert!(shows(&rt, "kk · on devbox"));
+    assert!(rt.find("settings/server-apps/server/devbox").is_some());
+    assert!(rt.find("settings/server-apps/server/build-01").is_some());
+    assert!(shows(&rt, "kk"));
 }
 
 #[test]
@@ -348,11 +350,11 @@ fn a_paused_app_says_who_paused_and_offers_resume() {
     });
     open(&mut rt);
     assert_eq!(
-        text_at(&rt, "settings/merge-app/app/slice-merge-acme/paused").as_deref(),
+        text_at(&rt, "settings/server-apps/app/slice-merge-acme/paused").as_deref(),
         Some("Everything is paused by kk · 5 min ago")
     );
     assert_eq!(
-        text_at(&rt, "settings/merge-app/app/slice-merge-acme/pause").as_deref(),
+        text_at(&rt, "settings/server-apps/app/slice-merge-acme/pause").as_deref(),
         Some("Resume everything")
     );
 }
@@ -373,10 +375,10 @@ fn a_pause_that_keeps_updating_branches_says_so_and_the_switch_shows_only_while_
     });
     open(&mut rt);
     assert_eq!(
-        text_at(&rt, "settings/merge-app/app/slice-merge-acme/paused").as_deref(),
+        text_at(&rt, "settings/server-apps/app/slice-merge-acme/paused").as_deref(),
         Some("Everything is paused by kk · 5 min ago · still updating branches")
     );
-    assert!(text_at(&rt, "settings/merge-app/app/slice-merge-acme/keep-updating").is_none());
+    assert!(text_at(&rt, "settings/server-apps/app/slice-merge-acme/keep-updating").is_none());
 
     let mut rt = app();
     let a = set_up("acme", "slice-merge-acme", "devbox");
@@ -386,7 +388,7 @@ fn a_pause_that_keeps_updating_branches_says_so_and_the_switch_shows_only_while_
         s.merge_apps.list = vec![a];
     });
     open(&mut rt);
-    let key = "settings/merge-app/app/slice-merge-acme/keep-updating";
+    let key = "settings/server-apps/app/slice-merge-acme/keep-updating";
     assert!(
         text_at(&rt, key).is_some(),
         "the switch shows beside Pause everything"
@@ -415,7 +417,7 @@ fn a_pause_on_its_way_shows_on_its_app_and_its_error_shows_after() {
         s.merge_apps.list = vec![a];
     });
     open(&mut rt);
-    let key = "settings/merge-app/app/slice-merge-acme/pause";
+    let key = "settings/server-apps/app/slice-merge-acme/pause";
     assert_eq!(text_at(&rt, key).as_deref(), Some("Pausing…"));
     rt.click(key);
     run(&mut rt, 0.1);
@@ -439,8 +441,8 @@ fn without_a_github_login_pause_is_off_and_says_why() {
         s.merge_apps.list = vec![a];
     });
     open(&mut rt);
-    assert!(rt.find("settings/merge-app/no-login").is_some());
-    rt.click("settings/merge-app/app/slice-merge-acme/pause");
+    assert!(rt.find("settings/server-apps/no-login").is_some());
+    rt.click("settings/server-apps/app/slice-merge-acme/pause");
     run(&mut rt, 0.1);
     assert!(rt.state.merge_apps.sending.is_none());
 }
@@ -454,7 +456,7 @@ fn an_unreadable_list_says_so_in_one_line() {
     });
     open(&mut rt);
     assert_eq!(
-        text_at(&rt, "settings/merge-app/store-error").as_deref(),
+        text_at(&rt, "settings/server-apps/store-error").as_deref(),
         Some("Slice couldn't read merge-apps.json (trailing comma).")
     );
 }
@@ -470,7 +472,7 @@ fn install_on_repositories_opens_the_apps_install_page() {
     });
     open(&mut rt);
     rt.take_url_requests();
-    rt.click("settings/merge-app/app/slice-merge-acme/install");
+    rt.click("settings/server-apps/app/slice-merge-acme/install");
     run(&mut rt, 0.1);
     let urls = rt.take_url_requests();
     assert_eq!(urls, [install_url(&name)]);
@@ -490,7 +492,7 @@ fn a_fresh_status_is_not_read_again_when_the_page_opens() {
         s.merge_apps.list = vec![a, b];
     });
     open(&mut rt);
-    assert!(rt.find("settings/merge-app/app/slice-merge-kk").is_some());
+    assert!(rt.find("settings/server-apps/app/slice-merge-kk").is_some());
     let kk = AppName::parse("slice-merge-kk").unwrap();
     assert!(matches!(
         rt.state.merge_apps.status.get(&kk),
@@ -506,11 +508,11 @@ fn creating_offers_github_again_and_hides_the_form() {
     let mut rt = app();
     let url = "http://127.0.0.1:49152/start?state=abc";
     with_setup(&mut rt, Step::Creating { url: url.into() });
-    assert!(rt.find("settings/merge-app/step/creating").is_some());
-    assert!(rt.find("settings/merge-app/owner").is_none());
-    assert!(rt.find("settings/merge-app/cancel").is_some());
+    assert!(rt.find("settings/server-apps/step/creating").is_some());
+    assert!(rt.find("settings/server-apps/owner").is_none());
+    assert!(rt.find("settings/server-apps/cancel").is_some());
     rt.take_url_requests();
-    rt.click("settings/merge-app/reopen");
+    rt.click("settings/server-apps/reopen");
     run(&mut rt, 0.1);
     let urls = rt.take_url_requests();
     assert_eq!(urls, [url]);
@@ -520,11 +522,11 @@ fn creating_offers_github_again_and_hides_the_form() {
 fn deploying_names_the_host_and_offers_nothing_to_press() {
     let mut rt = app();
     with_setup(&mut rt, Step::Deploying);
-    assert!(shows(&rt, "Installing the App on devbox"));
-    assert!(rt.find("settings/merge-app/cancel").is_none());
-    assert!(rt.find("settings/merge-app/create").is_none());
+    assert!(shows(&rt, "Installing the merge App on devbox"));
+    assert!(rt.find("settings/server-apps/cancel").is_none());
+    assert!(rt.find("settings/server-apps/create").is_none());
     assert!(
-        rt.find("settings/merge-app/app/slice-merge-acme/again")
+        rt.find("settings/server-apps/app/slice-merge-acme/again")
             .is_none()
     );
 }
@@ -544,11 +546,11 @@ fn done_shows_the_status_and_installs_on_repositories() {
         },
     );
     assert_eq!(
-        text_at(&rt, "settings/merge-app/done/status"),
+        text_at(&rt, "settings/server-apps/done/status"),
         Some(sentence)
     );
     rt.take_url_requests();
-    rt.click("settings/merge-app/done/install");
+    rt.click("settings/server-apps/done/install");
     run(&mut rt, 0.1);
     let urls = rt.take_url_requests();
     assert_eq!(urls, [install_url(&name)]);
@@ -559,31 +561,31 @@ fn failed_shows_the_sentence_and_try_again() {
     let mut rt = app();
     with_setup(&mut rt, Step::Failed("Slice couldn't reach devbox.".into()));
     assert_eq!(
-        text_at(&rt, "settings/merge-app/failed/error").as_deref(),
+        text_at(&rt, "settings/server-apps/failed/error").as_deref(),
         Some("Slice couldn't reach devbox.")
     );
-    assert!(rt.find("settings/merge-app/retry").is_some());
-    assert!(rt.find("settings/merge-app/close").is_some());
+    assert!(rt.find("settings/server-apps/retry").is_some());
+    assert!(rt.find("settings/server-apps/close").is_some());
 }
 
 #[test]
 fn a_server_that_cant_be_checked_offers_set_up_anyway_and_says_the_risk() {
     let mut rt = app();
-    rt.update(|s, _| crate::views::settings::merge_app::scene_unchecked(s));
+    rt.update(|s, _| crate::views::settings::server_apps::scene_unchecked(s));
     run(&mut rt, 0.2);
     assert!(
-        text_at(&rt, "settings/merge-app/failed/error").is_some_and(|t| t.contains("build-01"))
+        text_at(&rt, "settings/server-apps/failed/error").is_some_and(|t| t.contains("build-01"))
     );
     assert!(
-        text_at(&rt, "settings/merge-app/unchecked/risk")
+        text_at(&rt, "settings/server-apps/unchecked/risk")
             .is_some_and(|t| t.contains("may have put an App on build-01") && t.contains("on devbox"))
     );
     for button in ["retry", "anyway", "close"] {
-        assert!(rt.find(&format!("settings/merge-app/{button}")).is_some(), "{button}");
+        assert!(rt.find(&format!("settings/server-apps/{button}")).is_some(), "{button}");
     }
     // Any other failure has nothing to skip.
     with_setup(&mut rt, Step::Failed("Slice couldn't reach devbox.".into()));
-    assert!(rt.find("settings/merge-app/anyway").is_none());
+    assert!(rt.find("settings/server-apps/anyway").is_none());
 }
 
 #[test]
@@ -601,7 +603,7 @@ fn set_up_again_is_off_while_a_setup_runs() {
         },
     );
     // A click on the disabled button must not reach the model.
-    rt.click("settings/merge-app/app/slice-merge-acme/again");
+    rt.click("settings/server-apps/app/slice-merge-acme/again");
     run(&mut rt, 0.1);
     assert!(matches!(
         rt.state.merge_apps.setup.as_ref().map(|s| &s.step),
@@ -614,36 +616,36 @@ fn preparing_names_the_server_and_offers_cancel() {
     let mut rt = app();
     with_setup(&mut rt, Step::Preparing);
     assert!(shows(&rt, "Getting devbox ready"));
-    assert!(rt.find("settings/merge-app/cancel").is_some());
-    assert!(rt.find("settings/merge-app/create").is_none());
+    assert!(rt.find("settings/server-apps/cancel").is_some());
+    assert!(rt.find("settings/server-apps/create").is_none());
 }
 
 #[test]
 fn a_failed_setup_whose_code_is_kept_says_try_again_installs_that_app() {
     let mut rt = app();
-    rt.update(|s, _| crate::views::settings::merge_app::scene_failed_kept(s));
+    rt.update(|s, _| crate::views::settings::server_apps::scene_failed_kept(s));
     run(&mut rt, 0.2);
-    assert!(rt.find("settings/merge-app/failed/kept").is_some());
-    assert!(rt.find("settings/merge-app/retry").is_some());
+    assert!(rt.find("settings/server-apps/failed/kept").is_some());
+    assert!(rt.find("settings/server-apps/retry").is_some());
     // Without a kept code, no such line.
     with_setup(&mut rt, Step::Failed("Slice couldn't reach devbox.".into()));
     rt.update(|s, _| s.merge_apps = Default::default());
     with_setup(&mut rt, Step::Failed("Slice couldn't reach devbox.".into()));
-    assert!(rt.find("settings/merge-app/failed/kept").is_none());
+    assert!(rt.find("settings/server-apps/failed/kept").is_none());
 }
 
 #[test]
 fn an_unfinished_install_shows_its_error_and_finish_install_upgrades_the_app() {
     let fake = Upgrades::install();
     let mut rt = app();
-    rt.update(|s, _| crate::views::settings::merge_app::scene_unfinished(s));
+    rt.update(|s, _| crate::views::settings::server_apps::scene_unfinished(s));
     run(&mut rt, 0.2);
     assert!(shows(&rt, "slice-merge-acme isn't running yet"));
     assert!(
-        text_at(&rt, "settings/merge-app/unfinished/error")
+        text_at(&rt, "settings/server-apps/unfinished/error")
             .is_some_and(|t| t.contains("Failed to connect to bus"))
     );
-    rt.click("settings/merge-app/finish");
+    rt.click("settings/server-apps/finish");
     run(&mut rt, 0.1);
     assert_eq!(
         rt.state.merge_apps.upgrading,
@@ -668,23 +670,23 @@ fn an_install_that_lost_the_key_offers_forget_not_finish_and_forget_takes_it_off
     // Status reads answer at once (and fail, as the lost App's does).
     fake.go.store(true, Ordering::SeqCst);
     let mut rt = app();
-    rt.update(|s, _| crate::views::settings::merge_app::scene_unfinished_lost(s));
+    rt.update(|s, _| crate::views::settings::server_apps::scene_unfinished_lost(s));
     run(&mut rt, 0.2);
     assert!(shows(&rt, "slice-merge-acme-2 can't run"));
     assert!(
-        rt.find("settings/merge-app/finish").is_none(),
+        rt.find("settings/server-apps/finish").is_none(),
         "no Finish install"
     );
     assert!(
-        text_at(&rt, "settings/merge-app/unfinished/lost")
+        text_at(&rt, "settings/server-apps/unfinished/lost")
             .is_some_and(|t| t.contains("its key never reached devbox")
                 && t.contains("Developer settings → GitHub Apps → slice-merge-acme-2 → Advanced"))
     );
     // Its row, whose status read failed, has a way out too.
-    let lost = "settings/merge-app/app/slice-merge-acme-2";
+    let lost = "settings/server-apps/app/slice-merge-acme-2";
     assert!(rt.find(&format!("{lost}/remove")).is_some());
 
-    rt.click("settings/merge-app/forget");
+    rt.click("settings/server-apps/forget");
     for _ in 0..200 {
         if rt.state.merge_apps.removing.is_none() {
             break;
@@ -698,17 +700,17 @@ fn an_install_that_lost_the_key_offers_forget_not_finish_and_forget_takes_it_off
     );
     assert!(rt.find(lost).is_none(), "forgotten");
     assert!(rt.state.merge_apps.setup.is_none(), "the setup is over");
-    assert!(rt.find("settings/merge-app/removed").is_some());
-    assert!(rt.find("settings/merge-app/app/slice-merge-acme").is_some());
+    assert!(rt.find("settings/server-apps/removed").is_some());
+    assert!(rt.find("settings/server-apps/app/slice-merge-acme").is_some());
 }
 
 #[test]
 fn a_replaced_app_says_it_still_runs_and_stop_and_remove_asks_then_forgets_it() {
     let fake = Upgrades::install();
     let mut rt = app();
-    rt.update(|s, _| crate::views::settings::merge_app::scene_replaced(s));
+    rt.update(|s, _| crate::views::settings::server_apps::scene_replaced(s));
     run(&mut rt, 0.2);
-    let row = "settings/merge-app/app/slice-merge-kk";
+    let row = "settings/server-apps/app/slice-merge-kk";
     assert!(
         rt.find(&format!("{row}/replaced")).is_some(),
         "the Replaced badge"
@@ -720,7 +722,7 @@ fn a_replaced_app_says_it_still_runs_and_stop_and_remove_asks_then_forgets_it() 
     // The new App has its usual controls, the old one only Stop and remove.
     assert!(rt.find(&format!("{row}/pause")).is_none());
     assert!(
-        rt.find("settings/merge-app/app/slice-merge-kk-2/pause")
+        rt.find("settings/server-apps/app/slice-merge-kk-2/pause")
             .is_some()
     );
     assert_eq!(
@@ -734,20 +736,20 @@ fn a_replaced_app_says_it_still_runs_and_stop_and_remove_asks_then_forgets_it() 
     rt.click(&format!("{row}/remove"));
     run(&mut rt, 0.1);
     assert!(
-        rt.find("settings/merge-app/confirm-remove/confirm")
+        rt.find("settings/server-apps/confirm-remove/confirm")
             .is_some()
     );
     assert!(fake.calls().is_empty(), "nothing before the confirmation");
-    rt.click("settings/merge-app/confirm-remove/cancel");
+    rt.click("settings/server-apps/confirm-remove/cancel");
     run(&mut rt, 0.1);
     assert!(
-        rt.find("settings/merge-app/confirm-remove/confirm")
+        rt.find("settings/server-apps/confirm-remove/confirm")
             .is_none()
     );
 
     rt.click(&format!("{row}/remove"));
     run(&mut rt, 0.1);
-    rt.click("settings/merge-app/confirm-remove/confirm");
+    rt.click("settings/server-apps/confirm-remove/confirm");
     for _ in 0..200 {
         if rt.state.merge_apps.removing.is_none() {
             break;
@@ -757,14 +759,14 @@ fn a_replaced_app_says_it_still_runs_and_stop_and_remove_asks_then_forgets_it() 
     run(&mut rt, 0.1);
     assert_eq!(fake.calls(), ["uninstall devbox slice-merge-kk"]);
     assert!(rt.find(row).is_none(), "forgotten");
-    assert!(rt.find("settings/merge-app/removed").is_some());
+    assert!(rt.find("settings/server-apps/removed").is_some());
     assert!(shows(
         &rt,
         "slice-merge-kk is stopped on devbox and its folder there is kept aside. Delete it on GitHub too: Developer settings → GitHub Apps → slice-merge-kk → Advanced."
     ));
-    rt.click("settings/merge-app/removed/dismiss");
+    rt.click("settings/server-apps/removed/dismiss");
     run(&mut rt, 0.1);
-    assert!(rt.find("settings/merge-app/removed").is_none());
+    assert!(rt.find("settings/server-apps/removed").is_none());
 }
 
 /// Fake merge App calls for pressing Upgrade: an upgrade (and a status read) waits until `go` is set, then succeeds
@@ -865,10 +867,10 @@ pub(super) fn finish(rt: &mut Runtime<State>, fake: &Upgrades) {
 
 #[test]
 fn upgrade_shows_only_when_the_app_runs_another_version_and_pressing_it_starts_the_upgrade() {
-    use crate::views::settings::merge_app as page;
+    use crate::views::settings::server_apps as page;
     let fake = Upgrades::install();
     let mut rt = app();
-    let key = "settings/merge-app/app/slice-merge-kk/upgrade";
+    let key = "settings/server-apps/server/devbox/upgrade";
     rt.update(|s, _| page::scene_current(s));
     run(&mut rt, 0.2);
     assert!(rt.find(key).is_none(), "same version: no Upgrade");
@@ -881,9 +883,9 @@ fn upgrade_shows_only_when_the_app_runs_another_version_and_pressing_it_starts_t
     assert_eq!(rt.state.merge_apps.upgrading, Some(kk));
     assert_eq!(text_at(&rt, key).as_deref(), Some("Upgrading…"));
     // Neither Set up again nor Create on GitHub starts a second install while it runs.
-    rt.click("settings/merge-app/app/slice-merge-kk/again");
+    rt.click("settings/server-apps/app/slice-merge-kk/again");
     run(&mut rt, 0.1);
-    rt.click("settings/merge-app/create");
+    rt.click("settings/server-apps/create");
     run(&mut rt, 0.1);
     assert!(rt.state.merge_apps.setup.is_none(), "no setup started");
     finish(&mut rt, &fake);
@@ -895,10 +897,10 @@ fn upgrade_shows_only_when_the_app_runs_another_version_and_pressing_it_starts_t
 /// install on its row, which upgrades it in place; a running one doesn't.
 #[test]
 fn a_stopped_app_of_this_build_offers_finish_install_on_its_row() {
-    use crate::views::settings::merge_app as page;
+    use crate::views::settings::server_apps as page;
     let fake = Upgrades::install();
     let mut rt = app();
-    let key = "settings/merge-app/app/slice-merge-kk/finish";
+    let key = "settings/server-apps/app/slice-merge-kk/finish";
     let kk = AppName::parse("slice-merge-kk").unwrap();
     rt.update(|s, _| page::scene_current(s));
     run(&mut rt, 0.2);
@@ -920,7 +922,7 @@ fn a_stopped_app_of_this_build_offers_finish_install_on_its_row() {
         run(&mut rt, 0.2);
         assert!(rt.find(key).is_some(), "{service:?}");
         assert!(
-            rt.find("settings/merge-app/app/slice-merge-kk/upgrade")
+            rt.find("settings/server-apps/server/devbox/upgrade")
                 .is_none()
         );
     }
@@ -935,11 +937,11 @@ fn a_stopped_app_of_this_build_offers_finish_install_on_its_row() {
 #[test]
 fn each_app_row_has_its_own_keep_updating_branches_switch() {
     let mut rt = app();
-    rt.update(|s, _| crate::views::settings::merge_app::scene_list(s));
+    rt.update(|s, _| crate::views::settings::server_apps::scene_list(s));
     run(&mut rt, 0.2);
     let kk = AppName::parse("slice-merge-kk").unwrap();
     let acme = AppName::parse("slice-merge-acme").unwrap();
-    rt.click("settings/merge-app/app/slice-merge-kk/keep-updating/label");
+    rt.click("settings/server-apps/app/slice-merge-kk/keep-updating/label");
     run(&mut rt, 0.1);
     assert!(rt.state.merge_apps.keeps_updating_branches(&kk));
     assert!(
@@ -954,7 +956,7 @@ fn an_app_row_s_buttons_stay_inside_its_card_at_both_window_sizes() {
         let mut rt =
             rune::App::new(crate::spec()).headless_runtime(size, rune::Env::new(true, 1.0));
         rt.frame(0.0);
-        rt.update(|s, _| crate::views::settings::merge_app::scene_upgrade(s));
+        rt.update(|s, _| crate::views::settings::server_apps::scene_upgrade(s));
         run(&mut rt, 0.3);
         let all = rt.elements();
         let rect = |key: &str| {
@@ -963,13 +965,20 @@ fn an_app_row_s_buttons_stay_inside_its_card_at_both_window_sizes() {
                 .unwrap_or_else(|| panic!("{key} at {size:?}"))
                 .rect
         };
-        let card = rect("settings/merge-app/app/slice-merge-kk");
+        let server = rect("settings/server-apps/server/devbox");
+        let upgrade_btn = rect("settings/server-apps/server/devbox/upgrade");
+        assert!(
+            upgrade_btn[0] >= server[0] - 0.5
+                && upgrade_btn[0] + upgrade_btn[2] <= server[0] + server[2] + 0.5,
+            "server upgrade at {size:?}: {upgrade_btn:?} outside {server:?}"
+        );
+        let card = rect("settings/server-apps/app/slice-merge-kk");
         assert!(
             card[0] + card[2] <= size.0 + 0.5,
             "the card fits the window at {size:?}"
         );
-        for part in ["upgrade", "pause", "keep-updating", "install", "again"] {
-            let r = rect(&format!("settings/merge-app/app/slice-merge-kk/{part}"));
+        for part in ["pause", "keep-updating", "install", "again"] {
+            let r = rect(&format!("settings/server-apps/app/slice-merge-kk/{part}"));
             assert!(
                 r[0] >= card[0] - 0.5 && r[0] + r[2] <= card[0] + card[2] + 0.5,
                 "{part} at {size:?}: {r:?} outside {card:?}"
@@ -977,7 +986,7 @@ fn an_app_row_s_buttons_stay_inside_its_card_at_both_window_sizes() {
         }
         let actions = all
             .iter()
-            .find(|e| e.key.as_deref() == Some("settings/merge-app/app/slice-merge-kk/actions"))
+            .find(|e| e.key.as_deref() == Some("settings/server-apps/app/slice-merge-kk/actions"))
             .map(|e| format!("{}/", e.path))
             .expect("the action row");
         let cut: Vec<_> = all
@@ -997,7 +1006,7 @@ fn every_app_row_lines_its_buttons_up_on_the_left() {
         let mut rt =
             rune::App::new(crate::spec()).headless_runtime(size, rune::Env::new(true, 1.0));
         rt.frame(0.0);
-        rt.update(|s, _| crate::views::settings::merge_app::scene_list(s));
+        rt.update(|s, _| crate::views::settings::server_apps::scene_list(s));
         run(&mut rt, 0.3);
         let all = rt.elements();
         let at = |key: &str| {
@@ -1011,7 +1020,7 @@ fn every_app_row_lines_its_buttons_up_on_the_left() {
             "slice-merge-acme",
             "slice-merge-acme-labs",
         ] {
-            let key = format!("settings/merge-app/app/{app}");
+            let key = format!("settings/server-apps/app/{app}");
             // The first control: Finish install on the stopped App, else Pause everything.
             let first = at(&format!("{key}/finish")).unwrap_or_else(|| x(&format!("{key}/pause")));
             assert!(
@@ -1115,9 +1124,9 @@ fn an_unfinished_setup_closed_on_an_open_page_offers_finish_install_on_its_row()
         }
         run(&mut rt, 0.02);
     }
-    assert!(rt.find("settings/merge-app/finish").is_some());
-    rt.click("settings/merge-app/close");
-    let key = "settings/merge-app/app/slice-merge-acme/finish";
+    assert!(rt.find("settings/server-apps/finish").is_some());
+    rt.click("settings/server-apps/close");
+    let key = "settings/server-apps/app/slice-merge-acme/finish";
     for _ in 0..200 {
         if rt.find(key).is_some() {
             break;
@@ -1128,5 +1137,295 @@ fn an_unfinished_setup_closed_on_an_open_page_offers_finish_install_on_its_row()
     assert_eq!(
         fake.calls.lock().unwrap().clone(),
         ["status devbox slice-merge-acme"]
+    );
+}
+
+#[test]
+fn server_apps_groups_merge_and_api_bot_under_one_host_with_single_upgrade_and_secrets() {
+    use crate::views::settings::server_apps::{self as page, AppKind};
+    let fake = Upgrades::install();
+    let mut rt = app();
+    rt.update(|s, _| {
+        page::scene_multi_app(s);
+        // Mark both Apps on devbox as outdated: only ONE server Upgrade button should show.
+        let old_build = Some(slice_core::merge_app::Build {
+            number: 412,
+            sha: "abc1234".into(),
+        });
+        for st in s.merge_apps.status.values_mut().chain(s.api_apps.status.values_mut()) {
+            if let Reading::Read { value, .. } = st {
+                value.version = "0.0.9".into();
+                value.build = old_build.clone();
+            }
+        }
+    });
+    run(&mut rt, 0.2);
+
+    assert!(rt.find("settings/server-apps/server/devbox").is_some());
+    assert!(rt.find("settings/server-apps/app/slice-merge-acme").is_some());
+    assert!(rt.find("settings/server-apps/app/slice-api-acme").is_some());
+    assert!(rt.find("settings/server-apps/secrets").is_some());
+    assert!(rt.find("settings/server-apps/server/devbox/upgrade").is_some());
+    assert!(rt.find("settings/server-apps/app/slice-merge-acme/upgrade").is_none());
+    assert!(rt.find("settings/server-apps/app/slice-api-acme/upgrade").is_none());
+
+    // Clicking the single server Upgrade button triggers one host-wide upgrade.
+    rt.click("settings/server-apps/server/devbox/upgrade");
+    run(&mut rt, 0.1);
+    finish(&mut rt, &fake);
+    assert_eq!(fake.calls()[0], "upgrade devbox slice-merge-acme");
+
+    // Deep-linking for API Bot pre-selects AppKind::ApiBot and pre-fills devbox from the Merge App.
+    rt.update(|s, _| {
+        s.settings_ui.server_apps.host.clear();
+        crate::views::settings::open_server_apps(s, AppKind::ApiBot);
+    });
+    run(&mut rt, 0.1);
+    assert_eq!(rt.state.settings_ui.server_apps.setup_kind, AppKind::ApiBot);
+    assert_eq!(rt.state.settings_ui.server_apps.host.text, "devbox");
+}
+
+#[test]
+fn server_apps_upgrade_picks_outdated_running_target_clears_cross_family_error_and_finish_install_stays_scoped() {
+    use crate::views::settings::server_apps::{self as page, AppKind};
+    let mut rt = app();
+    let host = Host::parse("devbox").unwrap();
+    let merge = set_up("acme", "slice-merge-acme", "devbox");
+    let api = set_up("acme", "slice-api-acme", "devbox");
+    let mut stopped_merge = status(&merge);
+    stopped_merge.service = Service::Stopped;
+    let mut outdated_api = status(&api);
+    outdated_api.version = "0.0.9".into();
+    outdated_api.build = Some(slice_core::merge_app::Build {
+        number: 412,
+        sha: "abc1234".into(),
+    });
+    rt.update(|s, _| {
+        s.merge_apps.list = vec![merge.clone()];
+        s.api_apps.list = vec![api.clone()];
+        s.merge_apps.status.insert(merge.app.clone(), read(stopped_merge));
+        s.api_apps.status.insert(api.app.clone(), read(outdated_api));
+        // Stale error on Merge App from an earlier failed attempt on devbox.
+        s.merge_apps.upgrade_error = Some((merge.app.clone(), "Earlier error".into()));
+    });
+    open(&mut rt);
+
+    // 1. Target picker prefers the outdated running API Bot App over the stopped Merge App.
+    assert_eq!(
+        page::pick_upgrade_target(&rt.state, &host),
+        Some((AppKind::ApiBot, api.app.clone()))
+    );
+
+    // 2. Refreshing host on the peer family clears any stale host upgrade_error on Merge App.
+    rt.update(|s, _| s.merge_apps.refresh_host(&host));
+    assert!(rt.state.merge_apps.upgrade_error.is_none());
+
+    // 3. When no App on devbox is outdated, clicking Finish install on a stopped current App does NOT
+    // spawn a bogus server-header Upgrade button.
+    rt.update(|s, _| {
+        s.api_apps.status.insert(api.app.clone(), read(status(&api)));
+        s.merge_apps.upgrading = Some(merge.app.clone());
+    });
+    run(&mut rt, 0.1);
+    assert!(
+        rt.find("settings/server-apps/server/devbox/upgrade").is_none(),
+        "Finish install on a current-but-stopped App must not spawn a server-header Upgrade button"
+    );
+    assert_eq!(
+        text_at(&rt, "settings/server-apps/app/slice-merge-acme/finish").as_deref(),
+        Some("Finishing…")
+    );
+}
+
+#[test]
+fn running_healthy_api_bot_row_exposes_stop_and_remove_with_confirmation_while_healthy_merge_row_does_not() {
+    use crate::views::settings::server_apps as page;
+    let mut rt = app();
+    rt.update(|s, _| page::scene_multi_app(s));
+    run(&mut rt, 0.2);
+
+    let merge_remove = "settings/server-apps/app/slice-merge-acme/remove";
+    let api_remove = "settings/server-apps/app/slice-api-acme/remove";
+    assert!(
+        rt.find(merge_remove).is_none(),
+        "healthy running Merge App keeps existing behavior (no remove button)"
+    );
+    assert_eq!(
+        text_at(&rt, api_remove).as_deref(),
+        Some("Stop and remove from server…"),
+        "running healthy API Bot App must remain removable"
+    );
+
+    // Clicking Stop and remove opens the confirmation dialog for the API Bot App.
+    rt.click(api_remove);
+    run(&mut rt, 0.1);
+    assert!(
+        rt.find("settings/server-apps/confirm-remove/confirm")
+            .is_some()
+    );
+    assert!(
+        texts(&rt)
+            .iter()
+            .any(|t| t.contains("Then it no longer polls APIs or files issues.")),
+        "{:?}",
+        texts(&rt)
+    );
+
+    // Cancel closes the confirmation dialog without removing.
+    rt.click("settings/server-apps/confirm-remove/cancel");
+    run(&mut rt, 0.1);
+    assert!(
+        rt.find("settings/server-apps/confirm-remove/confirm")
+            .is_none()
+    );
+    assert!(rt.state.settings_ui.server_apps.confirm_remove.is_none());
+
+    // Confirm closes the confirmation dialog and dispatches removal.
+    rt.click(api_remove);
+    run(&mut rt, 0.1);
+    rt.click("settings/server-apps/confirm-remove/confirm");
+    run(&mut rt, 0.1);
+    assert!(rt.state.settings_ui.server_apps.confirm_remove.is_none());
+}
+
+#[test]
+fn running_setup_on_either_family_is_never_hidden_by_finished_or_failed_setup_on_the_other() {
+    use crate::views::settings::server_apps as page;
+    let mut rt = app();
+    rt.update(|s, _| page::scene_multi_app(s));
+    run(&mut rt, 0.2);
+
+    let host = Host::parse("devbox").unwrap();
+
+    // 1. Finished/failed Merge setup + running API Bot setup => API Bot setup card is shown.
+    rt.update(|s, _| {
+        s.merge_apps.setup = Some(Setup {
+            owner: "acme".into(),
+            host: host.clone(),
+            step: Step::Failed("Earlier merge error.".into()),
+        });
+        s.api_apps.setup = Some(Setup {
+            owner: "acme".into(),
+            host: host.clone(),
+            step: Step::Creating {
+                url: "http://127.0.0.1:49152/api".into(),
+            },
+        });
+    });
+    run(&mut rt, 0.1);
+    assert!(
+        rt.find("settings/server-apps/step/creating").is_some(),
+        "running API Bot setup must win over failed Merge setup"
+    );
+    assert!(shows(&rt, "Creating the API Bot App for acme on GitHub"));
+
+    // 2. Clicking "Set up again" on the API Bot row clears a non-running Merge setup.
+    rt.update(|s, _| {
+        s.api_apps.setup = None;
+        s.merge_apps.setup = Some(Setup {
+            owner: "acme".into(),
+            host: host.clone(),
+            step: Step::Failed("Old merge failure.".into()),
+        });
+    });
+    run(&mut rt, 0.1);
+    assert!(rt.find("settings/server-apps/step/failed").is_some());
+    rt.click("settings/server-apps/app/slice-api-acme/again");
+    run(&mut rt, 0.1);
+    assert!(
+        rt.state.merge_apps.setup.is_none(),
+        "starting API Bot setup must clear stale non-running Merge setup"
+    );
+
+    // 3. Vice versa: failed API Bot setup + running Merge setup => Merge setup card is shown.
+    rt.update(|s, _| {
+        s.api_apps.setup = Some(Setup {
+            owner: "acme".into(),
+            host: host.clone(),
+            step: Step::Failed("Earlier API error.".into()),
+        });
+        s.merge_apps.setup = Some(Setup {
+            owner: "acme".into(),
+            host: host.clone(),
+            step: Step::Preparing,
+        });
+    });
+    run(&mut rt, 0.1);
+    assert!(
+        rt.find("settings/server-apps/step/preparing").is_some(),
+        "running Merge setup must win over failed API Bot setup"
+    );
+    assert!(shows(&rt, "Getting devbox ready"));
+
+    // 4. Clicking "Set up again" on the Merge row clears a non-running API Bot setup.
+    rt.update(|s, _| {
+        s.merge_apps.setup = None;
+        s.api_apps.setup = Some(Setup {
+            owner: "acme".into(),
+            host: host.clone(),
+            step: Step::Failed("Old API failure.".into()),
+        });
+    });
+    run(&mut rt, 0.1);
+    rt.click("settings/server-apps/app/slice-merge-acme/again");
+    run(&mut rt, 0.1);
+    assert!(
+        rt.state.api_apps.setup.is_none(),
+        "starting Merge setup must clear stale non-running API Bot setup"
+    );
+}
+
+#[test]
+fn pick_upgrade_target_prefers_current_running_app_over_outdated_stopped_peer() {
+    use crate::views::settings::server_apps::{self as page, AppKind};
+    let mut rt = app();
+    let host = Host::parse("devbox").unwrap();
+    let merge = set_up("acme", "slice-merge-acme", "devbox");
+    let api = set_up("acme", "slice-api-acme", "devbox");
+
+    // Case A: outdated+stopped Merge App alongside current+running API Bot App -> pick running API Bot.
+    let mut outdated_stopped_merge = status(&merge);
+    outdated_stopped_merge.version = "0.0.9".into();
+    outdated_stopped_merge.build = Some(slice_core::merge_app::Build {
+        number: 412,
+        sha: "abc1234".into(),
+    });
+    outdated_stopped_merge.service = Service::Stopped;
+
+    rt.update(|s, _| {
+        s.merge_apps.list = vec![merge.clone()];
+        s.api_apps.list = vec![api.clone()];
+        s.merge_apps
+            .status
+            .insert(merge.app.clone(), read(outdated_stopped_merge));
+        s.api_apps.status.insert(api.app.clone(), read(status(&api)));
+    });
+    assert_eq!(
+        page::pick_upgrade_target(&rt.state, &host),
+        Some((AppKind::ApiBot, api.app.clone())),
+        "must pick current+running API Bot so stopped Merge App stays stopped"
+    );
+
+    // Case B: current+running Merge App alongside outdated+stopped API Bot App -> pick running Merge App.
+    let mut outdated_stopped_api = status(&api);
+    outdated_stopped_api.version = "0.0.9".into();
+    outdated_stopped_api.build = Some(slice_core::merge_app::Build {
+        number: 412,
+        sha: "abc1234".into(),
+    });
+    outdated_stopped_api.service = Service::Stopped;
+
+    rt.update(|s, _| {
+        s.merge_apps
+            .status
+            .insert(merge.app.clone(), read(status(&merge)));
+        s.api_apps
+            .status
+            .insert(api.app.clone(), read(outdated_stopped_api));
+    });
+    assert_eq!(
+        page::pick_upgrade_target(&rt.state, &host),
+        Some((AppKind::Merge, merge.app.clone())),
+        "must pick current+running Merge App so stopped API Bot stays stopped"
     );
 }

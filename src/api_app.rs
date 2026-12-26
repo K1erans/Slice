@@ -39,6 +39,7 @@ pub struct ApiApps {
     pub send_error: Option<String>,
     pub secret_notice: Option<String>,
     pub upgrading: Option<AppName>,
+    upgraded_host: Option<Host>,
     pub upgrade_error: Option<(AppName, String)>,
     pub removing: Option<AppName>,
     pub remove_error: Option<(AppName, String)>,
@@ -54,6 +55,9 @@ type SendJob = (AppName, JoinHandle<Result<Option<String>, String>>);
 #[derive(Default)]
 struct Work {
     status: HashMap<AppName, JoinHandle<Result<Status, String>>>,
+    /// Apps whose running status read started before a server change (such as a shared upgrade) landed:
+    /// read again once that in-flight read finishes so stale build or service state never overwrites it.
+    stale: HashSet<AppName>,
     exports: HashMap<AppName, JoinHandle<Result<ExportedState, String>>>,
     secrets: HashMap<AppName, JoinHandle<Result<Vec<String>, String>>>,
     logs: LogJobs,
@@ -61,6 +65,8 @@ struct Work {
     upgrade: Option<JoinHandle<Result<Status, String>>>,
     remove: Option<JoinHandle<Result<(), String>>>,
     setup: Option<(Receiver<SetupEvent>, Arc<AtomicBool>)>,
+    #[cfg(test)]
+    refresh_calls: Vec<AppName>,
 }
 
 enum SetupEvent {
@@ -144,6 +150,8 @@ impl ApiApps {
 
     /// Refreshes status, exported alerts/org state, and server secret names for `app`.
     pub fn refresh(&mut self, app: &AppName) {
+        #[cfg(test)]
+        self.work.refresh_calls.push(app.clone());
         if cfg!(test) {
             return;
         }
@@ -169,6 +177,35 @@ impl ApiApps {
                 app.clone(),
                 std::thread::spawn(move || api_app::secret_list(&h, &a)),
             );
+        }
+    }
+
+    /// Reads `app`'s status after a change on its server; a read already running may have looked before
+    /// the change, so queue another refresh when that read lands.
+    fn read_again(&mut self, app: AppName) {
+        if self.work.status.contains_key(&app) {
+            self.work.stale.insert(app);
+        } else {
+            self.refresh(&app);
+        }
+    }
+
+    /// Refreshes every API Bot App installed on `host` (e.g. after a shared `slice-app` upgrade)
+    /// and clears any stale upgrade error for an App on that host.
+    pub fn refresh_host(&mut self, host: &Host) {
+        if let Some((err_app, _)) = &self.upgrade_error
+            && self.host(err_app).as_ref() == Some(host)
+        {
+            self.upgrade_error = None;
+        }
+        let apps: Vec<AppName> = self
+            .list
+            .iter()
+            .filter(|a| &a.host == host)
+            .map(|a| a.app.clone())
+            .collect();
+        for app in apps {
+            self.read_again(app);
         }
     }
 
@@ -290,6 +327,10 @@ impl ApiApps {
         self.send_error = None;
         let a = app.clone();
         self.work.send = Some((app.clone(), std::thread::spawn(move || f(host, a))));
+    }
+
+    pub fn finish_install(&mut self, app: &AppName) {
+        self.upgrade(app);
     }
 
     pub fn upgrade(&mut self, app: &AppName) {
@@ -444,7 +485,15 @@ impl ApiApps {
         }
 
         // Status / exports / secrets / logs
-        changed |= !drain_readings(&mut self.work.status, &mut self.status).is_empty();
+        let landed_status = drain_readings(&mut self.work.status, &mut self.status);
+        if !landed_status.is_empty() {
+            changed = true;
+            for app in landed_status {
+                if self.work.stale.remove(&app) {
+                    self.refresh(&app);
+                }
+            }
+        }
         for app in drain_readings(&mut self.work.exports, &mut self.exports) {
             if let Some(Reading::Read { value: exp, .. }) = self.exports.get(&app) {
                 self.paused_apis.insert(
@@ -490,14 +539,30 @@ impl ApiApps {
             match handle.join() {
                 Ok(Ok(st)) => {
                     self.clear_unfinished(&app);
+                    let host = self.host(&app);
                     self.status.insert(
-                        app,
+                        app.clone(),
                         Reading::Read {
                             value: st,
                             at: Instant::now(),
                             again: false,
                         },
                     );
+                    if self.work.status.contains_key(&app) {
+                        self.work.stale.insert(app.clone());
+                    }
+                    if let Some(host) = host {
+                        let peers: Vec<AppName> = self
+                            .list
+                            .iter()
+                            .filter(|a| a.host == host && a.app != app)
+                            .map(|a| a.app.clone())
+                            .collect();
+                        for peer in peers {
+                            self.read_again(peer);
+                        }
+                        self.upgraded_host = Some(host);
+                    }
                 }
                 Ok(Err(e)) => self.upgrade_error = Some((app, e)),
                 Err(_) => {
@@ -521,8 +586,12 @@ impl ApiApps {
                         self.removed = Some(gone);
                     }
                     self.status.remove(&app);
+                    self.work.stale.remove(&app);
                     self.exports.remove(&app);
                     self.secrets.remove(&app);
+                    if self.upgrade_error.as_ref().is_some_and(|(a, _)| a == &app) {
+                        self.upgrade_error = None;
+                    }
                 }
                 Ok(Err(e)) => self.remove_error = Some((app, e)),
                 Err(_) => {
@@ -556,6 +625,9 @@ impl ApiApps {
 
 pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     let changed = s.api_apps.land();
+    if let Some(host) = s.api_apps.upgraded_host.take() {
+        s.merge_apps.refresh_host(&host);
+    }
     if changed
         && let Some(repo_slug) = crate::api_bot::github_repo(s)
         && let Some((owner, _)) = repo_slug.split_once('/')
@@ -683,4 +755,132 @@ fn open_browser(url: &str) {
     let _ = std::process::Command::new("open").arg(url).spawn();
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slice_core::merge_app::Service;
+
+    fn set_up(owner: &str, name: &str, host: &str) -> SetUp {
+        SetUp {
+            owner: owner.into(),
+            app: AppName::parse(name).unwrap(),
+            app_id: 42,
+            host: Host::parse(host).unwrap(),
+            replaced_by: None,
+        }
+    }
+
+    fn sample_status(app: &AppName, version: &str) -> Status {
+        Status {
+            app: app.clone(),
+            app_id: 42,
+            version: version.into(),
+            build: None,
+            service: Service::Running,
+            interval_secs: 6 * 3600,
+            last_poll: Some(1_000),
+            last_error: None,
+            pause: Default::default(),
+            linger: Some(true),
+            now: 1_012,
+        }
+    }
+
+    fn land_until(apps: &mut ApiApps, cond: impl Fn(&ApiApps) -> bool) {
+        for _ in 0..200 {
+            apps.land();
+            if cond(apps) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("timed out waiting for ApiApps::land");
+    }
+
+    #[test]
+    fn refresh_host_requeues_stale_in_flight_status_read_and_isolates_other_host_errors() {
+        let mut apps = ApiApps::default();
+        let devbox = Host::parse("devbox").unwrap();
+        let build01 = Host::parse("build-01").unwrap();
+        let acme = set_up("acme", "slice-api-acme", "devbox");
+        let beta = set_up("beta", "slice-api-beta", "build-01");
+        apps.list = vec![acme.clone(), beta.clone()];
+        apps.upgrade_error = Some((beta.app.clone(), "build-01 error".into()));
+
+        // Simulate a status read already in flight before a shared upgrade completes on devbox.
+        let (tx, rx) = mpsc::channel::<()>();
+        let old_status = sample_status(&acme.app, "0.0.9");
+        apps.work.status.insert(
+            acme.app.clone(),
+            std::thread::spawn(move || {
+                let _ = rx.recv();
+                Ok(old_status)
+            }),
+        );
+
+        apps.refresh_host(&devbox);
+        assert!(
+            apps.work.stale.contains(&acme.app),
+            "in-flight read must be marked stale instead of dropped"
+        );
+        assert!(
+            apps.work.refresh_calls.is_empty(),
+            "must wait until the in-flight read lands before calling refresh again"
+        );
+        assert_eq!(
+            apps.upgrade_error.as_ref().map(|(a, _)| a),
+            Some(&beta.app),
+            "refreshing devbox must leave build-01 upgrade_error intact"
+        );
+
+        // Once the pre-upgrade read finishes and lands, ApiApps::land re-triggers refresh.
+        tx.send(()).unwrap();
+        land_until(&mut apps, |a| !a.work.status.contains_key(&acme.app));
+        assert!(!apps.work.stale.contains(&acme.app));
+        assert_eq!(apps.work.refresh_calls, vec![acme.app.clone()]);
+
+        // Refreshing build-01 clears its upgrade error and refreshes immediately (no read in flight).
+        apps.refresh_host(&build01);
+        assert!(apps.upgrade_error.is_none());
+        assert_eq!(apps.work.refresh_calls, vec![acme.app, beta.app]);
+    }
+
+    #[test]
+    fn upgrade_completion_marks_in_flight_same_family_peer_status_read_stale() {
+        let mut apps = ApiApps::default();
+        let devbox = Host::parse("devbox").unwrap();
+        let acme = set_up("acme", "slice-api-acme", "devbox");
+        let peer = set_up("beta", "slice-api-beta", "devbox");
+        apps.list = vec![acme.clone(), peer.clone()];
+
+        // Peer has a status read already in flight before acme's upgrade finishes.
+        let (tx, rx) = mpsc::channel::<()>();
+        let old_peer = sample_status(&peer.app, "0.0.9");
+        apps.work.status.insert(
+            peer.app.clone(),
+            std::thread::spawn(move || {
+                let _ = rx.recv();
+                Ok(old_peer)
+            }),
+        );
+
+        let new_acme = sample_status(&acme.app, crate::merge_app::VERSION);
+        apps.upgrading = Some(acme.app.clone());
+        apps.work.upgrade = Some(std::thread::spawn(move || Ok(new_acme)));
+
+        land_until(&mut apps, |a| a.upgrading.is_none());
+        assert_eq!(apps.upgraded_host, Some(devbox));
+        assert!(
+            apps.work.stale.contains(&peer.app),
+            "peer with in-flight read must be queued for a follow-up refresh"
+        );
+        assert!(apps.work.refresh_calls.is_empty());
+
+        tx.send(()).unwrap();
+        land_until(&mut apps, |a| !a.work.status.contains_key(&peer.app));
+        assert!(!apps.work.stale.contains(&peer.app));
+        assert_eq!(apps.work.refresh_calls, vec![peer.app]);
+    }
 }

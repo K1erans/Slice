@@ -27,7 +27,7 @@ The App polls GitHub, so the server needs no inbound traffic.
 
 ## Set up the App from Slice
 
-1. Open **Settings → Merge App**.
+1. Open **Settings → Server Apps**.
 2. Under **Set up merge App**, type the GitHub user or organization in **Owner**. Slice fills in the connected repository's owner, or your GitHub account.
 3. Type the server in **Server**, as you'd give it to `ssh`: `devbox` or `user@host`. **Your servers** lists the hosts of your remote repositories. Click one to fill the field.
 4. Click **Create on GitHub**. Slice shows **Getting `<server>` ready** for a few seconds: it checks that the server's service manager answers and that it has room, and copies `slice-merge` there. Then your browser opens GitHub's page for a new App. GitHub creates the App only once the server can run it.
@@ -59,7 +59,7 @@ When a step fails, Slice shows the reason under **Setup stopped**. Click **Try a
 
 When the server's answer is lost, for example because the connection dropped, Slice asks the server which Apps it has with `slice-merge apps`. Slice takes an App as the setup's only when the server installed it with this setup's code: install keeps a fingerprint of that code in the App's folder, and Slice compares it with the code it holds. Slice remembers that App with its status. Any other App on the server, such as a teammate's, stays out of Slice's list and replaces nothing. When the server has no such App, the setup stopped and Slice keeps GitHub's code. When Slice can't ask, it says so and keeps the code. Try again with a code kept this way asks that server the same question before it installs. Slice also asks when it was closed during an install, or restarted since: before each install it writes the owner, the server and the code's fingerprint, never the code, to `merge-app-unsure.json` in its config folder, and removes them once it knows how the install ended. When that server can't be asked, setup stops and offers **Set up anyway**, which creates a new App without checking. If the older App is on that server, it keeps running and can merge, and Slice doesn't list it: delete it on GitHub. When the server said it didn't use the code, Try again installs right away.
 
-Slice remembers the Apps it set up in `merge-apps.json` in Slice's config folder, `~/.config/slice`. When that file can't be read, **Settings → Merge App** says so, and Slice moves it to `merge-apps.json.broken` before it next saves the list. Each App in **Your merge Apps** shows its owner, its server and its status, with **Pause everything**, **Install on repositories** and **Set up again**. When the App runs another build than Slice, **Upgrade** comes first. When it runs this build but its service isn't running, for example after you closed an unfinished setup, **Finish install** comes first instead: it runs an upgrade, which writes a missing service and starts it. An App that a later setup replaced shows a **Replaced** badge and **Stop and remove from server…** instead. An App whose status can't be read also offers **Stop and remove from server…**. See [Set up again](#set-up-again).
+Slice remembers the Apps it set up in `merge-apps.json` in Slice's config folder, `~/.config/slice`. When that file can't be read, **Settings → Server Apps** says so, and Slice moves it to `merge-apps.json.broken` before it next saves the list. Each App in **Your merge Apps** shows its owner, its server and its status, with **Pause everything**, **Install on repositories** and **Set up again**. When the App runs another build than Slice, **Upgrade** comes first. When it runs this build but its service isn't running, for example after you closed an unfinished setup, **Finish install** comes first instead: it runs an upgrade, which writes a missing service and starts it. An App that a later setup replaced shows a **Replaced** badge and **Stop and remove from server…** instead. An App whose status can't be read also offers **Stop and remove from server…**. See [Set up again](#set-up-again).
 
 ## What lands on the server
 
@@ -67,7 +67,7 @@ Slice puts everything under your home folder. `<app>` is the App's name on GitHu
 
 | What | Where |
 | --- | --- |
-| The program, shared by every App | `~/.local/share/slice/merge/slice-merge` |
+| The program, shared by every Slice server App (`slice-app merge`, `slice-app api`, …) | `~/.local/share/slice/app/slice-app` |
 | The App's folder (mode 0700) | `~/.config/slice-merge/apps/<app>/`, or under `$XDG_CONFIG_HOME` when it is set |
 | Config | `config.json` in the App's folder |
 | Private key (mode 0600) | `app.pem` in the App's folder |
@@ -119,7 +119,7 @@ A pause takes effect before the App's next merge. A merge the App has decided on
 From Slice:
 
 - In the merge queue, click **Pause this repository** or **Pause everything**. A banner shows who paused it and when. Click **Resume** or **Resume everything** in the banner to undo it.
-- In **Settings → Merge App**, click **Pause everything** on the App. Click **Resume everything** to undo it.
+- In **Settings → Server Apps**, click **Pause everything** on the App. Click **Resume everything** to undo it.
 
 By default a paused App also stops updating branches. To keep pull requests up to date with their base while nothing merges, turn on **Keep updating branches** next to the pause buttons before you pause. The switch is off when Slice starts. The banner, or the paused line in Settings, says when a pause keeps updating branches.
 
@@ -190,17 +190,17 @@ Before setup spends GitHub's code, it checks the paths, that the service manager
 
 ## Upgrade the App
 
-Slice shows each App's build next to its own: in **Settings → Merge App** next to the App's name, and in the queue's App line. A release of Slice and the `slice-merge` it carries share one build, the release workflow's run number and commit. "App build 413, same as Slice" means there is nothing to do. When a side has no build, such as a development build or a server from before builds were reported, that side shows its version string instead: "App 0.1.0 · Slice build 413", or "App 0.1.0, same as Slice" when neither has a build and the versions match.
+Slice shows each App's build next to its own: in **Settings → Server Apps** next to the App's name, and in the queue's App line. A release of Slice and the `slice-merge` it carries share one build, the release workflow's run number and commit. "App build 413, same as Slice" means there is nothing to do. When a side has no build, such as a development build or a server from before builds were reported, that side shows its version string instead: "App 0.1.0 · Slice build 413", or "App 0.1.0, same as Slice" when neither has a build and the versions match.
 
 Slice offers Upgrade when the App's version or build differs from its own, older or newer. A build that only one side reports counts as a difference. Then the line turns gold, for example "App build 412 · Slice build 413", and Slice shows **Upgrade to build 413** in Settings and **Upgrade** in the queue.
 
-Upgrade needs no code from GitHub and changes nothing on GitHub. Over SSH, Slice uploads the `slice-merge` it carries to the server's staging folder, with the same check as setup, and runs it as `slice-merge --app <name> upgrade`. That command:
+Upgrade needs no code from GitHub and changes nothing on GitHub. Over SSH, Slice uploads the `slice-app` binary it carries to the server's staging folder, with the same check as setup, and runs `slice-app merge --app <name> upgrade`. That command:
 
-1. installs itself as `~/.local/share/slice/merge/slice-merge` when its bytes differ from the one there, and keeps the previous program as `slice-merge.prev`;
+1. installs itself as `~/.local/share/slice/app/slice-app` when its bytes differ from the one there, and keeps the previous program as `slice-app.prev`;
 2. deletes its own staging folder, and any other that nothing changed for two hours;
-3. restarts the service of the App it was asked for, or writes and starts that service when an earlier install stopped before it;
-4. when it installed a new program, restarts every other App whose service is running, because one program serves them all, and leaves stopped Apps stopped;
-5. when it installed a new program, watches the services that were running before, and the App it was asked for, for about 15 seconds;
+3. rewrites any legacy standalone `slice-merge` or `slice-api` service unit to point to `slice-app <subcommand>` (saving the old unit file for rollback);
+4. restarts the service of the App it was asked for (writing and starting a missing one), and restarts every other running Slice App across all families on that server while leaving stopped Apps stopped;
+5. watches every previously-running service and the requested App for about 15 seconds, rolling back both the binary and any migrated units if a service fails to stay up;
 6. prints the App's status, which Slice shows.
 
 When a watched service stops or keeps restarting, the upgrade puts the previous program back, restarts those services, and fails with "The new build didn't keep `<app>` running (…), so the previous build is back."
@@ -211,7 +211,7 @@ While an upgrade runs, **Set up again** and **Create on GitHub** are off, so two
 
 ## Set up again
 
-**Set up again** in **Settings → Merge App**, or `slice-merge setup` on the server, creates a new GitHub App. It gets a new name on GitHub, its own folder, state folder and service, and the current program. To move the program alone to a new build, use [Upgrade](#upgrade-the-app) instead. The fields you added to the old App's `config.json` (`interval_secs`, `jev_key_path`, `webhook`, `api_url` and `jev_url`) stay with the old App. Add them to the new App's `config.json`, and turn on its webhook on GitHub again if you used one. Running setup again for an App of the same name keeps those fields and upgrades that App in place.
+**Set up again** in **Settings → Server Apps**, or `slice-merge setup` on the server, creates a new GitHub App. It gets a new name on GitHub, its own folder, state folder and service, and the current program. To move the program alone to a new build, use [Upgrade](#upgrade-the-app) instead. The fields you added to the old App's `config.json` (`interval_secs`, `jev_key_path`, `webhook`, `api_url` and `jev_url`) stay with the old App. Add them to the new App's `config.json`, and turn on its webhook on GitHub again if you used one. Running setup again for an App of the same name keeps those fields and upgrades that App in place.
 
 Slice lists the old App as **Replaced** under the new one: "Replaced by `<new app>`, but it still runs on `<server>` and can merge. Stop it there, then delete it on GitHub." Until you remove it, the old App keeps merging. Setup for the same App name replaces that App's entry in place.
 

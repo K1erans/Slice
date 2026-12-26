@@ -74,6 +74,8 @@ pub struct MergeApps {
     pub keep_updating_branches: HashSet<AppName>,
     /// The App an upgrade is on its way to ([`MergeApps::upgrade`]); one at a time.
     pub upgrading: Option<AppName>,
+    /// The host whose last upgrade just succeeded (drained by [`poll`] to refresh peer Apps on the same host).
+    upgraded_host: Option<Host>,
     /// The last upgrade's App and error, shown until the next upgrade starts.
     pub upgrade_error: Option<(AppName, String)>,
     /// Set up merge App, while it runs and after it finishes, until dismissed.
@@ -699,7 +701,12 @@ impl MergeApps {
                 match result {
                     Ok(()) => {
                         self.clear_unfinished(&app);
-                        self.read_again(app);
+                        if let Some(host) = self.host(&app) {
+                            self.refresh_host(&host);
+                            self.upgraded_host = Some(host);
+                        } else {
+                            self.read_again(app);
+                        }
                     }
                     Err(e) => self.upgrade_error = Some((app, e)),
                 }
@@ -738,6 +745,9 @@ impl MergeApps {
         self.status.remove(app);
         self.logs.retain(|(a, _), _| a != app);
         self.keep_updating_branches.remove(app);
+        if self.upgrade_error.as_ref().is_some_and(|(a, _)| a == app) {
+            self.upgrade_error = None;
+        }
         if let Err(e) = self.save() {
             self.remove_error = Some((
                 app.clone(),
@@ -748,6 +758,25 @@ impl MergeApps {
             ));
         }
         self.removed = Some(gone);
+    }
+
+    /// Refreshes status for every Merge App installed on `host` (e.g. after a shared `slice-app` upgrade)
+    /// and clears any stale upgrade error for an App on that host.
+    pub fn refresh_host(&mut self, host: &Host) {
+        if let Some((err_app, _)) = &self.upgrade_error
+            && self.host(err_app).as_ref() == Some(host)
+        {
+            self.upgrade_error = None;
+        }
+        let apps: Vec<AppName> = self
+            .list
+            .iter()
+            .filter(|a| &a.host == host)
+            .map(|a| a.app.clone())
+            .collect();
+        for app in apps {
+            self.read_again(app);
+        }
     }
 
     /// Reads `app`'s status after a change on its server; a read already running may have looked before the change,
@@ -1266,6 +1295,9 @@ pub(crate) fn drain_readings<K: std::hash::Hash + Eq + Clone, T>(
 /// Keeps the window polling while a read, pause or resume runs, so its answer shows when it arrives.
 pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     let changed = s.merge_apps.land();
+    if let Some(host) = s.merge_apps.upgraded_host.take() {
+        s.api_apps.refresh_host(&host);
+    }
     let work = &s.merge_apps.work;
     if !work.status.is_empty() || !work.logs.is_empty() || work.send.is_some() {
         tx.wake_at(now + 0.05);

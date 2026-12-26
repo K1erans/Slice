@@ -34,10 +34,16 @@ mod state {
         pub live: Option<Live>,
     }
     #[derive(Default)]
+    pub struct ApiApps;
+    impl ApiApps {
+        pub fn refresh_host(&mut self, _: &crate::remote::Host) {}
+    }
+    #[derive(Default)]
     pub struct State {
         pub github: Github,
         pub accounts: crate::accounts::Accounts,
         pub merge_apps: crate::merge_app::MergeApps,
+        pub api_apps: ApiApps,
     }
 }
 mod accounts {

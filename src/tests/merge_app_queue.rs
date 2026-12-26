@@ -109,7 +109,7 @@ fn without_an_app_for_the_owner_the_line_offers_set_up_merge_app_in_settings() {
     }
     rt.click("queue/app/setup");
     run(&mut rt, 0.1);
-    assert_eq!(rt.state.route, Route::Settings(SettingsTab::MergeApp));
+    assert_eq!(rt.state.route, Route::Settings(SettingsTab::ServerApps));
 }
 
 #[test]

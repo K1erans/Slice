@@ -7,6 +7,7 @@ use slice_core::harness::Harness;
 
 use super::noise::noise;
 use super::prompt::{self, Prompt};
+use super::TestsMode;
 use crate::state::FileDiff;
 
 /// One included file, with its line counts.
@@ -48,6 +49,7 @@ pub struct Inputs<'a> {
     pub context: &'a RepoContext,
     /// Standing instructions, capped at 12,000 chars.
     pub instructions: &'a str,
+    pub tests: TestsMode,
     pub harness: Harness,
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
@@ -69,6 +71,7 @@ pub struct Outgoing {
     pub pr_text: bool,
     pub glossary: bool,
     pub instructions: bool,
+    pub tests: TestsMode,
     pub plan: Option<Plan>,
     /// The full prompt.
     pub prompt: String,
@@ -124,6 +127,7 @@ pub fn prepare_for(task: Task, inputs: Inputs) -> Outgoing {
         skipped: &skipped,
         glossary,
         instructions: instructions.as_deref(),
+        tests: inputs.tests,
         plan: inputs.context.plan.as_ref(),
     };
     let prompt = match task {
@@ -138,6 +142,7 @@ pub fn prepare_for(task: Task, inputs: Inputs) -> Outgoing {
         pr_text: matches!(inputs.subject, Subject::PullRequest { .. }),
         glossary: glossary.is_some(),
         instructions: instructions.is_some(),
+        tests: inputs.tests,
         plan: inputs.context.plan.clone(),
         files,
         skipped,

@@ -1,6 +1,6 @@
 //! Guided review settings that survive a restart: each harness's model and effort, the standing
-//! instructions, "Read my plan", "Fold generated files", and where the Jev key is kept (never the
-//! key itself), in `<config>/guide.json`.
+//! instructions, test placement, "Read my plan", "Fold generated files", and where the Jev key is
+//! kept (never the key itself), in `<config>/guide.json`.
 //!
 //! Best effort, like the theme files: a missing or unreadable file gives the defaults, so a broken
 //! file can never stop Slice starting, and the next save replaces it. The keychain is never read
@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{GuideSettings, HarnessChoice};
+use super::{GuideSettings, HarnessChoice, TestsMode};
 use crate::jev::KeyStore;
 
 const FILE: &str = "guide.json";
@@ -28,6 +28,7 @@ struct Prefs {
     claude: HarnessChoice,
     codex: HarnessChoice,
     instructions: String,
+    tests: Option<String>,
     read_plan: bool,
     fold_generated: bool,
     /// "keychain" or "file"; absent when Jev isn't connected.
@@ -41,10 +42,27 @@ impl Default for Prefs {
             claude: d.claude,
             codex: d.codex,
             instructions: d.instructions,
+            tests: Some(tests_slug(d.tests).into()),
             read_plan: d.read_plan,
             fold_generated: d.fold_generated,
             jev_key: None,
         }
+    }
+}
+
+fn tests_slug(mode: TestsMode) -> &'static str {
+    match mode {
+        TestsMode::Last => "last",
+        TestsMode::Hide => "hide",
+        TestsMode::Inline => "inline",
+    }
+}
+
+fn parse_tests(raw: Option<&str>) -> TestsMode {
+    match raw.map(str::trim) {
+        Some("hide") => TestsMode::Hide,
+        Some("inline") => TestsMode::Inline,
+        _ => TestsMode::Last,
     }
 }
 
@@ -73,6 +91,7 @@ pub fn load_from(path: &Path) -> GuideSettings {
         claude: clean(p.claude, CLAUDE_EFFORTS),
         codex: clean(p.codex, CODEX_EFFORTS),
         instructions: p.instructions.chars().take(INSTRUCTIONS_MAX).collect(),
+        tests: parse_tests(p.tests.as_deref()),
         read_plan: p.read_plan,
         fold_generated: p.fold_generated,
         jev_key: match p.jev_key.as_deref() {
@@ -89,6 +108,7 @@ pub fn save_to(path: &Path, g: &GuideSettings) -> io::Result<()> {
         claude: g.claude.clone(),
         codex: g.codex.clone(),
         instructions: g.instructions.clone(),
+        tests: Some(tests_slug(g.tests).into()),
         read_plan: g.read_plan,
         fold_generated: g.fold_generated,
         jev_key: g.jev_key.map(|k| match k {
@@ -136,6 +156,7 @@ mod tests {
                 effort: Some("high".into()),
             },
             instructions: "Put migrations first.\n".into(),
+            tests: TestsMode::Hide,
             read_plan: true,
             fold_generated: false,
             jev_key: Some(KeyStore::File),
@@ -147,11 +168,19 @@ mod tests {
         assert_eq!(back.claude, g.claude);
         assert_eq!(back.codex, g.codex);
         assert_eq!(back.instructions, g.instructions);
+        assert_eq!(back.tests, TestsMode::Hide);
         assert!(back.read_plan);
         assert!(!back.fold_generated);
         assert_eq!(back.jev_key, Some(KeyStore::File));
         // Demo-only settings aren't kept.
         assert_eq!(back.model, GuideSettings::default().model);
+
+        for mode in [TestsMode::Last, TestsMode::Hide, TestsMode::Inline] {
+            let mut m = g.clone();
+            m.tests = mode;
+            save_to(&path, &m).unwrap();
+            assert_eq!(load_from(&path).tests, mode);
+        }
     }
 
     #[test]
@@ -224,6 +253,7 @@ mod tests {
             "claude": { "model": "  opus  ", "effort": "max" },
             "codex": { "model": "   ", "effort": "xhigh" },
             "instructions": huge,
+            "tests": "bogus",
             "jev_key": "somewhere",
             "unknown": true,
         });
@@ -239,6 +269,7 @@ mod tests {
         // Codex takes no xhigh, and a blank model is Codex's own default.
         assert_eq!(g.codex, HarnessChoice::default());
         assert_eq!(g.instructions.chars().count(), INSTRUCTIONS_MAX);
+        assert_eq!(g.tests, TestsMode::Last);
         assert_eq!(g.jev_key, None);
         // Missing fields keep their defaults.
         assert!(g.fold_generated);

@@ -5,18 +5,18 @@
 use serde_json::{Value, json};
 
 use super::{parse, schema};
-use crate::guide::{DoorKind, Guide, Provenance, QuizKind, SketchFormat};
+use crate::guide::{DoorKind, Guide, Provenance, QuizKind, SketchFormat, TestsMode};
 
 fn files(paths: &[&str]) -> Vec<String> {
     paths.iter().map(|p| p.to_string()).collect()
 }
 
 fn guide(raw: Value, changed: &[&str]) -> Guide {
-    parse(Some(&raw), "", &files(changed), &[]).expect("a valid guide")
+    parse(Some(&raw), "", &files(changed), &[], TestsMode::Last).expect("a valid guide")
 }
 
 fn error(raw: Value, changed: &[&str]) -> String {
-    parse(Some(&raw), "", &files(changed), &[]).expect_err("an invalid guide")
+    parse(Some(&raw), "", &files(changed), &[], TestsMode::Last).expect_err("an invalid guide")
 }
 
 fn section(title: &str, diffs: &[&str]) -> Value {
@@ -136,6 +136,7 @@ fn structured_wins_when_it_has_a_section() {
         &text,
         &files(&["a.ts"]),
         &[],
+        TestsMode::Last,
     )
     .unwrap();
     assert_eq!(titles(&g), ["Structured"]);
@@ -150,7 +151,7 @@ fn structured_with_no_section_falls_back_to_the_text() {
         json!("nope"),
         json!({ "sections": "x" }),
     ] {
-        let g = parse(Some(&structured), &text, &files(&["a.ts"]), &[]).unwrap();
+        let g = parse(Some(&structured), &text, &files(&["a.ts"]), &[], TestsMode::Last).unwrap();
         assert_eq!(titles(&g), ["From text"]);
     }
 }
@@ -167,8 +168,8 @@ fn repairs_fenced_prose_wrapped_trailing_comma_and_truncated_text() {
         "\r\n".to_string() + &body.replace('\n', "\r\n"),
     ];
     for text in cases {
-        let g =
-            parse(None, &text, &files(&["a.ts"]), &[]).unwrap_or_else(|e| panic!("{e}: {text}"));
+        let g = parse(None, &text, &files(&["a.ts"]), &[], TestsMode::Last)
+            .unwrap_or_else(|e| panic!("{e}: {text}"));
         assert_eq!(titles(&g), ["S"], "{text}");
         assert_eq!(
             g.sections[0].overview, "a, }",
@@ -189,14 +190,14 @@ fn unrepairable_or_empty_text_is_malformed() {
         "```\n```",
     ] {
         assert_eq!(
-            parse(None, text, &files(&["a.ts"]), &[]).unwrap_err(),
+            parse(None, text, &files(&["a.ts"]), &[], TestsMode::Last).unwrap_err(),
             MALFORMED,
             "{text:?}"
         );
     }
     // Repaired to a section, but not a usable one.
     assert_eq!(
-        parse(None, "{\"sections\":[1", &files(&["a.ts"]), &[]).unwrap_err(),
+        parse(None, "{\"sections\":[1", &files(&["a.ts"]), &[], TestsMode::Last).unwrap_err(),
         "Guide generation returned no usable sections."
     );
 }
@@ -204,7 +205,7 @@ fn unrepairable_or_empty_text_is_malformed() {
 #[test]
 fn deeply_nested_garbage_is_an_error_not_a_crash() {
     let text = "{\"sections\":[".to_string() + &"[".repeat(100_000);
-    assert!(parse(None, &text, &files(&["a.ts"]), &[]).is_err());
+    assert!(parse(None, &text, &files(&["a.ts"]), &[], TestsMode::Last).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -957,7 +958,8 @@ fn model_text_loses_invisible_characters() {
 fn a_chapter_citing_a_skipped_file_is_not_outside_the_change() {
     let skipped = files(&["Cargo.lock"]);
     let raw = one(vec![section("S", &["a.ts", "Cargo.lock"])]);
-    let g = parse(Some(&raw), "", &files(&["a.ts"]), &skipped).expect("a valid guide");
+    let g = parse(Some(&raw), "", &files(&["a.ts"]), &skipped, TestsMode::Last)
+        .expect("a valid guide");
     let placed: Vec<&str> = g.sections[0]
         .diffs
         .iter()
@@ -972,6 +974,44 @@ fn a_chapter_citing_a_skipped_file_is_not_outside_the_change() {
 
     // Every chapter cites only skipped files: no usable chapter, not "a different commit".
     let raw = one(vec![section("S", &["Cargo.lock"])]);
-    let e = parse(Some(&raw), "", &files(&["a.ts"]), &skipped).expect_err("no chapters");
+    let e = parse(Some(&raw), "", &files(&["a.ts"]), &skipped, TestsMode::Last)
+        .expect_err("no chapters");
     assert!(!e.contains("outside the change"), "{e}");
+}
+
+#[test]
+fn parse_applies_tests_placement_modes() {
+    let raw = one(vec![
+        section("Core", &["src/a.rs", "src/a.test.ts"]),
+        json!({
+            "title": "Tests",
+            "overview": "Before: failed. After: passes.",
+            "diffs": [{ "file": "tests/b.rs", "summary": "covers retry" }],
+        }),
+    ]);
+    let changed = files(&["src/a.rs", "src/a.test.ts", "tests/b.rs", "src/fake_db.rs"]);
+
+    let last = parse(Some(&raw), "", &changed, &[], TestsMode::Last).unwrap();
+    assert_eq!(titles(&last), ["Core"]);
+    assert_eq!(last.sections[0].diffs.len(), 1);
+    assert_eq!(last.sections[0].diffs[0].file, "src/a.rs");
+    assert!(last.unplaced.is_empty());
+    assert_eq!(
+        last.tests.iter().map(|d| d.file.as_str()).collect::<Vec<_>>(),
+        ["src/a.test.ts", "tests/b.rs", "src/fake_db.rs"]
+    );
+    assert_eq!(last.tests_overview, "Before: failed. After: passes.");
+
+    let hidden = parse(Some(&raw), "", &changed, &[], TestsMode::Hide).unwrap();
+    assert_eq!(titles(&hidden), ["Core"]);
+    assert_eq!(hidden.sections[0].diffs.len(), 1);
+    assert!(hidden.unplaced.is_empty());
+    assert!(hidden.tests.is_empty());
+    assert!(hidden.tests_overview.is_empty());
+
+    let inline = parse(Some(&raw), "", &changed, &[], TestsMode::Inline).unwrap();
+    assert_eq!(titles(&inline), ["Core", "Tests"]);
+    assert_eq!(inline.sections[0].diffs.len(), 2);
+    assert_eq!(inline.unplaced, ["src/fake_db.rs"]);
+    assert!(inline.tests.is_empty());
 }

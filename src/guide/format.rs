@@ -18,12 +18,12 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use super::Guide;
+use super::{Guide, TestsMode, tests_mode};
 use questions::Asked;
 
 /// Part of the guide cache key: bump it when the schema or the validation
 /// changes, so a cached guide is never read under different rules.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 const MALFORMED: &str = "Guide generation returned empty or malformed output.";
 const NO_SECTIONS: &str = "Guide generation returned no usable sections.";
@@ -45,6 +45,7 @@ pub fn parse(
     text: &str,
     changed: &[String],
     skipped: &[String],
+    tests: TestsMode,
 ) -> Result<Guide, String> {
     let repaired;
     let raw = match structured.filter(|v| has_sections(v)) {
@@ -54,7 +55,7 @@ pub fn parse(
             &repaired
         }
     };
-    validate(raw, changed, skipped)
+    validate(raw, changed, skipped).map(|guide| tests_mode::separate_tests(guide, tests))
 }
 
 fn has_sections(raw: &Value) -> bool {
@@ -180,7 +181,6 @@ fn validate(raw: &Value, changed: &[String], skipped: &[String]) -> Result<Guide
         overview: None,
         sections,
         unplaced,
-        // Test files stay in their chapters for now: nothing sets them aside yet.
         tests: Vec::new(),
         tests_overview: String::new(),
         whiteboard,

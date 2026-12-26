@@ -171,11 +171,11 @@ Letters work with Caps Lock on. Keys route through `app::on_key` → `review::on
 - **Settings** (`Route::Settings(tab)`): its own page header ("Settings") with a left tab list and a content column of max ~640pt.
   - Account manages GitHub, Codex and Claude Code connections and the preferred harness. Sign out returns to Welcome.
   - Git includes identity, default branch, clone folder and discard confirmation.
-  - Guided review includes model, standing instructions, sample plan context,
-    Jev grading (Connect Jev, and a switch to grade written answers) and
-    folding generated files.
-  - Automatic fetch, force-push confirmation, review effort and test placement
-    are visible with a “Coming later” badge and remain disabled.
+  - Guided review includes model, effort, standing instructions, test placement
+    (`Last`, `Hide`, `Inline`), plan context, Jev grading (Connect Jev, and a
+    switch to grade written answers) and folding generated files.
+  - Force-push confirmation is visible with a “Coming later” badge and remains
+    disabled.
   - Appearance includes navigation layout, compact file rows, built-in and
     custom themes, diff font size and whitespace.
   - Shortcuts: the table from `app::keys`.

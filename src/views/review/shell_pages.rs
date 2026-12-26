@@ -19,7 +19,7 @@ use super::dialogs::{self, LinkForm};
 use super::frame::{self, Stop};
 use super::job::{self, Blocked, Gathered, Phase, Session};
 use super::shell_header::source_line;
-use crate::guide::{Review, ReviewAction, ReviewTarget, Submitted};
+use crate::guide::{Review, ReviewAction, ReviewTarget, Submitted, TestsMode};
 use crate::icons;
 use crate::state::*;
 use crate::theme::{primary_kit, colors, size, ty};
@@ -684,12 +684,18 @@ fn summary(s: &State, x: &Session, g: &Gathered, k: &Kit) -> El {
         Some(blocked) => content.child(blocker(s, blocked, k)),
     };
 
+    let tests_label = match o.tests {
+        TestsMode::Last => "Last (folded at the end)",
+        TestsMode::Hide => "Hidden from the guide",
+        TestsMode::Inline => "Inline in the chapters",
+    };
     let mut facts = col()
         .key("review/guide/facts")
         .w_full()
         .gap(6.0)
         .child(fact("review/guide/tool", "Coding tool", format!("{tool} · {effort}"), false))
         .child(fact("review/guide/place", "Runs on", o.place.clone(), false))
+        .child(fact("review/guide/tests", "Tests", tests_label.into(), false))
         .child(fact("review/guide/size", "Prompt", approx_size(o.bytes()), false));
     let mut extra: Vec<String> = Vec::new();
     if o.pr_text {

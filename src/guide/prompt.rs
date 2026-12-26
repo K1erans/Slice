@@ -7,6 +7,7 @@ use slice_core::context::Plan;
 use slice_core::harness::Harness;
 
 use super::send::{Changed, Subject};
+use super::{TestsMode, tests_mode};
 use crate::state::FileDiff;
 
 /// The reviewer's standing instructions are capped: they ride along on every guide.
@@ -25,6 +26,7 @@ pub(super) struct Prompt<'a> {
     pub glossary: Option<&'a str>,
     /// Already through [`instructions`].
     pub instructions: Option<&'a str>,
+    pub tests: TestsMode,
     pub plan: Option<&'a Plan>,
 }
 
@@ -37,9 +39,10 @@ pub(super) fn instructions(raw: &str) -> Option<String> {
 impl Prompt<'_> {
     /// The methodology with its add-ons, then the PR's own words, the reviewer's plan and the request.
     pub fn compose(&self) -> String {
-        let mut standing: Vec<String> = [DOORS, SKETCHES, NOISE, WHITEBOARD, DEEP_READ, TESTS]
+        let mut standing: Vec<String> = [DOORS, SKETCHES, NOISE, WHITEBOARD, DEEP_READ]
             .map(String::from)
             .into();
+        standing.extend(tests_mode::instruction(self.tests).map(String::from));
         standing.extend(self.instructions.map(String::from));
         let methodology = [
             REVIEW,
@@ -569,10 +572,3 @@ const DEEP_READ: &str = r#"In addition, fill each section's `deepRead`. It is ho
 - `prompts` (one-way sections only; `[]` for two-way): 1-2 questions the reviewer answers IN THEIR OWN WORDS, so they must explain, not recognise: "What happens to a review that is sent while the disk is full, and why?", "Why can't this migration be rolled back, and what would you need to undo it?". Ask about the risky path: what gets written, what can't be undone, what a bad input does. `answer`: your own 2-4 sentence answer from the code, and `refs` to the lines that prove it.
 - If the reviewer's plan was given, aim `checks` and `prompts` at what the plan did not decide (the chapter's own algorithms, data structures, formats, caching, failure handling, and any drift from the plan), never at a decision the plan states. When the chapter makes a concrete technical choice (an algorithm, data structure, matching or hashing scheme, encoding, format or compression, cache, lock, retry or timeout), its two-way `check` MUST be a `tradeoff` question "Why does it X rather than Y?" whose options are competing reasons, and at least one one-way `prompt` MUST ask the reviewer to explain such a choice and what the alternative would have cost. Only ask about plain behaviour when the chapter makes no such choice. Every check and prompt carries `decision`: the index in the whiteboard's `decisions` of the decision it tests, or -1; one that tests a `stated` decision, or how a stated decision was carried out, will be discarded.
 - A section without a door (none given): `pseudocode: ""`, `callStack: []`, `evidence` with empty strings, `checks: []`, `prompts: []`."#;
-
-const TESTS: &str = r#"The reviewer reads tests separately, after the guide. Put every test file (test and spec files,
-files under test folders, snapshots, fixtures used only by tests) in ONE final section titled
-"Tests", whose overview summarizes the concrete before/after evidence the tests assert (what
-failed or was unchecked before vs. what passes now, as 1-3 short bullets or sentences, plus any
-behavioral change left untested). Do not put test files in any other section, and keep the other
-sections' overviews about the product code."#;

@@ -26,7 +26,13 @@ pub(super) fn fixture_guide() -> crate::guide::Guide {
         "sections": [{ "title": "The new line", "overview": "Why new.", "diffs": [{ "file": "test.rs", "summary": "old → new" }] }],
         "unplacedFiles": [],
     });
-    crate::guide::format::parse(Some(&answer), "", &["test.rs".to_owned()], &[])
+    crate::guide::format::parse(
+        Some(&answer),
+        "",
+        &["test.rs".to_owned()],
+        &[],
+        crate::guide::TestsMode::Last,
+    )
         .expect("the fixture guide is valid")
 }
 

@@ -140,6 +140,7 @@ fn inputs(ctx: &Ctx, pr: &PullRequest, head: String, runner: Runner) -> Inputs {
         change: PrChange::of(pr, head),
         read_plan: ctx.guide.read_plan,
         instructions: ctx.guide.instructions.clone(),
+        tests: ctx.guide.tests,
         runner,
         tools: ctx.tools.clone(),
         store: ctx.store.clone(),

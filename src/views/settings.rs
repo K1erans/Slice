@@ -800,6 +800,26 @@ mod tests {
         run(&mut rt, 0.2);
         assert!(rt.state.settings.guide.read_plan);
         assert_eq!(rt.state.settings.guide.use_plan, sample);
+
+        // Where test files go is active and updates `settings.guide.tests`.
+        assert_eq!(rt.state.settings.guide.tests, crate::guide::TestsMode::Last);
+        let hit = |rt: &mut Runtime<State>, needle: &str| {
+            let (x, y) = rt
+                .elements()
+                .iter()
+                .find(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
+                .map(|e| (e.rect[0] + e.rect[2] * 0.5, e.rect[1] + e.rect[3] * 0.5))
+                .unwrap_or_else(|| panic!("missing radio option {needle}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            run(rt, 0.2);
+        };
+        hit(&mut rt, "--tests hide");
+        assert_eq!(rt.state.settings.guide.tests, crate::guide::TestsMode::Hide);
+        hit(&mut rt, "--tests inline");
+        assert_eq!(rt.state.settings.guide.tests, crate::guide::TestsMode::Inline);
+        hit(&mut rt, "--tests last");
+        assert_eq!(rt.state.settings.guide.tests, crate::guide::TestsMode::Last);
     }
 
     #[test]

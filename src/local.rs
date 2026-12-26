@@ -866,6 +866,7 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 {
                     errors.push("Your Git configuration overrides the saved identity. Check the effective author in Settings → Git.".to_owned());
                 }
+                let manual_remote = s.local.target.as_ref().and_then(|t| t.remote.clone());
                 let manual_fetch_op = matches!(op, Some((Action::Fetch | Action::Pull, _)));
                 let manual_fetch_only = matches!(op, Some((Action::Fetch, _)));
                 if let Some((op, result)) = op {
@@ -882,12 +883,16 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     Err(e) => errors.push(format!("Refresh failed. {e}")),
                     Ok(snapshot) => replace(s, snapshot),
                 }
+                let active_remote = s.local.target.as_ref().and_then(|t| t.remote.as_deref());
                 if manual_fetch_op && errors.is_empty() {
-                    auto_fetch::record_manual_ok(s, now);
+                    if active_remote.is_some() && active_remote == manual_remote.as_deref() {
+                        auto_fetch::record_manual_ok(s, now);
+                    }
                 } else if manual_fetch_only && let Some(err) = errors.first() {
-                    auto_fetch::record_manual_err(s, now, err);
+                    if active_remote.is_some() && active_remote == manual_remote.as_deref() {
+                        auto_fetch::record_manual_err(s, now, err);
+                    }
                 } else if !manual_fetch_op {
-                    let active_remote = s.local.target.as_ref().and_then(|t| t.remote.as_deref());
                     match fetched {
                         Some((remote, Ok(())))
                             if snapshot_ok && active_remote == Some(remote.as_str()) =>

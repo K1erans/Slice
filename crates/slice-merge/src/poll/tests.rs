@@ -3122,7 +3122,7 @@ fn requiring_slice_merge_via_ruleset_avoids_blocked_on_a_fresh_pr_and_repoll_mer
     let mut f = fixture(Some(AUTO_DOCS), &[p.clone()]);
     f.fake.route(
         "GET",
-        "/repos/o/r/rules/branches/main",
+        "/repos/o/r/rules/branches/main?per_page=100",
         200,
         json!([{
             "type": "required_status_checks",
@@ -3248,7 +3248,7 @@ fn required_by_ruleset(rules: &str) -> Fixture {
     let f = fixture(Some(rules), &[pr(1).with_state("blocked")]);
     f.fake.route(
         "GET",
-        "/repos/o/r/rules/branches/main",
+        "/repos/o/r/rules/branches/main?per_page=100",
         200,
         json!([{
             "type": "required_status_checks",
@@ -3322,7 +3322,7 @@ fn a_ruleset_check_pinned_to_another_app_isnt_this_apps() {
         let mut f = fixture(Some(AUTO_DOCS), &[pr(1).with_state("blocked")]);
         f.fake.route(
             "GET",
-            "/repos/o/r/rules/branches/main",
+            "/repos/o/r/rules/branches/main?per_page=100",
             200,
             json!([{
                 "type": "required_status_checks",
@@ -3333,4 +3333,23 @@ fn a_ruleset_check_pinned_to_another_app_isnt_this_apps() {
         let title = f.checks()[0].0.clone();
         assert_eq!(title.starts_with("Ready"), ready, "{pinned}: {title}");
     }
+}
+
+#[test]
+fn a_ruleset_on_the_second_page_that_requires_slice_merge_counts() {
+    let mut f = fixture(Some(AUTO_DOCS), &[pr(1).with_state("blocked")]);
+    let rules = "/repos/o/r/rules/branches/main?per_page=100";
+    let pinned = |app: u64| {
+        json!([{
+            "type": "required_status_checks",
+            "parameters": {"required_status_checks": [{"context": "Slice merge", "integration_id": app}]}
+        }])
+    };
+    // The test config's App is 1.
+    let next = format!("<{}{rules}&page=2>; rel=\"next\"", f.fake.url);
+    f.fake.route_headers("GET", rules, 200, pinned(2), &[("Link", &next)]);
+    f.fake.route("GET", &format!("{rules}&page=2"), 200, pinned(1));
+    f.poll();
+    let title = f.checks()[0].0.clone();
+    assert!(title.starts_with("Ready"), "{title}");
 }

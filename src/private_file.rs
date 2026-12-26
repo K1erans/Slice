@@ -36,6 +36,28 @@ pub fn write(path: &Path, data: &[u8]) -> io::Result<()> {
     result
 }
 
+/// A file locked against other windows until this is dropped, or Slice stops.
+#[derive(Debug)]
+pub struct Lock(pub fs::File);
+
+impl Lock {
+    pub fn open(path: &Path) -> io::Result<Lock> {
+        fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .map(Lock)
+    }
+}
+
+impl Drop for Lock {
+    /// Closing the file isn't enough: a Git process starting right now holds a copy of it for a moment.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

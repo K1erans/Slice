@@ -321,18 +321,9 @@ impl MergeApps {
         }
     }
 
-    /// Reads `dir`'s `merge-apps.json` and any persisted unsure checks in `merge-app-unsure.json`.
+    /// Reads `dir`'s `merge-apps.json`. A setup reads `merge-app-unsure.json` itself, as another window may change it.
     pub(crate) fn load_from(dir: &Path) -> MergeApps {
         let mut apps = MergeApps::default();
-        for item in read_unsure(dir) {
-            apps.work.kept.insert(
-                owner_key(&item.owner),
-                Kept {
-                    code: None,
-                    unsure: Some(item),
-                },
-            );
-        }
         let read = match std::fs::read(dir.join(FILE)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return apps,
             Err(e) => Err(e.to_string()),
@@ -388,17 +379,33 @@ impl MergeApps {
             });
             return;
         }
+        let recorded = match calls.dir().map(|dir| (recorded(&dir, &owner), dir)) {
+            Some((Ok(recorded), _)) => recorded,
+            None => None,
+            Some((Err(why), dir)) => {
+                self.setup = Some(Setup {
+                    owner,
+                    host,
+                    step: Step::Failed(format!(
+                        "Slice couldn't read its record of unfinished installs, so it didn't start another: {why}. To set up without it, delete {UNSURE_FILE} in {}.",
+                        dir.display()
+                    )),
+                });
+                return;
+            }
+        };
         // Drop any non-unsure code held for another owner when a new setup starts, but keep every other owner's
         // unsure check (and its code, if still fresh) intact.
         let key = owner_key(&owner);
         self.work.kept.retain(|k, v| k == &key || v.is_unsure());
         // An expired code can't install, but while Slice couldn't tell whether the server used it, the server may run
         // the App it made: `set_up` asks before it creates another.
-        let kept = self
-            .work
-            .kept
-            .remove(&key)
-            .filter(|kept| kept.fresh_code() || kept.is_unsure());
+        let mut kept = self.work.kept.remove(&key).unwrap_or(Kept {
+            code: None,
+            unsure: None,
+        });
+        kept.unsure = kept.unsure.or(recorded);
+        let kept = Some(kept).filter(|kept| kept.fresh_code() || kept.is_unsure());
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         self.work.setup = Some(SetupWork {
@@ -434,7 +441,7 @@ impl MergeApps {
         };
         let (owner, host) = (owner.clone(), host.clone());
         self.work.kept.remove(&owner_key(&owner));
-        self.save_unsure();
+        self.save_unsure(&owner);
         self.start_setup(owner, host);
     }
 
@@ -759,7 +766,12 @@ impl MergeApps {
                 Ok(progress) => progress,
                 Err(TryRecvError::Empty) => return changed,
                 Err(TryRecvError::Disconnected) => {
-                    let kept = recorded(&work.owner);
+                    let unsure = (calls::get().and_then(|c| c.dir()))
+                        .and_then(|dir| recorded(&dir, &work.owner).ok().flatten());
+                    let kept = unsure.map(|unsure| Kept {
+                        code: None,
+                        unsure: Some(unsure),
+                    });
                     Progress::Done(Outcome::Failed(STOPPED.into(), kept))
                 }
             };
@@ -791,7 +803,7 @@ impl MergeApps {
                     if let Some(kept) = unspent {
                         self.work.kept.insert(owner_key(&owner), kept);
                     }
-                    self.save_unsure();
+                    self.save_unsure(&owner);
                     if let Some(setup) = &mut self.setup {
                         setup.step = Step::Failed(e);
                     }
@@ -870,14 +882,11 @@ impl MergeApps {
         }
         self.list.push(set_up);
         if let Err(why) = self.save() {
-            if let Some(kept) = recorded(&owner) {
-                self.work.kept.insert(owner_key(&owner), kept);
-            }
             return Err(format!(
                 "The merge App runs on {host}, but Slice couldn't remember it: {why}."
             ));
         }
-        self.save_unsure();
+        self.save_unsure(&owner);
         Ok(())
     }
 
@@ -898,38 +907,43 @@ impl MergeApps {
         crate::private_file::write(&dir.join(FILE), &json).map_err(|e| e.to_string())
     }
 
-    /// Writes pending unsure checks (fingerprints only, never raw codes) to `merge-app-unsure.json`, or removes the
-    /// file when none are left. Best effort.
-    fn save_unsure(&self) {
+    /// Makes `owner`'s entry in `merge-app-unsure.json` the check still pending for them, or removes it when there's
+    /// none. Best effort: an entry left behind only makes their next setup check first.
+    fn save_unsure(&self, owner: &str) {
         let Some(dir) = calls::get().and_then(|c| c.dir()) else {
             return;
         };
-        let unsure = (self.work.kept.values()).filter_map(|k| k.unsure.clone());
-        let _ = write_unsure(&dir, unsure.collect());
+        let kept = self.work.kept.get(&owner_key(owner));
+        let _ = change_unsure(&dir, owner, kept.and_then(|k| k.unsure.clone()));
     }
 }
 
-/// `owner`'s install in `merge-app-unsure.json`, to check before their next setup.
-fn recorded(owner: &str) -> Option<Kept> {
-    let dir = calls::get()?.dir()?;
-    let unsure = (read_unsure(&dir).into_iter()).find(|u| owner_key(&u.owner) == owner_key(owner));
-    unsure.map(|unsure| Kept {
-        code: None,
-        unsure: Some(unsure),
-    })
+/// `owner`'s install in `dir`'s `merge-app-unsure.json`, to check before their next setup.
+fn recorded(dir: &Path, owner: &str) -> std::io::Result<Option<Unsure>> {
+    let unsure = read_unsure(dir)?;
+    Ok((unsure.into_iter()).find(|u| owner_key(&u.owner) == owner_key(owner)))
 }
 
-/// The unsure checks in `dir`'s `merge-app-unsure.json`; none when it's missing or unreadable.
-fn read_unsure(dir: &Path) -> Vec<Unsure> {
-    std::fs::read(dir.join(UNSURE_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+/// The unsure checks in `dir`'s `merge-app-unsure.json`; none when it's missing. One that can't be read is an error,
+/// never empty: it may hold the only trace of an App.
+fn read_unsure(dir: &Path) -> std::io::Result<Vec<Unsure>> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match std::fs::read(dir.join(UNSURE_FILE)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
 }
 
-/// Makes `unsure` the whole of `dir`'s `merge-app-unsure.json`; none removes the file.
-fn write_unsure(dir: &Path, mut unsure: Vec<Unsure>) -> std::io::Result<()> {
+/// Puts `entry` in place of `owner`'s in `dir`'s `merge-app-unsure.json` (fingerprints only, never raw codes), and
+/// removes the file when none are left. Every other owner's entry stays, also one another Slice window just wrote:
+/// the file is read again under a lock.
+fn change_unsure(dir: &Path, owner: &str, entry: Option<Unsure>) -> std::io::Result<()> {
+    let _lock = lock_unsure(dir)?;
     let path = dir.join(UNSURE_FILE);
+    let mut unsure = read_unsure(dir)?;
+    unsure.retain(|u| owner_key(&u.owner) != owner_key(owner));
+    unsure.extend(entry);
     if unsure.is_empty() {
         return std::fs::remove_file(path);
     }
@@ -937,15 +951,33 @@ fn write_unsure(dir: &Path, mut unsure: Vec<Unsure>) -> std::io::Result<()> {
     crate::private_file::write(&path, &serde_json::to_vec_pretty(&unsure)?)
 }
 
+/// Keeps other Slice windows from changing `dir`'s `merge-app-unsure.json` until it is dropped. They hold it for one
+/// small write, so waiting longer than 2 seconds is an error.
+fn lock_unsure(dir: &Path) -> std::io::Result<crate::private_file::Lock> {
+    use std::fs::TryLockError;
+    std::fs::create_dir_all(dir)?;
+    let lock = crate::private_file::Lock::open(&dir.join("merge-app-unsure.lock"))?;
+    let start = Instant::now();
+    loop {
+        match lock.0.try_lock() {
+            // A file system without locks: the read right before each write still catches all but a tie.
+            Ok(()) | Err(TryLockError::Error(_)) => return Ok(lock),
+            Err(TryLockError::WouldBlock) if start.elapsed() < Duration::from_secs(2) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(std::io::Error::other("another Slice window is saving"));
+            }
+        }
+    }
+}
+
 /// Adds the install about to start to `dir`'s `merge-app-unsure.json`, in place of its owner's earlier one, so Slice
 /// closing before the answer doesn't lose the App it makes. The setup's own thread writes it, before the server gets
-/// the code; nothing else writes the file while a setup runs.
+/// the code.
 fn record_install(dir: Option<&Path>, install: &Unsure) -> Result<(), String> {
     let dir = dir.ok_or("there's no config folder")?;
-    let mut unsure = read_unsure(dir);
-    unsure.retain(|u| owner_key(&u.owner) != owner_key(&install.owner));
-    unsure.push(install.clone());
-    write_unsure(dir, unsure).map_err(|e| e.to_string())
+    change_unsure(dir, &install.owner, Some(install.clone())).map_err(|e| e.to_string())
 }
 
 /// Where an unreadable `merge-apps.json` is kept, in the same folder.

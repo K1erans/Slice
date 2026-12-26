@@ -317,8 +317,8 @@ fn setup_creates_deploys_and_remembers_the_app() {
     let file = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
     assert!(!file.contains(CODE));
     assert!(!format!("{:?}", apps.setup).contains(CODE));
-    // Only the file is left in the folder: the temp file was renamed over it.
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    // Only the list and the other file's lock are left in the folder: the temp files were renamed over theirs.
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
 
 #[test]
@@ -2202,7 +2202,7 @@ fn set_up_anyway_leaves_another_owners_check_alone() {
     apps.set_up_anyway();
     settle(&mut apps, finished);
     assert!(matches!(step(&apps), Some(Step::Done { .. })), "{:?}", apps.setup);
-    let left: Vec<String> = read_unsure(dir.path()).into_iter().map(|u| u.owner).collect();
+    let left: Vec<String> = read_unsure(dir.path()).unwrap().into_iter().map(|u| u.owner).collect();
     assert_eq!(left, ["beta"]);
 }
 
@@ -2341,4 +2341,100 @@ fn an_app_slice_couldnt_list_is_found_again_after_a_restart() {
         assert!(!found.calls().iter().any(|c| c.starts_with("create")), "{:?}", found.calls());
         assert_eq!(stored(&dir).len(), 1);
     }
+}
+
+#[test]
+fn another_windows_unfinished_install_survives_this_ones_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    install(Fake::new(&dir));
+    let mut here = MergeApps::load_from(dir.path());
+    // Another window starts an install after this one opened.
+    let theirs = Unsure {
+        owner: "beta".into(),
+        host: host("devbox"),
+        fingerprint: "f".repeat(64),
+    };
+    record_install(Some(dir.path()), &theirs).unwrap();
+    let left = || -> Vec<String> {
+        (read_unsure(dir.path()).unwrap().into_iter()).map(|u| u.owner).collect()
+    };
+
+    here.start_setup("acme".into(), host("devbox"));
+    settle(&mut here, finished);
+    assert!(matches!(step(&here), Some(Step::Done { .. })), "{:?}", here.setup);
+    assert_eq!(left(), ["beta"]);
+
+    install(Fake {
+        stage_error: Some("Slice lost the connection to devbox.".into()),
+        ..Fake::new(&dir)
+    });
+    here.start_setup("gamma".into(), host("devbox"));
+    settle(&mut here, finished);
+    assert_eq!(left(), ["beta"]);
+}
+
+#[test]
+fn windows_recording_installs_at_once_all_keep_theirs() {
+    let dir = tempfile::tempdir().unwrap();
+    std::thread::scope(|scope| {
+        for n in 0..8 {
+            let dir = dir.path();
+            scope.spawn(move || {
+                let install = Unsure {
+                    owner: format!("owner-{n}"),
+                    host: host("devbox"),
+                    fingerprint: "f".repeat(64),
+                };
+                record_install(Some(dir), &install).unwrap();
+            });
+        }
+    });
+    assert_eq!(read_unsure(dir.path()).unwrap().len(), 8);
+}
+
+#[test]
+fn an_unreadable_record_stops_a_setup_and_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join(UNSURE_FILE);
+    std::fs::write(&record, "[{").unwrap();
+    let fake = install(Fake::new(&dir));
+    let mut apps = MergeApps::load_from(dir.path());
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(
+        matches!(step(&apps), Some(Step::Failed(e)) if e.contains(UNSURE_FILE)),
+        "{:?}",
+        apps.setup
+    );
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    let install = Unsure {
+        owner: "acme".into(),
+        host: host("devbox"),
+        fingerprint: "f".repeat(64),
+    };
+    assert!(record_install(Some(dir.path()), &install).is_err());
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), "[{");
+
+    // Deleted, as the error says: setup goes on.
+    std::fs::remove_file(&record).unwrap();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(matches!(step(&apps), Some(Step::Done { .. })), "{:?}", apps.setup);
+}
+
+#[test]
+fn a_record_that_cant_be_opened_stops_a_setup_too() {
+    let dir = tempfile::tempdir().unwrap();
+    // A folder stands in its place: reading it fails, but not because it's missing.
+    std::fs::create_dir(dir.path().join(UNSURE_FILE)).unwrap();
+    let fake = install(Fake::new(&dir));
+    let mut apps = MergeApps::load_from(dir.path());
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(
+        matches!(step(&apps), Some(Step::Failed(e)) if e.contains(UNSURE_FILE)),
+        "{:?}",
+        apps.setup
+    );
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 }

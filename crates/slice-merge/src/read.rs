@@ -604,13 +604,12 @@ impl PrReader<'_> {
         if let Some(&known) = self.branch_requires_own.get(branch) {
             return known;
         }
-        let path = format!("/repos/{}/rules/branches/{}", self.repo, encode(branch));
+        let path = format!("/repos/{}/rules/branches/{}?per_page=100", self.repo, encode(branch));
         let required = self
             .gh
-            .get(self.auth, &path)
-            .ok()
-            .is_some_and(|reply| {
-                rest::list(&reply.body).any(|rule| {
+            .get_all(self.auth, &path)
+            .is_ok_and(|(rules, _)| {
+                rules.iter().any(|rule| {
                     rule["type"] == "required_status_checks"
                         && rest::list(&rule["parameters"]["required_status_checks"])
                             .any(|check| {

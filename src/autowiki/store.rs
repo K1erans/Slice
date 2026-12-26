@@ -16,6 +16,7 @@ mod runs;
 mod updates;
 
 use crate::local::Location;
+use crate::private_file::Lock;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use slice_core::wiki::{Page, PageId, Proposal, VERSION};
@@ -445,28 +446,6 @@ pub fn new_id() -> PageId {
         .unwrap_or_default();
     hasher.write_u128(now.as_nanos());
     PageId(hasher.finish())
-}
-
-/// A file locked against other windows until this is dropped, or Slice stops.
-#[derive(Debug)]
-struct Lock(File);
-
-impl Lock {
-    fn open(path: &Path) -> io::Result<Lock> {
-        File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)
-            .map(Lock)
-    }
-}
-
-impl Drop for Lock {
-    /// Closing the file isn't enough: a Git process starting right now holds a copy of it for a moment.
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
 }
 
 fn read_page(path: &Path, id: PageId) -> Found<Page> {

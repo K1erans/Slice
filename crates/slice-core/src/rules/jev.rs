@@ -6,9 +6,10 @@
 use super::condition::{Bound, Check, Id, JevStatement, Score};
 use super::noise::lock_file;
 use super::settings::{ReviewSettings, SETTINGS_PATH};
-use super::snapshot::{JevState, Snapshot};
+use super::snapshot::{ChunkScore, JevState, Snapshot};
 use super::verdict::{Reason, Severity};
 use super::words::and_list;
+use std::collections::{HashMap, VecDeque};
 
 #[cfg(test)]
 mod tests;
@@ -326,6 +327,21 @@ pub fn request(statement: &str, code: &str) -> serde_json::Value {
     })
 }
 
+/// Printable ASCII with no space, quote or backslash: all a Typesafe API key holds.
+pub fn valid_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+}
+
+/// Jev's score from a `/v1/systemone` reply: `answers.q0.noul`, in `0.0..=1.0`.
+pub fn parse_score(reply: &str) -> Option<f64> {
+    serde_json::from_str::<serde_json::Value>(reply).ok()?["answers"]["q0"]["noul"]
+        .as_f64()
+        .filter(|p| (0.0..=1.0).contains(p))
+}
+
 /// The cache key for one score: hex blake3 over statement, chunk text and Jev model, each length-prefixed so no two
 /// different triples share a key.
 pub fn cache_key(statement: &str, chunk_text: &str, model: &str) -> String {
@@ -374,6 +390,85 @@ pub(super) fn check(statements: &[JevStatement], snap: &Snapshot) -> Check {
     Check::Holds(format!("Jev: every chunk meets {}", and_list(&quoted)))
 }
 
+/// The chunk that decides a scored statement: the lowest score for `AtLeast`, the highest for
+/// `AtMost`, with a non-number deciding first either way and ties broken by the first chunk.
+pub fn deciding_chunk(scores: &[ChunkScore], bound: Bound) -> Option<&ChunkScore> {
+    let key = |c: &ChunkScore| {
+        if c.score.is_nan() {
+            f64::NEG_INFINITY
+        } else {
+            match bound {
+                Bound::AtLeast(_) => c.score,
+                Bound::AtMost(_) => -c.score,
+            }
+        }
+    };
+    scores.iter().min_by(|a, b| key(a).total_cmp(&key(b)))
+}
+
+/// The most Jev scores kept in one bounded cache before the oldest entries are dropped.
+pub const MAX_CACHE_ENTRIES: usize = 20_000;
+
+/// Bounded insertion-order cache of Jev scores (`cache_key -> score` in `0.0..=1.0`).
+#[derive(Clone, Debug)]
+pub struct ScoreCache {
+    scores: HashMap<String, f64>,
+    order: VecDeque<String>,
+    limit: usize,
+}
+
+impl Default for ScoreCache {
+    fn default() -> Self {
+        Self {
+            scores: HashMap::new(),
+            order: VecDeque::new(),
+            limit: MAX_CACHE_ENTRIES,
+        }
+    }
+}
+
+impl ScoreCache {
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit;
+        while self.order.len() > self.limit {
+            if let Some(old) = self.order.pop_front() {
+                self.scores.remove(&old);
+            }
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Option<f64> {
+        self.scores.get(key).copied()
+    }
+
+    /// Keeps `score` under `key` when it is in `0.0..=1.0`, dropping the oldest entries past the
+    /// limit. Replacing an existing key keeps its insertion order.
+    pub fn insert(&mut self, key: String, score: f64) {
+        if !(0.0..=1.0).contains(&score) {
+            return;
+        }
+        if self.scores.insert(key.clone(), score).is_none() {
+            self.order.push_back(key);
+        }
+        while self.order.len() > self.limit {
+            if let Some(old) = self.order.pop_front() {
+                self.scores.remove(&old);
+            }
+        }
+    }
+
+    /// Entries in insertion order, oldest first.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, f64)> {
+        self.order
+            .iter()
+            .filter_map(|k| self.scores.get(k).map(|s| (k, *s)))
+    }
+}
+
 /// Why one statement isn't met, or `None` when every chunk meets it. The last result for the statement counts.
 pub fn statement_unmet(statement: &JevStatement, snap: &Snapshot) -> Option<Reason> {
     let text = &statement.statement;
@@ -408,28 +503,15 @@ pub fn statement_unmet(statement: &JevStatement, snap: &Snapshot) -> Option<Reas
         }
         Some(JevState::Scored(scores)) => scores,
     };
-    // NaN sorts past every number in the direction that fails, so a broken score is the one reported. Of equal
-    // scores, the first chunk.
-    let (worst, message) = match statement.bound {
-        Bound::AtLeast(Score(min)) => {
-            let worst = scores
-                .iter()
-                .filter(|c| c.score.is_nan() || c.score < min)
-                .min_by(|a, b| {
-                    nan_as(a.score, f64::NEG_INFINITY)
-                        .total_cmp(&nan_as(b.score, f64::NEG_INFINITY))
-                })?;
-            (worst, format!("needs {min}"))
+    let worst = deciding_chunk(scores, statement.bound)?;
+    let message = match statement.bound {
+        Bound::AtLeast(Score(min)) if worst.score.is_nan() || worst.score < min => {
+            format!("needs {min}")
         }
-        Bound::AtMost(Score(max)) => {
-            let worst = scores
-                .iter()
-                .filter(|c| c.score.is_nan() || c.score > max)
-                .min_by(|a, b| {
-                    nan_as(b.score, f64::INFINITY).total_cmp(&nan_as(a.score, f64::INFINITY))
-                })?;
-            (worst, format!("must be at most {max}"))
+        Bound::AtMost(Score(max)) if worst.score.is_nan() || worst.score > max => {
+            format!("must be at most {max}")
         }
+        _ => return None,
     };
     Some(Reason::blocked(
         Id::Jev,
@@ -439,9 +521,4 @@ pub fn statement_unmet(statement: &JevStatement, snap: &Snapshot) -> Option<Reas
             worst.chunk, worst.score
         ),
     ))
-}
-
-/// `score`, or `nan` in its place when it isn't a number.
-fn nan_as(score: f64, nan: f64) -> f64 {
-    if score.is_nan() { nan } else { score }
 }

@@ -254,12 +254,13 @@ fn scores_survive_a_restart_in_a_private_file() {
 #[test]
 fn the_oldest_scores_go_past_the_limit() {
     let mut scores = Scores::default();
-    for i in 0..=MAX_SCORES {
+    let limit = slice_core::rules::jev::MAX_CACHE_ENTRIES;
+    for i in 0..=limit {
         scores.insert(i.to_string(), 0.5);
     }
     assert_eq!(scores.get("0"), None);
     assert_eq!(scores.get("1"), Some(0.5));
-    assert_eq!(scores.get(&MAX_SCORES.to_string()), Some(0.5));
+    assert_eq!(scores.get(&limit.to_string()), Some(0.5));
 }
 
 /// `jev` with a finished job for `h` that learned `done`; `stale`: `jev.skip` changed while it ran.

@@ -15,7 +15,7 @@ use rune_kit::{
     IconButtonVariant, Kit, Link, LinkUnderline, Spinner,
 };
 use slice_core::rules::{
-    Bound, ChunkScore, Id, JevState, JevStatement, Mode, PrState, Reason, RulesFile, Severity, Step,
+    Bound, Id, JevState, JevStatement, Mode, PrState, Reason, RulesFile, Severity, Step,
 };
 
 /// The merge App's status line, pause buttons, banner and History panel (AM-33 to AM-35).
@@ -77,21 +77,12 @@ fn automatic(e: &Entry) -> bool {
     rule.is_some_and(|r| r.mode == Mode::Automatic)
 }
 
-/// The shared verdict's reasons in its order, each line once: a required check the rule also names comes back from
-/// the floor and from the rule.
+/// The shared verdict's reasons in its order, each line once.
 fn reasons(e: &Entry) -> Vec<&slice_core::rules::Reason> {
-    let all = e
-        .decision
+    e.decision
         .shared
         .as_ref()
-        .map_or(&[][..], |o| o.verdict.reasons());
-    let mut out: Vec<&slice_core::rules::Reason> = vec![];
-    for r in all {
-        if !out.iter().any(|seen| seen.text == r.text) {
-            out.push(r);
-        }
-    }
-    out
+        .map_or_else(Vec::new, |o| o.verdict.unique_reasons())
 }
 
 fn filters(ui: &Ui, q: &MergeQueue, k: &Kit) -> El {
@@ -453,15 +444,8 @@ fn item(
         .variant(IconButtonVariant::GhostMuted)
         .label("Open on GitHub")
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            let Some(url) = s.github.live.as_ref().map(|l| l.repo.url(n)) else {
-                return;
-            };
-            if tx.open_url(&url).is_err() {
-                s.toast(
-                    "Slice couldn’t open the link. Copy it into your browser.",
-                    true,
-                    tx,
-                );
+            if let Some(url) = s.github.live.as_ref().map(|l| l.repo.url(n)) {
+                ui::open_url(s, &url, tx);
             }
         })
         .build(k)
@@ -526,22 +510,6 @@ fn jev_state<'a>(e: &'a Entry, statement: &str) -> Option<&'a JevState> {
         .map(|r| &r.state)
 }
 
-/// The chunk that decides a scored statement, as core's reason names it: the lowest score for an at-least bound, the
-/// highest for an at-most one, a score that isn't a number deciding first either way.
-fn deciding(scores: &[ChunkScore], bound: Bound) -> Option<&ChunkScore> {
-    match bound {
-        Bound::AtLeast(_) => {
-            let key = |c: &ChunkScore| if c.score.is_nan() { f64::NEG_INFINITY } else { c.score };
-            scores.iter().min_by(|a, b| key(a).total_cmp(&key(b)))
-        }
-        Bound::AtMost(_) => {
-            let key = |c: &ChunkScore| if c.score.is_nan() { f64::INFINITY } else { c.score };
-            // The first of equal highs, as core names it: max_by keeps the last, so compare reversed.
-            scores.iter().rev().max_by(|a, b| key(a).total_cmp(&key(b)))
-        }
-    }
-}
-
 /// A personal step's Jev statements, each with what decides it and, when the merge App scores it on this pull
 /// request, a mark saying so. The step's actions: Re-run when Slice scores one of them, and the link to connect Jev
 /// when there's no key or Jev refused it.
@@ -582,7 +550,10 @@ fn jev_step(q: &MergeQueue, e: &Entry, step: &Step, jev: &[JevStatement], k: &Ki
                         }
                         (Some(&icons::HISTORY), m.warning, format!("{quoted}: {why}"))
                     }
-                    Some(JevState::Scored(scores)) => match (unmet, deciding(scores, s.bound)) {
+                    Some(JevState::Scored(scores)) => match (
+                        unmet,
+                        slice_core::rules::jev::deciding_chunk(scores, s.bound),
+                    ) {
                         (Some(text), _) => (Some(&icons::CIRCLE_X), m.danger, text),
                         (None, Some(c)) => (
                             Some(&icons::CIRCLE_CHECK),
@@ -676,59 +647,52 @@ fn repo_file_url(s: &State, path: &str) -> Option<String> {
     ))
 }
 
+fn broken_file_callout(
+    path: &'static str,
+    title: &str,
+    error: &slice_core::rules::ParseError,
+    button_key: &str,
+    callout_key: &str,
+    k: &Kit,
+) -> El {
+    let open = Button::new("Open the file on GitHub")
+        .icon(&icons::EXTERNAL_LINK)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if let Some(url) = repo_file_url(s, path) {
+                ui::open_url(s, &url, tx);
+            }
+        })
+        .build(k)
+        .key(button_key.to_owned());
+    Callout::danger()
+        .title(title)
+        .description(error.to_string())
+        .action(open)
+        .build(k)
+        .key(callout_key.to_owned())
+}
+
 fn callouts(q: &MergeQueue, k: &Kit) -> Vec<El> {
     let mut out = vec![];
     if let Some(RulesFile::Broken(error)) = &q.file {
-        let open = Button::new("Open the file on GitHub")
-            .icon(&icons::EXTERNAL_LINK)
-            .on_press(|s: &mut State, tx: &mut Tx| {
-                let Some(url) = repo_file_url(s, crate::github::RULES_PATH) else {
-                    return;
-                };
-                if tx.open_url(&url).is_err() {
-                    s.toast(
-                        "Slice couldn’t open the link. Copy it into your browser.",
-                        true,
-                        tx,
-                    );
-                }
-            })
-            .build(k)
-            .key("queue/rules-file");
-        out.push(
-            Callout::danger()
-                .title("The merge rules file can't be read, so every pull request is blocked")
-                .description(error.to_string())
-                .action(open)
-                .build(k)
-                .key("queue/broken"),
-        );
+        out.push(broken_file_callout(
+            crate::github::RULES_PATH,
+            "The merge rules file can't be read, so every pull request is blocked",
+            error,
+            "queue/rules-file",
+            "queue/broken",
+            k,
+        ));
     }
     if let Some(slice_core::rules::SettingsFile::Broken(error)) = &q.settings {
-        let open = Button::new("Open the file on GitHub")
-            .icon(&icons::EXTERNAL_LINK)
-            .on_press(|s: &mut State, tx: &mut Tx| {
-                let Some(url) = repo_file_url(s, slice_core::rules::SETTINGS_PATH) else {
-                    return;
-                };
-                if tx.open_url(&url).is_err() {
-                    s.toast(
-                        "Slice couldn’t open the link. Copy it into your browser.",
-                        true,
-                        tx,
-                    );
-                }
-            })
-            .build(k)
-            .key("queue/settings-file");
-        out.push(
-            Callout::danger()
-                .title("The review settings file can't be read, so every pull request is blocked")
-                .description(error.to_string())
-                .action(open)
-                .build(k)
-                .key("queue/settings-broken"),
-        );
+        out.push(broken_file_callout(
+            slice_core::rules::SETTINGS_PATH,
+            "The review settings file can't be read, so every pull request is blocked",
+            error,
+            "queue/settings-file",
+            "queue/settings-broken",
+            k,
+        ));
     }
     if let Some(error) = &q.error {
         let again = Button::new("Try again")

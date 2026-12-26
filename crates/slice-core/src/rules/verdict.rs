@@ -63,6 +63,18 @@ impl Verdict {
         }
     }
 
+    /// Each distinct reason line once, in order: a required check a rule also names comes back from
+    /// both the floor and the rule.
+    pub fn unique_reasons(&self) -> Vec<&Reason> {
+        let mut out: Vec<&Reason> = Vec::new();
+        for reason in self.reasons() {
+            if !out.iter().any(|seen| seen.text == reason.text) {
+                out.push(reason);
+            }
+        }
+        out
+    }
+
     /// Ready 0, Waiting 1, Blocked 2: lower is better.
     pub fn rank(&self) -> u8 {
         match self {

@@ -328,30 +328,24 @@ pub(super) fn line(s: &State, ui: &Ui, k: &Kit) -> El {
                 .children((!actions.is_empty()).then(|| group(actions))),
         );
     }
+    let error_line = |key: &str, why: &str| {
+        row()
+            .key(key.to_owned())
+            .w_full()
+            .gap(8.0)
+            .child(ui::icon(&icons::CIRCLE_ALERT, m.danger).mt(2.0))
+            .child(plain(why.trim().to_owned(), m.danger))
+    };
     if let Some((_, why)) = s
         .merge_apps
         .upgrade_error
         .as_ref()
         .filter(|(x, _)| *x == app.app)
     {
-        out = out.child(
-            row()
-                .key("queue/app/upgrade-error")
-                .w_full()
-                .gap(8.0)
-                .child(ui::icon(&icons::CIRCLE_ALERT, m.danger).mt(2.0))
-                .child(plain(why.trim().to_owned(), m.danger)),
-        );
+        out = out.child(error_line("queue/app/upgrade-error", why));
     }
     if let Some(why) = &s.merge_apps.send_error {
-        out = out.child(
-            row()
-                .key("queue/app/send-error")
-                .w_full()
-                .gap(8.0)
-                .child(ui::icon(&icons::CIRCLE_ALERT, m.danger).mt(2.0))
-                .child(plain(why.trim().to_owned(), m.danger)),
-        );
+        out = out.child(error_line("queue/app/send-error", why));
     }
     out
 }

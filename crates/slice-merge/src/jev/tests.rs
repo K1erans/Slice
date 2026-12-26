@@ -36,7 +36,7 @@ fn serve_file(gh: &FakeGithub, path: &str, text: &str) {
         .collect();
     gh.route(
         "GET",
-        &format!("/repos/{REPO}/contents/{}?ref={HEAD}", encode(path)),
+        &format!("/repos/{REPO}/contents/{}?ref={HEAD}", read::encode(path, true)),
         200,
         json!({"type": "file", "encoding": "base64", "content": wrapped.join("\n")}),
     );
@@ -538,7 +538,7 @@ fn serve_at(gh: &FakeGithub, path: &str, at: &str, text: &str) {
     let content = base64::engine::general_purpose::STANDARD.encode(text);
     gh.route(
         "GET",
-        &format!("/repos/{REPO}/contents/{}?ref={at}", encode(path)),
+        &format!("/repos/{REPO}/contents/{}?ref={at}", read::encode(path, true)),
         200,
         json!({"type": "file", "encoding": "base64", "content": content}),
     );
@@ -1006,7 +1006,7 @@ fn many(gh: &FakeGithub, file: &str, n: usize) -> FilePatch {
 /// Cuts the shared score cache down to `limit` scores.
 fn cut_cache(server: &JevServer, limit: usize) {
     let running = server.running.as_ref().expect("Jev is running");
-    lock(&running.shared.cache).limit = limit;
+    lock(&running.shared.cache).set_limit(limit);
 }
 
 /// Waits until the worker has nothing queued or running.
@@ -1048,7 +1048,7 @@ fn heads_that_dont_fit_the_cache_together_are_bought_once() {
 fn fill_cache(server: &JevServer) {
     let running = server.running.as_ref().expect("Jev is running");
     let mut cache = lock(&running.shared.cache);
-    for i in 0..cache.limit {
+    for i in 0..cache.limit() {
         cache.insert(format!("other {i}"), 0.5);
     }
 }

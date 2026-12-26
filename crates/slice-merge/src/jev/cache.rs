@@ -6,29 +6,30 @@
 
 use serde::Deserialize;
 use serde::de::{MapAccess, Visitor};
-use std::collections::{HashMap, VecDeque};
+use slice_core::rules::jev::{MAX_CACHE_ENTRIES, ScoreCache};
 use std::fmt;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
 
 /// The most scores kept; past it the oldest go.
-pub const MAX_ENTRIES: usize = 20_000;
+pub const MAX_ENTRIES: usize = MAX_CACHE_ENTRIES;
 
 /// Scores in memory, with the order they arrived in.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Cache {
-    scores: HashMap<String, f64>,
-    order: VecDeque<String>,
-    /// [`MAX_ENTRIES`]; tests cut it down.
-    pub(super) limit: usize,
+    inner: ScoreCache,
 }
 
-impl Default for Cache {
-    fn default() -> Cache {
-        Cache {
-            scores: HashMap::new(),
-            order: VecDeque::new(),
-            limit: MAX_ENTRIES,
-        }
+impl Deref for Cache {
+    type Target = ScoreCache;
+    fn deref(&self) -> &ScoreCache {
+        &self.inner
+    }
+}
+
+impl DerefMut for Cache {
+    fn deref_mut(&mut self) -> &mut ScoreCache {
+        &mut self.inner
     }
 }
 
@@ -43,7 +44,7 @@ impl Cache {
         match serde_json::from_str::<Ordered>(&text) {
             Ok(Ordered(entries)) => {
                 for (key, value) in entries {
-                    if let Some(score) = value.as_f64().filter(|s| (0.0..=1.0).contains(s)) {
+                    if let Some(score) = value.as_f64() {
                         cache.insert(key, score);
                     }
                 }
@@ -56,30 +57,12 @@ impl Cache {
         cache
     }
 
-    /// The score kept under `key`.
-    pub fn get(&self, key: &str) -> Option<f64> {
-        self.scores.get(key).copied()
-    }
-
-    /// Keeps `score` under `key`, dropping the oldest entries past the limit.
-    pub fn insert(&mut self, key: String, score: f64) {
-        if self.scores.insert(key.clone(), score).is_none() {
-            self.order.push_back(key);
-        }
-        while self.order.len() > self.limit {
-            if let Some(old) = self.order.pop_front() {
-                self.scores.remove(&old);
-            }
-        }
-    }
-
     /// Writes the cache to `path` through the state folder's atomic writer: a temporary file and a rename, mode 0600,
     /// in a folder created 0700.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let fail = |e: std::io::Error| format!("Can't save the Jev cache {}: {e}", path.display());
         let mut text = String::from("{");
-        for (i, key) in self.order.iter().enumerate() {
-            let score = self.scores.get(key).copied().unwrap_or(0.0);
+        for (i, (key, score)) in self.inner.iter().enumerate() {
             let sep = if i == 0 { "\n" } else { ",\n" };
             let key = serde_json::to_string(key).map_err(|e| e.to_string())?;
             text.push_str(&format!("{sep}{key}: {score}"));

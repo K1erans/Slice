@@ -15,7 +15,7 @@ use slice_core::rules::{
     self, BotTemplate, ParseError, ReviewSettings, SETTINGS_PATH, SettingsFile,
 };
 
-use super::merge::save as save_dialog;
+use super::merge::{self, save as save_dialog};
 use super::{bots, card, section, ui, ui_mut};
 use crate::icons;
 use crate::state::State;
@@ -272,36 +272,19 @@ pub(super) fn shown(s: &mut State) {
 // View
 
 fn file_url(s: &State, line: Option<usize>) -> Option<String> {
-    let live = s.github.live.as_ref()?;
-    let read = crate::merge_queue::queue(s).and_then(|q| q.settings_read.as_ref());
-    let branch = read
-        .map(|r| r.branch.clone())
-        .filter(|b| !b.is_empty())
-        .unwrap_or_else(|| live.repo.base.clone());
-    let at = line.map_or_else(String::new, |l| format!("#L{l}"));
-    Some(format!(
-        "https://github.com/{}/blob/{branch}/{SETTINGS_PATH}{at}",
-        live.repo.name
-    ))
-}
-
-fn open_link(s: &mut State, url: &str, tx: &mut Tx) {
-    if tx.open_url(url).is_err() {
-        s.toast(
-            "Slice couldn’t open the link. Copy it into your browser.",
-            true,
-            tx,
-        );
-    }
+    merge::repo_file_url(
+        s,
+        SETTINGS_PATH,
+        crate::merge_queue::queue(s).and_then(|q| q.settings_read.as_ref()),
+        line,
+    )
 }
 
 fn branch(s: &State) -> String {
-    let read = crate::merge_queue::queue(s).and_then(|q| q.settings_read.as_ref());
-    match (read, &s.github.live) {
-        (Some(r), _) if !r.branch.is_empty() => r.branch.clone(),
-        (_, Some(live)) => live.repo.base.clone(),
-        _ => "main".into(),
-    }
+    merge::branch_of(
+        s,
+        crate::merge_queue::queue(s).and_then(|q| q.settings_read.as_ref()),
+    )
 }
 
 /// A muted line with an icon: reading, or the file missing.
@@ -739,33 +722,18 @@ fn editor_card(s: &State, d: &Draft, k: &Kit) -> El {
 fn notices(s: &State, k: &Kit) -> Vec<El> {
     let mut out = Vec::new();
     match read(s) {
-        Read::Broken(e) => {
-            let url = file_url(s, Some(e.line));
-            let open = Button::new("Open the file on GitHub")
-                .icon(&icons::EXTERNAL_LINK)
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    if let Some(url) = &url {
-                        open_link(s, url, tx);
-                    }
-                })
-                .build(k)
-                .key("automations/review/broken/open");
-            out.push(
-                Callout::danger()
-                    .title(format!("Slice can’t read {SETTINGS_PATH}"))
-                    .description(format!(
-                        "Line {}: {}. Every pull request a shared rule covers is blocked until the file is fixed on \
-                         GitHub, and Slice can’t edit it until then. Meanwhile Automations and the review tools use \
-                         Slice’s built-in sensitive paths.",
-                        e.line, e.message
-                    ))
-                    .action(open)
-                    .build(k)
-                    .key("automations/review/broken"),
-            );
-        }
+        Read::Broken(e) => out.push(merge::broken_callout(
+            "automations/review",
+            SETTINGS_PATH,
+            file_url(s, Some(e.line)),
+            format!(
+                "Line {}: {}. Every pull request a shared rule covers is blocked until the file is fixed on \
+                 GitHub, and Slice can’t edit it until then. Meanwhile Automations and the review tools use \
+                 Slice’s built-in sensitive paths.",
+                e.line, e.message
+            ),
+            k,
+        )),
         Read::Unread(e) => out.push(
             Callout::warning()
                 .title("Slice couldn’t read the review settings")
@@ -776,24 +744,14 @@ fn notices(s: &State, k: &Kit) -> Vec<El> {
         _ => {}
     }
     if let Some((n, url)) = &ui(s).review.opened {
-        let url = url.clone();
-        let open = Button::new(format!("Open #{n}"))
-            .icon(&icons::EXTERNAL_LINK)
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut State, tx: &mut Tx| open_link(s, &url, tx))
-            .build(k)
-            .key("automations/review/opened/open");
-        out.push(
-            Callout::neutral()
-                .icon(&icons::GIT_PULL_REQUEST)
-                .title(format!("Your change is in pull request #{n}"))
-                .description("The review settings change once it merges.")
-                .action(open)
-                .on_close(|s: &mut State| ui_mut(s).review.opened = None)
-                .build(k)
-                .key("automations/review/opened"),
-        );
+        out.push(merge::opened_callout(
+            "automations/review",
+            *n,
+            url.clone(),
+            "The review settings change once it merges.",
+            |s: &mut State| ui_mut(s).review.opened = None,
+            k,
+        ));
     }
     out
 }

@@ -270,14 +270,12 @@ fn verdict_text(d: &Decision, room: usize) -> String {
             clip(&rule.name, LONGEST_FIELD)
         ),
     };
-    // Each line once: a required check the rule also names comes back from the floor and from the rule, as in
-    // Slice's queue.
-    let mut lines: Vec<String> = Vec::new();
-    for reason in o.verdict.reasons() {
-        if !lines.contains(&reason.text) {
-            lines.push(reason.text.clone());
-        }
-    }
+    let lines: Vec<String> = o
+        .verdict
+        .unique_reasons()
+        .into_iter()
+        .map(|r| r.text.clone())
+        .collect();
     with_lines(head, &lines, "reasons", room)
 }
 

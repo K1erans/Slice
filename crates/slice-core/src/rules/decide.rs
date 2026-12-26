@@ -1,7 +1,7 @@
 //! A verdict for one pull request: the floor (AM-05), one rule (AM-04), and every rule together (AM-13).
 
 use super::checks;
-use super::condition::{Check, Ctx, Id, Mode, check};
+use super::condition::{Check, Condition, Ctx, Id, JevStatement, Mode, check};
 use super::file::{MergeRule, MergeRules, Method, ParseError};
 use super::review;
 use super::settings::{ReviewSettings, SETTINGS_PATH, SettingsFile};
@@ -92,6 +92,41 @@ pub struct Step {
     pub rule: String,
     /// Ready: the step is done.
     pub verdict: Verdict,
+}
+
+/// Every Jev statement `rule` asks about, in order.
+pub fn rule_jev_statements(rule: &MergeRule) -> impl Iterator<Item = &JevStatement> {
+    rule.conditions
+        .iter()
+        .flat_map(|condition| match condition {
+            Condition::Jev(list) => list.as_slice(),
+            _ => &[],
+        })
+}
+
+/// The distinct Jev statements every applying shared rule in `file` asks about on `snap` under
+/// `settings`, in rule order: what the merge App scores and reports on the head.
+pub fn app_jev_statements(
+    file: &RulesFile,
+    settings: &SettingsFile,
+    snap: &Snapshot,
+) -> Vec<String> {
+    let RulesFile::Rules(rules) = file else {
+        return Vec::new();
+    };
+    let settings = settings.in_force();
+    let mut out = Vec::new();
+    for rule in &rules.rules {
+        if !matches!(evaluate(rule, snap, &rules.trusted, settings), Applies::Yes(_)) {
+            continue;
+        }
+        for s in rule_jev_statements(rule) {
+            if !out.contains(&s.statement) {
+                out.push(s.statement.clone());
+            }
+        }
+    }
+    out
 }
 
 /// `rule` against `snap`: the floor, then `approvals`, then each condition. `trusted` is the rules file's list;

@@ -1,5 +1,5 @@
 use super::*;
-use crate::testing::{FakeGithub, Response, config, private_file, test_key};
+use crate::testing::{FakeGithub, Response, private_file, test_key};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::signature::{KeyPair, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use serde_json::{Value, json};
@@ -381,11 +381,16 @@ fn check_fake() -> FakeGithub {
     fake
 }
 
+fn run_check(dir: &Path, api_url: &str) -> Result<String, String> {
+    let key_path = private_file(dir, "app.pem", test_key());
+    check(1, &key_path, api_url, "slice-app", NOW)
+}
+
 #[test]
 fn check_lists_each_installation_and_its_repositories_archived_ones_too() {
     let fake = check_fake();
     let dir = tempfile::tempdir().unwrap();
-    let text = check(&config(dir.path(), &fake.url), NOW).unwrap();
+    let text = run_check(dir.path(), &fake.url).unwrap();
     assert_eq!(
         text,
         "App: slice-merge-kk\n\
@@ -399,7 +404,7 @@ fn check_with_no_installations_says_where_to_install() {
     let fake = check_fake();
     fake.route("GET", "/app/installations?per_page=100", 200, json!([]));
     let dir = tempfile::tempdir().unwrap();
-    let text = check(&config(dir.path(), &fake.url), NOW).unwrap();
+    let text = run_check(dir.path(), &fake.url).unwrap();
     assert!(text.starts_with("App: slice-merge-kk\n"), "{text}");
     assert!(
         text.contains("https://github.com/apps/slice-merge-kk/installations/new"),
@@ -413,7 +418,7 @@ fn check_explains_an_unreachable_github() {
     let url = format!("http://{}", closed.local_addr().unwrap());
     drop(closed);
     let dir = tempfile::tempdir().unwrap();
-    let err = check(&config(dir.path(), &url), NOW).unwrap_err();
+    let err = run_check(dir.path(), &url).unwrap_err();
     assert!(err.contains("Couldn't reach GitHub"), "{err}");
     assert!(err.contains(&url), "{err}");
     assert!(err.contains("api_url"), "{err}");
@@ -429,7 +434,7 @@ fn check_names_an_installation_github_wont_give_a_token_for() {
         json!({"message": "This installation has been suspended"}),
     );
     let dir = tempfile::tempdir().unwrap();
-    let err = check(&config(dir.path(), &fake.url), NOW).unwrap_err();
+    let err = run_check(dir.path(), &fake.url).unwrap_err();
     assert!(err.contains("installation 2"), "{err}");
     assert!(err.contains("kk"), "{err}");
     assert!(err.contains("suspended"), "{err}");

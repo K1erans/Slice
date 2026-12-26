@@ -1,12 +1,9 @@
 //! `slice-merge run` as a process, against the fake GitHub: it merges a Ready docs pull request on its own, and
 //! refuses to start with a key other users can read.
 
-#[path = "../src/testing/fake_github.rs"]
-mod fake_github;
-
 use base64::Engine;
-use fake_github::{FakeGithub, Response};
 use serde_json::json;
+use slice_app_kit::testing::{FakeGithub, Response};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

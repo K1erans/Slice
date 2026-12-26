@@ -3,19 +3,20 @@
 # A path no line below names runs every package, so a new folder is tested until it is added here.
 set -euo pipefail
 
-core='' merge='' server='' slice=''
+core='' app_kit='' merge='' server='' slice=''
 while IFS= read -r path; do
   case "$path" in
     # The design doc tests in slice-core read these two.
     docs/AUTO_MERGE.md | docs/AUTO_WIKI.md) core=1 ;;
     src/* | assets/*) slice=1 ;;
     # Slice's remote tests build and run both binaries.
+    crates/slice-app-kit/*) app_kit=1 merge=1 slice=1 ;;
     crates/slice-merge/*) merge=1 slice=1 ;;
     crates/slice-server/*) server=1 slice=1 ;;
-    scripts/affected-tests.sh) core=1 merge=1 server=1 slice=1 ;;
+    scripts/affected-tests.sh) core=1 app_kit=1 merge=1 server=1 slice=1 ;;
     # No test in the workspace reads these.
     docs/* | scripts/* | tests/tear-remote/* | AGENTS.md | GLOSSARY.md | .gitignore | .github/workflows/macos.yml) ;;
-    *) core=1 merge=1 server=1 slice=1 ;;
+    *) core=1 app_kit=1 merge=1 server=1 slice=1 ;;
   esac
 done
-echo ${core:+-p slice-core} ${merge:+-p slice-merge} ${server:+-p slice-server} ${slice:+-p slice}
+echo ${core:+-p slice-core} ${app_kit:+-p slice-app-kit} ${merge:+-p slice-merge} ${server:+-p slice-server} ${slice:+-p slice}

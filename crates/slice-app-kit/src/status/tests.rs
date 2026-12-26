@@ -1,6 +1,23 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+
+const SPEC: AppSpec = AppSpec {
+    program: "slice-merge",
+    label: "merge App",
+    bin: slice_core::merge_app::BIN,
+    staging: slice_core::merge_app::STAGING,
+    prev_bin: "slice-merge.prev",
+    dir_name: "slice-merge",
+    config_env: "SLICE_MERGE_CONFIG",
+    api_url_env: "SLICE_MERGE_API_URL",
+    tools_env: "SLICE_MERGE_TOOLS",
+    watch_env: "SLICE_MERGE_WATCH_SECS",
+    unit_prefix: "slice-merge-",
+    unit_description: "Slice merge App",
+    launchd_prefix: "dev.slice.merge.",
+    default_app: "slice-merge",
+    setup_again: "Start Set up merge App again.",
+};
 
 #[test]
 fn a_recorded_poll_is_written_whole_0600_and_read_back() {
@@ -51,22 +68,24 @@ fn recording_into_a_path_that_isnt_a_folder_is_an_error() {
 }
 
 #[test]
-fn the_app_is_named_by_its_installed_state_folder_else_slice_merge() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = crate::testing::config(dir.path(), "https://x");
-    config.state_dir = PathBuf::from("/s/slice-merge/apps/octo-app");
-    assert_eq!(app_of(&config).as_str(), "octo-app");
+fn the_app_is_named_by_its_installed_state_folder_else_default_app() {
+    assert_eq!(
+        crate::paths::app_of(&SPEC, Path::new("/s/slice-merge/apps/octo-app")).as_str(),
+        "octo-app"
+    );
     for other in ["/s/slice-merge", "/s/apps/Bad Name", "/"] {
-        config.state_dir = PathBuf::from(other);
-        assert_eq!(app_of(&config).as_str(), "slice-merge", "{other}");
+        assert_eq!(
+            crate::paths::app_of(&SPEC, Path::new(other)).as_str(),
+            "slice-merge",
+            "{other}"
+        );
     }
 }
 
 #[test]
 fn status_never_fails_and_reports_what_it_could_not_read() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = crate::testing::config(dir.path(), "https://x");
-    config.interval_secs = 7;
+    let state_dir = dir.path().join("state");
     let missing = dir.path().join("none");
     let tools = Tools {
         systemctl: missing.clone(),
@@ -74,7 +93,7 @@ fn status_never_fails_and_reports_what_it_could_not_read() {
         launchctl: missing,
         watch: std::time::Duration::ZERO,
     };
-    let status = read_with(&config, 99, &tools);
+    let status = read_with(&SPEC, 1, &state_dir, 7, "0.1.0", None, 99, &tools);
     assert_eq!(status.interval_secs, 7);
     assert_eq!(status.now, 99);
     assert_eq!(status.last_poll, None);
@@ -82,16 +101,16 @@ fn status_never_fails_and_reports_what_it_could_not_read() {
     assert_eq!(status.linger, None);
     assert_eq!(status.pause, Pause::default());
 
-    crate::state::pause(&config.state_dir, Some("o/r"), "kk", false, 5).unwrap();
+    pause::pause(&SPEC, &state_dir, Some("o/r"), "kk", false, 5).unwrap();
     record_poll(
-        &config.state_dir,
+        &state_dir,
         &PollRecord {
             at: 90,
             error: None,
         },
     )
     .unwrap();
-    let status = read_with(&config, 99, &tools);
+    let status = read_with(&SPEC, 1, &state_dir, 7, "0.1.0", None, 99, &tools);
     assert_eq!(status.last_poll, Some(90));
     assert!(status.pause.for_repo("o/r").is_some());
 }
@@ -99,7 +118,7 @@ fn status_never_fails_and_reports_what_it_could_not_read() {
 #[test]
 fn a_broken_pause_file_shows_as_paused_and_leaves_the_polls_error_alone() {
     let dir = tempfile::tempdir().unwrap();
-    let config = crate::testing::config(dir.path(), "https://x");
+    let state_dir = dir.path().join("state");
     let missing = dir.path().join("none");
     let tools = Tools {
         systemctl: missing.clone(),
@@ -107,26 +126,26 @@ fn a_broken_pause_file_shows_as_paused_and_leaves_the_polls_error_alone() {
         launchctl: missing,
         watch: std::time::Duration::ZERO,
     };
-    std::fs::create_dir_all(&config.state_dir).unwrap();
-    std::fs::write(config.state_dir.join("pause.json"), "{").unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(state_dir.join("pause.json"), "{").unwrap();
     let long = format!("{} Run slice-merge resume --all.", "x".repeat(300));
     for error in [None, Some("x".to_string()), Some(long)] {
         record_poll(
-            &config.state_dir,
+            &state_dir,
             &PollRecord {
                 at: 90,
                 error: error.clone(),
             },
         )
         .unwrap();
-        let status = read_with(&config, 99, &tools);
+        let status = read_with(&SPEC, 1, &state_dir, 30, "0.1.0", None, 99, &tools);
         assert_eq!(status.last_poll, Some(90));
         assert_eq!(status.last_error, error, "the poll's own error, whole");
         assert_eq!(status.pause.all.unwrap().by, UNREADABLE_PAUSE);
     }
 
-    std::fs::write(config.state_dir.join("status.json"), "not json").unwrap();
-    let status = read_with(&config, 99, &tools);
+    std::fs::write(state_dir.join("status.json"), "not json").unwrap();
+    let status = read_with(&SPEC, 1, &state_dir, 30, "0.1.0", None, 99, &tools);
     assert_eq!(status.last_poll, None);
     let error = status.last_error.unwrap();
     assert!(

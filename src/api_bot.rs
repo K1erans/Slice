@@ -107,13 +107,52 @@ struct DesktopPollOut {
 }
 
 enum ManualOutcome {
-    OpenapiBaseline(String),
+    OpenapiBaseline {
+        api_id: String,
+        persisted: PersistedState,
+    },
     OpenapiChanges {
         persisted: PersistedState,
         added: usize,
     },
     SuspiciousDrop(String, SuspiciousDrop),
     ProseQueued(PendingFeedEntry),
+}
+
+/// Extracts GitHub `owner/name` from a Git remote URL (SSH or HTTPS).
+pub fn parse_github_remote(remote: &str) -> Option<String> {
+    let trimmed = remote.trim().trim_end_matches('/');
+    let path = trimmed
+        .strip_prefix("git@github.com:")
+        .or_else(|| trimmed.strip_prefix("https://github.com/"))
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))?;
+    let clean = path.strip_suffix(".git").unwrap_or(path);
+    slice_core::merge_app::RepoName::parse(clean)
+        .ok()
+        .map(|r| r.as_str().to_string())
+}
+
+/// Canonical GitHub `owner/name` for the open repository: connected GitHub inbox first, else parsed from the
+/// checkout's Git remote, else demo workspace name (never `"Local repository/<dir>"`).
+pub fn github_repo(s: &State) -> Option<String> {
+    if let Some(live) = &s.github.live {
+        return Some(live.repo.name.clone());
+    }
+    if s.is_local() {
+        return s
+            .local
+            .target
+            .as_ref()
+            .and_then(|t| t.remote.as_deref())
+            .and_then(parse_github_remote);
+    }
+    Some(s.repo().full_name())
+}
+
+/// Canonical GitHub owner login for the open repository.
+pub fn github_owner(s: &State) -> Option<String> {
+    github_repo(s).and_then(|r| r.split_once('/').map(|(o, _)| o.to_string()))
 }
 
 impl Default for ApiBot {
@@ -446,7 +485,11 @@ impl ApiBot {
             .collect();
         self.last_poll = exported.last_poll.or(self.last_poll);
 
-        if let Some(server_alerts) = exported.alerts.get(repo_slug) {
+        if let Some((_, server_alerts)) = exported
+            .alerts
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(repo_slug))
+        {
             for sa in server_alerts {
                 if let Some(existing) = self
                     .alerts
@@ -466,7 +509,11 @@ impl ApiBot {
                 }
             }
         }
-        if let Some(feeds) = exported.pending_feeds.get(repo_slug) {
+        if let Some((_, feeds)) = exported
+            .pending_feeds
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(repo_slug))
+        {
             for pf in feeds {
                 if !self
                     .pending_feeds
@@ -478,6 +525,45 @@ impl ApiBot {
             }
         }
         self.org_blast_radius = gh::build_org_blast_radius(repo_slug, &self.alerts, Some(exported));
+        self.save_persisted();
+    }
+
+    /// Updates `repo_slug` when the real GitHub `owner/name` becomes known and loads its manifests.
+    pub fn sync_repo_slug(&mut self, slug: String) {
+        if self.repo_slug.eq_ignore_ascii_case(&slug) {
+            return;
+        }
+        self.repo_slug = slug;
+        self.recompute_resolved();
+        self.load_github_manifests();
+    }
+
+    /// Returns the merged registry to write to `.github/slice-apis.yml` on "Share with repository", preserving all
+    /// existing repository entries and updating/appending local entries.
+    pub fn merged_share_registry(&self) -> ApiRegistry {
+        let mut merged = match &self.repo_registry {
+            RegistryFile::Loaded(existing) => existing.clone(),
+            _ => ApiRegistry {
+                version: self.local_registry.version,
+                poll_interval_hours: self.local_registry.poll_interval_hours,
+                auto_issue: self.local_registry.auto_issue,
+                apis: Vec::new(),
+            },
+        };
+        for entry in &self.local_registry.apis {
+            if let Some(pos) = merged.apis.iter().position(|a| a.id == entry.id) {
+                merged.apis[pos] = entry.clone();
+            } else {
+                merged.apis.push(entry.clone());
+            }
+        }
+        merged
+    }
+
+    /// Ignores a pending prose RSS entry and persists the removal across restarts.
+    pub fn ignore_pending_feed(&mut self, content_hash: &str) {
+        self.pending_feeds
+            .retain(|p| p.entry.content_hash != content_hash);
         self.save_persisted();
     }
 
@@ -514,7 +600,7 @@ impl ApiBot {
     /// Fetches `<org>/.github` and `<repo>` `.github/slice-apis.yml` manifests and syncs closed `api-bot` issues
     /// on a worker thread.
     pub fn load_github_manifests(&mut self) {
-        if cfg!(test) || self.events.is_some() {
+        if cfg!(test) || self.events.is_some() || slice_core::merge_app::RepoName::parse(&self.repo_slug).is_err() {
             return;
         }
         let repo = self.repo_slug.clone();
@@ -688,16 +774,17 @@ impl ApiBot {
                                 persisted.openapi_snapshots.insert(key, new_spec);
                                 let mut added = 0;
                                 for c in changes {
+                                    if !matches_notify(api.notify, c.kind) {
+                                        continue;
+                                    }
                                     let hits = local_root
                                         .as_deref()
                                         .map(|r| search_tree(r, &c.targets, &api.scope))
                                         .unwrap_or_default();
                                     let verdict = if hits.is_empty() && local_root.is_some() {
                                         ImpactVerdict::NotUsedHere
-                                    } else if c.kind == ChangeKind::Breaking {
-                                        ImpactVerdict::AffectsBreaking
                                     } else {
-                                        ImpactVerdict::AffectsDeprecation
+                                        verdict_for_kind(c.kind)
                                     };
                                     let call_sites = hits
                                         .into_iter()
@@ -730,7 +817,7 @@ impl ApiBot {
                         }
                     } else {
                         persisted.openapi_snapshots.insert(key, new_spec);
-                        Ok(ManualOutcome::OpenapiBaseline(api_id))
+                        Ok(ManualOutcome::OpenapiBaseline { api_id, persisted })
                     }
                 }
                 Err(_) => {
@@ -850,12 +937,12 @@ impl ApiBot {
         }
     }
 
-    /// Shares local `apis.yml` to `.github/slice-apis.yml` via direct commit or pull request.
+    /// Shares local `apis.yml` merged with any existing `.github/slice-apis.yml` via direct commit or pull request.
     pub fn start_share(&mut self, as_pr: bool) {
         if self.busy.is_some() {
             return;
         }
-        let yaml = to_yaml(&self.local_registry);
+        let yaml = to_yaml(&self.merged_share_registry());
         let repo = self.repo_slug.clone();
         let sha = self.repo_manifest_sha.clone();
         self.busy = Some(Busy::Sharing);
@@ -1047,7 +1134,8 @@ impl ApiBot {
                 Err(e) => self.last_error = Some(e),
             },
             Event::ManualSnapshot(Ok(outcome)) => match outcome {
-                ManualOutcome::OpenapiBaseline(api_id) => {
+                ManualOutcome::OpenapiBaseline { api_id, persisted } => {
+                    self.persisted = persisted;
                     self.last_notice = Some(format!(
                         "Saved baseline OpenAPI snapshot for {api_id}. Drop a newer spec later to diff."
                     ));
@@ -1076,11 +1164,32 @@ impl ApiBot {
 }
 
 pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
+    if let Some(slug) = github_repo(s) {
+        s.api_bot.sync_repo_slug(slug);
+    }
     let changed = s.api_bot.land();
     if s.api_bot.events.is_some() {
         tx.wake_at(now + 0.15);
     }
     changed
+}
+
+fn matches_notify(notify: NotifyLevel, kind: ChangeKind) -> bool {
+    match notify {
+        NotifyLevel::Breaking => kind == ChangeKind::Breaking,
+        NotifyLevel::BreakingAndDeprecations => {
+            matches!(kind, ChangeKind::Breaking | ChangeKind::Deprecation | ChangeKind::Behavior)
+        }
+        NotifyLevel::All => true,
+    }
+}
+
+fn verdict_for_kind(kind: ChangeKind) -> ImpactVerdict {
+    match kind {
+        ChangeKind::Breaking => ImpactVerdict::AffectsBreaking,
+        ChangeKind::Deprecation => ImpactVerdict::AffectsDeprecation,
+        ChangeKind::Behavior | ChangeKind::Additive => ImpactVerdict::Relevant,
+    }
 }
 
 fn run_desktop_poll(
@@ -1127,6 +1236,9 @@ fn run_desktop_poll(
                                                 persisted.held_drops.remove(&api.id);
                                                 persisted.openapi_snapshots.insert(key, new_spec);
                                                 for c in changes {
+                                                    if !matches_notify(api.notify, c.kind) {
+                                                        continue;
+                                                    }
                                                     let hits = local_root
                                                         .map(|r| search_tree(r, &c.targets, &api.scope))
                                                         .unwrap_or_default();
@@ -1134,10 +1246,8 @@ fn run_desktop_poll(
                                                         && hits.is_empty()
                                                     {
                                                         ImpactVerdict::NotUsedHere
-                                                    } else if c.kind == ChangeKind::Breaking {
-                                                        ImpactVerdict::AffectsBreaking
                                                     } else {
-                                                        ImpactVerdict::AffectsDeprecation
+                                                        verdict_for_kind(c.kind)
                                                     };
                                                     let sites = hits
                                                         .into_iter()
@@ -1243,4 +1353,101 @@ pub fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_github_remote_urls() {
+        assert_eq!(
+            parse_github_remote("git@github.com:acme/billing.git").as_deref(),
+            Some("acme/billing")
+        );
+        assert_eq!(
+            parse_github_remote("https://github.com/acme/billing.git").as_deref(),
+            Some("acme/billing")
+        );
+        assert_eq!(
+            parse_github_remote("ssh://git@github.com/acme/billing").as_deref(),
+            Some("acme/billing")
+        );
+        assert_eq!(parse_github_remote("Local repository/billing"), None);
+    }
+
+    #[test]
+    fn merged_share_registry_preserves_existing_repo_apis() {
+        let mut bot = ApiBot::open(None, "acme/billing".into());
+        bot.repo_registry = RegistryFile::Loaded(ApiRegistry {
+            apis: vec![ApiEntry {
+                id: "stripe".into(),
+                name: Some("Stripe".into()),
+                preset: Some("stripe".into()),
+                pin: None,
+                scope: vec![],
+                notify: None,
+                auto_issue: Some(true),
+                disabled: false,
+                repos: vec![],
+                sources: vec![],
+                auth_env: None,
+            }],
+            ..Default::default()
+        });
+        bot.upsert_local_api(ApiEntry {
+            id: "partner".into(),
+            name: Some("Partner".into()),
+            preset: None,
+            pin: None,
+            scope: vec![],
+            notify: None,
+            auto_issue: Some(true),
+            disabled: false,
+            repos: vec![],
+            sources: vec![ApiSource::Openapi("https://partner.example.com/spec.json".into())],
+            auth_env: None,
+        });
+        let merged = bot.merged_share_registry();
+        let ids: Vec<&str> = merged.apis.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, vec!["stripe", "partner"]);
+    }
+
+    #[test]
+    fn manual_openapi_baseline_persists_and_second_drop_diffs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("repo"));
+        let mut bot = ApiBot::open(Some(store), "acme/billing".into());
+        bot.upsert_local_api(ApiEntry {
+            id: "partner".into(),
+            name: Some("Partner".into()),
+            preset: None,
+            pin: None,
+            scope: vec![],
+            notify: None,
+            auto_issue: Some(true),
+            disabled: false,
+            repos: vec![],
+            sources: vec![ApiSource::Openapi("https://partner.example.com/spec.json".into())],
+            auth_env: None,
+        });
+
+        let v1 = r#"{"openapi":"3.0.3","paths":{"/v1/a":{"get":{"responses":{"200":{}}}},"/v1/b":{"get":{"responses":{"200":{}}}}}}"#;
+        let v2 = r#"{"openapi":"3.0.3","paths":{"/v1/a":{"get":{"deprecated":true,"responses":{"200":{}}}},"/v1/b":{"get":{"responses":{"200":{}}}}}}"#;
+
+        bot.drop_manual_snapshot("partner".into(), String::new(), v1.into(), None);
+        while bot.events.is_some() {
+            bot.land();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(bot.alerts.is_empty());
+        assert!(bot.persisted.openapi_snapshots.contains_key("manual:partner"));
+
+        bot.drop_manual_snapshot("partner".into(), String::new(), v2.into(), None);
+        while bot.events.is_some() {
+            bot.land();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(bot.alerts.len(), 1);
+    }
 }

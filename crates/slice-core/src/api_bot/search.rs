@@ -220,17 +220,50 @@ pub fn installed_sdk_versions(root: &Path) -> BTreeMap<String, String> {
     out
 }
 
-/// Verifies that every AI-returned [`CallSite`] actually exists at `root` and clamps/populates its excerpt from the
-/// real file lines (matching AutoWiki's deterministic source verification).
+/// Verifies that every AI-returned [`CallSite`] actually exists inside `root` (never following symlinks outside
+/// `root` and capping file size) and populates its excerpt from the real file lines.
 pub fn verify_call_sites(root: &Path, sites: Vec<CallSite>) -> Vec<CallSite> {
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
     let mut verified = Vec::new();
     let mut seen = BTreeSet::new();
     for site in sites {
-        if site.path.starts_with('/') || site.path.split('/').any(|s| s == "..") {
+        if site.path.is_empty()
+            || site.path.starts_with('/')
+            || site.path.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+        {
             continue;
         }
-        let full = root.join(&site.path);
-        let Ok(text) = fs::read_to_string(&full) else {
+        // Reject any symlink along the path to prevent reading files outside `root`.
+        let mut cursor = root.to_path_buf();
+        let mut has_symlink = false;
+        for seg in site.path.split('/') {
+            cursor.push(seg);
+            match fs::symlink_metadata(&cursor) {
+                Ok(meta) if !meta.file_type().is_symlink() => {}
+                _ => {
+                    has_symlink = true;
+                    break;
+                }
+            }
+        }
+        if has_symlink {
+            continue;
+        }
+        let Ok(canon_file) = fs::canonicalize(&cursor) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_root) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&canon_file) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_FILE_BYTES as u64 {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&canon_file) else {
             continue;
         };
         let lines: Vec<&str> = text.lines().collect();
@@ -409,5 +442,25 @@ mod tests {
         );
         assert_eq!(verified.len(), 1);
         assert!(verified[0].excerpt.contains("/v1/tokens"));
+
+        // Finding #3: symlink pointing outside repo root must be rejected!
+        #[cfg(unix)]
+        {
+            let outside = TempDir::new("outside");
+            let secret = outside.path().join("secret.txt");
+            fs::write(&secret, "top-secret-password\n").unwrap();
+            let link = dir.path().join("src/leak.txt");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            let escaped = verify_call_sites(
+                dir.path(),
+                vec![CallSite {
+                    path: "src/leak.txt".into(),
+                    start_line: 1,
+                    end_line: 1,
+                    excerpt: String::new(),
+                }],
+            );
+            assert!(escaped.is_empty(), "symlink escape must be rejected");
+        }
     }
 }

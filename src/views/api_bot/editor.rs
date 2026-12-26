@@ -248,7 +248,7 @@ pub fn view(s: &State, k: &Kit) -> El {
         )
         .child(
             Field::new()
-                .label("OpenAPI / Swagger URL (optional when using a preset)")
+                .label("OpenAPI / Swagger URL (optional with preset)")
                 .control(
                     TextInput::new(&ed.openapi_url)
                         .placeholder("https://api.example.com/openapi.yaml")
@@ -274,10 +274,10 @@ pub fn view(s: &State, k: &Kit) -> El {
         )
         .child(
             Field::new()
-                .label("GitHub Releases SDK repo (optional, e.g. stripe/stripe-node)")
+                .label("GitHub Releases SDK repo (optional)")
                 .control(
                     TextInput::new(&ed.sdk_repo)
-                        .placeholder("owner/repo")
+                        .placeholder("stripe/stripe-node")
                         .width(None)
                         .on_edit(|s: &mut State| {
                             &mut s.api_bot_ui.editor.as_mut().unwrap().sdk_repo
@@ -288,72 +288,57 @@ pub fn view(s: &State, k: &Kit) -> El {
         )
         .child(
             Field::new()
-                .label("Git spec path & repo (optional — omit repo for same-repo partner spec)")
+                .label("Git spec repo (optional — omit for this repo)")
                 .control(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .child(
-                            TextInput::new(&ed.git_spec_repo)
-                                .placeholder("acme/partner-specs (optional)")
-                                .width(None)
-                                .on_edit(|s: &mut State| {
-                                    &mut s.api_bot_ui.editor.as_mut().unwrap().git_spec_repo
-                                })
-                                .build(k)
-                                .grow(1.0)
-                                .min_w(0.0),
-                        )
-                        .child(
-                            TextInput::new(&ed.git_spec_path)
-                                .placeholder("docs/partner-openapi.yaml")
-                                .width(None)
-                                .on_edit(|s: &mut State| {
-                                    &mut s.api_bot_ui.editor.as_mut().unwrap().git_spec_path
-                                })
-                                .build(k)
-                                .grow(1.0)
-                                .min_w(0.0),
-                        ),
+                    TextInput::new(&ed.git_spec_repo)
+                        .placeholder("acme/partner-specs")
+                        .width(None)
+                        .on_edit(|s: &mut State| {
+                            &mut s.api_bot_ui.editor.as_mut().unwrap().git_spec_repo
+                        })
+                        .build(k),
                 )
                 .build(k),
         )
         .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    Field::new()
-                        .label("Pinned version (optional)")
-                        .control(
-                            TextInput::new(&ed.pin)
-                                .placeholder("2025-03-31.basil")
-                                .width(None)
-                                .on_edit(|s: &mut State| {
-                                    &mut s.api_bot_ui.editor.as_mut().unwrap().pin
-                                })
-                                .build(k),
-                        )
-                        .build(k)
-                        .grow(1.0)
-                        .min_w(0.0),
+            Field::new()
+                .label("Git spec file path (optional)")
+                .control(
+                    TextInput::new(&ed.git_spec_path)
+                        .placeholder("docs/partner-openapi.yaml")
+                        .width(None)
+                        .on_edit(|s: &mut State| {
+                            &mut s.api_bot_ui.editor.as_mut().unwrap().git_spec_path
+                        })
+                        .build(k),
                 )
-                .child(
-                    Field::new()
-                        .label("Auth env var name (never paste the secret)")
-                        .control(
-                            TextInput::new(&ed.auth_env)
-                                .placeholder("ACME_DOCS_TOKEN")
-                                .width(None)
-                                .on_edit(|s: &mut State| {
-                                    &mut s.api_bot_ui.editor.as_mut().unwrap().auth_env
-                                })
-                                .build(k),
-                        )
-                        .build(k)
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
+                .build(k),
+        )
+        .child(
+            Field::new()
+                .label("Pinned version (optional)")
+                .control(
+                    TextInput::new(&ed.pin)
+                        .placeholder("2025-03-31.basil")
+                        .width(None)
+                        .on_edit(|s: &mut State| &mut s.api_bot_ui.editor.as_mut().unwrap().pin)
+                        .build(k),
+                )
+                .build(k),
+        )
+        .child(
+            Field::new()
+                .label("Auth env var name (never paste a secret)")
+                .control(
+                    TextInput::new(&ed.auth_env)
+                        .placeholder("ACME_DOCS_TOKEN")
+                        .width(None)
+                        .on_edit(|s: &mut State| {
+                            &mut s.api_bot_ui.editor.as_mut().unwrap().auth_env
+                        })
+                        .build(k),
+                )
+                .build(k),
         )
         .child(
             Field::new()
@@ -369,7 +354,7 @@ pub fn view(s: &State, k: &Kit) -> El {
         )
         .child(
             Checkbox::new(ed.auto_issue)
-                .label("Auto-file GitHub Issue when deterministic change matches this repository's code")
+                .label("Auto-file GitHub Issues for matched changes")
                 .on_toggle(|s: &mut State| {
                     if let Some(e) = &mut s.api_bot_ui.editor {
                         e.auto_issue = !e.auto_issue;

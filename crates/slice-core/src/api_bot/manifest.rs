@@ -411,36 +411,96 @@ pub fn valid_auth_env(name: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
 }
 
-/// Validates an external spec/feed URL: requires `https://` with a non-empty host (or `http://` to loopback when
-/// `allow_loopback` is true). Rejects credentials in the URL (`user@host`).
+/// Whether `ip` is a loopback, private (RFC1918 / ULA), link-local (`169.254.0.0/16`, `fe80::/10`),
+/// unspecified, broadcast, documentation, or multicast address that external spec fetchers must never contact.
+pub fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                // Carrier-grade NAT 100.64.0.0/10
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local fc00::/7
+                || (seg0 & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Validates an external spec/feed URL:
+/// - Rejects any whitespace, control characters (`\r`, `\n`, `\0`, …), or credentials (`user@host`).
+/// - Requires `https://` with a public host (rejecting private/link-local/loopback IP literals and `.local`/metadata
+///   hostnames), except loopback (`localhost`, `127.0.0.1`, `[::1]`) when `allow_loopback` is explicitly true.
 pub fn safe_spec_url(url: &str, allow_loopback: bool) -> bool {
+    if url.is_empty()
+        || url.len() > 4096
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
     let scheme = |s: &str| {
         url.get(..s.len())
             .is_some_and(|p| p.eq_ignore_ascii_case(s))
     };
-    let rest = if scheme("https://") {
-        &url["https://".len()..]
+    let (is_http, rest) = if scheme("https://") {
+        (false, &url["https://".len()..])
     } else if allow_loopback && scheme("http://") {
-        let rest = &url["http://".len()..];
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        if authority.contains('@') {
-            return false;
-        }
-        let host = match authority.strip_prefix('[') {
-            Some(r) => match r.split_once(']') {
-                Some((ip, port)) if port.is_empty() || port.starts_with(':') => ip,
-                _ => return false,
-            },
-            None => authority.split(':').next().unwrap_or_default(),
-        };
-        return ["127.0.0.1", "::1", "localhost"]
-            .iter()
-            .any(|h| host.eq_ignore_ascii_case(h));
+        (true, &url["http://".len()..])
     } else {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    !authority.is_empty() && !authority.contains('@') && !url.chars().any(char::is_whitespace)
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(r) => match r.split_once(']') {
+            Some((ip, port)) if port.is_empty() || port.starts_with(':') => ip,
+            _ => return false,
+        },
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    if host.is_empty() {
+        return false;
+    }
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    let is_loopback_name = host_lower == "localhost"
+        || host_lower == "127.0.0.1"
+        || host_lower == "::1"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if is_http {
+        return allow_loopback && is_loopback_name;
+    }
+    if is_loopback_name {
+        return allow_loopback;
+    }
+    if host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+        || host_lower == "metadata.google.internal"
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return !is_blocked_ip(ip);
+    }
+    true
 }
 
 /// Serializes an [`ApiRegistry`] back into clean, human-readable `.github/slice-apis.yml` YAML.
@@ -540,6 +600,27 @@ fn yaml_list(items: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_spec_url_rejects_newlines_control_chars_and_ssrf_targets() {
+        // Finding #1: newline injection on loopback must be rejected!
+        assert!(!safe_spec_url(
+            "http://127.0.0.1:1/a\nurl = file:///etc/hostname\n#",
+            true
+        ));
+        assert!(!safe_spec_url("https://api.example.com/spec\r\nX: 1", false));
+        // Finding #2: private/link-local/metadata IPs and loopback when disabled
+        assert!(!safe_spec_url("https://169.254.169.254/latest/meta-data/", true));
+        assert!(!safe_spec_url("https://10.0.0.1/spec.json", true));
+        assert!(!safe_spec_url("https://192.168.1.5/spec.json", true));
+        assert!(!safe_spec_url("https://[fe80::1]/spec.json", true));
+        assert!(!safe_spec_url("https://[::ffff:127.0.0.1]/spec.json", false));
+        assert!(!safe_spec_url("http://127.0.0.1:8080/admin", false));
+        assert!(!safe_spec_url("https://127.0.0.1:8080/admin", false));
+        assert!(!safe_spec_url("https://metadata.google.internal/", true));
+        assert!(safe_spec_url("http://127.0.0.1:8080/spec.json", true));
+        assert!(safe_spec_url("https://api.stripe.com/spec.json", false));
+    }
 
     #[test]
     fn example_manifest_round_trips() {

@@ -14,7 +14,7 @@ use crate::issues::{
 use crate::secrets;
 use serde::{Deserialize, Serialize};
 use slice_app_kit::auth::{AppKey, Apps};
-use slice_app_kit::fs::{create_dir, lock, replace};
+use slice_app_kit::fs::{create_dir, replace};
 use slice_app_kit::github::Github;
 use slice_app_kit::pause::{self, EVERY_REPO};
 use slice_app_kit::status::{self, PollRecord};
@@ -100,9 +100,63 @@ pub struct ServerState {
     pub last_poll: Option<i64>,
 }
 
+/// Lightweight view of [`ServerState`] printed by `slice-api export` and `slice-api poll-once` over SSH.
+/// Omits raw `openapi_snapshots`, `http_cache`, and `seen_feeds` so stdout stays small even with huge specs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportView {
+    pub alerts: BTreeMap<String, Vec<AlertRecord>>,
+    pub pending_feeds: BTreeMap<String, Vec<PendingFeedEntry>>,
+    pub held_drops: BTreeMap<String, SuspiciousDrop>,
+    #[serde(default)]
+    pub allow_drop_once: HashSet<String>,
+    #[serde(default)]
+    pub repo_apis: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub installed_repos: Vec<String>,
+    #[serde(default)]
+    pub paused_apis: Vec<String>,
+    pub warnings: Vec<ServerWarning>,
+    pub last_poll: Option<i64>,
+}
+
+const MAX_EXPORT_FEEDS_PER_REPO: usize = 200;
+
+impl ServerState {
+    pub fn to_export_view(&self, paused_apis: Vec<String>) -> ExportView {
+        let pending_feeds = self
+            .pending_feeds
+            .iter()
+            .map(|(repo, list)| {
+                let start = list.len().saturating_sub(MAX_EXPORT_FEEDS_PER_REPO);
+                (repo.clone(), list[start..].to_vec())
+            })
+            .collect();
+        ExportView {
+            alerts: self.alerts.clone(),
+            pending_feeds,
+            held_drops: self.held_drops.clone(),
+            allow_drop_once: self.allow_drop_once.clone(),
+            repo_apis: self.repo_apis.clone(),
+            installed_repos: self.installed_repos.clone(),
+            paused_apis,
+            warnings: self.warnings.clone(),
+            last_poll: self.last_poll,
+        }
+    }
+}
+
+/// Builds an [`ExportView`] directly from `state_dir` (including currently paused API IDs).
+pub fn export_view(state_dir: &Path) -> ExportView {
+    let state = load_state(state_dir);
+    let paused = read_api_pause(state_dir)
+        .map(|p| p.apis.into_keys().collect())
+        .unwrap_or_default();
+    state.to_export_view(paused)
+}
+
 /// Marks `api_id` so the next poll accepts a held >50% OpenAPI endpoint drop.
 pub fn confirm_drop(state_dir: &Path, api_id: &str) -> Result<(), String> {
-    let _lock = lock(state_dir)?;
+    let _lock = lock_state(state_dir)?;
     let mut state = load_state(state_dir);
     state.allow_drop_once.insert(api_id.to_ascii_lowercase());
     state.held_drops.remove(&api_id.to_ascii_lowercase());
@@ -131,9 +185,26 @@ pub fn read_api_pause(state_dir: &Path) -> Result<ApiPause, String> {
     }
 }
 
+/// Dedicated advisory lock for `state.json` (separate from `slice_app_kit::fs::lock`, which `pause::append_log`
+/// acquires inside a poll pass, preventing same-thread self-deadlock).
+fn lock_state(state_dir: &Path) -> Result<std::fs::File, String> {
+    create_dir(state_dir).map_err(|e| format!("Can't create {}: {e}", state_dir.display()))?;
+    let path = state_dir.join("state.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("Can't open {}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("Can't lock {}: {e}", path.display()))?;
+    Ok(file)
+}
+
 /// Pauses one API ID across the server (`slice-api pause --api <id>`).
 pub fn pause_api(state_dir: &Path, api_id: &str, by: &str, now: i64) -> Result<(), String> {
-    let _lock = lock(state_dir)?;
+    let _lock = lock_state(state_dir)?;
     let mut ap = read_api_pause(state_dir)?;
     ap.apis.insert(
         api_id.to_ascii_lowercase(),
@@ -151,7 +222,7 @@ pub fn pause_api(state_dir: &Path, api_id: &str, by: &str, now: i64) -> Result<(
 
 /// Resumes one paused API ID (`slice-api resume --api <id>`).
 pub fn resume_api(state_dir: &Path, api_id: &str) -> Result<(), String> {
-    let _lock = lock(state_dir)?;
+    let _lock = lock_state(state_dir)?;
     let mut ap = read_api_pause(state_dir)?;
     ap.apis.remove(&api_id.to_ascii_lowercase());
     let text = serde_json::to_string_pretty(&ap).map_err(|e| e.to_string())?;
@@ -214,6 +285,7 @@ impl Poller {
 
     /// Executes one full poll pass across all installations and non-archived repositories.
     pub fn poll_once(&self, now: i64) -> Result<ServerState, String> {
+        let _lock = lock_state(&self.config.state_dir)?;
         let repo_pause = pause::read_pause(&SPEC, &self.config.state_dir).unwrap_or_else(|_| {
             pause::Pause {
                 all: Some(pause::Pauser {
@@ -224,7 +296,21 @@ impl Poller {
                 ..Default::default()
             }
         });
-        let api_pause = read_api_pause(&self.config.state_dir).unwrap_or_default();
+        let api_pause = match read_api_pause(&self.config.state_dir) {
+            Ok(ap) => ap,
+            Err(e) => {
+                // Fail closed if api-pause.json is unreadable so paused APIs never silently unpause.
+                let mut state = load_state(&self.config.state_dir);
+                state.warnings.push(ServerWarning {
+                    repo: EVERY_REPO.into(),
+                    api_id: None,
+                    message: format!("Paused polling: {e}"),
+                });
+                state.last_poll = Some(now);
+                save_state(&self.config.state_dir, &state)?;
+                return Ok(state);
+            }
+        };
         let secrets_map = secrets::load(&self.config.effective_secrets_path()).unwrap_or_default();
         let mut state = load_state(&self.config.state_dir);
         state.warnings.clear();
@@ -311,14 +397,25 @@ impl Poller {
                     }
                 };
                 let sdk_versions = tree.sdk_versions();
-                let existing_issues =
-                    list_api_bot_issues(&self.github, &token, repo).unwrap_or_default();
+                let existing_issues = match list_api_bot_issues(&self.github, &token, repo) {
+                    Ok(list) => Some(list),
+                    Err(e) => {
+                        state.warnings.push(ServerWarning {
+                            repo: repo.clone(),
+                            api_id: None,
+                            message: format!("Skipped auto-issue filing on this pass: {e}"),
+                        });
+                        None
+                    }
+                };
 
                 // Sync closed GitHub issues back into stored alert triage state
-                if let Some(repo_alerts) = state.alerts.get_mut(repo) {
+                if let (Some(existing), Some(repo_alerts)) =
+                    (existing_issues.as_deref(), state.alerts.get_mut(repo))
+                {
                     for alert in repo_alerts.iter_mut() {
                         if let Some(num) = alert.issue_number
-                            && existing_issues
+                            && existing
                                 .iter()
                                 .any(|i| i.number == num && i.state == "closed")
                         {
@@ -328,13 +425,15 @@ impl Poller {
                 }
 
                 // Check sunset reminders on still-open auto-filed issues
-                if let Some(repo_alerts) = state.alerts.get(repo) {
+                if let (Some(existing), Some(repo_alerts)) =
+                    (existing_issues.as_deref(), state.alerts.get(repo))
+                {
                     for alert in repo_alerts {
                         if let (Some(num), Some(sunset), TriageStatus::Open) = (
                             alert.issue_number,
                             alert.change.sunset_date.as_deref(),
                             &alert.triage,
-                        ) && existing_issues
+                        ) && existing
                             .iter()
                             .any(|i| i.number == num && i.state == "open")
                         {
@@ -362,7 +461,7 @@ impl Poller {
                         &installed_set,
                         &tree.files,
                         &sdk_versions,
-                        &existing_issues,
+                        existing_issues.as_deref(),
                         &secrets_map,
                         &mut pass_sources,
                         &mut state,
@@ -386,7 +485,7 @@ impl Poller {
         installed_repos: &HashSet<String>,
         tree_files: &[(String, String)],
         sdk_versions: &BTreeMap<String, String>,
-        existing_issues: &[crate::issues::TrackedIssue],
+        existing_issues: Option<&[crate::issues::TrackedIssue]>,
         secrets_map: &BTreeMap<String, String>,
         pass_sources: &mut HashMap<String, PassSource>,
         state: &mut ServerState,
@@ -420,11 +519,18 @@ impl Poller {
                     let key = format!("openapi:{url}:{auth_suffix}");
                     if !pass_sources.contains_key(&key) {
                         let cached = state.http_cache.get(&key).cloned();
-                        let res = match fetch_url(url, cached.as_ref(), bearer) {
+                        let res = match fetch_url(url, cached.as_ref(), bearer, self.config.allow_loopback) {
                             Ok(FetchOutcome::NotModified) => PassSource::BaselineOrNoChange,
                             Ok(FetchOutcome::Fresh { body, cache }) => {
-                                state.http_cache.insert(key.clone(), cache);
-                                self.diff_openapi_once(repo, api, &key, "OpenAPI", &body, state, now)
+                                let out = self.diff_openapi_once(repo, api, &key, "OpenAPI", &body, state, now);
+                                // Do NOT cache the truncated spec's ETag on SuspiciousDrop, or confirm-drop
+                                // would get 304 Not Modified on the next poll and deadlock!
+                                if matches!(out, PassSource::SuspiciousDrop) {
+                                    state.http_cache.remove(&key);
+                                } else {
+                                    state.http_cache.insert(key.clone(), cache);
+                                }
+                                out
                             }
                             Err(e) => PassSource::Error(e),
                         };
@@ -497,7 +603,7 @@ impl Poller {
                     let key = format!("rss:{url}:{auth_suffix}");
                     if !pass_sources.contains_key(&key) {
                         let cached = state.http_cache.get(&key).cloned();
-                        let res = match fetch_url(url, cached.as_ref(), bearer) {
+                        let res = match fetch_url(url, cached.as_ref(), bearer, self.config.allow_loopback) {
                             Ok(FetchOutcome::NotModified) => PassSource::BaselineOrNoChange,
                             Ok(FetchOutcome::Fresh { body, cache }) => {
                                 state.http_cache.insert(key.clone(), cache);
@@ -624,8 +730,12 @@ impl Poller {
             }
         }
 
-        // Batched idempotent auto-issue filing (high-precision deterministic matches only)
-        if api.auto_issue && !actionable_for_issue.is_empty() {
+        // Batched idempotent auto-issue filing (high-precision deterministic matches only; skipped if existing issues
+        // couldn't be listed on this pass so transient GitHub errors never create duplicates).
+        if api.auto_issue
+            && !actionable_for_issue.is_empty()
+            && let Some(existing) = existing_issues
+        {
             match ensure_batch_issue(
                 &self.github,
                 token,
@@ -635,7 +745,7 @@ impl Poller {
                     api_id: &api.id,
                     changes: &actionable_for_issue,
                     matches: &all_matches,
-                    existing: existing_issues,
+                    existing,
                 },
             ) {
                 Ok(IssueOutcome::Created { number, url })

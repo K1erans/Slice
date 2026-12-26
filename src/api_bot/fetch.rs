@@ -1,15 +1,19 @@
 //! Safe desktop fallback HTTP fetcher via system `curl` (matching `src/jev.rs` so `slice` stays zero-HTTP-dep).
 //!
-//! - HTTPS-only (loopback `http://127.0.0.1` / `localhost` permitted for tests).
-//! - Any auth token (`auth_env`) travels ONLY on `curl --config -` stdin, never in argv or logs.
-//! - Hard limits: 30s timeout, max 5 redirects, max 25 MiB response, `-q` (ignores `~/.curlrc`).
+//! - Public HTTPS-only in production (`allow_loopback` enabled only under `cfg(test)`).
+//! - Enforces `proto = "=https"` and `proto-redir = "=https"` in production so redirects can never downgrade to
+//!   `http://169.254.169.254` or `file://`.
+//! - Rejects `\r`, `\n`, `\0` in URLs, bearer tokens, ETags, and Last-Modified headers so curl `--config -`
+//!   directives can never be injected.
+//! - Caps streamed stdout reading to 25 MiB + header slack so chunked/HTTP2 responses can never OOM Slice.
 
 use crate::api_bot::store::DesktopHttpCache;
 use slice_core::api_bot::safe_spec_url;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 const MAX_BYTES: usize = 25 << 20;
+const HEADER_SLACK: usize = 65_536;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FetchResult {
@@ -26,8 +30,19 @@ pub fn fetch_url(
     cache: Option<&DesktopHttpCache>,
     bearer_token: Option<&str>,
 ) -> Result<FetchResult, String> {
-    if !safe_spec_url(url, true) {
-        return Err(format!("Refusing unsafe URL `{url}` (must be https://)."));
+    fetch_url_with(url, cache, bearer_token, cfg!(test))
+}
+
+fn fetch_url_with(
+    url: &str,
+    cache: Option<&DesktopHttpCache>,
+    bearer_token: Option<&str>,
+    allow_loopback: bool,
+) -> Result<FetchResult, String> {
+    if !safe_spec_url(url, allow_loopback) {
+        return Err(format!(
+            "Refusing unsafe URL `{url}` (must be public https:// without whitespace or control chars)."
+        ));
     }
     let scrub = |s: String| match bearer_token {
         Some(tok) if !tok.is_empty() => s.replace(tok, "<secret>"),
@@ -36,6 +51,13 @@ pub fn fetch_url(
 
     let mut cfg = String::new();
     cfg.push_str(&format!("url = \"{}\"\n", escape(url)));
+    if allow_loopback {
+        cfg.push_str("proto = \"=http,https\"\n");
+        cfg.push_str("proto-redir = \"=http,https\"\n");
+    } else {
+        cfg.push_str("proto = \"=https\"\n");
+        cfg.push_str("proto-redir = \"=https\"\n");
+    }
     cfg.push_str("max-time = 30\n");
     cfg.push_str("max-redirs = 5\n");
     cfg.push_str(&format!("max-filesize = {MAX_BYTES}\n"));
@@ -47,14 +69,27 @@ pub fn fetch_url(
     if let Some(tok) = bearer_token
         && !tok.is_empty()
     {
-        cfg.push_str(&format!("header = \"Authorization: Bearer {}\"\n", escape(tok)));
+        if has_control_or_newline(tok) {
+            return Err("Refusing auth token containing control characters or newlines.".into());
+        }
+        cfg.push_str(&format!(
+            "header = \"Authorization: Bearer {}\"\n",
+            escape(tok)
+        ));
     }
     if let Some(c) = cache {
-        if let Some(etag) = &c.etag {
+        if let Some(etag) = &c.etag
+            && !has_control_or_newline(etag)
+        {
             cfg.push_str(&format!("header = \"If-None-Match: {}\"\n", escape(etag)));
         }
-        if let Some(lm) = &c.last_modified {
-            cfg.push_str(&format!("header = \"If-Modified-Since: {}\"\n", escape(lm)));
+        if let Some(lm) = &c.last_modified
+            && !has_control_or_newline(lm)
+        {
+            cfg.push_str(&format!(
+                "header = \"If-Modified-Since: {}\"\n",
+                escape(lm)
+            ));
         }
     }
 
@@ -69,33 +104,53 @@ pub fn fetch_url(
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(cfg.as_bytes());
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| scrub(format!("Failed running curl for {url}: {e}")))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(scrub(format!("Couldn't fetch {url}: {err}")));
+
+    let limit = MAX_BYTES + HEADER_SLACK;
+    let mut stdout_buf = Vec::new();
+    let mut exceeded = false;
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = stdout.take((limit + 1) as u64);
+        let _ = reader.read_to_end(&mut stdout_buf);
+        if stdout_buf.len() > limit {
+            exceeded = true;
+            let _ = child.kill();
+        }
     }
-    if out.stdout.len() > MAX_BYTES + 65536 {
+    let mut stderr_buf = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let _ = stderr.take(16_384).read_to_end(&mut stderr_buf);
+    }
+    let status = child
+        .wait()
+        .map_err(|e| scrub(format!("Failed running curl for {url}: {e}")))?;
+
+    if exceeded {
         return Err(format!("Response from {url} exceeded the 25 MiB limit."));
     }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    // Split final HTTP headers from body (redirects may produce multiple HTTP/ header blocks).
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+        return Err(scrub(format!("Couldn't fetch {url}: {err}")));
+    }
+    let raw = String::from_utf8_lossy(&stdout_buf);
     let (headers, body) = split_final_http_response(&raw)?;
-    let status = parse_status_code(headers).unwrap_or(0);
-    if status == 304 {
+    let code = parse_status_code(headers).unwrap_or(0);
+    if code == 304 {
         return Ok(FetchResult::NotModified);
     }
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status} fetching {url}"));
+    if !(200..300).contains(&code) {
+        return Err(format!("HTTP {code} fetching {url}"));
     }
     let mut new_cache = DesktopHttpCache::default();
     for line in headers.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
+            let val = v.trim();
+            if has_control_or_newline(val) {
+                continue;
+            }
             if k.eq_ignore_ascii_case("etag") {
-                new_cache.etag = Some(v.trim().to_string());
+                new_cache.etag = Some(val.to_string());
             } else if k.eq_ignore_ascii_case("last-modified") {
-                new_cache.last_modified = Some(v.trim().to_string());
+                new_cache.last_modified = Some(val.to_string());
             }
         }
     }
@@ -103,6 +158,10 @@ pub fn fetch_url(
         body: body.to_string(),
         cache: new_cache,
     })
+}
+
+fn has_control_or_newline(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() || c == '\r' || c == '\n')
 }
 
 fn escape(s: &str) -> String {
@@ -147,9 +206,30 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn refuses_plain_http_for_non_loopback() {
-        let err = fetch_url("http://example.com/spec.json", None, None).unwrap_err();
-        assert!(err.contains("https://"));
+    fn refuses_plain_http_ssrf_and_curl_config_newline_injection() {
+        assert!(fetch_url("http://example.com/spec.json", None, None).is_err());
+        // Finding #1: newline injection in loopback URL or bearer token must fail before invoking curl!
+        assert!(
+            fetch_url(
+                "http://127.0.0.1:1/a\nurl = file:///etc/hostname\n#",
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            fetch_url(
+                "http://127.0.0.1:1/spec.json",
+                None,
+                Some("tok\noutput = /tmp/pwn")
+            )
+            .is_err()
+        );
+        // Finding #2: production mode (allow_loopback = false) blocks loopback and metadata IPs
+        assert!(fetch_url_with("http://127.0.0.1:8080/admin", None, None, false).is_err());
+        assert!(
+            fetch_url_with("https://169.254.169.254/latest/meta-data/", None, None, false).is_err()
+        );
     }
 
     #[test]

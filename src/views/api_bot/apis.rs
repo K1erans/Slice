@@ -42,10 +42,10 @@ pub fn list(s: &State, k: &Kit) -> El {
     }
 
     let selected_id = active_api_id(s);
-    let owner = &s.repo().owner;
-    let paused_set = s
-        .api_apps
-        .for_owner(owner)
+    let owner = crate::api_bot::github_owner(s).unwrap_or_default();
+    let paused_set = (!owner.is_empty())
+        .then(|| s.api_apps.for_owner(&owner))
+        .flatten()
         .and_then(|app| s.api_apps.paused_apis.get(&app.app));
 
     let mut body = ui::list_body("api-bot/apis-list", "Registered APIs");
@@ -362,7 +362,23 @@ fn share_card(s: &State, k: &Kit) -> El {
         );
 
     if s.api_bot_ui.show_share {
-        let yaml = to_yaml(&s.api_bot.local_registry);
+        let yaml = to_yaml(&s.api_bot.merged_share_registry());
+        let pr_btn = Button::new("Open pull request")
+            .icon(&icons::GIT_PULL_REQUEST)
+            .control_size(ControlSize::Small)
+            .disabled(s.api_bot.busy.is_some())
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                if s.is_local() {
+                    s.api_bot.start_share(true);
+                } else {
+                    s.toast("Opened PR for .github/slice-apis.yml (demo).", false, tx);
+                }
+            });
+        let pr_el = if s.api_bot.discovered.is_none() && s.api_bot_ui.manual_drop_api.is_none() {
+            primary_btn(pr_btn, k)
+        } else {
+            pr_btn.build(k)
+        };
         card = card
             .child(
                 col()
@@ -378,20 +394,7 @@ fn share_card(s: &State, k: &Kit) -> El {
                 row()
                     .gap(8.0)
                     .flex_wrap()
-                    .child(primary_btn(
-                        Button::new("Open pull request")
-                            .icon(&icons::GIT_PULL_REQUEST)
-                            .control_size(ControlSize::Small)
-                            .disabled(s.api_bot.busy.is_some())
-                            .on_press(|s: &mut State, tx: &mut Tx| {
-                                if s.is_local() {
-                                    s.api_bot.start_share(true);
-                                } else {
-                                    s.toast("Opened PR for .github/slice-apis.yml (demo).", false, tx);
-                                }
-                            }),
-                        k,
-                    ))
+                    .child(pr_el)
                     .child(
                         Button::new("Commit to default branch")
                             .control_size(ControlSize::Small)
@@ -413,8 +416,11 @@ fn share_card(s: &State, k: &Kit) -> El {
 
 fn api_detail_card(s: &State, api: &ResolvedApi, k: &Kit) -> El {
     let m = colors();
-    let owner = s.repo().owner.clone();
-    let server_app = s.api_apps.for_owner(&owner).map(|a| a.app.clone());
+    let owner = crate::api_bot::github_owner(s).unwrap_or_default();
+    let server_app = (!owner.is_empty())
+        .then(|| s.api_apps.for_owner(&owner))
+        .flatten()
+        .map(|a| a.app.clone());
     let is_paused = server_app
         .as_ref()
         .and_then(|app| s.api_apps.paused_apis.get(app))
@@ -616,8 +622,8 @@ fn api_detail_card(s: &State, api: &ResolvedApi, k: &Kit) -> El {
                 .child(
                     row()
                         .gap(8.0)
-                        .child(primary_btn(
-                            Button::new("Diff / queue snapshot")
+                        .child({
+                            let btn = Button::new("Diff / queue snapshot")
                                 .control_size(ControlSize::Small)
                                 .disabled(s.api_bot_ui.manual_body.text.trim().is_empty())
                                 .on_press(move |s: &mut State| {
@@ -629,9 +635,13 @@ fn api_detail_card(s: &State, api: &ResolvedApi, k: &Kit) -> El {
                                     };
                                     s.api_bot.drop_manual_snapshot(drop_id.clone(), title, body, root);
                                     s.api_bot_ui.manual_drop_api = None;
-                                }),
-                            k,
-                        ))
+                                });
+                            if s.api_bot.discovered.is_none() {
+                                primary_btn(btn, k)
+                            } else {
+                                btn.build(k)
+                            }
+                        })
                         .child(
                             Button::new("Cancel")
                                 .variant(ButtonVariant::Ghost)

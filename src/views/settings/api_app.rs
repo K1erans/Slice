@@ -80,7 +80,9 @@ pub fn view(s: &State, k: &Kit) -> El {
                     text("No API Bot App yet. Set one up below for 24/7 org-wide polling and automatic GitHub Issues.")
                         .font(ty::LABEL)
                         .color(m.fg_muted)
-                        .wrap(),
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
                 ),
         ]
     } else {
@@ -123,7 +125,14 @@ pub fn view(s: &State, k: &Kit) -> El {
                 .w_full()
                 .px(16.0)
                 .py(10.0)
-                .child(text(err).font(ty::META).color(m.danger).wrap()),
+                .child(
+                    text(err)
+                        .font(ty::META)
+                        .color(m.danger)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
         );
     }
     if let Some(err) = &apps.send_error {
@@ -132,7 +141,14 @@ pub fn view(s: &State, k: &Kit) -> El {
                 .w_full()
                 .px(16.0)
                 .py(10.0)
-                .child(text(err).font(ty::META).color(m.danger).wrap()),
+                .child(
+                    text(err)
+                        .font(ty::META)
+                        .color(m.danger)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
         );
     }
 

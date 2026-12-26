@@ -359,7 +359,7 @@ fn activate(s: &mut State, location: Location, tx: &mut Tx) {
     } else {
         fresh.autowiki = Wiki::open(local.config.as_deref().map(|config| Store::new(config, &location)));
     }
-    let repo_slug = fresh.repo().full_name();
+    let repo_slug = crate::api_bot::github_repo(&fresh).unwrap_or_default();
     fresh.api_bot = crate::api_bot::ApiBot::open(
         local
             .config

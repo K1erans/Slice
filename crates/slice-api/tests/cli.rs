@@ -101,7 +101,9 @@ fn secret_set_list_pause_api_confirm_drop_export_and_status_json() {
         .output()
         .unwrap();
     assert!(exp.status.success());
-    let state: slice_api::poll::ServerState = serde_json::from_slice(&exp.stdout).unwrap();
+    let exp_text = String::from_utf8_lossy(&exp.stdout);
+    assert!(!exp_text.contains("openapi_snapshots"), "export must stay lightweight");
+    let state: slice_api::poll::ExportView = serde_json::from_slice(&exp.stdout).unwrap();
     assert!(state.allow_drop_once.contains("stripe"));
 
     // 5. status --json parses into slice_core::merge_app::Status

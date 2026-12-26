@@ -106,7 +106,10 @@ pub fn ensure_batch_issue(
     } = *req;
     let bid = batch_id(api_id, changes);
     let marker = issue_marker(&bid);
-    if let Some(found) = existing.iter().find(|i| i.body.contains(&marker)) {
+    let single_markers: Vec<String> = changes.iter().map(|c| issue_marker(&c.id)).collect();
+    if let Some(found) = existing.iter().find(|i| {
+        i.body.contains(&marker) || single_markers.iter().any(|m| i.body.contains(m))
+    }) {
         if found.state == "closed" {
             return Ok(IssueOutcome::ClosedByHuman {
                 number: found.number,
@@ -276,10 +279,10 @@ pub fn render_issue_body(
     out
 }
 
-/// Days from `now_secs` until an ISO date `YYYY-MM-DD` (negative if already past).
+/// Whole days from `now_secs` until an ISO date `YYYY-MM-DD` (negative once `now_secs` is past `YYYY-MM-DD 00:00:00Z`).
 pub fn days_until_iso_date(date: &str, now_secs: i64) -> Option<i64> {
     let ts = slice_app_kit::github::unix_time(&format!("{}T00:00:00Z", date.trim()))?;
-    Some((ts - now_secs) / 86_400)
+    Some((ts - now_secs).div_euclid(86_400))
 }
 
 #[cfg(test)]
@@ -401,5 +404,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(w2, None);
+
+        // 4. Finding #14: 1 hour AFTER sunset must be negative (never "0 day(s) remaining")
+        let after_sunset =
+            slice_app_kit::github::unix_time("2027-01-10T01:00:00Z").unwrap();
+        assert_eq!(days_until_iso_date("2027-01-10", after_sunset), Some(-1));
+        let w3 = maybe_post_sunset_reminder(
+            &client,
+            &token,
+            "acme/billing",
+            42,
+            "Stripe",
+            "2027-01-10",
+            after_sunset,
+        )
+        .unwrap();
+        assert_eq!(w3, None);
     }
 }

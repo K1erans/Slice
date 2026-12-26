@@ -11,10 +11,10 @@ use crate::remote::Host;
 use crate::remote::api_app::{self, ApiLogEntry, ExportedState};
 use crate::state::State;
 use serde_json::json;
-use slice_core::merge_app::{AppName, Grant, Login, Owner, RepoName, Secret, Status, form_page_for_manifest};
+use slice_core::merge_app::{
+    AppName, Callback, Grant, Login, Owner, RepoName, Secret, Status, form_page_for_manifest,
+};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
-use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -420,7 +420,16 @@ impl ApiApps {
         }
         for app in finished_keys(&self.work.exports) {
             let job = self.work.exports.remove(&app).unwrap();
-            land_reading(&mut self.exports, app, job);
+            land_reading(&mut self.exports, app.clone(), job);
+            if let Some(Reading::Read { value: exp, .. }) = self.exports.get(&app) {
+                self.paused_apis.insert(
+                    app,
+                    exp.paused_apis
+                        .iter()
+                        .map(|id| id.to_ascii_lowercase())
+                        .collect(),
+                );
+            }
             changed = true;
         }
         for app in finished_keys(&self.work.secrets) {
@@ -521,15 +530,13 @@ impl ApiApps {
 
 pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     let changed = s.api_apps.land();
-    if changed {
-        // Mirror exported server alerts & org registry into the open repo's ApiBot state.
-        let repo_slug = s.repo().full_name();
-        let owner = s.repo().owner.clone();
-        if let Some(app) = s.api_apps.for_owner(&owner).map(|a| a.app.clone())
-            && let Some(Reading::Read { value: exported, .. }) = s.api_apps.exports.get(&app)
-        {
-            s.api_bot.apply_server_export(&repo_slug, exported);
-        }
+    if changed
+        && let Some(repo_slug) = crate::api_bot::github_repo(s)
+        && let Some((owner, _)) = repo_slug.split_once('/')
+        && let Some(app) = s.api_apps.for_owner(owner).map(|a| a.app.clone())
+        && let Some(Reading::Read { value: exported, .. }) = s.api_apps.exports.get(&app)
+    {
+        s.api_bot.apply_server_export(&repo_slug, exported);
     }
     if s.api_apps.active_work() {
         tx.wake_at(now + 0.15);
@@ -599,27 +606,27 @@ fn run_setup(
         return;
     }
 
-    let listener = match TcpListener::bind("127.0.0.1:0") {
-        Ok(l) => l,
+    let callback = match Callback::bind(0) {
+        Ok(cb) => cb,
         Err(e) => {
-            let _ = tx.send(SetupEvent::Failed(format!(
-                "Couldn't start local setup callback: {e}"
-            )));
+            let _ = tx.send(SetupEvent::Failed(e));
             return;
         }
     };
-    let port = listener.local_addr().unwrap().port();
-    let _ = listener.set_nonblocking(true);
 
     let owner_spec = Owner {
         login: owner.clone(),
         org,
     };
-    let redirect = format!("http://127.0.0.1:{port}/done");
+    const PREFIX: &str = "Slice API Bot (";
+    let room = 34 - PREFIX.len() - 1;
+    let short_owner: String = owner.chars().take(room).collect();
+    let homepage = format!("https://github.com/{owner}");
     let manifest = json!({
-        "name": format!("slice-api-{owner}"),
-        "url": "https://github.com/K1erans/Slice",
-        "redirect_url": redirect,
+        "name": format!("{PREFIX}{short_owner})"),
+        "url": homepage,
+        "hook_attributes": {"url": homepage, "active": false},
+        "redirect_url": callback.redirect_url(),
         "public": false,
         "default_permissions": {
             "contents": "read",
@@ -628,67 +635,17 @@ fn run_setup(
         },
         "default_events": [],
     });
-    let manifest_json = manifest.to_string();
-    let state_token = format!("{:016x}", port as u64 ^ 0x511c_e4a1_u64);
-    let html = form_page_for_manifest(&owner_spec, &manifest_json, &state_token);
-    let url = format!("http://127.0.0.1:{port}/");
+    let html = form_page_for_manifest(&owner_spec, &manifest.to_string(), callback.state());
+    let url = callback.start_url();
     let _ = tx.send(SetupEvent::Creating(url.clone()));
     open_browser(&url);
 
     let deadline = Instant::now() + Duration::from_secs(10 * 60);
-    let code = loop {
-        if cancel.load(Ordering::Acquire) {
+    let code = match callback.wait(&html, deadline, &cancel) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(SetupEvent::Failed(e));
             return;
-        }
-        if Instant::now() > deadline {
-            let _ = tx.send(SetupEvent::Failed(
-                "Timed out waiting for GitHub to finish creating the API Bot App.".into(),
-            ));
-            return;
-        }
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let target = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                if let Some(q) = target.strip_prefix("/done?") {
-                    let found = q.split('&').find_map(|kv| {
-                        let (k, v) = kv.split_once('=')?;
-                        (k == "code" && !v.is_empty()).then(|| v.to_string())
-                    });
-                    let body = "<!doctype html><html><body><h2>Connected</h2><p>Return to Slice — your API Bot App is deploying now.</p></body></html>";
-                    let _ = stream.write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                        .as_bytes(),
-                    );
-                    if let Some(c) = found {
-                        break c;
-                    }
-                } else {
-                    let _ = stream.write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-                            html.len()
-                        )
-                        .as_bytes(),
-                    );
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => {
-                let _ = tx.send(SetupEvent::Failed(format!("Setup listener failed: {e}")));
-                return;
-            }
         }
     };
 

@@ -69,6 +69,8 @@ pub struct ExportedState {
     #[serde(default)]
     pub installed_repos: Vec<String>,
     #[serde(default)]
+    pub paused_apis: Vec<String>,
+    #[serde(default)]
     pub warnings: Vec<ServerWarning>,
     #[serde(default)]
     pub last_poll: Option<i64>,

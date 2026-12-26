@@ -803,9 +803,7 @@ fn feed_detail(s: &State, pf: &PendingFeedEntry, k: &Kit) -> El {
                     Button::new("Ignore entry")
                         .variant(ButtonVariant::Ghost)
                         .on_press(move |s: &mut State| {
-                            s.api_bot
-                                .pending_feeds
-                                .retain(|p| p.entry.content_hash != hash_dismiss);
+                            s.api_bot.ignore_pending_feed(&hash_dismiss);
                             s.api_bot_ui.selected_alert = None;
                         })
                         .build(k),

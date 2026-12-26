@@ -25,6 +25,9 @@ pub struct Config {
     /// Optional `secrets.env` path (mode `0600`) holding `auth_env` tokens for private spec URLs.
     #[serde(default)]
     pub secrets_path: Option<PathBuf>,
+    /// Allow fetching `http://` / loopback external spec URLs (for local tests only; defaults to `false`).
+    #[serde(default)]
+    pub allow_loopback: bool,
 }
 
 impl Config {

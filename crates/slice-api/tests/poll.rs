@@ -56,10 +56,20 @@ impl VendorServer {
                     .get(&path)
                     .cloned()
                     .unwrap_or_else(|| (404, "text/plain".into(), "not found".into()));
-                let resp = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
+                let etag = format!("\"{:x}\"", body.len());
+                let inm = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("if-none-match")
+                        .then(|| v.trim().to_string())
+                });
+                let resp = if status == 200 && inm.as_deref() == Some(etag.as_str()) {
+                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                };
                 let _ = stream.write_all(resp.as_bytes());
             }
         });
@@ -133,6 +143,7 @@ fn make_config(tmp: &tempfile::TempDir, api_url: &str) -> Config {
         interval_secs: 60,
         api_url: api_url.to_string(),
         secrets_path: Some(tmp.path().join("secrets.env")),
+        allow_loopback: true,
     }
 }
 
@@ -421,4 +432,62 @@ fn per_api_pause_and_missing_secret_and_partial_install_warnings() {
     );
     // Paused API was skipped -> vendor server was only hit once (by private_api)
     assert_eq!(vendor.seen_auth.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn issue_list_failure_skips_auto_issue_and_corrupt_api_pause_fails_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gh = FakeGithub::start();
+    let vendor = VendorServer::start();
+
+    let spec_v1 = r#"{"openapi":"3.0.3","paths":{"/v1/tokens":{"post":{"responses":{"200":{}}}},"/v1/ok":{"get":{"responses":{"200":{}}}}}}"#;
+    let spec_v2 = r#"{"openapi":"3.0.3","paths":{"/v1/tokens":{"post":{"deprecated":true,"responses":{"200":{}}}},"/v1/ok":{"get":{"responses":{"200":{}}}}}}"#;
+    vendor.set("/s.json", "application/json", spec_v1);
+    setup_installation(&gh, &["acme/app"]);
+    let manifest = format!(
+        "version: 1\napis:\n  - id: stripe\n    sources:\n      - openapi: {}/s.json\n",
+        vendor.base_url
+    );
+    route_file(&gh, "acme/app", ".github/slice-apis.yml", &manifest);
+    route_repo_tree(&gh, "acme/app", "sha1", &[("src/pay.ts", "fetch('/v1/tokens');")]);
+    gh.route(
+        "GET",
+        "/repos/acme/app/issues?state=all&labels=api-bot&per_page=100",
+        200,
+        json!([]),
+    );
+
+    let cfg = make_config(&tmp, &gh.url);
+    let state_dir = cfg.state_dir.clone();
+    let poller = Poller::new(cfg).unwrap();
+    poller.poll_once(1_700_000_000).unwrap();
+
+    // Poll 2: spec changes, but listing existing issues returns 500 -> must NOT file a duplicate issue!
+    vendor.set("/s.json", "application/json", spec_v2);
+    gh.route(
+        "GET",
+        "/repos/acme/app/issues?state=all&labels=api-bot&per_page=100",
+        500,
+        json!({"message": "Internal Server Error"}),
+    );
+    gh.route(
+        "POST",
+        "/repos/acme/app/issues",
+        201,
+        json!({"number": 99, "html_url": "https://github.com/acme/app/issues/99"}),
+    );
+    let s2 = poller.poll_once(1_700_003_600).unwrap();
+    assert!(gh.requests_to("POST", "/repos/acme/app/issues").is_empty());
+    assert!(
+        s2.warnings
+            .iter()
+            .any(|w| w.message.contains("Skipped auto-issue"))
+    );
+
+    // Poll 3: corrupt api-pause.json -> fails CLOSED without polling any vendor!
+    let hits_before = vendor.seen_auth.lock().unwrap().len();
+    std::fs::write(state_dir.join("api-pause.json"), "{broken json").unwrap();
+    let s3 = poller.poll_once(1_700_007_200).unwrap();
+    assert_eq!(vendor.seen_auth.lock().unwrap().len(), hits_before);
+    assert!(s3.warnings.iter().any(|w| w.message.contains("Paused polling")));
 }

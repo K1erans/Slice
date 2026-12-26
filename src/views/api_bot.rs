@@ -199,9 +199,11 @@ fn middle_list(s: &State, k: &Kit) -> El {
 
 fn status_strip(s: &State, k: &Kit) -> El {
     let m = colors();
-    let owner = s.repo().owner.clone();
-    let repo_slug = s.repo().full_name();
-    let server_app = s.api_apps.for_owner(&owner);
+    let repo_slug = crate::api_bot::github_repo(s).unwrap_or_default();
+    let owner = crate::api_bot::github_owner(s).unwrap_or_default();
+    let server_app = (!owner.is_empty())
+        .then(|| s.api_apps.for_owner(&owner))
+        .flatten();
     let busy = s.api_bot.busy.as_ref();
 
     let mut strip = row()
@@ -350,6 +352,12 @@ fn status_strip(s: &State, k: &Kit) -> El {
                         s.api_bot_ui.editor = None;
                         if let Some(Location::Local(root)) = s.local.location() {
                             s.api_bot.start_scan(root.clone());
+                        } else if s.is_local() {
+                            s.toast(
+                                "Auto-scan is currently available for local checkouts; add APIs manually or commit .github/slice-apis.yml.",
+                                false,
+                                tx,
+                            );
                         } else {
                             // Demo workspace sample discovery
                             s.api_bot.discovered = Some(vec![
@@ -446,7 +454,7 @@ fn detail_body(s: &State, k: &Kit) -> El {
     // Held >50% suspicious drop confirmation cards
     for (api_id, drop) in &s.api_bot.held_drops {
         let id = api_id.clone();
-        let owner = s.repo().owner.clone();
+        let owner = crate::api_bot::github_owner(s).unwrap_or_default();
         content = content.child(
             col()
                 .key(format!("api-bot/held-drop/{api_id}"))
@@ -545,8 +553,8 @@ fn detail_body(s: &State, k: &Kit) -> El {
 
 fn history_panel(s: &State, k: &Kit) -> El {
     let m = colors();
-    let owner = s.repo().owner.clone();
-    let repo_slug = s.repo().full_name();
+    let owner = crate::api_bot::github_owner(s).unwrap_or_default();
+    let repo_slug = crate::api_bot::github_repo(s).unwrap_or_default();
     let mut card = col()
         .key("api-bot/history-panel")
         .w_full()

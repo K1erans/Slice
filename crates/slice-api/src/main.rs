@@ -192,10 +192,14 @@ fn run_command(command: Command, config: config::Config) -> Result<(), String> {
         | Command::Apps => unreachable!(),
         Command::Run => poll::Poller::new(config)?.run(),
         Command::PollOnce => {
-            let state = poll::Poller::new(config)?.poll_once(now())?;
+            let state = poll::Poller::new(config.clone())?.poll_once(now())?;
+            let paused = poll::read_api_pause(&config.state_dir)
+                .map(|p| p.apis.into_keys().collect())
+                .unwrap_or_default();
             println!(
                 "{}",
-                serde_json::to_string(&state).map_err(|e| e.to_string())?
+                serde_json::to_string(&state.to_export_view(paused))
+                    .map_err(|e| e.to_string())?
             );
             Ok(())
         }
@@ -321,10 +325,10 @@ fn run_command(command: Command, config: config::Config) -> Result<(), String> {
             Ok(())
         }
         Command::Export => {
-            let state = poll::load_state(&config.state_dir);
+            let view = poll::export_view(&config.state_dir);
             println!(
                 "{}",
-                serde_json::to_string(&state).map_err(|e| e.to_string())?
+                serde_json::to_string(&view).map_err(|e| e.to_string())?
             );
             Ok(())
         }

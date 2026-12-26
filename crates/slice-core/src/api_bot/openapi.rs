@@ -811,18 +811,57 @@ fn resolve_ref<'a>(doc: &'a Value, value: &'a Value, depth: usize) -> &'a Value 
     }
 }
 
+const MAX_SCHEMA_VISITS: usize = 256;
+
 fn extract_object_fields(doc: &Value, raw_schema: &Value, depth: usize) -> BTreeMap<String, Field> {
+    let mut visits = 0usize;
+    let mut visiting = BTreeSet::new();
+    extract_object_fields_inner(doc, raw_schema, depth, &mut visits, &mut visiting)
+}
+
+fn extract_object_fields_inner(
+    doc: &Value,
+    raw_schema: &Value,
+    depth: usize,
+    visits: &mut usize,
+    visiting: &mut BTreeSet<String>,
+) -> BTreeMap<String, Field> {
     let mut fields = BTreeMap::new();
-    if depth >= 10 {
+    if depth >= 10 || *visits >= MAX_SCHEMA_VISITS {
         return fields;
     }
+    *visits += 1;
+
+    let ref_ptr = raw_schema
+        .as_object()
+        .and_then(|o| o.get("$ref"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(ref ptr) = ref_ptr
+        && !visiting.insert(ptr.clone())
+    {
+        return fields;
+    }
+
     let schema = resolve_ref(doc, raw_schema, 0);
     let Some(obj) = schema.as_object() else {
+        if let Some(ptr) = ref_ptr {
+            visiting.remove(&ptr);
+        }
         return fields;
     };
     if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
         for sub in all_of {
-            fields.extend(extract_object_fields(doc, sub, depth + 1));
+            if *visits >= MAX_SCHEMA_VISITS {
+                break;
+            }
+            fields.extend(extract_object_fields_inner(
+                doc,
+                sub,
+                depth + 1,
+                visits,
+                visiting,
+            ));
         }
     }
     let required: BTreeSet<&str> = obj
@@ -861,6 +900,9 @@ fn extract_object_fields(doc: &Value, raw_schema: &Value, depth: usize) -> BTree
                 },
             );
         }
+    }
+    if let Some(ptr) = ref_ptr {
+        visiting.remove(&ptr);
     }
     fields
 }
@@ -1064,5 +1106,45 @@ paths:
             DiffOutcome::Changes(changes) => assert_eq!(changes.len(), 3),
             other => panic!("expected Changes, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cyclic_all_of_ref_terminates_fast() {
+        let evil = r##"{
+          "openapi": "3.0.3",
+          "paths": {
+            "/boom": {
+              "post": {
+                "requestBody": {
+                  "content": {
+                    "application/json": { "schema": { "$ref": "#/components/schemas/Loop" } }
+                  }
+                },
+                "responses": { "200": {} }
+              }
+            }
+          },
+          "components": {
+            "schemas": {
+              "Loop": {
+                "allOf": [
+                  { "$ref": "#/components/schemas/Loop" },
+                  { "$ref": "#/components/schemas/Loop" },
+                  { "$ref": "#/components/schemas/Loop" },
+                  { "$ref": "#/components/schemas/Loop" },
+                  { "$ref": "#/components/schemas/Loop" },
+                  { "$ref": "#/components/schemas/Loop" },
+                  { "$ref": "#/components/schemas/Loop" },
+                  { "$ref": "#/components/schemas/Loop" },
+                  { "$ref": "#/components/schemas/Loop" },
+                  { "$ref": "#/components/schemas/Loop" }
+                ],
+                "properties": { "id": { "type": "string" } }
+              }
+            }
+          }
+        }"##;
+        let spec = parse_openapi(evil).unwrap();
+        assert_eq!(spec.operations.len(), 1);
     }
 }

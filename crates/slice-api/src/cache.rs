@@ -57,6 +57,11 @@ impl RepoTreeCache {
                             && let Some(ver) = rest.split('"').next()
                         {
                             out.insert(k.trim().to_string(), ver.to_string());
+                        } else if let Some(idx) = v.find("version")
+                            && let Some(after) = v[idx + "version".len()..].split_once('"').map(|(_, r)| r)
+                            && let Some(ver) = after.split('"').next()
+                        {
+                            out.insert(k.trim().to_string(), ver.to_string());
                         }
                     }
                 }
@@ -133,10 +138,11 @@ pub fn sync_repo_tree(
 
     let mut files = Vec::new();
     if let Some(entries) = tree_reply.body["tree"].as_array() {
+        // Two-pass selection: ALWAYS cache manifests/lockfiles first so large alphabetical trees never hide
+        // `package.json` or `pyproject.toml` behind 300 files under `app/` or `crates/`.
+        let mut manifests = Vec::new();
+        let mut sources = Vec::new();
         for entry in entries {
-            if files.len() >= MAX_CACHED_FILES {
-                break;
-            }
             if entry["type"].as_str() != Some("blob") {
                 continue;
             }
@@ -147,9 +153,13 @@ pub fn sync_repo_tree(
             let Some(rel) = entry["path"].as_str() else {
                 continue;
             };
-            if !worth_caching(rel) {
-                continue;
+            if is_manifest_file(rel) {
+                manifests.push(rel);
+            } else if worth_caching(rel) {
+                sources.push(rel);
             }
+        }
+        for rel in manifests.into_iter().chain(sources.into_iter().take(MAX_CACHED_FILES)) {
             if let Ok(Some((text, _))) = fetch_github_file(github, token, repo, rel, Some(&head_sha))
             {
                 files.push((rel.to_string(), text));
@@ -177,12 +187,22 @@ fn cache_file(state_dir: &Path, repo: &str) -> PathBuf {
     state_dir.join("trees").join(format!("{safe}.json"))
 }
 
-fn worth_caching(path: &str) -> bool {
+fn is_manifest_file(path: &str) -> bool {
+    if path
+        .split('/')
+        .any(|seg| matches!(seg, "node_modules" | "vendor" | "dist" | "build" | "target" | ".git"))
+    {
+        return false;
+    }
     let file = path.rsplit('/').next().unwrap_or(path);
-    if matches!(
+    matches!(
         file,
         "package.json" | "Cargo.toml" | "pyproject.toml" | "requirements.txt" | "go.mod" | ".env.example"
-    ) {
+    )
+}
+
+fn worth_caching(path: &str) -> bool {
+    if is_manifest_file(path) {
         return true;
     }
     if path

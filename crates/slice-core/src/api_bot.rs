@@ -21,7 +21,8 @@ pub use inherit::{
 };
 pub use manifest::{
     APIS_PATH, ApiEntry, ApiRegistry, ApiSource, DEFAULT_POLL_HOURS, GitSpec, MAX_POLL_HOURS,
-    MIN_POLL_HOURS, NotifyLevel, VERSION, parse_registry, safe_spec_url, to_yaml, valid_auth_env,
+    MIN_POLL_HOURS, NotifyLevel, VERSION, is_blocked_ip, parse_registry, safe_spec_url, to_yaml,
+    valid_auth_env,
 };
 pub use openapi::{CanonicalSpec, DiffOutcome, diff_openapi, parse_openapi};
 pub use presets::{PRESETS, Preset, find_preset, presets_for_package};

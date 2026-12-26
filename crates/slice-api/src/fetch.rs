@@ -4,8 +4,9 @@ use crate::SPEC;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use slice_app_kit::github::{self, Auth, Github, Token};
-use slice_core::api_bot::safe_spec_url;
+use slice_core::api_bot::{is_blocked_ip, safe_spec_url};
 use std::collections::BTreeMap;
+use std::net::ToSocketAddrs;
 use std::time::Duration;
 
 /// Maximum external spec/feed response size: 25 MiB (covers large specs like Stripe's).
@@ -32,15 +33,20 @@ pub enum FetchOutcome {
     },
 }
 
-/// Fetches an external URL safely (HTTPS-only or loopback, max 25 MiB, max 5 validated redirects, conditional
-/// `ETag`/`If-Modified-Since`). Auth tokens are sent only to the initial host and scrubbed from every error.
+/// Fetches an external URL safely (HTTPS-only unless `allow_loopback`, DNS-checked against RFC1918/link-local/
+/// loopback IPs when `!allow_loopback`, max 25 MiB, max 5 validated redirects, conditional `ETag`/`If-Modified-Since`).
+/// Auth tokens are sent only to the initial host and scrubbed from every error.
 pub fn fetch_url(
     url: &str,
     cache: Option<&HttpCacheEntry>,
     bearer_token: Option<&str>,
+    allow_loopback: bool,
 ) -> Result<FetchOutcome, String> {
-    if !safe_spec_url(url, true) {
-        return Err(format!("Refusing unsafe URL `{url}` (must be https://)"));
+    if !safe_spec_url(url, allow_loopback) {
+        return Err(format!("Refusing unsafe URL `{url}` (must be public https://)"));
+    }
+    if !allow_loopback {
+        check_public_dns(url)?;
     }
     let agent = github::agent(SPEC.program, FETCH_TIMEOUT);
     let initial_host = url_host(url);
@@ -85,8 +91,11 @@ pub fn fetch_url(
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| format!("Redirect without Location header from {url}"))?;
             let next = resolve_redirect(&current, loc)?;
-            if !safe_spec_url(&next, true) {
+            if !safe_spec_url(&next, allow_loopback) {
                 return Err(format!("Refusing unsafe redirect from {url} to `{next}`"));
+            }
+            if !allow_loopback {
+                check_public_dns(&next)?;
             }
             current = next;
             continue;
@@ -160,6 +169,38 @@ pub fn fetch_github_releases(
         .get(Auth::Token(token), &format!("/repos/{repo}/releases?per_page=20"))
         .map_err(|e| format!("Can't read releases for {repo}: {e}"))?;
     Ok((reply.body, reply.fresh))
+}
+
+fn check_public_dns(url: &str) -> Result<(), String> {
+    let authority = url
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(url)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host_port = if authority.contains(':') && !authority.ends_with(']') {
+        authority.to_string()
+    } else {
+        format!("{authority}:443")
+    };
+    let addrs = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed for {url}: {e}"))?;
+    let mut any = false;
+    for addr in addrs {
+        any = true;
+        if is_blocked_ip(addr.ip()) {
+            return Err(format!(
+                "Refusing private/loopback IP {} resolved for {url}",
+                addr.ip()
+            ));
+        }
+    }
+    if !any {
+        return Err(format!("No IP addresses resolved for {url}"));
+    }
+    Ok(())
 }
 
 fn url_host(url: &str) -> String {

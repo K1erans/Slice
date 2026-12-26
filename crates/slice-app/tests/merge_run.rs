@@ -38,14 +38,15 @@ fn setup(dir: &Path, mode: u32, api_url: &str) -> PathBuf {
 }
 
 fn start(config: &Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_slice-merge"))
+    Command::new(env!("CARGO_BIN_EXE_slice-app"))
+        .arg("merge")
         .arg("--config")
         .arg(config)
         .arg("run")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("start slice-merge")
+        .expect("start slice-app merge")
 }
 
 /// One installation holding `o/r`, whose pull request 1 only touches docs.
@@ -172,12 +173,13 @@ fn run_refuses_a_key_others_can_read() {
     let fake = fake();
     let dir = tempfile::tempdir().unwrap();
     let config = setup(dir.path(), 0o644, &fake.url);
-    let out = Command::new(env!("CARGO_BIN_EXE_slice-merge"))
+    let out = Command::new(env!("CARGO_BIN_EXE_slice-app"))
+        .arg("merge")
         .arg("--config")
         .arg(&config)
         .arg("run")
         .output()
-        .expect("run slice-merge");
+        .expect("run slice-app merge");
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("chmod 600"), "{stderr}");

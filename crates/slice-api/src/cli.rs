@@ -1,18 +1,15 @@
-//! `slice-api`: the self-hosted API Bot App's command line.
+//! `slice-app api`: the self-hosted API Bot App's command line.
 
-use slice_api::{SPEC, auth, build, config, install, now, poll, secrets, setup};
+use crate::{SPEC, auth, build, config, install, now, poll, secrets, setup};
+use slice_app_kit::AppSpec;
 use slice_app_kit::cli::{self, Failed};
 use std::io::Read;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: slice-api [--config <path> | --app <name>] <run | poll-once | check | status [--json] | pause [--api <id> | <owner/name> | --all] [--by <name>] | resume [--api <id> | <owner/name> | --all] [--by <name>] | confirm-drop <api-id> | log [<owner/name>] | secret <set <NAME> | list> | export | upgrade> | slice-api --app <name> uninstall | slice-api install | slice-api apps | slice-api setup [--port <n>] [--owner <login> [--org]]";
+const USAGE: &str = "usage: slice-app api [--config <path> | --app <name>] <run | poll-once | check | status [--json] | pause [--api <id> | <owner/name> | --all] [--by <name>] | resume [--api <id> | <owner/name> | --all] [--by <name>] | confirm-drop <api-id> | log [<owner/name>] | secret <set <NAME> | list> | export | upgrade> | slice-app api --app <name> uninstall | slice-app api install | slice-app api apps | slice-app api setup [--port <n>] [--owner <login> [--org]]";
 
-fn main() -> ExitCode {
-    cli::finish(
-        &SPEC,
-        "API Bot App",
-        run(std::env::args().skip(1).collect()),
-    )
+pub fn run_cli(args: Vec<String>, all_specs: &[&AppSpec]) -> ExitCode {
+    cli::finish(&SPEC, "API Bot App", run(args, all_specs))
 }
 
 enum PauseTarget {
@@ -47,19 +44,25 @@ enum Command {
     Apps,
 }
 
-fn run(mut args: Vec<String>) -> Result<(), Failed> {
+fn run(mut args: Vec<String>, all_specs: &[&AppSpec]) -> Result<(), Failed> {
     let (explicit, app) = cli::strip_selector(&mut args, USAGE)?;
     let command = parse(&args)?;
     match command {
         Command::Install if explicit.is_none() && app.is_none() => {
-            return cli::run_install(&SPEC, parse_meta, env!("CARGO_PKG_VERSION"), build());
+            return cli::run_install(
+                &SPEC,
+                all_specs,
+                parse_meta,
+                env!("CARGO_PKG_VERSION"),
+                build(),
+            );
         }
         Command::Setup { port, owner } if explicit.is_none() && app.is_none() => {
             return Ok(setup::run(
                 &SPEC,
                 port,
                 owner,
-                slice_api::form_page,
+                crate::form_page,
                 parse_meta,
                 env!("CARGO_PKG_VERSION"),
                 build(),
@@ -88,6 +91,7 @@ fn run(mut args: Vec<String>) -> Result<(), Failed> {
     if let Command::Upgrade = command {
         return cli::run_upgrade(
             &SPEC,
+            all_specs,
             app.as_ref(),
             config.map(meta_of),
             env!("CARGO_PKG_VERSION"),

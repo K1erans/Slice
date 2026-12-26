@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_slice-api")
+    env!("CARGO_BIN_EXE_slice-app")
 }
 
 fn write_config(dir: &Path) -> std::path::PathBuf {
@@ -37,7 +37,7 @@ fn secret_set_list_pause_api_confirm_drop_export_and_status_json() {
 
     // 1. secret set via stdin -> writes mode 0600 and never echoes value
     let mut child = Command::new(bin())
-        .args(["--config", cfg.to_str().unwrap(), "secret", "set", "ACME_TOKEN"])
+        .args(["api", "--config", cfg.to_str().unwrap(), "secret", "set", "ACME_TOKEN"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -63,7 +63,7 @@ fn secret_set_list_pause_api_confirm_drop_export_and_status_json() {
 
     // 2. secret list returns names only
     let list = Command::new(bin())
-        .args(["--config", cfg.to_str().unwrap(), "secret", "list"])
+        .args(["api", "--config", cfg.to_str().unwrap(), "secret", "list"])
         .output()
         .unwrap();
     assert!(list.status.success());
@@ -72,17 +72,17 @@ fn secret_set_list_pause_api_confirm_drop_export_and_status_json() {
 
     // 3. pause --api stripe -> resume --api stripe -> log records both
     let p = Command::new(bin())
-        .args(["--config", cfg.to_str().unwrap(), "pause", "--api", "stripe", "--by", "alice"])
+        .args(["api", "--config", cfg.to_str().unwrap(), "pause", "--api", "stripe", "--by", "alice"])
         .output()
         .unwrap();
     assert!(p.status.success());
     let r = Command::new(bin())
-        .args(["--config", cfg.to_str().unwrap(), "resume", "--api", "stripe", "--by", "alice"])
+        .args(["api", "--config", cfg.to_str().unwrap(), "resume", "--api", "stripe", "--by", "alice"])
         .output()
         .unwrap();
     assert!(r.status.success());
     let log = Command::new(bin())
-        .args(["--config", cfg.to_str().unwrap(), "log"])
+        .args(["api", "--config", cfg.to_str().unwrap(), "log"])
         .output()
         .unwrap();
     assert!(log.status.success());
@@ -92,7 +92,7 @@ fn secret_set_list_pause_api_confirm_drop_export_and_status_json() {
 
     // 4. confirm-drop when idle is a no-op (must NOT arm allow_drop_once), then confirm-drop on a real held drop
     let cd_idle = Command::new(bin())
-        .args(["--config", cfg.to_str().unwrap(), "confirm-drop", "idle-api"])
+        .args(["api", "--config", cfg.to_str().unwrap(), "confirm-drop", "idle-api"])
         .output()
         .unwrap();
     assert!(cd_idle.status.success());
@@ -112,12 +112,12 @@ fn secret_set_list_pause_api_confirm_drop_export_and_status_json() {
     slice_api::poll::save_state(&state_dir, &seeded).unwrap();
 
     let cd = Command::new(bin())
-        .args(["--config", cfg.to_str().unwrap(), "confirm-drop", &drop_id])
+        .args(["api", "--config", cfg.to_str().unwrap(), "confirm-drop", &drop_id])
         .output()
         .unwrap();
     assert!(cd.status.success());
     let exp = Command::new(bin())
-        .args(["--config", cfg.to_str().unwrap(), "export"])
+        .args(["api", "--config", cfg.to_str().unwrap(), "export"])
         .output()
         .unwrap();
     assert!(exp.status.success());
@@ -130,7 +130,7 @@ fn secret_set_list_pause_api_confirm_drop_export_and_status_json() {
 
     // 5. status --json parses into slice_core::merge_app::Status
     let st = Command::new(bin())
-        .args(["--config", cfg.to_str().unwrap(), "status", "--json"])
+        .args(["api", "--config", cfg.to_str().unwrap(), "status", "--json"])
         .output()
         .unwrap();
     assert!(st.status.success());

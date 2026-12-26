@@ -1,0 +1,426 @@
+//! Cross-family upgrade, legacy standalone unit migration, and rollback tests for the unified `slice-app` binary.
+
+#![cfg(unix)]
+
+use serde_json::{Value, json};
+use slice_app_kit::testing::FakeGithub;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const KEY: &str =
+    "-----BEGIN RSA PRIVATE KEY-----\nTESTKEYMATERIALxyz123\n-----END RSA PRIVATE KEY-----\n";
+const UNIFIED_BIN: &str = slice_core::merge_app::BIN;
+const LEGACY_MERGE_BIN: &str = slice_core::merge_app::LEGACY_MERGE_BIN;
+
+const SYSTEMCTL: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+echo "systemctl $*" >> "$d/calls"
+case "$*" in
+  *" show "*) if [ -e "$d/show-$3" ]; then cat "$d/show-$3"; else printf 'ActiveState=active\nResult=success\n'; fi ;;
+  *" restart "*) [ ! -e "$d/after-restart-$3" ] || mv "$d/after-restart-$3" "$d/show-$3" ;;
+  *" try-restart "*) [ ! -e "$d/after-restart-$3" ] || mv "$d/after-restart-$3" "$d/show-$3" ;;
+  *" show-environment"*) ;;
+esac
+exit 0
+"#;
+
+const LOGINCTL: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+echo "loginctl $*" >> "$d/calls"
+case "$1" in
+  show-user) echo Linger=yes ;;
+esac
+exit 0
+"#;
+
+const LAUNCHCTL: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+echo "launchctl $*" >> "$d/calls"
+case "$1" in
+  print)
+    case "$2" in
+      gui/*/dev.slice.*)
+        label=${2##*/}
+        if [ -e "$d/show-launch-$label" ]; then
+          cat "$d/show-launch-$label"
+        else
+          printf '\tstate = running\n\tpid = 42\n'
+        fi
+        ;;
+    esac
+    ;;
+  bootstrap)
+    label=$(basename "$3" .plist)
+    [ ! -e "$d/after-restart-launch-$label" ] || mv "$d/after-restart-launch-$label" "$d/show-launch-$label"
+    ;;
+esac
+exit 0
+"#;
+
+struct Server {
+    dir: tempfile::TempDir,
+    home: PathBuf,
+    github: FakeGithub,
+}
+
+impl Server {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let tools = dir.path().join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        for (name, body) in [
+            ("systemctl", SYSTEMCTL),
+            ("loginctl", LOGINCTL),
+            ("launchctl", LAUNCHCTL),
+        ] {
+            write_script(&tools.join(name), body);
+        }
+        Self {
+            dir,
+            home,
+            github: FakeGithub::start(),
+        }
+    }
+
+    fn tools(&self) -> PathBuf {
+        self.dir.path().join("tools")
+    }
+
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.tools().join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn clear_calls(&self) {
+        let _ = std::fs::remove_file(self.tools().join("calls"));
+    }
+
+    fn unit_path(&self, family: &str, app: &str) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            self.home
+                .join(format!("Library/LaunchAgents/dev.slice.{family}.{app}.plist"))
+        } else {
+            self.home
+                .join(format!(".config/systemd/user/slice-{family}-{app}.service"))
+        }
+    }
+
+    fn mark_fail_after_restart(&self, family: &str, app: &str) {
+        if cfg!(target_os = "macos") {
+            let label = format!("dev.slice.{family}.{app}");
+            std::fs::write(
+                self.tools().join(format!("after-restart-launch-{label}")),
+                "\tstate = not running\n\tlast exit code = 1\n",
+            )
+            .unwrap();
+        } else {
+            let unit = format!("slice-{family}-{app}.service");
+            std::fs::write(
+                self.tools().join(format!("after-restart-{unit}")),
+                "ActiveState=activating\nResult=exit-code\n",
+            )
+            .unwrap();
+        }
+    }
+
+    fn run_exe(&self, exe: &Path, subcmd: &str, args: &[&str], stdin: &str) -> Output {
+        let mut cmd = Command::new(exe);
+        cmd.arg(subcmd)
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &self.home)
+            .env("USER", "tester")
+            .env("SLICE_APP_TOOLS", self.tools())
+            .env("SLICE_APP_WATCH_SECS", "0")
+            .env("SLICE_MERGE_API_URL", &self.github.url)
+            .env("SLICE_API_API_URL", &self.github.url)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut tries = 0;
+        let mut child = loop {
+            match cmd.spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                res => break res.unwrap(),
+            }
+        };
+        let mut input = child.stdin.take().unwrap();
+        let _ = input.write_all(stdin.as_bytes());
+        drop(input);
+        child.wait_with_output().unwrap()
+    }
+
+    fn stage(&self, id: &str) -> PathBuf {
+        let upload = self
+            .home
+            .join(slice_core::merge_app::STAGING)
+            .join(id)
+            .join("slice-app");
+        std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_slice-app"), &upload).unwrap();
+        upload
+    }
+
+    fn install(&self, subcmd: &str, app: &str, id: u64) -> Value {
+        let code = format!("code-{subcmd}-{app}-{id}");
+        self.github.route(
+            "POST",
+            &format!("/app-manifests/{code}/conversions"),
+            201,
+            json!({
+                "id": id,
+                "slug": app,
+                "owner": {"login": "octo"},
+                "html_url": format!("https://github.com/apps/{app}"),
+                "pem": KEY,
+                "webhook_secret": "whsec-test",
+            }),
+        );
+        let grant = json!({"code": code, "owner": "octo"}).to_string();
+        let out = self.run_exe(
+            Path::new(env!("CARGO_BIN_EXE_slice-app")),
+            subcmd,
+            &["install"],
+            &grant,
+        );
+        assert!(
+            out.status.success(),
+            "install {subcmd}/{app} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    /// Seeds a pre-migration standalone `slice-merge` App (no `slice-app` binary yet).
+    fn seed_legacy_merge(&self, app: &str, id: u64) -> Vec<u8> {
+        let legacy_bin = self.home.join(LEGACY_MERGE_BIN);
+        std::fs::create_dir_all(legacy_bin.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_bin, b"legacy slice-merge binary").unwrap();
+        std::fs::set_permissions(&legacy_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let app_dir = self.home.join(format!(".config/slice-merge/apps/{app}"));
+        let state_dir = self
+            .home
+            .join(format!(".local/state/slice-merge/apps/{app}"));
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::set_permissions(&app_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let key_path = app_dir.join("app.pem");
+        std::fs::write(&key_path, KEY).unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let config_path = app_dir.join("config.json");
+        std::fs::write(
+            &config_path,
+            json!({
+                "app_id": id,
+                "key_path": key_path,
+                "state_dir": state_dir,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let unit_path = self.unit_path("merge", app);
+        std::fs::create_dir_all(unit_path.parent().unwrap()).unwrap();
+        let legacy_unit = if cfg!(target_os = "macos") {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\
+                 <key>Label</key><string>dev.slice.merge.{app}</string>\
+                 <key>ProgramArguments</key><array>\
+                 <string>{}</string><string>--config</string><string>{}</string><string>run</string>\
+                 </array></dict></plist>\n",
+                legacy_bin.display(),
+                config_path.display()
+            )
+        } else {
+            format!(
+                "[Unit]\nDescription=Slice merge App {app}\n\n[Service]\n\
+                 ExecStart=\"{}\" --config \"{}\" run\nRestart=always\nRestartSec=10\n\n\
+                 [Install]\nWantedBy=default.target\n",
+                legacy_bin.display(),
+                config_path.display()
+            )
+        };
+        std::fs::write(&unit_path, &legacy_unit).unwrap();
+        legacy_unit.into_bytes()
+    }
+}
+
+fn write_script(path: &Path, body: &str) {
+    let mut sh = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sh.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+    assert!(sh.wait().unwrap().success());
+}
+
+#[test]
+fn merge_and_api_share_one_binary_and_one_upgrade_restarts_both() {
+    let s = Server::new();
+    let merge_st = s.install("merge", "merge-a", 1);
+    let api_st = s.install("api", "api-a", 2);
+    assert_eq!(merge_st["app"], "merge-a");
+    assert_eq!(api_st["app"], "api-a");
+
+    let merge_unit = std::fs::read_to_string(s.unit_path("merge", "merge-a")).unwrap();
+    let api_unit = std::fs::read_to_string(s.unit_path("api", "api-a")).unwrap();
+    assert!(merge_unit.contains("slice/app/slice-app"), "{merge_unit}");
+    assert!(merge_unit.contains("merge"), "{merge_unit}");
+    assert!(api_unit.contains("slice/app/slice-app"), "{api_unit}");
+    assert!(api_unit.contains("api"), "{api_unit}");
+
+    // Simulate an older binary on disk, then upgrade via `merge` and verify `api-a` restarts too.
+    std::fs::write(s.home.join(UNIFIED_BIN), b"old unified build").unwrap();
+    let upload = s.stage(&"11".repeat(32));
+    s.clear_calls();
+    let out = s.run_exe(&upload, "merge", &["--app", "merge-a", "upgrade"], "");
+    assert!(
+        out.status.success(),
+        "upgrade failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls = s.calls();
+    if cfg!(target_os = "macos") {
+        assert!(calls.iter().any(|c| c.contains("dev.slice.merge.merge-a.plist")));
+        assert!(calls.iter().any(|c| c.contains("dev.slice.api.api-a.plist")));
+    } else {
+        assert!(calls.iter().any(|c| c == "systemctl --user restart slice-merge-merge-a.service"));
+        assert!(calls.iter().any(|c| c == "systemctl --user try-restart slice-api-api-a.service"));
+    }
+}
+
+#[test]
+fn upgrade_rolls_back_both_merge_and_api_when_api_fails_watch() {
+    let s = Server::new();
+    s.install("merge", "merge-a", 1);
+    s.install("api", "api-a", 2);
+    let old = b"previous good build".to_vec();
+    std::fs::write(s.home.join(UNIFIED_BIN), &old).unwrap();
+
+    // Upgrading via merge breaks api-a: both must roll back to the previous binary.
+    s.mark_fail_after_restart("api", "api-a");
+    let upload = s.stage(&"22".repeat(32));
+    s.clear_calls();
+    let out = s.run_exe(&upload, "merge", &["--app", "merge-a", "upgrade"], "");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("api-a") && stderr.contains("previous build is back"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(s.home.join(UNIFIED_BIN)).unwrap(), old);
+    let calls = s.calls();
+    if !cfg!(target_os = "macos") {
+        // Both watched units are restarted after restoring slice-app.prev.
+        assert!(calls.iter().filter(|c| *c == "systemctl --user restart slice-merge-merge-a.service").count() >= 2);
+        assert!(calls.iter().any(|c| c == "systemctl --user restart slice-api-api-a.service"));
+    }
+}
+
+#[test]
+fn legacy_standalone_merge_unit_migrates_cleanly_on_upgrade() {
+    let s = Server::new();
+    let _legacy_bytes = s.seed_legacy_merge("legacy-m", 7);
+    assert!(!s.home.join(UNIFIED_BIN).exists());
+
+    let upload = s.stage(&"33".repeat(32));
+    s.clear_calls();
+    let out = s.run_exe(&upload, "merge", &["--app", "legacy-m", "upgrade"], "");
+    assert!(
+        out.status.success(),
+        "migration failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(s.home.join(UNIFIED_BIN)).unwrap(),
+        std::fs::read(env!("CARGO_BIN_EXE_slice-app")).unwrap()
+    );
+    // Legacy binary is kept untouched on disk.
+    assert_eq!(
+        std::fs::read(s.home.join(LEGACY_MERGE_BIN)).unwrap(),
+        b"legacy slice-merge binary"
+    );
+    let migrated = std::fs::read_to_string(s.unit_path("merge", "legacy-m")).unwrap();
+    assert!(migrated.contains(UNIFIED_BIN), "{migrated}");
+    assert!(!migrated.contains(LEGACY_MERGE_BIN), "{migrated}");
+    if !cfg!(target_os = "macos") {
+        let calls = s.calls();
+        let reload = calls
+            .iter()
+            .position(|c| c == "systemctl --user daemon-reload")
+            .expect("daemon-reload ran");
+        let restart = calls
+            .iter()
+            .position(|c| c == "systemctl --user restart slice-merge-legacy-m.service")
+            .expect("restart ran");
+        assert!(reload < restart, "daemon-reload before restart: {calls:?}");
+    }
+}
+
+#[test]
+fn failed_first_time_migration_restores_legacy_unit_and_removes_slice_app() {
+    let s = Server::new();
+    let legacy_bytes = s.seed_legacy_merge("legacy-m", 7);
+    s.mark_fail_after_restart("merge", "legacy-m");
+
+    let upload = s.stage(&"44".repeat(32));
+    let out = s.run_exe(&upload, "merge", &["--app", "legacy-m", "upgrade"], "");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("legacy-m") && stderr.contains("previous build is back"),
+        "{stderr}"
+    );
+    assert!(
+        !s.home.join(UNIFIED_BIN).exists(),
+        "first-time migration rollback removes newly installed slice-app"
+    );
+    assert_eq!(
+        std::fs::read(s.unit_path("merge", "legacy-m")).unwrap(),
+        legacy_bytes,
+        "legacy unit file restored verbatim"
+    );
+    assert_eq!(
+        std::fs::read(s.home.join(LEGACY_MERGE_BIN)).unwrap(),
+        b"legacy slice-merge binary"
+    );
+}
+
+#[test]
+fn legacy_unit_still_migrates_and_rolls_back_when_slice_app_was_already_installed() {
+    let s = Server::new();
+    // Installing api-a puts slice-app on disk first, while legacy-m still has a standalone unit.
+    s.install("api", "api-a", 2);
+    let legacy_bytes = s.seed_legacy_merge("legacy-m", 7);
+    s.mark_fail_after_restart("merge", "legacy-m");
+
+    // Upgrade runs with identical slice-app bytes (`changed == false`), so migration alone must trigger watch+rollback.
+    let upload = s.stage(&"55".repeat(32));
+    let out = s.run_exe(&upload, "merge", &["--app", "legacy-m", "upgrade"], "");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        s.home.join(UNIFIED_BIN).exists(),
+        "pre-existing slice-app stays installed for api-a"
+    );
+    assert_eq!(
+        std::fs::read(s.unit_path("merge", "legacy-m")).unwrap(),
+        legacy_bytes,
+        "legacy unit rolled back even when binary bytes didn't change"
+    );
+}

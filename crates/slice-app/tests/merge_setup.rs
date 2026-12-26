@@ -223,9 +223,9 @@ fn write_tools(tools: &Path) {
 
 /// `setup --port 0 --owner o` on the temp server in `dir` (its `home`, XDG folders and `tools`) against `api_url`.
 fn setup_command(dir: &Path, api_url: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_slice-merge"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_slice-app"));
     command
-        .args(["setup", "--port", "0", "--owner", "o"])
+        .args(["merge", "setup", "--port", "0", "--owner", "o"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", dir.join("home"))
@@ -355,8 +355,8 @@ fn a_failed_conversion_says_why_and_installs_nothing() {
 
 #[test]
 fn an_api_url_off_this_machine_must_be_https() {
-    let out = Command::new(env!("CARGO_BIN_EXE_slice-merge"))
-        .args(["setup", "--owner", "o"])
+    let out = Command::new(env!("CARGO_BIN_EXE_slice-app"))
+        .args(["merge", "setup", "--owner", "o"])
         .env_clear()
         .env("HOME", "/nonexistent")
         .env("SLICE_MERGE_API_URL", "http://example.com")

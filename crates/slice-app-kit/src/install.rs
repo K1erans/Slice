@@ -93,6 +93,18 @@ pub fn run(
     version: &str,
     build: Option<Build>,
 ) -> Result<Status, Failure> {
+    run_with_peers(spec, &[spec], stdin, validate_config, version, build)
+}
+
+/// Like [`run`], restarting any running Apps across `all_specs` that already run the shared binary when it changes.
+pub fn run_with_peers(
+    spec: &AppSpec,
+    all_specs: &[&AppSpec],
+    stdin: impl Read,
+    validate_config: impl Fn(&str) -> Result<ConfigMeta, String>,
+    version: &str,
+    build: Option<Build>,
+) -> Result<Status, Failure> {
     let tools = Tools::system(spec);
     let result = read_grant(stdin)
         .and_then(|grant| {
@@ -110,8 +122,9 @@ pub fn run(
                     key_saved: false,
                 })?;
             let bundle = created.bundle();
-            install(
+            install_with_peers(
                 spec,
+                all_specs,
                 &bundle,
                 grant.code.expose(),
                 &tools,
@@ -129,7 +142,7 @@ pub fn run(
     if result.is_err()
         && let Ok(home) = home()
     {
-        clear_staging(&home.join(spec.staging), spec.program);
+        clear_staging(&home.join(spec.staging), spec.bin_file_name());
     }
     result
 }
@@ -221,6 +234,22 @@ pub fn install(
     version: &str,
     build: Option<Build>,
 ) -> Result<Status, String> {
+    install_with_peers(spec, &[spec], bundle, code, tools, validate_config, version, build)
+}
+
+/// Like [`install`], restarting any other running Apps across `all_specs` that already run `spec.bin` when the
+/// binary changed.
+#[allow(clippy::too_many_arguments)]
+pub fn install_with_peers(
+    spec: &AppSpec,
+    all_specs: &[&AppSpec],
+    bundle: &Bundle,
+    code: &str,
+    tools: &Tools,
+    validate_config: &impl Fn(&str) -> Result<ConfigMeta, String>,
+    version: &str,
+    build: Option<Build>,
+) -> Result<Status, String> {
     let app = &bundle.app;
     if !bundle.key.expose().trim_start().starts_with("-----BEGIN ") {
         return Err("The App's key isn't a PEM private key.".into());
@@ -274,14 +303,24 @@ pub fn install(
         .map_err(|e| format!("Can't create the state folder {}: {e}", state_dir.display()))?;
 
     let changed = copy_binary(spec, &current_exe()?, &bin)?;
-    clear_staging(&home.join(spec.staging), spec.program);
+    clear_staging(&home.join(spec.staging), spec.bin_file_name());
 
     service::start(spec, app, parsed.state_dir.clone(), tools)?;
     if changed {
-        for other in paths::apps(spec).iter().filter(|other| *other != app) {
-            // This App is installed; another App that won't restart keeps its old build until it does.
-            if let Err(e) = service::try_restart(spec, other, tools) {
-                eprintln!("{}: {e}", spec.program);
+        for peer_spec in all_specs {
+            let same_family = peer_spec.dir_name == spec.dir_name;
+            for other in paths::apps(peer_spec) {
+                if same_family && &other == app {
+                    continue;
+                }
+                // Don't disturb a legacy standalone service during another family's fresh install; upgrade migrates it.
+                if !same_family && service::needs_migration(peer_spec, &other, tools) {
+                    continue;
+                }
+                // This App is installed; another App that won't restart keeps its old build until it does.
+                if let Err(e) = service::try_restart(peer_spec, &other, tools) {
+                    eprintln!("{}: {e}", peer_spec.program);
+                }
             }
         }
     }
@@ -309,72 +348,163 @@ pub fn upgrade(
     build: Option<Build>,
     tools: &Tools,
 ) -> Result<Status, String> {
+    upgrade_all(spec, app, config, &[spec], version, build, tools)
+}
+
+/// Server-wide atomic upgrade across `all_specs`: installs the unified binary, migrates any legacy standalone unit
+/// files to `slice-app <subcommand>` (saving prior unit bytes for rollback), restarts the requested App and every
+/// running App across `all_specs`, watches all of them for `tools.watch`, and rolls back both the binary and any
+/// migrated units if a watched service fails to stay up.
+pub fn upgrade_all<'a>(
+    spec: &'a AppSpec,
+    app: Option<&AppName>,
+    config: Result<ConfigMeta, String>,
+    all_specs: &[&'a AppSpec],
+    version: &str,
+    build: Option<Build>,
+    tools: &Tools,
+) -> Result<Status, String> {
     let home = home()?;
     let bin = home.join(spec.bin);
-    let apps = paths::apps(spec);
-    // What ran on the old build, read before anything changes: only those can show the new build is bad.
-    let running: Vec<AppName> = apps
-        .iter()
-        .filter(|a| service::state(spec, a, tools) == Service::Running)
-        .cloned()
-        .collect();
+    // Ensure `spec` is always included even if a caller omitted it from `all_specs`.
+    let mut specs: Vec<&'a AppSpec> = all_specs.to_vec();
+    if !specs.iter().any(|s| s.dir_name == spec.dir_name) {
+        specs.insert(0, spec);
+    }
+    // Collect every installed App across all specs, and record which ones ran before anything changes.
+    let mut all_apps: Vec<(&'a AppSpec, AppName)> = Vec::new();
+    let mut running: Vec<(&'a AppSpec, AppName)> = Vec::new();
+    for s in &specs {
+        for a in paths::apps(s) {
+            if service::state(s, &a, tools) == Service::Running {
+                running.push((*s, a.clone()));
+            }
+            all_apps.push((*s, a));
+        }
+    }
+    let had_prev = bin.exists();
     let changed = service::holdable(&bin).and_then(|_| copy_binary(spec, &current_exe()?, &bin));
-    clear_staging(&home.join(spec.staging), spec.program);
+    clear_staging(&home.join(spec.staging), spec.bin_file_name());
+    for s in &specs {
+        if let Some(legacy) = s.legacy_staging() {
+            clear_staging(&home.join(legacy), s.program);
+        }
+    }
     let changed = changed?;
     let this = app
         .cloned()
         .or_else(|| config.as_ref().ok().map(|c| paths::app_of(spec, &c.state_dir)));
+
+    // Migrate any legacy standalone units to `slice-app <subcommand>`, keeping prior bytes for rollback.
+    let mut rewritten: Vec<(&'a AppSpec, AppName, Vec<u8>)> = Vec::new();
     let mut failed = None;
+    for (s, a) in &all_apps {
+        let asked = s.dir_name == spec.dir_name && this.as_ref() == Some(a);
+        if service::needs_migration(s, a, tools) {
+            let state_dir = if asked {
+                config
+                    .as_ref()
+                    .map(|c| c.state_dir.clone())
+                    .unwrap_or_else(|_| config_state_dir(s, a))
+            } else {
+                config_state_dir(s, a)
+            };
+            match service::rewrite_file(s, a, state_dir, tools) {
+                Ok(prev_bytes) => rewritten.push((*s, a.clone(), prev_bytes)),
+                Err(e) if asked => failed = Some(e),
+                Err(e) => eprintln!("{}: {e}", s.program),
+            }
+        }
+    }
+    let migrated = !rewritten.is_empty();
+    if migrated && let Err(e) = service::daemon_reload(tools) {
+        if failed.is_none() {
+            failed = Some(e);
+        }
+    }
+
     // The App asked for is started even when it was stopped, so the new build must keep it running too.
     let mut watched = running.clone();
-    for app in &apps {
-        let asked = this.as_ref() == Some(app);
-        let restarted = if asked && config.is_ok() && !service::installed(spec, app) {
+    for (s, a) in &all_apps {
+        let asked = s.dir_name == spec.dir_name && this.as_ref() == Some(a);
+        let was_migrated = rewritten
+            .iter()
+            .any(|(rs, ra, _)| rs.dir_name == s.dir_name && ra == a);
+        let restarted = if asked && config.is_ok() && !service::installed(s, a) {
             // An install that stopped before its service: this finishes it.
             let state_dir = config
                 .as_ref()
                 .map(|c| c.state_dir.clone())
-                .unwrap_or_else(|_| paths::app_state_dir(spec, app));
-            service::start(spec, app, state_dir, tools)
+                .unwrap_or_else(|_| paths::app_state_dir(s, a));
+            service::start(s, a, state_dir, tools)
         } else if asked {
-            service::restart(spec, app, tools)
-        } else if changed {
-            service::try_restart(spec, app, tools)
+            service::restart(s, a, tools)
+        } else if changed || was_migrated {
+            service::try_restart(s, a, tools)
         } else {
             continue;
         };
         match restarted {
-            Err(e) if asked => failed = Some(e),
-            Err(e) => eprintln!("{}: {e}", spec.program),
+            Err(e) if asked => {
+                if failed.is_none() {
+                    failed = Some(e);
+                }
+            }
+            Err(e) => eprintln!("{}: {e}", s.program),
             Ok(()) if asked => {
                 // An install that stopped before asking for linger, with or without its service, is finished here.
                 service::enable_linger(tools);
-                if !watched.contains(app) {
-                    watched.push(app.clone());
+                if !watched
+                    .iter()
+                    .any(|(ws, wa)| ws.dir_name == s.dir_name && wa == a)
+                {
+                    watched.push((*s, a.clone()));
                 }
             }
             Ok(()) => {}
         }
     }
-    if changed && let Err((app, why)) = watch(spec, &watched, tools) {
-        return Err(match restore_previous(spec, &bin) {
+    if (changed || migrated) && let Err((bad_app, why)) = watch_all(&watched, tools) {
+        let bin_rollback = if changed {
+            if had_prev {
+                restore_previous(spec, &bin)
+            } else {
+                fs::remove_file(&bin)
+                    .or_else(|e| (e.kind() == io::ErrorKind::NotFound).then_some(()).ok_or(e))
+                    .map_err(|e| format!("Can't remove {}: {e}", bin.display()))
+            }
+        } else {
+            Ok(())
+        };
+        let mut unit_err = None;
+        for (rs, ra, old_bytes) in &rewritten {
+            if let Err(e) = service::restore_file(rs, ra, old_bytes, tools) {
+                if unit_err.is_none() {
+                    unit_err = Some(e);
+                }
+            }
+        }
+        if migrated {
+            let _ = service::daemon_reload(tools);
+        }
+        return Err(match bin_rollback.and_then(|()| unit_err.map_or(Ok(()), Err)) {
             Ok(()) => {
                 // Each ran before or was asked for, and the bad build may have stopped it: start it whatever its state.
-                for app in &watched {
-                    if let Err(e) = service::restart(spec, app, tools) {
-                        eprintln!("{}: {e}", spec.program);
+                for (ws, wa) in &watched {
+                    if let Err(e) = service::restart(ws, wa, tools) {
+                        eprintln!("{}: {e}", ws.program);
                     }
                 }
                 format!(
-                    "The new build didn't keep {app} running ({why}), so the previous build is back."
+                    "The new build didn't keep {bad_app} running ({why}), so the previous build is back."
                 )
             }
             Err(e) => format!(
-                "The new build didn't keep {app} running ({why}), and the previous build couldn't be put back: {e}"
+                "The new build didn't keep {bad_app} running ({why}), and the previous build couldn't be put back: {e}"
             ),
         });
     }
-    let installed = if changed {
+    let installed = if changed || migrated {
         "The new build is installed. "
     } else {
         ""
@@ -402,12 +532,21 @@ pub fn upgrade(
     }
 }
 
-/// Watches `apps`' services for `tools.watch`, looking about every second: the first that stopped or keeps
-/// restarting, and why. A state the service manager can't tell isn't held against the build.
-fn watch(spec: &AppSpec, apps: &[AppName], tools: &Tools) -> Result<(), (AppName, String)> {
+/// Reads `state_dir` from `app`'s `config.json`, falling back to its default state folder.
+fn config_state_dir(spec: &AppSpec, app: &AppName) -> PathBuf {
+    let dir = paths::app_dir(spec, app);
+    read_config(&dir.join("config.json"))
+        .ok()
+        .and_then(|m| m.get("state_dir")?.as_str().map(PathBuf::from))
+        .unwrap_or_else(|| paths::app_state_dir(spec, app))
+}
+
+/// Watches `apps`' services across all specs for `tools.watch`, looking about every second: the first that stopped or
+/// keeps restarting, and why. A state the service manager can't tell isn't held against the build.
+fn watch_all(apps: &[(&AppSpec, AppName)], tools: &Tools) -> Result<(), (AppName, String)> {
     let deadline = Instant::now() + tools.watch;
     loop {
-        for app in apps {
+        for (spec, app) in apps {
             match service::state(spec, app, tools) {
                 Service::Failed { detail } => return Err((app.clone(), detail)),
                 Service::Stopped => return Err((app.clone(), "it stopped".into())),

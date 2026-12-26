@@ -26,7 +26,7 @@ fn kk() -> AppName {
     AppName::parse("slice-merge-kk").unwrap()
 }
 
-/// The real `slice-merge`, built once per test run.
+/// The real `slice-app`, built once per test run.
 fn merge_binary() -> &'static Path {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY.get_or_init(|| {
@@ -37,15 +37,15 @@ fn merge_binary() -> &'static Path {
                 "--locked",
                 "--quiet",
                 "-p",
-                "slice-merge",
+                "slice-app",
                 "--target-dir",
             ])
             .arg(&target)
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .status()
             .expect("cargo runs");
-        assert!(status.success(), "building slice-merge failed");
-        target.join("debug/slice-merge")
+        assert!(status.success(), "building slice-app failed");
+        target.join("debug/slice-app")
     })
 }
 
@@ -1045,17 +1045,17 @@ fn merge_app_over_real_ssh() {
     drop(sshd);
 }
 
-/// The release build: setup uploads the `slice-merge` built into Slice (here the static musl build the workflow
+/// The release build: setup uploads the `slice-app` built into Slice (here the static musl build the workflow
 /// makes for `linux-x86_64`), not one on disk, and it installs and runs.
-#[cfg(feature = "embedded-merge-app")]
+#[cfg(feature = "embedded-apps")]
 #[test]
 fn setup_installs_the_built_in_merge_app() {
     let server = Host2::new("merge-real-embedded");
     let built = fs::read(
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/merge-app")
+            .join("target/server-apps")
             .join(native().dir())
-            .join("slice-merge"),
+            .join("slice-app"),
     )
     .unwrap();
     let mut binaries = candidates();

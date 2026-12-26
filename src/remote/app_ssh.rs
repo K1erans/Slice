@@ -6,12 +6,60 @@
 use super::script::{
     self, BuildId, CUT_OFF, IN_THE_WAY, MISSING, NOT_WRITTEN, Script, UNSAFE, command,
 };
-use super::servers::{self, Program};
+use super::servers::{self, Platform, Program};
 use super::ssh::{Finished, Keep};
 use super::{Candidate, Client, REQUEST, UPLOAD, ssh};
 use crate::local::Result;
 use crate::remote::Host;
 use slice_core::merge_app::{AppName, Grant, Secret, Status};
+
+/// The single unified server App binary (`slice-app`), shared by Merge App, API Bot App, and future Apps.
+pub(super) const APP_PROGRAM: Program = Program {
+    folder: "server-apps",
+    file: "slice-app",
+    embedded,
+};
+
+/// Where this build of Slice looks for `slice-app`, in order: built in (feature `embedded-apps`),
+/// `<config dir>/server-apps/<platform>/slice-app`, `<exe dir>/server-apps/<platform>/slice-app`, then a
+/// `slice-app` next to `slice` for Slice's own platform.
+pub fn candidates() -> Vec<Candidate> {
+    APP_PROGRAM.candidates()
+}
+
+#[cfg(feature = "embedded-apps")]
+fn embedded(platform: Platform) -> Option<&'static [u8]> {
+    use super::servers::{Arch, Os};
+    match (platform.os, platform.arch) {
+        (Os::Linux, Arch::X86_64) => Some(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/target/server-apps/linux-x86_64/slice-app"
+        ))),
+        (Os::Linux, Arch::Aarch64) => Some(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/target/server-apps/linux-aarch64/slice-app"
+        ))),
+        (Os::MacOs, Arch::Aarch64) => Some(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/target/server-apps/macos-aarch64/slice-app"
+        ))),
+        (Os::MacOs, Arch::X86_64) => None,
+    }
+}
+
+#[cfg(not(feature = "embedded-apps"))]
+fn embedded(_: Platform) -> Option<&'static [u8]> {
+    None
+}
+
+/// An App `slice-app <kind> apps` lists on a server.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct OnServer {
+    pub app: AppName,
+    pub app_id: u64,
+    #[serde(default)]
+    pub code_fingerprint: Option<String>,
+}
 
 /// Why [`install`] failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +91,8 @@ struct Report {
 pub(super) struct RemoteAppSpec {
     /// Human phrase for error sentences, e.g. `"merge App"` or `"API Bot App"`.
     pub label: &'static str,
+    /// Prefix printed on stderr by this App family, e.g. `"slice-merge: "`.
+    pub stderr_prefix: &'static str,
     pub program: Program,
     /// How much of a command's stdout is kept from its end.
     pub keep: usize,
@@ -51,6 +101,7 @@ pub(super) struct RemoteAppSpec {
     pub upgrade: for<'a> fn(&'a BuildId, &'a AppName) -> Script<'a>,
     pub uninstall: fn(&AppName) -> Script<'_>,
     pub status: fn(&AppName) -> Script<'_>,
+    pub apps: fn(&BuildId) -> Script<'_>,
 }
 
 impl RemoteAppSpec {
@@ -163,6 +214,19 @@ impl RemoteAppSpec {
         self.parsed(host, app, &done.stdout)
     }
 
+    pub(super) fn apps(&self, host: &Host, id: &BuildId) -> Result<Vec<OnServer>> {
+        let done = self.run(host, &command((self.apps)(id)), &[])?;
+        match done.code {
+            Some(0) => (done.stdout.lines().rev())
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .and_then(|line| serde_json::from_str(line).ok())
+                .ok_or_else(|| self.unreadable(host)),
+            Some(MISSING) => Ok(Vec::new()),
+            code => Err(self.failure(host, code, &done.stderr)),
+        }
+    }
+
     pub(super) fn run_ok(&self, host: &Host, script: Script<'_>) -> Result<Finished> {
         let done = self.run(host, &command(script), &[])?;
         match done.code {
@@ -189,7 +253,7 @@ impl RemoteAppSpec {
     pub(super) fn failure(&self, host: &Host, code: Option<i32>, stderr: &str) -> String {
         let name = host.as_str();
         let label = self.label;
-        let prefix = format!("{}: ", self.program.file);
+        let prefix = self.stderr_prefix;
         match code {
             Some(MISSING) => format!("The {label} isn't installed on {name}."),
             Some(UNSAFE) => format!(

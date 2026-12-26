@@ -29,12 +29,13 @@ fn run_check(dir: &Path, key: &str, mode: u32, api_url: &str) -> Output {
         "api_url": api_url,
     });
     std::fs::write(&config, body.to_string()).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_slice-merge"))
+    Command::new(env!("CARGO_BIN_EXE_slice-app"))
+        .arg("merge")
         .arg("--config")
         .arg(&config)
         .arg("check")
         .output()
-        .expect("run slice-merge")
+        .expect("run slice-app merge")
 }
 
 fn fake() -> FakeGithub {

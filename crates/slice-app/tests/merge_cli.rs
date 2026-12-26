@@ -4,7 +4,7 @@ use slice_merge::state::{self, Entry, Event};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const USAGE: &str = "usage: slice-merge";
+const USAGE: &str = "usage: slice-app merge";
 
 /// A temp dir holding a config whose state folder is inside it.
 struct Setup {
@@ -28,7 +28,8 @@ impl Setup {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_slice-merge"))
+        Command::new(env!("CARGO_BIN_EXE_slice-app"))
+            .arg("merge")
             .arg("--config")
             .arg(self.dir.path().join("config.json"))
             .args(args)
@@ -207,7 +208,8 @@ fn bad_arguments_print_the_usage_even_without_a_config_file() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("no-config.json");
     let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_slice-merge"))
+        Command::new(env!("CARGO_BIN_EXE_slice-app"))
+            .arg("merge")
             .arg("--config")
             .arg(&missing)
             .args(args)
@@ -238,8 +240,8 @@ fn bad_arguments_print_the_usage_even_without_a_config_file() {
         assert!(!err.contains(USAGE), "{args:?}: {err}");
         assert!(err.contains("no-config.json"), "{args:?}: {err}");
     }
-    let out = Command::new(env!("CARGO_BIN_EXE_slice-merge"))
-        .arg("--config")
+    let out = Command::new(env!("CARGO_BIN_EXE_slice-app"))
+        .args(["merge", "--config"])
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains(USAGE));
@@ -264,7 +266,8 @@ fn a_blank_by_falls_back_to_the_user() {
 #[test]
 fn a_blank_by_and_no_user_is_unknown() {
     let s = Setup::new();
-    let out = Command::new(env!("CARGO_BIN_EXE_slice-merge"))
+    let out = Command::new(env!("CARGO_BIN_EXE_slice-app"))
+        .arg("merge")
         .arg("--config")
         .arg(s.dir.path().join("config.json"))
         .args(["pause", "o/a", "--by", " "])

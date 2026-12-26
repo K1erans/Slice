@@ -23,6 +23,7 @@
 pub use slice_app_kit::{auth, github, install, service, setup, status};
 
 pub mod act;
+pub mod cli;
 pub mod config;
 pub mod jev;
 pub mod poll;
@@ -45,10 +46,12 @@ pub enum Wake {
 /// `slice-merge`'s server App identity and layout, shared with [`slice_app_kit`].
 pub const SPEC: slice_app_kit::AppSpec = slice_app_kit::AppSpec {
     program: "slice-merge",
+    subcommand: "merge",
     label: "merge App",
     bin: slice_core::merge_app::BIN,
+    legacy_bin: slice_core::merge_app::LEGACY_MERGE_BIN,
     staging: slice_core::merge_app::STAGING,
-    prev_bin: "slice-merge.prev",
+    prev_bin: slice_core::merge_app::PREV_BIN,
     dir_name: "slice-merge",
     config_env: "SLICE_MERGE_CONFIG",
     api_url_env: "SLICE_MERGE_API_URL",

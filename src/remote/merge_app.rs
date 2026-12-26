@@ -1,15 +1,14 @@
 //! The merge App on a server, over the user's own `ssh` (AM-32 to AM-35). Shared SSH transport, staging,
 //! installation, upgrade, uninstall, status, and error formatting live in [`super::app_ssh`].
 
-use super::app_ssh::RemoteAppSpec;
-use super::script::{self, MISSING, Merge, Script, command};
-use super::servers::{Platform, Program};
+use super::app_ssh::{APP_PROGRAM, RemoteAppSpec};
+use super::script::{self, Merge, Script, command};
 use super::{Candidate, ssh};
 use crate::local::Result;
 use crate::remote::Host;
 use slice_core::merge_app::{AppName, Entry, Grant, Login, RepoName, Status};
 
-pub use super::app_ssh::InstallFailed;
+pub use super::app_ssh::{InstallFailed, OnServer};
 /// The id of an upload [`stage`] made, which [`install`] runs.
 pub use super::script::BuildId;
 
@@ -18,49 +17,22 @@ mod tests;
 
 const SPEC: RemoteAppSpec = RemoteAppSpec {
     label: "merge App",
-    program: Program {
-        folder: "merge-app",
-        file: "slice-merge",
-        embedded,
-    },
+    stderr_prefix: "slice-merge: ",
+    program: APP_PROGRAM,
     keep: 1 << 20,
     upload: |id| Script::MergeUpload(id),
     install: |id| Script::MergeInstall(id),
     upgrade: |id, app| Script::MergeUpgrade(id, app),
     uninstall: |app| Script::Merge(app, Merge::Uninstall),
     status: |app| Script::Merge(app, Merge::Status),
+    apps: |id| Script::MergeApps(id),
 };
 
-/// Where this build of Slice looks for `slice-merge`, in order: built in (feature `embedded-merge-app`),
-/// `<config dir>/merge-app/<platform>/slice-merge`, `<exe dir>/merge-app/<platform>/slice-merge`, then a
-/// `slice-merge` next to `slice` for Slice's own platform.
+/// Where this build of Slice looks for `slice-app`, in order: built in (feature `embedded-apps`),
+/// `<config dir>/server-apps/<platform>/slice-app`, `<exe dir>/server-apps/<platform>/slice-app`, then a
+/// `slice-app` next to `slice` for Slice's own platform.
 pub fn candidates() -> Vec<Candidate> {
-    SPEC.program.candidates()
-}
-
-#[cfg(feature = "embedded-merge-app")]
-fn embedded(platform: Platform) -> Option<&'static [u8]> {
-    use super::servers::{Arch, Os};
-    match (platform.os, platform.arch) {
-        (Os::Linux, Arch::X86_64) => Some(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/target/merge-app/linux-x86_64/slice-merge"
-        ))),
-        (Os::Linux, Arch::Aarch64) => Some(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/target/merge-app/linux-aarch64/slice-merge"
-        ))),
-        (Os::MacOs, Arch::Aarch64) => Some(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/target/merge-app/macos-aarch64/slice-merge"
-        ))),
-        (Os::MacOs, Arch::X86_64) => None,
-    }
-}
-
-#[cfg(not(feature = "embedded-merge-app"))]
-fn embedded(_: Platform) -> Option<&'static [u8]> {
-    None
+    super::app_ssh::candidates()
 }
 
 #[cfg(test)]
@@ -81,26 +53,8 @@ pub fn install(
     SPEC.install(host, id, grant)
 }
 
-/// An App `slice-merge apps` lists on a server.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
-pub struct OnServer {
-    pub app: AppName,
-    pub app_id: u64,
-    #[serde(default)]
-    pub code_fingerprint: Option<String>,
-}
-
 pub fn apps(host: &Host, id: &BuildId) -> Result<Vec<OnServer>> {
-    let done = SPEC.run(host, &command(Script::MergeApps(id)), &[])?;
-    match done.code {
-        Some(0) => (done.stdout.lines().rev())
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .and_then(|line| serde_json::from_str(line).ok())
-            .ok_or_else(|| SPEC.unreadable(host)),
-        Some(MISSING) => Ok(Vec::new()),
-        code => Err(SPEC.failure(host, code, &done.stderr)),
-    }
+    SPEC.apps(host, id)
 }
 
 pub fn uninstall(host: &Host, app: &AppName) -> Result<()> {

@@ -8,6 +8,7 @@
 pub use slice_app_kit::{auth, github, install, service, setup, status};
 
 pub mod cache;
+pub mod cli;
 pub mod config;
 pub mod fetch;
 pub mod issues;
@@ -16,18 +17,20 @@ pub mod secrets;
 
 use slice_core::merge_app::{Build, Owner, form_page_for_manifest};
 
-/// Installed binary path relative to `$HOME`.
-pub const BIN: &str = ".local/share/slice/api/slice-api";
+/// Installed binary path relative to `$HOME` (shared multi-call `slice-app` binary).
+pub const BIN: &str = slice_core::merge_app::BIN;
 /// Staging folder relative to `$HOME`.
-pub const STAGING: &str = ".local/share/slice/api";
+pub const STAGING: &str = slice_core::merge_app::STAGING;
 
 /// `slice-api`'s server App identity and layout, shared with [`slice_app_kit`].
 pub const SPEC: slice_app_kit::AppSpec = slice_app_kit::AppSpec {
     program: "slice-api",
+    subcommand: "api",
     label: "API Bot App",
     bin: BIN,
+    legacy_bin: slice_core::merge_app::LEGACY_API_BIN,
     staging: STAGING,
-    prev_bin: "slice-api.prev",
+    prev_bin: slice_core::merge_app::PREV_BIN,
     dir_name: "slice-api",
     config_env: "SLICE_API_CONFIG",
     api_url_env: "SLICE_API_API_URL",

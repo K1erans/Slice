@@ -6,7 +6,7 @@ description = "A git desktop client"
 license = "MIT"
 
 [workspace]
-members = ["crates/slice-core", "crates/slice-app-kit", "crates/slice-server", "crates/slice-merge", "crates/slice-api"]
+members = ["crates/slice-core", "crates/slice-app-kit", "crates/slice-server", "crates/slice-merge", "crates/slice-api", "crates/slice-app"]
 default-members = [".", "crates/slice-core"]
 
 [dependencies]
@@ -22,13 +22,11 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "140be42cbb9ae3aa8
 # linux-aarch64, macos-aarch64) into `slice`, so it can install them on repository hosts. Only
 # the Mac release build turns it on.
 embedded-server = []
-# Builds the merge App from target/merge-app/<platform>/slice-merge (linux-x86_64, linux-aarch64,
-# macos-aarch64) into `slice`, so Settings can set it up and upgrade it on a server. Only the Mac
-# release build turns it on; without it Slice looks for slice-merge on disk.
-embedded-merge-app = []
-# Builds the API Bot App from target/api-app/<platform>/slice-api (linux-x86_64, linux-aarch64,
-# macos-aarch64) into `slice`, so Settings can set it up and upgrade it on a server.
-embedded-api-app = []
+# Builds the unified server App binary from target/server-apps/<platform>/slice-app (linux-x86_64,
+# linux-aarch64, macos-aarch64) into `slice`, so Settings can set up and upgrade all self-hosted Apps
+# (`slice-app merge`, `slice-app api`, ...). Only the Mac release build turns it on; without it Slice
+# looks for slice-app on disk.
+embedded-apps = []
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tempfile = "3"

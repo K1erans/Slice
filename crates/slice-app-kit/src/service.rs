@@ -54,27 +54,31 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// `systemctl`, `loginctl` and `launchctl` from `PATH`, or from `$<spec.tools_env>` (a folder) when it is set,
-    /// which is how Slice's tests reach a fake service manager over SSH. `$<spec.watch_env>` shortens [`WATCH`] for
-    /// tests.
+    /// `systemctl`, `loginctl` and `launchctl` from `PATH`, or from `$<spec.tools_env>` (falling back to
+    /// `$SLICE_APP_TOOLS`) when set, which is how Slice's tests reach a fake service manager over SSH.
+    /// `$<spec.watch_env>` (falling back to `$SLICE_APP_WATCH_SECS`) shortens [`WATCH`] for tests.
     pub fn system(spec: &AppSpec) -> Tools {
         // Set but not a folder still wins over PATH: a test with a wrong path must fail, not reach the real manager.
         let dir = std::env::var_os(spec.tools_env)
             .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("SLICE_APP_TOOLS").filter(|v| !v.is_empty()))
             .map(PathBuf::from);
         let tool = |name: &str| match &dir {
             Some(dir) => dir.join(name),
             None => PathBuf::from(name),
         };
+        let watch = std::env::var(spec.watch_env)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("SLICE_APP_WATCH_SECS").ok())
+            .and_then(|v| v.trim().parse().ok())
+            .map_or(WATCH, Duration::from_secs);
         Tools {
             manager: Manager::native(),
             systemctl: tool("systemctl"),
             loginctl: tool("loginctl"),
             launchctl: tool("launchctl"),
-            watch: std::env::var(spec.watch_env)
-                .ok()
-                .and_then(|v| v.trim().parse().ok())
-                .map_or(WATCH, Duration::from_secs),
+            watch,
         }
     }
 }
@@ -163,8 +167,13 @@ pub fn unit(spec: &AppSpec, job: &Job) -> Result<String, String> {
             p.to_string_lossy().replace('%', "%%").replace('$', "$$")
         )
     };
+    let sub = if spec.subcommand.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", spec.subcommand)
+    };
     Ok(format!(
-        "[Unit]\nDescription={desc} {app}\n\n[Service]\nExecStart={} --config {} run\nRestart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription={desc} {app}\n\n[Service]\nExecStart={}{sub} --config {} run\nRestart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n",
         quote(bin),
         quote(config),
         desc = spec.unit_description,
@@ -182,6 +191,11 @@ pub fn plist(spec: &AppSpec, job: &Job) -> Result<String, String> {
             .replace('>', "&gt;")
     };
     let log = xml(&state_dir.join("service.log"));
+    let sub = if spec.subcommand.is_empty() {
+        String::new()
+    } else {
+        format!("\n    <string>{}</string>", spec.subcommand)
+    };
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -191,7 +205,7 @@ pub fn plist(spec: &AppSpec, job: &Job) -> Result<String, String> {
   <string>{label}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{bin}</string>
+    <string>{bin}</string>{sub}
     <string>--config</string>
     <string>{config}</string>
     <string>run</string>
@@ -211,6 +225,65 @@ pub fn plist(spec: &AppSpec, job: &Job) -> Result<String, String> {
         bin = xml(bin),
         config = xml(config),
     ))
+}
+
+/// Whether `app`'s installed unit or agent still points at `spec.legacy_bin` (before unified `slice-app` migration).
+pub fn needs_migration(spec: &AppSpec, app: &AppName, tools: &Tools) -> bool {
+    if spec.legacy_bin.is_empty() || spec.legacy_bin == spec.bin {
+        return false;
+    }
+    let Ok(path) = service_file(spec, app, tools.manager) else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    text.contains(spec.legacy_bin) && !text.contains(spec.bin)
+}
+
+/// Rewrites `app`'s existing unit or agent to run `slice-app <subcommand>`, returning its previous bytes for rollback.
+/// Does not start or restart the service; on Linux call [`daemon_reload`] after rewriting all migrated units.
+pub fn rewrite_file(
+    spec: &AppSpec,
+    app: &AppName,
+    state_dir: PathBuf,
+    tools: &Tools,
+) -> Result<Vec<u8>, String> {
+    let job = Job::of(spec, app, state_dir)?;
+    let path = service_file(spec, app, tools.manager)?;
+    let previous = std::fs::read(&path)
+        .map_err(|e| format!("Can't read the service file {}: {e}", path.display()))?;
+    let text = match tools.manager {
+        Manager::Launchd => plist(spec, &job)?,
+        Manager::Systemd => unit(spec, &job)?,
+    };
+    let dir = path.parent().expect("a service file has a folder");
+    create_dir(dir)
+        .and_then(|()| replace(&path, text.as_bytes()))
+        .map_err(|e| format!("Can't write the service file {}: {e}", path.display()))?;
+    Ok(previous)
+}
+
+/// Restores `app`'s unit or agent file to `bytes` (used when rolling back a failed migration).
+pub fn restore_file(
+    spec: &AppSpec,
+    app: &AppName,
+    bytes: &[u8],
+    tools: &Tools,
+) -> Result<(), String> {
+    let path = service_file(spec, app, tools.manager)?;
+    let dir = path.parent().expect("a service file has a folder");
+    create_dir(dir)
+        .and_then(|()| replace(&path, bytes))
+        .map_err(|e| format!("Can't restore the service file {}: {e}", path.display()))
+}
+
+/// Reloads `systemd --user` unit definitions after rewriting unit files (no-op on launchd).
+pub fn daemon_reload(tools: &Tools) -> Result<(), String> {
+    if tools.manager == Manager::Launchd {
+        return Ok(());
+    }
+    call(&tools.systemctl, &["--user", "daemon-reload"], TIMEOUT)?.ok()
 }
 
 /// Writes `app`'s unit or agent, then enables and (re)starts it.

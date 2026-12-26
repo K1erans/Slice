@@ -168,10 +168,12 @@ mod tests {
 
     const API_SPEC: AppSpec = AppSpec {
         program: "slice-api",
+        subcommand: "api",
         label: "API Bot App",
-        bin: ".local/share/slice/api/slice-api",
-        staging: ".local/share/slice/api",
-        prev_bin: "slice-api.prev",
+        bin: slice_core::merge_app::BIN,
+        legacy_bin: slice_core::merge_app::LEGACY_API_BIN,
+        staging: slice_core::merge_app::STAGING,
+        prev_bin: slice_core::merge_app::PREV_BIN,
         dir_name: "slice-api",
         config_env: "SLICE_API_CONFIG",
         api_url_env: "SLICE_API_API_URL",

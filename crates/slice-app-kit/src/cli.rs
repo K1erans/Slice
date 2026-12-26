@@ -95,18 +95,25 @@ pub fn parse_setup_args(rest: &[String], usage: &str) -> Result<(u16, Option<Own
 /// Runs `install` from stdin and prints the resulting JSON status (or failure report).
 pub fn run_install(
     spec: &AppSpec,
+    all_specs: &[&AppSpec],
     parse_meta: fn(&str) -> Result<ConfigMeta, String>,
     version: &str,
     build: Option<Build>,
 ) -> Result<(), Failed> {
-    let st = install::run(spec, std::io::stdin().lock(), parse_meta, version, build).map_err(
-        |failure| {
-            if let Some(report) = failure.report() {
-                println!("{report}");
-            }
-            Failed::Error(failure.error)
-        },
-    )?;
+    let st = install::run_with_peers(
+        spec,
+        all_specs,
+        std::io::stdin().lock(),
+        parse_meta,
+        version,
+        build,
+    )
+    .map_err(|failure| {
+        if let Some(report) = failure.report() {
+            println!("{report}");
+        }
+        Failed::Error(failure.error)
+    })?;
     println!(
         "{}",
         serde_json::to_string(&st).map_err(|e| e.to_string())?
@@ -147,15 +154,24 @@ pub fn run_uninstall(spec: &AppSpec, app: &AppName) -> Result<(), Failed> {
     Ok(())
 }
 
-/// Runs `upgrade` and prints the JSON status.
+/// Runs `upgrade` across `all_specs` and prints the JSON status.
 pub fn run_upgrade(
     spec: &AppSpec,
+    all_specs: &[&AppSpec],
     app: Option<&AppName>,
     meta: Result<ConfigMeta, String>,
     version: &str,
     build: Option<Build>,
 ) -> Result<(), Failed> {
-    let st = install::upgrade(spec, app, meta, version, build, &service::Tools::system(spec))?;
+    let st = install::upgrade_all(
+        spec,
+        app,
+        meta,
+        all_specs,
+        version,
+        build,
+        &service::Tools::system(spec),
+    )?;
     println!(
         "{}",
         serde_json::to_string(&st).map_err(|e| e.to_string())?

@@ -3353,3 +3353,35 @@ fn a_ruleset_on_the_second_page_that_requires_slice_merge_counts() {
     let title = f.checks()[0].0.clone();
     assert!(title.starts_with("Ready"), "{title}");
 }
+
+#[test]
+fn a_ruleset_lookup_that_fails_keeps_what_an_earlier_one_said() {
+    // A 404 is an answer: the ruleset is gone. The others leave it open, also on a later page.
+    for (status, page, ready) in [(503, 1, true), (503, 2, true), (403, 1, true), (404, 1, false)] {
+        let mut f = required_by_ruleset(AUTO_DOCS);
+        f.poll();
+        assert!(f.checks()[0].0.starts_with("Ready"), "{:?}", f.checks());
+
+        let mut p = pr(1).with_state("blocked");
+        p.runs = json!({"total_count": 1, "check_runs": [{
+            "id": 70, "name": "Slice merge", "head_sha": "h1", "status": "in_progress", "conclusion": null,
+            "output": {"title": "Waiting: ci is still running", "summary": ""}, "app": {"slug": "slice-merge"},
+        }]});
+        serve(&f.fake, Some(AUTO_DOCS), &[p]);
+        f.fake
+            .route("PATCH", "/repos/o/r/check-runs/70", 200, json!({"id": 70}));
+        let rules = "/repos/o/r/rules/branches/main?per_page=100";
+        let error = json!({"message": "no"});
+        if page == 1 {
+            f.fake.route("GET", rules, status, error);
+        } else {
+            let next = format!("<{}{rules}&page=2>; rel=\"next\"", f.fake.url);
+            f.fake.route_headers("GET", rules, 200, json!([]), &[("Link", &next)]);
+            f.fake.route("GET", &format!("{rules}&page=2"), status, error);
+        }
+        f.poll();
+        let posted = f.fake.requests_to("PATCH", "/repos/o/r/check-runs/70");
+        let last = posted.last().expect("posted").json();
+        assert_eq!(last["conclusion"] == "success", ready, "{status} on page {page}: {last}");
+    }
+}

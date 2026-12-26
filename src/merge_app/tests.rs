@@ -2438,3 +2438,40 @@ fn a_record_that_cant_be_opened_stops_a_setup_too() {
     );
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 }
+
+#[test]
+fn set_up_anyway_says_when_the_earlier_record_cant_be_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let earlier = Unsure {
+        owner: "acme".into(),
+        host: host("deadbox"),
+        fingerprint: "f".repeat(64),
+    };
+    record_install(Some(dir.path()), &earlier).unwrap();
+    install(Fake {
+        apps: Mutex::new(vec![Err("Slice couldn't reach deadbox.".into())]),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::load_from(dir.path());
+    apps.start_setup("acme".into(), host("newbox"));
+    settle(&mut apps, finished);
+
+    // Another window holds the file for too long.
+    let anyway = install(Fake::new(&dir));
+    let held = lock_unsure(dir.path()).unwrap();
+    apps.set_up_anyway();
+    assert!(
+        matches!(step(&apps), Some(Step::Unchecked { on, error })
+            if on == &host("deadbox") && error.contains("another Slice window is saving")),
+        "{:?}",
+        apps.setup
+    );
+    assert!(anyway.calls().is_empty(), "{:?}", anyway.calls());
+    assert_eq!(read_unsure(dir.path()).unwrap().len(), 1);
+
+    drop(held);
+    apps.set_up_anyway();
+    settle(&mut apps, finished);
+    assert!(matches!(step(&apps), Some(Step::Done { .. })), "{:?}", apps.setup);
+    assert!(!anyway.calls().iter().any(|c| c.contains("deadbox")), "{:?}", anyway.calls());
+}

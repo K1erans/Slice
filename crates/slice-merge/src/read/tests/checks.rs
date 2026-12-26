@@ -387,7 +387,7 @@ fn required_check_contexts_are_paged_past_the_first_hundred() {
     let read = read_all(&fake);
     assert!(read.errors.is_empty(), "{:?}", read.errors);
     let pr = &read.prs[0];
-    assert!(pr.own_check_required, "required Slice merge on page 2");
+    assert_eq!(pr.own_check_required, Some(true), "required Slice merge on page 2");
     let required: Vec<(&str, bool)> = pr
         .snapshot
         .checks
@@ -407,6 +407,6 @@ fn another_apps_required_slice_merge_check_isnt_this_apps() {
         p.rollup = json!({"contexts": {"nodes": [
             {"__typename": "CheckRun", "name": CHECK_NAME, "isRequired": true, "checkSuite": {"app": {"slug": slug}}},
         ]}});
-        assert_eq!(read_one(p).own_check_required, want, "{slug}");
+        assert_eq!(read_one(p).own_check_required == Some(true), want, "{slug}");
     }
 }

@@ -434,14 +434,18 @@ impl MergeApps {
         let Some(Setup {
             owner,
             host,
-            step: Step::Unchecked { .. },
-        }) = &self.setup
+            step: Step::Unchecked { error, .. },
+        }) = &mut self.setup
         else {
             return;
         };
         let (owner, host) = (owner.clone(), host.clone());
+        // Left in the file, the record would only stop the new setup at the same check.
+        if let Some(Err(why)) = (calls::get().and_then(|c| c.dir())).map(|dir| change_unsure(&dir, &owner, None)) {
+            *error = format!("Slice couldn't remove its record of the earlier install: {why}. Try Set up anyway again.");
+            return;
+        }
         self.work.kept.remove(&owner_key(&owner));
-        self.save_unsure(&owner);
         self.start_setup(owner, host);
     }
 
@@ -945,7 +949,10 @@ fn change_unsure(dir: &Path, owner: &str, entry: Option<Unsure>) -> std::io::Res
     unsure.retain(|u| owner_key(&u.owner) != owner_key(owner));
     unsure.extend(entry);
     if unsure.is_empty() {
-        return std::fs::remove_file(path);
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        };
     }
     unsure.sort_by(|a, b| a.owner.cmp(&b.owner));
     crate::private_file::write(&path, &serde_json::to_vec_pretty(&unsure)?)

@@ -65,7 +65,8 @@ pub struct PrRead {
     /// The App's own `Slice merge` check run on the head, left out of `snapshot.checks`.
     pub own_check: Option<OwnCheck>,
     /// Whether branch protection or a ruleset requires the App's own `Slice merge` check run on this pull request.
-    pub own_check_required: bool,
+    /// `None` when this read didn't ask the ruleset, or GitHub didn't answer.
+    pub own_check_required: Option<bool>,
     /// The base commit `/pulls/{n}` gave: a new one (the base branch moved on) is worth another merge attempt.
     pub base_sha: String,
     /// The commit the diff starts from (`compare`'s merge base, else the base commit): removed lines are read there.
@@ -360,8 +361,8 @@ struct PrReader<'a> {
     /// Login -> their role in the repository, looked up once per poll.
     access: HashMap<String, Access>,
     /// Base branch -> whether a repository ruleset requires `Slice merge`, looked up at most once per poll when a
-    /// blocked pull request has no passing `Slice merge` check run yet.
-    branch_requires_own: HashMap<String, bool>,
+    /// blocked pull request has no passing `Slice merge` check run yet. `None`: GitHub didn't answer.
+    branch_requires_own: HashMap<String, Option<bool>>,
 }
 
 /// One login's role in a repository.
@@ -399,7 +400,7 @@ impl PrReader<'_> {
             },
             patches: Vec::new(),
             own_check,
-            own_check_required: false,
+            own_check_required: None,
             base_sha: String::new(),
             merge_base: String::new(),
         })
@@ -505,14 +506,19 @@ impl PrReader<'_> {
         let p = &pull.body;
         let base_ref = rest::text(&p["base"]["ref"]).to_string();
         let mergeable = rest::mergeable(p);
-        let own_check_required = extras.own_required
-            || (!own_check.as_ref().is_some_and(OwnCheck::passing)
-                && mergeable == Mergeable::Blocked
-                && !matches!(
-                    extras.review_decision,
-                    Some(ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested)
-                )
-                && self.branch_requires_own(&base_ref));
+        let own_check_required = if extras.own_required {
+            Some(true)
+        } else if !own_check.as_ref().is_some_and(OwnCheck::passing)
+            && mergeable == Mergeable::Blocked
+            && !matches!(
+                extras.review_decision,
+                Some(ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested)
+            )
+        {
+            self.branch_requires_own(&base_ref)
+        } else {
+            None
+        };
         let head_since = rest::earliest_suite(&suites).max(extras.pushed_onto(&head));
         let snapshot = Snapshot {
             author: rest::login(&p["user"]).to_string(),
@@ -596,29 +602,27 @@ impl PrReader<'_> {
 
     /// Whether a repository ruleset on `branch` requires `Slice merge` from this App or from any (one pinned to another
     /// App's `integration_id` doesn't count) (`GET /repos/{repo}/rules/branches/{branch}`,
-    /// which needs only `metadata: read`). Errors or 404s count as false so classic-only repos and tests never fail.
-    fn branch_requires_own(&mut self, branch: &str) -> bool {
+    /// which needs only `metadata: read`). A 404 is a no; any other error, on any page, is `None`: not known.
+    fn branch_requires_own(&mut self, branch: &str) -> Option<bool> {
         if branch.is_empty() {
-            return false;
+            return None;
         }
         if let Some(&known) = self.branch_requires_own.get(branch) {
             return known;
         }
         let path = format!("/repos/{}/rules/branches/{}?per_page=100", self.repo, encode(branch));
-        let required = self
-            .gh
-            .get_all(self.auth, &path)
-            .is_ok_and(|(rules, _)| {
-                rules.iter().any(|rule| {
-                    rule["type"] == "required_status_checks"
-                        && rest::list(&rule["parameters"]["required_status_checks"])
-                            .any(|check| {
-                                check["context"] == CHECK_NAME
-                                    && (check["integration_id"].as_u64())
-                                        .is_none_or(|id| self.app_id.is_none_or(|own| own == id))
-                            })
-                })
-            });
+        let required = match self.gh.get_all(self.auth, &path) {
+            Ok((rules, _)) => Some(rules.iter().any(|rule| {
+                rule["type"] == "required_status_checks"
+                    && rest::list(&rule["parameters"]["required_status_checks"]).any(|check| {
+                        check["context"] == CHECK_NAME
+                            && (check["integration_id"].as_u64())
+                                .is_none_or(|id| self.app_id.is_none_or(|own| own == id))
+                    })
+            })),
+            Err(Error::Status { status: 404, .. }) => Some(false),
+            Err(_) => None,
+        };
         self.branch_requires_own.insert(branch.to_string(), required);
         required
     }

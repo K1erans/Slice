@@ -475,14 +475,19 @@ impl Poller {
                 .see(repo, pr.number, &pr.snapshot.head, crate::now());
             pr.snapshot.head_since = pr.snapshot.head_since.max(Some(seen));
             let base_key = (repo.to_string(), pr.snapshot.base.clone());
-            // Only a run that doesn't pass yet proves the branch stopped requiring it: rulesets aren't read otherwise.
-            if pr.own_check_required {
-                self.own_required.insert(base_key.clone());
-            } else if pr.own_check.as_ref().is_some_and(|c| !c.passing()) {
-                self.own_required.remove(&base_key);
-            }
-            let own_required =
-                pr.own_check_required || (pr.own_check.is_none() && self.own_required.contains(&base_key));
+            // A no proves the branch stopped requiring the run only once there is one: classic branch protection isn't
+            // read before. An unanswered lookup keeps what an earlier one said.
+            let own_required = match pr.own_check_required {
+                Some(true) => {
+                    self.own_required.insert(base_key);
+                    true
+                }
+                Some(false) if pr.own_check.is_some() => {
+                    self.own_required.remove(&base_key);
+                    false
+                }
+                _ => self.own_required.contains(&base_key),
+            };
             let number = pr.number;
             let unknown = pr.snapshot.mergeable == Mergeable::Unknown;
             let again = before.prs.contains(&number);

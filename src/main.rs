@@ -6,6 +6,8 @@
 
 mod accounts;
 mod ai;
+mod api_app;
+mod api_bot;
 mod automations;
 mod autowiki;
 mod app;

@@ -486,6 +486,10 @@ pub struct State {
     pub merge: Option<MergeInProgress>,
     /// The merge Apps this Slice set up, their status, logs and Set up merge App.
     pub merge_apps: crate::merge_app::MergeApps,
+    /// The API Bot Apps (`slice-api`) this Slice set up, preserved across repository switches.
+    pub api_apps: crate::api_app::ApiApps,
+    /// The open repository's API Bot state (Route::ApiBot).
+    pub api_bot: crate::api_bot::ApiBot,
     pub settings: Settings,
     /// The reviewer's connectors, their send log, and a send in progress.
     pub connectors: crate::connectors::Connectors,
@@ -543,6 +547,8 @@ impl State {
             autowiki: crate::autowiki::Wiki::in_memory(crate::mock_autowiki::pages(crate::autowiki::now())),
             merge: None,
             merge_apps: crate::merge_app::MergeApps::load(),
+            api_apps: crate::api_app::ApiApps::load(),
+            api_bot: crate::api_bot::ApiBot::demo(),
             settings: {
                 // Themes are real settings: the ones made in Settings → Appearance, from disk.
                 let mut st = crate::mock::settings();
@@ -744,6 +750,8 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= views::add_repo::poll(s, now, tx);
     changed |= views::settings::poll(s, now, tx);
     changed |= crate::merge_app::poll(s, now, tx);
+    changed |= crate::api_app::poll(s, now, tx);
+    changed |= crate::api_bot::poll(s, now, tx);
     if let Some((op, due)) = s.op.clone() {
         if now >= due {
             s.op = None;

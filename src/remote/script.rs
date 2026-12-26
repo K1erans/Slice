@@ -107,6 +107,33 @@ pub enum Script<'a> {
     /// Runs `slice-merge apps`, which lists the Apps on the host: the staged build's when it's still there (an
     /// install deletes it), else the installed one.
     MergeApps(&'a BuildId),
+    /// Writes stdin, as [`upload`] makes it, to the API Bot App's staging folder for the build.
+    ApiUpload(&'a BuildId),
+    /// Runs the staged build's `slice-api install`, which reads a Grant on stdin.
+    ApiInstall(&'a BuildId),
+    /// Runs the staged build's `slice-api --app <name> upgrade`.
+    ApiUpgrade(&'a BuildId, &'a AppName),
+    /// Runs the installed `slice-api` for one App.
+    Api(&'a AppName, Api<'a>),
+    /// Runs `slice-api apps` (staged build when present, else installed).
+    ApiApps(&'a BuildId),
+}
+
+/// What [`Script::Api`] asks the installed `slice-api`. Every value is a checked name.
+#[derive(Clone, Copy, Debug)]
+pub enum Api<'a> {
+    Status,
+    Uninstall,
+    Pause(Option<&'a RepoName>, &'a Login),
+    Resume(Option<&'a RepoName>, &'a Login),
+    PauseApi(&'a str, &'a Login),
+    ResumeApi(&'a str, &'a Login),
+    ConfirmDrop(&'a str),
+    Log(Option<&'a RepoName>, usize),
+    Export,
+    SecretSet(&'a str),
+    SecretList,
+    PollOnce,
 }
 
 /// What [`Script::Merge`] asks the installed `slice-merge`. Every value is a checked name.
@@ -196,6 +223,52 @@ const MERGE_STAGED: &str = r#"[ -e "$HOME/.local/share/slice/merge/@ID@/slice-me
 /// for [`merge_command`] to run. Without it, exit 3.
 const MERGE: &str = r#"[ -e "$HOME/.local/share/slice/merge/slice-merge" ] || exit 3; cd "$HOME/.local/share" || exit 7; for p in slice merge; do safe "$p"; cd "$p" || exit 7; safe .; done; safe ./slice-merge; "#;
 
+const API_STAGED: &str = r#"[ -e "$HOME/.local/share/slice/api/@ID@/slice-api" ] || exit 3; cd "$HOME/.local/share" || exit 7; for p in slice api @ID@; do safe "$p"; cd "$p" || exit 7; safe .; done; safe ./slice-api; "#;
+
+const API: &str = r#"[ -e "$HOME/.local/share/slice/api/slice-api" ] || exit 3; cd "$HOME/.local/share" || exit 7; for p in slice api; do safe "$p"; cd "$p" || exit 7; safe .; done; safe ./slice-api; "#;
+
+fn api_command(app: &AppName, what: Api) -> String {
+    let app = app.as_str();
+    match what {
+        Api::Status => format!("./slice-api --app {app} status --json"),
+        Api::Uninstall => format!("./slice-api --app {app} uninstall"),
+        Api::Pause(repo, by) => {
+            let target = repo.map_or("--all", |r| r.as_str());
+            format!("./slice-api --app {app} pause {target} --by {}", by.as_str())
+        }
+        Api::Resume(repo, by) => {
+            let target = repo.map_or("--all", |r| r.as_str());
+            format!("./slice-api --app {app} resume {target} --by {}", by.as_str())
+        }
+        Api::PauseApi(api_id, by) => {
+            assert!(slice_core::api_bot::manifest::valid_api_id(api_id));
+            format!("./slice-api --app {app} pause --api {api_id} --by {}", by.as_str())
+        }
+        Api::ResumeApi(api_id, by) => {
+            assert!(slice_core::api_bot::manifest::valid_api_id(api_id));
+            format!("./slice-api --app {app} resume --api {api_id} --by {}", by.as_str())
+        }
+        Api::ConfirmDrop(api_id) => {
+            assert!(slice_core::api_bot::manifest::valid_api_id(api_id));
+            format!("./slice-api --app {app} confirm-drop {api_id}")
+        }
+        Api::Log(Some(repo), limit) => format!(
+            "o=$(./slice-api --app {app} log {}) || exit $?; printf %s \"$o\" | tail -n {limit}",
+            repo.as_str()
+        ),
+        Api::Log(None, limit) => format!(
+            "o=$(./slice-api --app {app} log) || exit $?; printf %s \"$o\" | tail -n {limit}"
+        ),
+        Api::Export => format!("./slice-api --app {app} export"),
+        Api::SecretSet(name) => {
+            assert!(slice_core::api_bot::valid_auth_env(name));
+            format!("./slice-api --app {app} secret set {name}")
+        }
+        Api::SecretList => format!("./slice-api --app {app} secret list"),
+        Api::PollOnce => format!("./slice-api --app {app} poll-once"),
+    }
+}
+
 /// The command after [`MERGE`]'s checks: `slice-merge` with `app`'s name and `merge`'s words,
 /// each a checked name that holds no shell syntax. A log keeps its last `limit` lines and
 /// exits with `slice-merge`'s status, not `tail`'s (`printf %s`: `echo` may read the
@@ -261,6 +334,28 @@ pub fn command(script: Script) -> String {
             let staged = MERGE_STAGED.replace("@ID@", id.as_str());
             format!(
                 "{}{SAFE}if [ -e \"$HOME/.local/share/slice/merge/{}/slice-merge\" ]; then {staged}./slice-merge apps; else {MERGE}./slice-merge apps; fi",
+                home(NO_HOME),
+                id.as_str()
+            )
+        }
+        Script::ApiUpload(id) => install(id, "api", "slice-api"),
+        Script::ApiInstall(id) => {
+            home(NO_HOME)
+                + SAFE
+                + &API_STAGED.replace("@ID@", id.as_str())
+                + "./slice-api install"
+        }
+        Script::ApiUpgrade(id, app) => {
+            home(NO_HOME)
+                + SAFE
+                + &API_STAGED.replace("@ID@", id.as_str())
+                + &format!("./slice-api --app {} upgrade", app.as_str())
+        }
+        Script::Api(app, what) => home(NO_HOME) + SAFE + API + &api_command(app, what),
+        Script::ApiApps(id) => {
+            let staged = API_STAGED.replace("@ID@", id.as_str());
+            format!(
+                "{}{SAFE}if [ -e \"$HOME/.local/share/slice/api/{}/slice-api\" ]; then {staged}./slice-api apps; else {API}./slice-api apps; fi",
                 home(NO_HOME),
                 id.as_str()
             )

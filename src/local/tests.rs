@@ -789,6 +789,22 @@ fn wait_auto_fetch(rt: &mut Runtime<State>) {
     }
 }
 
+/// Advances the headless clock across the next background-fetch deadline in a single frame
+/// step (< Rune's 16 ms timer floor) so `poll` spawns the worker without running follow-up
+/// timer sub-steps that could reap a fast local `git fetch` before the caller inspects it.
+fn start_auto_fetch(rt: &mut Runtime<State>) {
+    let wait = rt.state.local.auto_fetch.time_until_due();
+    if wait > 0.005 {
+        rt.frame(wait - 0.005);
+    }
+    assert!(
+        !rt.state.local.auto_fetch.running(),
+        "background fetch started before its due time"
+    );
+    rt.frame(0.01);
+    assert!(rt.state.local.auto_fetch.running(), "background fetch started");
+}
+
 /// Sets up a local checkout tracked against a bare remote, plus a peer clone that can push commits.
 fn repo_with_remote() -> (Repo, Repo, Repo) {
     let host = Repo::new();
@@ -979,8 +995,7 @@ fn background_fetch_preserves_ui_on_external_edits_and_supports_click_retry_and_
     fs::write(peer.root.join("notes.txt"), "v2\n").unwrap();
     peer.git(&["commit", "-am", "concurrent pull commit"]);
     peer.git(&["push", "origin", "main"]);
-    rt.frame(auto_fetch::INTERVAL_SECS + 1.0);
-    assert!(rt.state.local.auto_fetch.running(), "background fetch started");
+    start_auto_fetch(&mut rt);
     rt.update(|s, tx| dispatch(s, Action::Pull, tx));
     settle(&mut rt);
     assert_eq!(rt.state.local.error, None, "pull succeeds after joining in-flight background fetch");
@@ -1071,8 +1086,7 @@ fn background_fetch_rejects_discard_after_external_binary_edit_and_syncs_refresh
     fs::write(peer.root.join("notes.txt"), "remote v3\n").unwrap();
     peer.git(&["commit", "-am", "remote v3"]);
     peer.git(&["push", "origin", "main"]);
-    rt.frame(auto_fetch::INTERVAL_SECS + 1.0);
-    assert!(rt.state.local.auto_fetch.running());
+    start_auto_fetch(&mut rt);
     rt.update(|s, tx| refresh(s, tx));
     settle(&mut rt);
     assert_eq!(rt.state.local.error, None);
@@ -1084,8 +1098,7 @@ fn background_fetch_rejects_discard_after_external_binary_edit_and_syncs_refresh
     peer.git(&["commit", "-am", "remote v4"]);
     peer.git(&["push", "origin", "main"]);
     let repo_index = rt.state.active_repo;
-    rt.frame(auto_fetch::INTERVAL_SECS + 1.0);
-    assert!(rt.state.local.auto_fetch.running());
+    start_auto_fetch(&mut rt);
     select(&mut rt.state, 0, &mut Tx::default());
     assert!(!rt.state.is_local());
     select(&mut rt.state, repo_index, &mut Tx::default());
@@ -1147,8 +1160,7 @@ fn background_fetch_rejects_discard_after_external_binary_edit_and_syncs_refresh
     let upstream_url = _host.root.join("remote.git");
     rt.update(|s, tx| refresh(s, tx));
     settle(&mut rt);
-    rt.frame(auto_fetch::INTERVAL_SECS + 1.0);
-    assert!(rt.state.local.auto_fetch.running());
+    start_auto_fetch(&mut rt);
     local.git(&["remote", "add", "upstream", upstream_url.to_str().unwrap()]);
     local.git(&["config", "branch.main.remote", "upstream"]);
     rt.update(|s, tx| refresh(s, tx));

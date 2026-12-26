@@ -77,6 +77,17 @@ impl AutoFetch {
         !self.inflight.is_empty()
     }
 
+    /// Seconds until the next scheduled background fetch is due from the last polled clock.
+    #[cfg(test)]
+    pub fn time_until_due(&self) -> f64 {
+        let due = self.next_due.unwrap_or(match &self.last {
+            LastFetch::Never => self.now,
+            LastFetch::Ok { at, .. } => *at + INTERVAL_SECS,
+            LastFetch::Failed { retry_at, at, .. } => retry_at.unwrap_or(*at + retry_delay(1)),
+        });
+        (due - self.now).max(0.0)
+    }
+
     /// Takes any in-flight background fetch handle (with the remote it fetched) for `location`
     /// so a foreground Git action, Refresh or reopen can wait for it on its own worker thread.
     pub(super) fn take_in_flight(&mut self, location: &Location) -> Option<(String, JoinHandle<BgReply>)> {

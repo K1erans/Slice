@@ -266,7 +266,10 @@ fn step(apps: &MergeApps) -> Option<&Step> {
 }
 
 fn finished(apps: &MergeApps) -> bool {
-    matches!(step(apps), Some(Step::Done { .. } | Step::Failed(_)))
+    matches!(
+        step(apps),
+        Some(Step::Done { .. } | Step::Failed(_) | Step::Unchecked { .. })
+    )
 }
 
 fn stored(dir: &tempfile::TempDir) -> Vec<SetUp> {
@@ -1525,7 +1528,7 @@ fn a_lost_answer_is_checked_on_the_server_even_after_the_code_expires() {
     let mut apps = MergeApps::default();
     apps.start_setup("acme".into(), host("devbox"));
     settle(&mut apps, finished);
-    apps.work.kept.as_mut().unwrap().expires = Instant::now();
+    apps.work.kept.get_mut("acme").unwrap().code.as_mut().unwrap().1 = Instant::now();
     assert!(!apps.keeps_code("acme"), "an expired code can't install");
 
     let found = install(Fake {
@@ -1558,7 +1561,7 @@ fn a_lost_answer_is_checked_on_the_server_even_after_the_code_expires() {
     });
     apps.start_setup("acme".into(), host("devbox"));
     settle(&mut apps, finished);
-    apps.work.kept.as_mut().unwrap().expires = Instant::now();
+    apps.work.kept.get_mut("acme").unwrap().code.as_mut().unwrap().1 = Instant::now();
     let none = install(Fake::new(&dir));
     apps.start_setup("acme".into(), host("devbox"));
     settle(&mut apps, finished);
@@ -1625,11 +1628,12 @@ fn try_again_on_another_server_checks_the_lost_answers_server_with_a_build_stage
         again.calls(),
         ["stage otherbox", "stage devbox", "apps devbox"]
     );
-    let Some(Step::Failed(e)) = step(&apps) else {
+    let Some(Step::Unchecked { on, error }) = step(&apps) else {
         panic!("{:?}", apps.setup);
     };
+    assert_eq!(on, &host("devbox"));
     assert_eq!(
-        e,
+        error,
         "Slice has to check devbox first, where the last install's answer was lost: Slice couldn't reach devbox."
     );
     assert!(apps.keeps_code("acme"));
@@ -2008,4 +2012,255 @@ fn a_check_that_finds_no_apps_lets_try_again_install_with_the_kept_code() {
             &format!("deploy devbox acme {CODE}")
         ]
     );
+}
+
+#[test]
+fn an_unsure_setup_code_survives_setting_up_another_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    install(Fake {
+        deploy_error: Some(lost()),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(apps.keeps_code("acme"));
+
+    // Setting up another owner (successfully, or failing) leaves acme's unsure check and code intact.
+    let other = install(Fake::new(&dir));
+    apps.start_setup("beta".into(), host("otherbox"));
+    settle(&mut apps, finished);
+    assert!(
+        matches!(step(&apps), Some(Step::Done { .. })),
+        "{:?}",
+        apps.setup
+    );
+    assert!(other.calls().contains(&"create beta org=false".to_string()));
+    assert!(
+        apps.keeps_code("acme"),
+        "acme's unsure code survived beta's setup"
+    );
+
+    // Retrying acme still checks devbox first and adopts the App if devbox installed it.
+    let again = install(Fake {
+        apps: Mutex::new(vec![Ok(vec![made_by_the_code("slice-merge-acme", 77)])]),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(
+        matches!(step(&apps), Some(Step::Done { set_up, .. }) if set_up.app_id == 77),
+        "{:?}",
+        apps.setup
+    );
+    assert_eq!(
+        again.calls(),
+        [
+            "stage devbox",
+            "apps devbox",
+            "status devbox slice-merge-acme"
+        ]
+    );
+    assert!(!apps.keeps_code("acme"));
+    assert!(!dir.path().join(UNSURE_FILE).exists());
+}
+
+#[test]
+fn an_unsure_setup_survives_a_restart_without_writing_the_raw_code_to_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    install(Fake {
+        deploy_error: Some(lost()),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+
+    let persisted = std::fs::read_to_string(dir.path().join(UNSURE_FILE)).expect("unsure saved");
+    assert!(
+        !persisted.contains(CODE),
+        "raw setup code must never be written to disk: {persisted}"
+    );
+    assert!(
+        persisted.contains(&slice_core::fingerprint::code_fingerprint(CODE)),
+        "{persisted}"
+    );
+
+    // After a restart, Slice loads the pending unsure check (never the raw code) and checks devbox first.
+    let mut restarted = MergeApps::load_from(dir.path());
+    assert!(!restarted.keeps_code("acme"), "raw code stays memory-only");
+    let found = install(Fake {
+        apps: Mutex::new(vec![Ok(vec![made_by_the_code("slice-merge-acme", 77)])]),
+        ..Fake::new(&dir)
+    });
+    restarted.start_setup("acme".into(), host("devbox"));
+    settle(&mut restarted, finished);
+    assert!(
+        matches!(step(&restarted), Some(Step::Done { set_up, .. }) if set_up.app_id == 77),
+        "{:?}",
+        restarted.setup
+    );
+    assert_eq!(
+        found.calls(),
+        [
+            "stage devbox",
+            "apps devbox",
+            "status devbox slice-merge-acme"
+        ],
+        "adopted the App without creating a second one on GitHub"
+    );
+    assert!(!dir.path().join(UNSURE_FILE).exists(), "cleaned up");
+
+    // If devbox has no such App after a restart, Slice clears the unsure check and creates a new App on GitHub.
+    install(Fake {
+        deploy_error: Some(lost()),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    let mut restarted = MergeApps::load_from(dir.path());
+    let none = install(Fake::new(&dir));
+    restarted.start_setup("acme".into(), host("devbox"));
+    settle(&mut restarted, finished);
+    assert_eq!(
+        none.calls(),
+        [
+            "stage devbox",
+            "apps devbox",
+            "org acme",
+            "create acme org=false",
+            &format!("deploy devbox acme {CODE}"),
+        ]
+    );
+    assert!(!dir.path().join(UNSURE_FILE).exists());
+}
+
+#[test]
+fn set_up_anyway_gets_past_a_server_that_never_answers_again() {
+    let dir = tempfile::tempdir().unwrap();
+    install(Fake {
+        deploy_error: Some(lost()),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("deadbox"));
+    settle(&mut apps, finished);
+
+    // deadbox is gone. A restart keeps the check, so setting up on another server stops there.
+    let mut apps = MergeApps::load_from(dir.path());
+    install(Fake {
+        apps: Mutex::new(vec![Err("Slice couldn't reach deadbox.".into())]),
+        ..Fake::new(&dir)
+    });
+    apps.set_up_anyway();
+    assert!(apps.setup.is_none(), "nothing stopped yet: nothing to get past");
+    apps.start_setup("acme".into(), host("newbox"));
+    settle(&mut apps, finished);
+    assert!(
+        matches!(step(&apps), Some(Step::Unchecked { on, .. }) if on == &host("deadbox")),
+        "{:?}",
+        apps.setup
+    );
+    assert!(dir.path().join(UNSURE_FILE).exists(), "still to be checked");
+
+    // Set up anyway never asks deadbox, and the check is gone for good.
+    let anyway = install(Fake::new(&dir));
+    apps.set_up_anyway();
+    settle(&mut apps, finished);
+    assert!(matches!(step(&apps), Some(Step::Done { .. })), "{:?}", apps.setup);
+    assert_eq!(
+        anyway.calls(),
+        [
+            "stage newbox",
+            "org acme",
+            "create acme org=false",
+            &format!("deploy newbox acme {CODE}"),
+        ]
+    );
+    assert!(!dir.path().join(UNSURE_FILE).exists());
+}
+
+#[test]
+fn set_up_anyway_leaves_another_owners_check_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    install(Fake {
+        deploy_error: Some(lost()),
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    for owner in ["acme", "beta"] {
+        apps.start_setup(owner.into(), host("deadbox"));
+        settle(&mut apps, finished);
+    }
+    install(Fake {
+        apps: Mutex::new(vec![Err("Slice couldn't reach deadbox.".into())]),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("newbox"));
+    settle(&mut apps, finished);
+    apps.set_up_anyway();
+    settle(&mut apps, finished);
+    assert!(matches!(step(&apps), Some(Step::Done { .. })), "{:?}", apps.setup);
+    let left: Vec<String> = read_unsure(dir.path()).into_iter().map(|u| u.owner).collect();
+    assert_eq!(left, ["beta"]);
+}
+
+#[test]
+fn slice_closing_during_an_install_still_finds_the_app_it_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = install(Fake::new(&dir));
+    fake.hold_deploy.store(true, Ordering::SeqCst);
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    let record = dir.path().join(UNSURE_FILE);
+    settle(&mut apps, |_| record.exists());
+    assert!(!std::fs::read_to_string(&record).unwrap().contains(CODE));
+
+    // Slice closes; the server finishes the install.
+    let mut apps = MergeApps::load_from(dir.path());
+    let found = install(Fake {
+        apps: Mutex::new(vec![Ok(vec![made_by_the_code("slice-merge-acme", 77)])]),
+        ..Fake::new(&dir)
+    });
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(
+        matches!(step(&apps), Some(Step::Done { set_up, .. }) if set_up.app_id == 77),
+        "{:?}",
+        apps.setup
+    );
+    assert!(
+        !found.calls().iter().any(|c| c.starts_with("create")),
+        "no second App: {:?}",
+        found.calls()
+    );
+    assert!(!record.exists());
+    fake.hold_deploy.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn an_install_that_answers_leaves_no_record() {
+    for error in [
+        None,
+        Some(InstallFailed {
+            unsure: false,
+            ..lost()
+        }),
+        Some(InstallFailed {
+            unsure: false,
+            code_spent: true,
+            ..lost()
+        }),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        install(Fake {
+            deploy_error: error,
+            ..Fake::new(&dir)
+        });
+        let mut apps = MergeApps::default();
+        apps.start_setup("acme".into(), host("devbox"));
+        settle(&mut apps, finished);
+        assert!(!dir.path().join(UNSURE_FILE).exists(), "{:?}", apps.setup);
+    }
 }

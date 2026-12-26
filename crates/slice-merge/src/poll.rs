@@ -37,10 +37,10 @@ use crate::status::{self, PollRecord};
 use crate::webhook::{self, Listener};
 use slice_core::rules::app_report::AppReport;
 use slice_core::rules::{
-    Applies, Condition, Decision, Id, JevResult, JevState, Mergeable, Mode, RuleRef, RulesFile,
-    SettingsFile, Snapshot, Verdict, decide, evaluate,
+    Applies, Condition, Decision, Id, JevResult, JevState, Mergeable, Mode, ReviewDecision,
+    RuleRef, RulesFile, SettingsFile, Snapshot, Verdict, decide, evaluate,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -111,6 +111,9 @@ pub struct Poller {
     limited: HashMap<u64, i64>,
     /// When the App first saw each open pull request's head.
     heads: HeadsSeen,
+    /// (`owner/name`, base branch) where branch protection has been seen requiring the App's own `Slice merge` check
+    /// run, so a new pull request on that branch doesn't wait a poll showing "Blocked" before the check exists.
+    own_required: HashSet<(String, String)>,
 }
 
 /// The merges in one repository that an earlier merge cancelled.
@@ -126,6 +129,9 @@ enum Tried {
     Merged,
     /// The pull request, read again right before the merge, wasn't Ready any more.
     Cancelled,
+    /// The App just completed its own required `Slice merge` check run while GitHub still reported `Blocked`;
+    /// poll again soon so GitHub's updated mergeability takes effect (or, if another protection blocks it, shows up).
+    Recheck,
 }
 
 /// What the poller remembers about one open pull request.
@@ -216,6 +222,7 @@ impl Poller {
             errors: HashMap::new(),
             limited: HashMap::new(),
             heads: HeadsSeen::load(&config.state_dir),
+            own_required: HashSet::new(),
             config,
         })
     }
@@ -404,6 +411,7 @@ impl Poller {
         }
         self.errors
             .retain(|r, _| r == EVERY_REPO || r == HEADS_PLACE || listed.contains_key(r));
+        self.own_required.retain(|(r, _)| listed.contains_key(r));
         self.installations = listed;
         self.archived = archived;
     }
@@ -455,6 +463,7 @@ impl Poller {
         });
         let files = (&read.rules, &read.settings);
         let mut merged = false;
+        let mut recheck = false;
         let mut cancelled = BTreeSet::new();
         for mut pr in read.prs {
             // GitHub's time can predate the head's arrival on this pull request (a fast-forward onto a commit pushed
@@ -465,11 +474,27 @@ impl Poller {
                 .heads
                 .see(repo, pr.number, &pr.snapshot.head, crate::now());
             pr.snapshot.head_since = pr.snapshot.head_since.max(Some(seen));
+            let base_key = (repo.to_string(), pr.snapshot.base.clone());
+            if pr.own_check.is_some() {
+                if pr.own_check_required {
+                    self.own_required.insert(base_key.clone());
+                } else {
+                    self.own_required.remove(&base_key);
+                }
+            } else if pr.own_check_required {
+                self.own_required.insert(base_key.clone());
+            }
+            let own_required =
+                pr.own_check_required || (pr.own_check.is_none() && self.own_required.contains(&base_key));
             let number = pr.number;
             let unknown = pr.snapshot.mergeable == Mergeable::Unknown;
             let again = before.prs.contains(&number);
-            match self.judge(repo, &token, files, &pause, pr, seen, stats) {
+            match self.judge(repo, &token, files, &pause, pr, seen, own_required, stats) {
                 Some(Tried::Merged) => merged = true,
+                Some(Tried::Recheck) => {
+                    recheck = true;
+                    cancelled.insert(number);
+                }
                 Some(Tried::Cancelled) if merged || again => {
                     cancelled.insert(number);
                 }
@@ -479,7 +504,7 @@ impl Poller {
                 _ => {}
             }
         }
-        let retries = match merged {
+        let retries = match merged || recheck {
             true => Some(UNKNOWN_RETRIES),
             false => before.retries.checked_sub(1),
         };
@@ -512,6 +537,7 @@ impl Poller {
         pause: &Result<Option<Pauser>, String>,
         pr: PrRead,
         seen_at: i64,
+        own_required: bool,
         stats: &mut PollStats,
     ) -> Option<Tried> {
         let PrRead {
@@ -519,6 +545,7 @@ impl Poller {
             mut snapshot,
             patches,
             own_check,
+            own_check_required: _,
             base_sha,
             merge_base,
         } = pr;
@@ -549,6 +576,7 @@ impl Poller {
                 token,
                 number,
                 own_check,
+                own_required,
                 report: &report,
                 seen: &mut seen,
                 tried: &mut tried,
@@ -677,6 +705,8 @@ struct Judging<'a> {
     number: u64,
     /// The App's run on the head as it stands, updated by each post in this pass.
     own_check: Option<OwnCheck>,
+    /// Whether branch protection requires the App's own `Slice merge` check run on this pull request.
+    own_required: bool,
     /// What every check run posted for this head tells Slice.
     report: &'a AppReport,
     seen: &'a mut Seen,
@@ -689,7 +719,23 @@ impl Judging<'_> {
     /// cancelled, so the next pass judges it again.
     fn act(&mut self, key: &Key) -> bool {
         let snap = &key.snapshot;
-        let decision = decide(&key.rules, &key.settings, &[], snap);
+        // When GitHub requires `Slice merge` itself and it hasn't passed yet, GitHub reports `Blocked` until the App
+        // posts a passing conclusion: judge without that self-block first so a Ready or Waiting PR doesn't show
+        // "Blocked: GitHub's branch protection isn't satisfied" for a poll, then confirm GitHub's real mergeability.
+        let own_blocks = self.own_required
+            && !own_passing(self.own_check.as_ref())
+            && snap.mergeable == Mergeable::Blocked
+            && !matches!(
+                snap.review_decision,
+                Some(ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested)
+            );
+        let decision = if own_blocks {
+            let mut clean = snap.clone();
+            clean.mergeable = Mergeable::Clean;
+            decide(&key.rules, &key.settings, &[], &clean)
+        } else {
+            decide(&key.rules, &key.settings, &[], snap)
+        };
         let missing = key.rules == RulesFile::Missing;
         let pauser = match &key.pause {
             Ok(p) => p.clone(),
@@ -709,7 +755,16 @@ impl Judging<'_> {
         if !self.post(&snap.head, &situation) {
             return false;
         }
-        self.log_verdict(&snap.head, &decision);
+        // When `own_blocks` assumed GitHub's `Blocked` was only our own check, wait to log Ready until recheck or the
+        // early repoll confirms GitHub really unblocked (another protection may still block it).
+        let defer_log = own_blocks
+            && decision
+                .shared
+                .as_ref()
+                .is_some_and(|o| o.verdict == Verdict::Ready);
+        if !defer_log {
+            self.log_verdict(&snap.head, &decision);
+        }
         // A pause holds back every merge, and branch updates too unless it keeps updating them.
         let merging = match &pauser {
             None => true,
@@ -726,7 +781,20 @@ impl Judging<'_> {
             Some(rule)
                 if merging && rule.mode == Mode::Automatic && outcome.verdict == Verdict::Ready =>
             {
-                self.merge(key, rule)
+                let merged = self.merge(key, rule, own_blocks);
+                if defer_log && merged {
+                    self.log_verdict(&snap.head, &decision);
+                }
+                merged
+            }
+            Some(_) if own_blocks && outcome.verdict == Verdict::Ready => {
+                // Ask me: we completed `Slice merge`; poll again soon so GitHub confirms Clean or shows another block.
+                *self.tried = Some(Tried::Recheck);
+                false
+            }
+            _ if own_blocks && matches!(outcome.verdict, Verdict::Blocked(_)) => {
+                // We completed `Slice merge` as neutral; re-judge on the next poll once GitHub reflects it.
+                false
             }
             // Only when being behind is all that stands in the way: never for a pull request someone has to act on.
             _ if snap.mergeable == Mergeable::Behind
@@ -804,7 +872,7 @@ impl Judging<'_> {
     /// request, read and judged again with `key`'s rules and settings ([`read::recheck`]), moved or isn't Ready under
     /// `rule` any more. Once GitHub confirms the merge, comments on the pull request why. False when cancelled or
     /// failed, so the next pass judges it again.
-    fn merge(&mut self, key: &Key, rule: &RuleRef) -> bool {
+    fn merge(&mut self, key: &Key, rule: &RuleRef, own_blocks: bool) -> bool {
         let p = self.poller;
         let (repo, number, head) = (self.repo, self.number, key.snapshot.head.as_str());
         let method = rule.merge_method;
@@ -855,6 +923,17 @@ impl Judging<'_> {
             }
         };
         if let Some(why) = not_ready(&decision, rule) {
+            // Right after completing our own required `Slice merge` check, GitHub may still be recomputing
+            // `mergeable_state`: recheck soon without logging a spurious cancellation.
+            if own_blocks
+                && decision.shared.as_ref().is_some_and(|o| {
+                    let reasons = o.verdict.reasons();
+                    !reasons.is_empty() && reasons.iter().all(|r| r.id == Id::Mergeable)
+                })
+            {
+                *self.tried = Some(Tried::Recheck);
+                return false;
+            }
             *self.tried = Some(Tried::Cancelled);
             return cancel(why);
         }
@@ -1033,6 +1112,18 @@ fn record(
         );
         *last = Some(message);
     }
+}
+
+/// Whether the App's own `Slice merge` check run already has a passing conclusion on GitHub (`success`, `neutral` or
+/// `skipped`), so it cannot be why GitHub reports `mergeable_state == "blocked"`.
+fn own_passing(own: Option<&OwnCheck>) -> bool {
+    own.is_some_and(|c| {
+        c.status == "completed"
+            && matches!(
+                c.conclusion.as_deref(),
+                Some("success" | "neutral" | "skipped")
+            )
+    })
 }
 
 /// Why `decision`, judged right before the merge, doesn't merge under `rule` any more: the line that makes `rule` not

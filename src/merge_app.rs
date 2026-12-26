@@ -141,10 +141,16 @@ pub enum Step {
     /// runs on the server but Slice couldn't save `merge-apps.json`. A code the server didn't spend is kept for Try
     /// again ([`MergeApps::keeps_code`]).
     Failed(String),
+    /// Stopped with `error` before GitHub: Slice couldn't ask `on` whether an earlier install there, whose answer was
+    /// lost, made an App. Try again asks again; Set up anyway doesn't ([`MergeApps::set_up_anyway`]).
+    Unchecked { on: Host, error: String },
 }
 
 /// The file in Slice's config folder that lists the Apps this Slice set up.
 pub const FILE: &str = "merge-apps.json";
+
+/// Pending unsure install checks persisted across restarts: only each code's fingerprint, never the code itself.
+pub const UNSURE_FILE: &str = "merge-app-unsure.json";
 
 /// This Slice's version. The `slice-merge` it carries is the same build, so an App reporting another
 /// [`Status::version`] is offered an upgrade ([`outdated`]) when builds can't be compared.
@@ -229,8 +235,8 @@ pub(crate) struct Work {
     send: Option<Job<()>>,
     upgrade: Option<Job<()>>,
     remove: Option<Job<()>>,
-    /// GitHub's code from a setup whose install failed before the server spent it, or may have.
-    kept: Option<Kept>,
+    /// Per-owner (lowercase login) codes and unsure install checks from failed setups.
+    kept: HashMap<String, Kept>,
     /// Apps whose running status read started before a pause or resume landed: read again when it lands.
     stale: HashSet<AppName>,
     /// `merge-apps.json` didn't parse and is still in place: moved aside before the next write.
@@ -240,8 +246,9 @@ pub(crate) struct Work {
 /// A background call over SSH.
 type Job<T> = JoinHandle<Result<T, String>>;
 
-/// The running setup's progress, and its cancel flag.
+/// The running setup's progress, its owner, and its cancel flag.
 struct SetupWork {
+    owner: String,
     progress: Receiver<Progress>,
     cancel: Arc<AtomicBool>,
 }
@@ -262,35 +269,47 @@ enum Outcome {
     Installed(Box<(SetUp, Status)>),
     /// The install failed after the exchange: the App exists; the flag says whether its key is on the server.
     Unfinished(SetUp, String, bool),
-    /// Stopped with this sentence; `unspent` is GitHub's code when the server didn't spend it, or may not have.
+    /// Stopped with this sentence; `unspent` is GitHub's code and/or unsure check when the server didn't spend it,
+    /// or may not have.
     Failed(String, Option<Kept>),
+    /// The server an earlier install may have reached couldn't be asked, for this reason; what was kept goes back.
+    Unchecked(Host, String, Kept),
 }
 
-/// GitHub's code from a setup whose install failed, kept for Try again.
+/// An install that started and whose answer hasn't arrived whole, persisted on disk (only the code's fingerprint, never the code
+/// itself) so another owner's setup or a restart can't lose it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Unsure {
+    pub owner: String,
+    pub host: Host,
+    pub fingerprint: String,
+}
+
+/// GitHub's code (in memory only) and/or unsure check from a setup whose install failed, kept for Try again.
 struct Kept {
-    grant: Grant,
-    /// [`KEEP_CODE`] after GitHub gave it: past this it can't install, but an `unsure` server may still have the App
-    /// it made.
-    expires: Instant,
-    /// The server Slice couldn't tell the install's outcome on: Try again first asks it for the App the code made
-    /// ([`made`]). `None` when the server said the code is unspent, so no App can have it.
-    unsure: Option<Host>,
+    /// The one-time code and when it expires ([`KEEP_CODE`] after GitHub gave it). `None` after a restart: the raw
+    /// code is held only in memory and never written to disk.
+    code: Option<(Grant, Instant)>,
+    /// The server and fingerprint Slice still has to check before creating a new App for this owner. `None` when
+    /// the server said the code is unspent, so no App can have it.
+    unsure: Option<Unsure>,
 }
 
 impl Kept {
-    /// Whether it's `owner`'s and still good.
-    fn serves(&self, owner: &str) -> bool {
-        self.owned_by(owner) && self.fresh()
+    /// Whether this holds a code that hasn't expired yet.
+    fn fresh_code(&self) -> bool {
+        self.code
+            .as_ref()
+            .is_some_and(|(_, expires)| Instant::now() < *expires)
     }
 
-    fn owned_by(&self, owner: &str) -> bool {
-        self.grant.owner.eq_ignore_ascii_case(owner)
+    fn is_unsure(&self) -> bool {
+        self.unsure.is_some()
     }
+}
 
-    /// Whether the code is still good to install with.
-    fn fresh(&self) -> bool {
-        Instant::now() < self.expires
-    }
+fn owner_key(owner: &str) -> String {
+    owner.trim().to_ascii_lowercase()
 }
 
 impl MergeApps {
@@ -302,9 +321,18 @@ impl MergeApps {
         }
     }
 
-    /// Reads `dir`'s `merge-apps.json`.
+    /// Reads `dir`'s `merge-apps.json` and any persisted unsure checks in `merge-app-unsure.json`.
     pub(crate) fn load_from(dir: &Path) -> MergeApps {
         let mut apps = MergeApps::default();
+        for item in read_unsure(dir) {
+            apps.work.kept.insert(
+                owner_key(&item.owner),
+                Kept {
+                    code: None,
+                    unsure: Some(item),
+                },
+            );
+        }
         let read = match std::fs::read(dir.join(FILE)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return apps,
             Err(e) => Err(e.to_string()),
@@ -333,16 +361,19 @@ impl MergeApps {
     /// Whether Slice keeps GitHub's code from a failed setup for `owner`, so Try again installs that App instead of
     /// creating another.
     pub fn keeps_code(&self, owner: &str) -> bool {
-        (self.work.kept.as_ref()).is_some_and(|kept| kept.serves(owner.trim()))
+        self.work
+            .kept
+            .get(&owner_key(owner))
+            .is_some_and(Kept::fresh_code)
     }
 
     /// Starts Set up merge App for `owner` on `host`: checks the server and uploads `slice-merge` there, opens
     /// GitHub's Create page in the browser, then installs. With a code kept from a failed setup for `owner`
     /// ([`MergeApps::keeps_code`]) it installs that App instead of opening GitHub; when the server's answer to that
-    /// install was lost, it first asks the server for the App the code made, even once the code has expired.
-    /// Replaces a finished or failed
-    /// setup; ignored while one runs, including a cancelled one whose deploy hasn't returned yet (its App must still
-    /// be remembered), and while an upgrade or a removal runs (two installs would race on one server).
+    /// install was lost, it first asks the server for the App the code made, even once the code has expired, after
+    /// another owner's setup, or after a restart. Replaces a finished or failed setup; ignored while one runs,
+    /// including a cancelled one whose deploy hasn't returned yet (its App must still be remembered), and while an
+    /// upgrade or a removal runs (two installs would race on one server).
     pub fn start_setup(&mut self, owner: String, host: Host) {
         if self.busy() {
             return;
@@ -357,13 +388,21 @@ impl MergeApps {
             });
             return;
         }
+        // Drop any non-unsure code held for another owner when a new setup starts, but keep every other owner's
+        // unsure check (and its code, if still fresh) intact.
+        let key = owner_key(&owner);
+        self.work.kept.retain(|k, v| k == &key || v.is_unsure());
         // An expired code can't install, but while Slice couldn't tell whether the server used it, the server may run
         // the App it made: `set_up` asks before it creates another.
-        let kept = (self.work.kept.take())
-            .filter(|kept| kept.serves(&owner) || (kept.owned_by(&owner) && kept.unsure.is_some()));
+        let kept = self
+            .work
+            .kept
+            .remove(&key)
+            .filter(|kept| kept.fresh_code() || kept.is_unsure());
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         self.work.setup = Some(SetupWork {
+            owner: owner.clone(),
             progress: rx,
             cancel: cancel.clone(),
         });
@@ -376,6 +415,27 @@ impl MergeApps {
             let done = set_up(&*calls, &owner, &host, kept, &cancel, &tx);
             let _ = tx.send(Progress::Done(done));
         });
+    }
+
+    /// Set up anyway, for a setup that stopped at [`Step::Unchecked`]: forgets the earlier install Slice couldn't ask
+    /// about, and its code, and starts over, so GitHub creates a new App. One the earlier install made stays on its
+    /// server, unknown to Slice.
+    pub fn set_up_anyway(&mut self) {
+        if self.busy() {
+            return;
+        }
+        let Some(Setup {
+            owner,
+            host,
+            step: Step::Unchecked { .. },
+        }) = &self.setup
+        else {
+            return;
+        };
+        let (owner, host) = (owner.clone(), host.clone());
+        self.work.kept.remove(&owner_key(&owner));
+        self.save_unsure();
+        self.start_setup(owner, host);
     }
 
     /// Stops a running setup (the browser step only; a deploy finishes) or dismisses a finished one. A deploy that
@@ -524,11 +584,18 @@ impl MergeApps {
             code: Secret::new("scene".into()),
             owner: owner.into(),
         };
-        self.work.kept = Some(Kept {
-            grant,
-            expires: Instant::now() + KEEP_CODE,
-            unsure,
+        let unsure = unsure.map(|host| Unsure {
+            owner: owner.into(),
+            host,
+            fingerprint: slice_core::fingerprint::code_fingerprint("scene"),
         });
+        self.work.kept.insert(
+            owner_key(owner),
+            Kept {
+                code: Some((grant, Instant::now() + KEEP_CODE)),
+                unsure,
+            },
+        );
     }
 
     /// Dismisses the note about the App the last Stop and remove took off its server.
@@ -604,10 +671,9 @@ impl MergeApps {
             landed(&mut self.logs, key, job);
             changed = true;
         }
-        if self.work.send.as_ref().is_some_and(JoinHandle::is_finished) {
-            let result = self.work.send.take().unwrap().join();
+        if let Some(result) = take_finished(&mut self.work.send) {
             let sending = self.sending.take();
-            match result.unwrap_or_else(|_| Err(STOPPED.into())) {
+            match result {
                 Ok(()) => {
                     if let Some(sending) = sending {
                         self.read_again(sending.app);
@@ -617,44 +683,24 @@ impl MergeApps {
             }
             changed = true;
         }
-        if self
-            .work
-            .upgrade
-            .as_ref()
-            .is_some_and(JoinHandle::is_finished)
-        {
-            let result = self.work.upgrade.take().unwrap().join();
+        if let Some(result) = take_finished(&mut self.work.upgrade) {
             if let Some(app) = self.upgrading.take() {
-                match result.unwrap_or_else(|_| Err(STOPPED.into())) {
+                match result {
                     Ok(()) => {
-                        // Finish install worked: the setup is over.
-                        if matches!(&self.setup, Some(Setup { step: Step::Unfinished { set_up, .. }, .. }) if set_up.app == app)
-                        {
-                            self.setup = None;
-                        }
-                        self.read_again(app)
+                        self.clear_unfinished(&app);
+                        self.read_again(app);
                     }
                     Err(e) => self.upgrade_error = Some((app, e)),
                 }
             }
             changed = true;
         }
-        if self
-            .work
-            .remove
-            .as_ref()
-            .is_some_and(JoinHandle::is_finished)
-        {
-            let result = self.work.remove.take().unwrap().join();
+        if let Some(result) = take_finished(&mut self.work.remove) {
             if let Some(app) = self.removing.take() {
-                match result.unwrap_or_else(|_| Err(STOPPED.into())) {
+                match result {
                     Ok(()) => {
-                        // Forget it from an unfinished setup: the setup is over.
-                        if matches!(&self.setup, Some(Setup { step: Step::Unfinished { set_up, .. }, .. }) if set_up.app == app)
-                        {
-                            self.setup = None;
-                        }
-                        self.forget(&app)
+                        self.clear_unfinished(&app);
+                        self.forget(&app);
                     }
                     Err(e) => self.remove_error = Some((app, e)),
                 }
@@ -662,6 +708,14 @@ impl MergeApps {
             changed = true;
         }
         changed
+    }
+
+    /// Dismisses an active `Step::Unfinished` for `app` once Finish install or Forget it succeeded.
+    fn clear_unfinished(&mut self, app: &AppName) {
+        if matches!(&self.setup, Some(Setup { step: Step::Unfinished { set_up, .. }, .. }) if &set_up.app == app)
+        {
+            self.setup = None;
+        }
     }
 
     /// Takes `app`, which no longer runs on its server, out of the list and saves it.
@@ -727,16 +781,34 @@ impl MergeApps {
                     }
                 }
                 Progress::Done(Outcome::Failed(e, unspent)) => {
-                    self.work.setup = None;
-                    self.work.kept = unspent;
+                    let owner = self
+                        .work
+                        .setup
+                        .take()
+                        .map(|w| w.owner)
+                        .unwrap_or_default();
+                    if let Some(kept) = unspent {
+                        self.work.kept.insert(owner_key(&owner), kept);
+                    }
+                    self.save_unsure();
                     if let Some(setup) = &mut self.setup {
                         setup.step = Step::Failed(e);
+                    }
+                }
+                Progress::Done(Outcome::Unchecked(on, error, kept)) => {
+                    // `merge-app-unsure.json` still holds the check: nothing to save.
+                    if let Some(work) = self.work.setup.take() {
+                        self.work.kept.insert(owner_key(&work.owner), kept);
+                    }
+                    if let Some(setup) = &mut self.setup {
+                        setup.step = Step::Unchecked { on, error };
                     }
                 }
                 Progress::Done(Outcome::Unfinished(set_up, error, key_saved)) => {
                     // Remembered even when the setup was dismissed meanwhile: the App exists. Without its key it can
                     // never run, so it doesn't replace the App that serves the owner now.
                     self.work.setup = None;
+                    self.save_unsure();
                     let step = match self.remember(set_up.clone(), key_saved) {
                         Ok(()) => {
                             // Its row needs a status for Finish install (or Remove) once the step closes.
@@ -757,6 +829,7 @@ impl MergeApps {
                     // Remembered even when the setup was dismissed meanwhile: the App runs on the server.
                     let (set_up, status) = *done;
                     self.work.setup = None;
+                    self.save_unsure();
                     self.status.insert(
                         set_up.app.clone(),
                         Reading::Read {
@@ -816,6 +889,47 @@ impl MergeApps {
         let json = serde_json::to_vec_pretty(&self.list).map_err(|e| e.to_string())?;
         crate::private_file::write(&dir.join(FILE), &json).map_err(|e| e.to_string())
     }
+
+    /// Writes pending unsure checks (fingerprints only, never raw codes) to `merge-app-unsure.json`, or removes the
+    /// file when none are left. Best effort.
+    fn save_unsure(&self) {
+        let Some(dir) = calls::get().and_then(|c| c.dir()) else {
+            return;
+        };
+        let unsure = (self.work.kept.values()).filter_map(|k| k.unsure.clone());
+        write_unsure(&dir, unsure.collect());
+    }
+}
+
+/// The unsure checks in `dir`'s `merge-app-unsure.json`; none when it's missing or unreadable.
+fn read_unsure(dir: &Path) -> Vec<Unsure> {
+    std::fs::read(dir.join(UNSURE_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// Makes `unsure` the whole of `dir`'s `merge-app-unsure.json`; none removes the file. Best effort.
+fn write_unsure(dir: &Path, mut unsure: Vec<Unsure>) {
+    let path = dir.join(UNSURE_FILE);
+    if unsure.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    unsure.sort_by(|a, b| a.owner.cmp(&b.owner));
+    if let Ok(json) = serde_json::to_vec_pretty(&unsure) {
+        let _ = crate::private_file::write(&path, &json);
+    }
+}
+
+/// Adds the install about to start to `dir`'s `merge-app-unsure.json`, in place of its owner's earlier one, so Slice
+/// closing before the answer doesn't lose the App it makes. The setup's own thread writes it, before the server gets
+/// the code; nothing else writes the file while a setup runs.
+fn record_install(dir: &Path, install: &Unsure) {
+    let mut unsure = read_unsure(dir);
+    unsure.retain(|u| owner_key(&u.owner) != owner_key(&install.owner));
+    unsure.push(install.clone());
+    write_unsure(dir, unsure);
 }
 
 /// Where an unreadable `merge-apps.json` is kept, in the same folder.
@@ -862,34 +976,45 @@ fn set_up(
         // A code kept from before is still good for Try again.
         Err(e) => return Outcome::Failed(e, kept),
     };
-    if let Some(Kept {
-        grant,
-        unsure: Some(on),
-        ..
-    }) = &kept
-    {
+    if let Some(unsure) = kept.as_ref().and_then(|k| k.unsure.clone()) {
         // The check lists with a build staged on that server, which may not be the one typed now.
-        let build = if on == host {
+        let build = if &unsure.host == host {
             Ok(staged.clone())
         } else {
-            calls.stage(on)
+            calls.stage(&unsure.host)
         };
-        match build.and_then(|build| made(calls, grant, on, &build)) {
+        match build.and_then(|build| {
+            made(
+                calls,
+                &unsure.owner,
+                &unsure.fingerprint,
+                &unsure.host,
+                &build,
+            )
+        }) {
             Ok(Some(app)) => return adopt(calls, app),
             Ok(None) => {}
-            Err(e) if on == host => return Outcome::Failed(e, kept),
             Err(e) => {
-                let on = on.as_str();
-                let e = format!(
-                    "Slice has to check {on} first, where the last install's answer was lost: {e}"
-                );
-                return Outcome::Failed(e, kept);
+                let e = if &unsure.host == host {
+                    e
+                } else {
+                    format!(
+                        "Slice has to check {} first, where the last install's answer was lost: {e}",
+                        unsure.host.as_str()
+                    )
+                };
+                let kept = kept.expect("the check came from it");
+                return Outcome::Unchecked(unsure.host, e, kept);
             }
         }
     }
-    // An expired code that made no App there is dropped: GitHub creates a new one.
-    let (grant, expires) = match kept.filter(Kept::fresh) {
-        Some(kept) => (kept.grant, kept.expires),
+    // An expired code (or a restart, which keeps only the fingerprint) that made no App there is dropped: GitHub
+    // creates a new one.
+    let (grant, expires) = match kept
+        .and_then(|k| k.code)
+        .filter(|(_, expires)| Instant::now() < *expires)
+    {
+        Some(kept) => kept,
         None => {
             let org = match calls.org(owner) {
                 Ok(org) => org,
@@ -919,6 +1044,14 @@ fn set_up(
         return failed(CANCELLED.into());
     }
     let _ = tx.send(Progress::Deploying);
+    let unsure = Unsure {
+        owner: grant.owner.clone(),
+        host: host.clone(),
+        fingerprint: slice_core::fingerprint::code_fingerprint(grant.code.expose()),
+    };
+    if let Some(dir) = calls.dir() {
+        record_install(&dir, &unsure);
+    }
     match calls.install(host, &staged, &grant) {
         Ok(status) => Outcome::Installed(Box::new((
             SetUp {
@@ -932,7 +1065,7 @@ fn set_up(
         ))),
         // Slice can't tell what the server did: what it has says.
         Err(f) if f.unsure => {
-            let error = match made(calls, &grant, host, &staged) {
+            let error = match made(calls, &grant.owner, &unsure.fingerprint, host, &staged) {
                 Ok(Some(app)) => return adopt(calls, app),
                 Ok(None) => f.error,
                 Err(e) => format!(
@@ -944,9 +1077,8 @@ fn set_up(
             Outcome::Failed(
                 error,
                 Some(Kept {
-                    grant,
-                    expires,
-                    unsure: Some(host.clone()),
+                    code: Some((grant, expires)),
+                    unsure: Some(unsure),
                 }),
             )
         }
@@ -966,8 +1098,7 @@ fn set_up(
             None => Outcome::Failed(
                 f.error,
                 Some(Kept {
-                    grant,
-                    expires,
+                    code: Some((grant, expires)),
                     unsure: None,
                 }),
             ),
@@ -975,22 +1106,22 @@ fn set_up(
     }
 }
 
-/// The App `grant`'s code made on `host`, if the server has one: the App whose code fingerprint, which `slice-merge
-/// install` keeps beside its config, is the code's. Every other App there (a teammate's, one `slice-merge setup` or
-/// an older build installed) stays unknown to this setup.
+/// The App whose code fingerprint on `host` is `fingerprint`, if the server has one (`slice-merge install` keeps it
+/// beside the App's config). Every other App there (a teammate's, one `slice-merge setup` or an older build
+/// installed) stays unknown to this setup.
 fn made(
     calls: &dyn Calls,
-    grant: &Grant,
+    owner: &str,
+    fingerprint: &str,
     host: &Host,
     staged: &BuildId,
 ) -> Result<Option<SetUp>, String> {
-    let fingerprint = slice_core::fingerprint::code_fingerprint(grant.code.expose());
     Ok(calls
         .apps(host, staged)?
         .into_iter()
-        .find(|a| a.code_fingerprint.as_deref() == Some(fingerprint.as_str()))
+        .find(|a| a.code_fingerprint.as_deref() == Some(fingerprint))
         .map(|a| SetUp {
-            owner: grant.owner.clone(),
+            owner: owner.to_string(),
             app: a.app,
             app_id: a.app_id,
             host: host.clone(),
@@ -1032,6 +1163,16 @@ fn landed<K: std::hash::Hash + Eq, T>(map: &mut HashMap<K, Reading<T>>, key: K, 
         Err(e) => Reading::Failed(e),
     };
     map.insert(key, next);
+}
+
+/// Joins a finished single-job slot, mapping a panicked thread to [`STOPPED`].
+fn take_finished<T>(slot: &mut Option<Job<T>>) -> Option<Result<T, String>> {
+    slot.as_ref().is_some_and(JoinHandle::is_finished).then(|| {
+        slot.take()
+            .unwrap()
+            .join()
+            .unwrap_or_else(|_| Err(STOPPED.into()))
+    })
 }
 
 /// The keys of the jobs that finished.

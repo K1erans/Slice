@@ -224,7 +224,7 @@ pub fn stage(host: &Host, binaries: &[Candidate]) -> Result<BuildId> {
             PROGRAM.manual_text(platform)
         )
     })?;
-    let id = BuildId::of(&binary);
+    let id = BuildId::staging(&binary);
     let upload = command(Script::MergeUpload(&id));
     let done = ssh::once(transport, host, &upload, &script::upload(&binary), UPLOAD)?;
     match done.code {

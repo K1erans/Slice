@@ -13,7 +13,7 @@ fi
 models=(
     rp-wire:rp-wire rp-parity:rp-parity rp-prepare:rp-prepare rp-push:rp-push
     rp-install:rp-install rp-conn:rp-conn rp-reply:rp-reply rp-choice:rp-choice
-    rp-harness:rp-harness rp-signin:rp-signin rp-ssh:rp-ssh rp-ssh-hosts:rp-ssh
+    rp-harness:rp-harness rp-signin:rp-signin rp-setup:rp-setup rp-ssh:rp-ssh rp-ssh-hosts:rp-ssh
 )
 case "${1:-all}" in
     all) ;;

@@ -3038,3 +3038,261 @@ fn a_listing_that_fails_changes_nothing_about_which_repositories_are_archived() 
         }
     }
 }
+
+/// Routes GraphQL with `Slice merge` reported as required (from this App) on `head`.
+fn serve_own_required_graphql(fake: &FakeGithub, head: &'static str, required: bool) {
+    fake.route_with("POST", "/graphql", move |req| {
+        let vars = &req.json()["variables"];
+        Response::json(
+            200,
+            json!({"data": {"repository": {
+                "pullRequest": {
+                    "reviewDecision": null,
+                    "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": false}},
+                    "reviews": {"nodes": []},
+                    "timelineItems": {"nodes": []},
+                },
+                "object": (vars["head"] == json!(head)).then(|| json!({"statusCheckRollup": {
+                    "contexts": {"nodes": [{
+                        "__typename": "CheckRun",
+                        "name": "Slice merge",
+                        "isRequired": required,
+                        "checkSuite": {"app": {"slug": "slice-merge"}},
+                    }]}
+                }})),
+            }}}),
+        )
+    });
+}
+
+#[test]
+fn requiring_slice_merge_does_not_flash_blocked_for_a_poll_when_an_in_progress_check_turns_ready() {
+    let mut p = pr(1);
+    p.pull["mergeable_state"] = json!("blocked");
+    p.runs = json!({"total_count": 1, "check_runs": [{
+        "id": 70, "name": "Slice merge", "head_sha": "h1", "status": "in_progress", "conclusion": null,
+        "output": {"title": "Waiting: ci is still running", "summary": ""}, "app": {"slug": "slice-merge"},
+    }]});
+    let mut f = fixture(Some(AUTO_DOCS), &[p.clone()]);
+    serve_own_required_graphql(&f.fake, "h1", true);
+
+    // Once the App PATCHes `Slice merge` to completed/success, GitHub flips mergeable_state to clean.
+    let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let c1 = completed.clone();
+    f.fake
+        .route_with("PATCH", "/repos/o/r/check-runs/70", move |req| {
+            let body = req.json();
+            if body["status"] == "completed" && body["conclusion"] == "success" {
+                c1.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Response::json(200, json!({"id": 70}))
+        });
+    let c2 = completed.clone();
+    let pull_base = p.pull.clone();
+    f.fake.route_with("GET", "/repos/o/r/pulls/1", move |_| {
+        let mut body = pull_base.clone();
+        if c2.load(std::sync::atomic::Ordering::SeqCst) {
+            body["mergeable_state"] = json!("clean");
+        }
+        Response::json(200, body)
+    });
+
+    let stats = f.poll();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    assert_eq!(f.merges(1).len(), 1, "merged on the first poll");
+    let patches = f.fake.requests_to("PATCH", "/repos/o/r/check-runs/70");
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0].json()["conclusion"], "success");
+    assert_eq!(
+        patches[0].json()["output"]["title"],
+        "Ready: merging with rule Docs"
+    );
+    let verdicts = f.log_kind("verdict");
+    assert!(
+        verdicts.iter().all(|v| v["verdict"] != "blocked"),
+        "never logged Blocked: {verdicts:?}"
+    );
+}
+
+#[test]
+fn requiring_slice_merge_via_ruleset_avoids_blocked_on_a_fresh_pr_and_repoll_merges_when_github_catches_up()
+{
+    let mut p = pr(1);
+    p.pull["mergeable_state"] = json!("blocked");
+    let mut f = fixture(Some(AUTO_DOCS), &[p.clone()]);
+    f.fake.route(
+        "GET",
+        "/repos/o/r/rules/branches/main",
+        200,
+        json!([{
+            "type": "required_status_checks",
+            "parameters": {"required_status_checks": [{"context": "Slice merge"}]}
+        }]),
+    );
+
+    // GitHub stays `blocked` on the immediate recheck, so Poll 1 posts Ready and schedules an early repoll.
+    let stats = f.poll();
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    assert!(f.merges(1).is_empty(), "never merges while GitHub says blocked");
+    assert_eq!(f.checks().len(), 1);
+    assert_eq!(f.checks()[0].0, "Ready: merging with rule Docs");
+    assert!(f.poller.woken.contains(REPO), "early repoll scheduled");
+    assert!(
+        f.log_kind("merge").is_empty(),
+        "no spurious cancelled merge logged"
+    );
+
+    // 2s later, GitHub has flipped to clean and the App's completed check is on the head: now it merges.
+    let mut p2 = pr(1);
+    p2.pull["mergeable_state"] = json!("clean");
+    p2.runs = json!({"total_count": 1, "check_runs": [{
+        "id": 7, "name": "Slice merge", "head_sha": "h1", "status": "completed", "conclusion": "success",
+        "output": {"title": "Ready: merging with rule Docs", "summary": "**Ready** under rule **Docs**, which merges automatically (squash)."},
+        "app": {"slug": "slice-merge"},
+    }]});
+    serve(&f.fake, Some(AUTO_DOCS), &[p2]);
+    f.fake
+        .route("PATCH", "/repos/o/r/check-runs/7", 200, json!({"id": 7}));
+    let stats = f.poller.poll_once(Some(REPO));
+    assert!(stats.errors.is_empty(), "{:?}", stats.errors);
+    assert_eq!(f.merges(1).len(), 1);
+}
+
+#[test]
+fn requiring_slice_merge_still_reports_blocked_when_another_branch_protection_blocks_the_pr() {
+    let mut p = pr(1);
+    p.pull["mergeable_state"] = json!("blocked");
+    p.runs = json!({"total_count": 1, "check_runs": [{
+        "id": 70, "name": "Slice merge", "head_sha": "h1", "status": "in_progress", "conclusion": null,
+        "output": {"title": "Waiting: ci is still running", "summary": ""}, "app": {"slug": "slice-merge"},
+    }]});
+    let mut f = fixture(Some(AUTO_DOCS), &[p.clone()]);
+    serve_own_required_graphql(&f.fake, "h1", true);
+    f.fake
+        .route("PATCH", "/repos/o/r/check-runs/70", 200, json!({"id": 70}));
+
+    // Poll 1 completes Slice merge to break the cycle and schedules an early repoll.
+    f.poll();
+    assert!(f.merges(1).is_empty());
+
+    // Poll 2: Slice merge is now passing, yet GitHub STILL reports blocked (e.g. signed commits required).
+    let mut p2 = p.clone();
+    p2.runs = json!({"total_count": 1, "check_runs": [{
+        "id": 70, "name": "Slice merge", "head_sha": "h1", "status": "completed", "conclusion": "success",
+        "output": {"title": "Ready: merging with rule Docs", "summary": ""}, "app": {"slug": "slice-merge"},
+    }]});
+    serve(&f.fake, Some(AUTO_DOCS), &[p2]);
+    serve_own_required_graphql(&f.fake, "h1", true);
+    f.fake
+        .route("PATCH", "/repos/o/r/check-runs/70", 200, json!({"id": 70}));
+    f.poller.poll_once(Some(REPO));
+    assert!(f.merges(1).is_empty());
+    let last = f
+        .fake
+        .requests_to("PATCH", "/repos/o/r/check-runs/70")
+        .pop()
+        .expect("updated to blocked");
+    assert_eq!(last.json()["conclusion"], "neutral");
+    assert_eq!(
+        last.json()["output"]["title"],
+        "Blocked: GitHub's branch protection isn't satisfied"
+    );
+}
+
+#[test]
+fn requiring_slice_merge_keeps_a_waiting_pr_in_progress_without_flashing_blocked() {
+    let mut p = pr(1);
+    p.pull["mergeable_state"] = json!("blocked");
+    p.runs = json!({"total_count": 2, "check_runs": [
+        {
+            "id": 70, "name": "Slice merge", "head_sha": "h1", "status": "in_progress", "conclusion": null,
+            "output": {"title": "Waiting: ci / test is still running", "summary": ""}, "app": {"slug": "slice-merge"},
+        },
+        {
+            "id": 71, "name": "ci / test", "head_sha": "h1", "status": "in_progress", "conclusion": null,
+            "output": {"title": "", "summary": ""}, "app": {"slug": "github-actions"},
+        }
+    ]});
+    let rules = r#"version: 1
+rules:
+  - name: Docs
+    mode: automatic
+    approvals: 0
+    when:
+      only_touches: ["docs/**", "**/*.md"]
+      checks_passed: ["ci / test"]
+"#;
+    let mut f = fixture(Some(rules), &[p]);
+    serve_own_required_graphql(&f.fake, "h1", true);
+    f.fake
+        .route("PATCH", "/repos/o/r/check-runs/70", 200, json!({"id": 70}));
+
+    f.poll();
+    let patches = f.fake.requests_to("PATCH", "/repos/o/r/check-runs/70");
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0].json()["status"], "in_progress");
+    assert_eq!(
+        patches[0].json()["output"]["title"],
+        "Waiting: ci / test is still running"
+    );
+    // Steady state: no oscillation on the next poll.
+    f.poll();
+    assert_eq!(
+        f.fake.requests_to("PATCH", "/repos/o/r/check-runs/70").len(),
+        1
+    );
+}
+
+/// A blocked pull request without a `Slice merge` run yet, on a branch whose ruleset requires one.
+fn required_by_ruleset(rules: &str) -> Fixture {
+    let f = fixture(Some(rules), &[pr(1).with_state("blocked")]);
+    f.fake.route(
+        "GET",
+        "/repos/o/r/rules/branches/main",
+        200,
+        json!([{
+            "type": "required_status_checks",
+            "parameters": {"required_status_checks": [{"context": "Slice merge"}]}
+        }]),
+    );
+    f
+}
+
+#[test]
+fn an_ask_me_pull_request_blocked_only_by_slice_merge_is_polled_again_soon() {
+    let mut f = required_by_ruleset(&AUTO_DOCS.replace("automatic", "ask"));
+    f.poll();
+    assert!(f.checks()[0].0.starts_with("Ready"), "{:?}", f.checks());
+    assert!(f.merges(1).is_empty());
+    assert!(f.poller.woken.contains(REPO), "GitHub's own answer is read soon");
+}
+
+#[test]
+fn a_missing_review_still_shows_blocked_when_slice_merge_is_required_too() {
+    let mut p = pr(1).with_state("blocked");
+    p.runs = json!({"total_count": 1, "check_runs": [{
+        "id": 70, "name": "Slice merge", "head_sha": "h1", "status": "in_progress", "conclusion": null,
+        "output": {"title": "Waiting", "summary": ""}, "app": {"slug": "slice-merge"},
+    }]});
+    let mut f = fixture(Some(AUTO_DOCS), &[p]);
+    f.fake.route(
+        "POST",
+        "/graphql",
+        200,
+        json!({"data": {"repository": {
+            "pullRequest": {"reviewDecision": "REVIEW_REQUIRED",
+                "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": false}},
+                "reviews": {"nodes": []}, "timelineItems": {"nodes": []}},
+            "object": {"statusCheckRollup": {"contexts": {"nodes": [{
+                "__typename": "CheckRun", "name": "Slice merge", "isRequired": true,
+                "checkSuite": {"app": {"slug": "slice-merge"}},
+            }]}}},
+        }}}),
+    );
+    f.fake
+        .route("PATCH", "/repos/o/r/check-runs/70", 200, json!({"id": 70}));
+    f.poll();
+    let posted = f.fake.requests_to("PATCH", "/repos/o/r/check-runs/70");
+    assert_ne!(posted[0].json()["conclusion"], "success", "{}", posted[0].json());
+    assert!(f.merges(1).is_empty());
+}

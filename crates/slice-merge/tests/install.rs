@@ -3,7 +3,7 @@
 //! (`SLICE_MERGE_API_URL`). The environment is cleared first, so no run reaches the real `~/.config`, `~/.local`,
 //! user service manager or GitHub.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 #[path = "../src/testing/fake_github.rs"]
 mod fake_github;
@@ -45,7 +45,42 @@ esac
 exit 0
 "#;
 
-const LAUNCHCTL: &str = "#!/bin/sh\necho \"launchctl $*\" >> \"$(dirname \"$0\")/calls\"\nexit 0\n";
+const LAUNCHCTL: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+echo "launchctl $*" >> "$d/calls"
+case "$1" in
+  print)
+    case "$2" in
+      gui/*/dev.slice.merge.*)
+        app=${2##*dev.slice.merge.}
+        if [ -e "$d/show-launch-$app" ]; then
+          cat "$d/show-launch-$app"
+        elif [ -e "$d/show-launch" ]; then
+          cat "$d/show-launch"
+        else
+          printf '\tstate = running\n\tpid = 42\n'
+        fi
+        ;;
+      gui/*)
+        if [ -e "$d/no-bus" ]; then echo "Failed to connect to bus: No medium found" >&2; exit 1; fi
+        ;;
+    esac
+    ;;
+  bootstrap)
+    base=$(basename "$3" .plist)
+    app=${base#dev.slice.merge.}
+    [ ! -e "$d/after-restart-launch-$app" ] || mv "$d/after-restart-launch-$app" "$d/show-launch-$app"
+    if [ -e "$d/restart-fails" ]; then echo "Job failed." >&2; exit 1; fi
+    ;;
+  load)
+    if [ -e "$d/restart-fails" ]; then echo "Job failed." >&2; exit 1; fi
+    ;;
+  bootout)
+    if [ -e "$d/disable-fails" ]; then echo "Failed to bootout agent: Access denied" >&2; exit 1; fi
+    ;;
+esac
+exit 0
+"#;
 
 /// A temp server: `home`, `xdg-config`, `xdg-state`, the fake `tools`, and the fake GitHub it exchanges codes with.
 struct Server {
@@ -105,9 +140,47 @@ impl Server {
     }
 
     fn unit(&self, app: &str) -> PathBuf {
-        self.config_root()
-            .join("systemd/user")
-            .join(format!("slice-merge-{app}.service"))
+        if cfg!(target_os = "macos") {
+            self.home
+                .join("Library/LaunchAgents")
+                .join(format!("dev.slice.merge.{app}.plist"))
+        } else {
+            self.config_root()
+                .join("systemd/user")
+                .join(format!("slice-merge-{app}.service"))
+        }
+    }
+
+    fn mark_failed_all(&self) {
+        std::fs::write(
+            self.tools().join("show"),
+            "ActiveState=failed\nResult=exit-code\n",
+        )
+        .unwrap();
+        std::fs::write(
+            self.tools().join("show-launch"),
+            "\tstate = not running\n\tlast exit code = 78: exit-code\n",
+        )
+        .unwrap();
+    }
+
+    fn mark_fail_after_restart(&self, app: &str) {
+        std::fs::write(
+            self.tools()
+                .join(format!("after-restart-slice-merge-{app}.service")),
+            "ActiveState=activating\nResult=exit-code\n",
+        )
+        .unwrap();
+        std::fs::write(
+            self.tools().join(format!("after-restart-launch-{app}")),
+            "\tstate = not running\n\tlast exit code = 1\n",
+        )
+        .unwrap();
+    }
+
+    fn clear_app_state(&self, app: &str) {
+        let _ = std::fs::remove_file(self.tools().join(format!("show-slice-merge-{app}.service")));
+        let _ = std::fs::remove_file(self.tools().join(format!("show-launch-{app}")));
     }
 
     fn calls(&self) -> Vec<String> {
@@ -216,11 +289,11 @@ impl Server {
         )
     }
 
-    /// The calls that change something: every call but the reads (`show`, `show-environment`).
+    /// The calls that change something: every call but the reads (`show`, `show-environment`, `launchctl print`).
     fn changes(&self) -> Vec<String> {
         self.calls()
             .into_iter()
-            .filter(|c| !c.contains(" show"))
+            .filter(|c| !c.contains(" show") && !c.starts_with("launchctl print "))
             .collect()
     }
 
@@ -309,7 +382,14 @@ fn install_writes_the_app_starts_its_service_and_status_reports_it() {
         assert_eq!(status["service"], json!({"state": "running"}));
         assert_eq!(status["interval_secs"], 30);
         assert_eq!(status["last_poll"], Value::Null);
-        assert_eq!(status["linger"], true);
+        assert_eq!(
+            status["linger"],
+            if cfg!(target_os = "macos") {
+                Value::Null
+            } else {
+                json!(true)
+            }
+        );
         assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
 
         let dir = s.app_dir("slice-merge-octo");
@@ -343,40 +423,57 @@ fn install_writes_the_app_starts_its_service_and_status_reports_it() {
             std::fs::read(env!("CARGO_BIN_EXE_slice-merge")).unwrap()
         );
         let unit = std::fs::read_to_string(s.unit("slice-merge-octo")).unwrap();
-        let exec = format!(
-            "ExecStart=\"{}\" --config \"{}\" run",
-            bin.display(),
-            dir.join("config.json").display()
-        );
-        for line in [
-            exec.as_str(),
-            "Restart=always",
-            "RestartSec=10",
-            "WantedBy=default.target",
-        ] {
-            assert!(unit.lines().any(|l| l == line), "{line} in {unit}");
-        }
+        if cfg!(target_os = "macos") {
+            for part in [
+                "<string>dev.slice.merge.slice-merge-octo</string>",
+                &format!("<string>{}</string>", bin.display()),
+                &format!("<string>{}</string>", dir.join("config.json").display()),
+                "<key>KeepAlive</key>",
+            ] {
+                assert!(unit.contains(part), "{part} in {unit}");
+            }
+            let calls = s.calls();
+            assert!(
+                calls.iter().any(|c| c.starts_with("launchctl bootstrap gui/")
+                    && c.contains("dev.slice.merge.slice-merge-octo.plist")),
+                "{calls:?}"
+            );
+        } else {
+            let exec = format!(
+                "ExecStart=\"{}\" --config \"{}\" run",
+                bin.display(),
+                dir.join("config.json").display()
+            );
+            for line in [
+                exec.as_str(),
+                "Restart=always",
+                "RestartSec=10",
+                "WantedBy=default.target",
+            ] {
+                assert!(unit.lines().any(|l| l == line), "{line} in {unit}");
+            }
 
-        let calls = s.calls();
-        let at = |call: &str| {
-            calls
-                .iter()
-                .position(|c| c == call)
-                .unwrap_or_else(|| panic!("{call} in {calls:?}"))
-        };
-        let unit_name = "slice-merge-slice-merge-octo.service";
-        assert!(
-            at("systemctl --user daemon-reload")
-                < at(&format!("systemctl --user enable {unit_name}"))
-        );
-        assert!(
-            at(&format!("systemctl --user enable {unit_name}"))
-                < at(&format!("systemctl --user restart {unit_name}"))
-        );
-        assert!(
-            calls.iter().any(|c| c == "loginctl enable-linger"),
-            "{calls:?}"
-        );
+            let calls = s.calls();
+            let at = |call: &str| {
+                calls
+                    .iter()
+                    .position(|c| c == call)
+                    .unwrap_or_else(|| panic!("{call} in {calls:?}"))
+            };
+            let unit_name = "slice-merge-slice-merge-octo.service";
+            assert!(
+                at("systemctl --user daemon-reload")
+                    < at(&format!("systemctl --user enable {unit_name}"))
+            );
+            assert!(
+                at(&format!("systemctl --user enable {unit_name}"))
+                    < at(&format!("systemctl --user restart {unit_name}"))
+            );
+            assert!(
+                calls.iter().any(|c| c == "loginctl enable-linger"),
+                "{calls:?}"
+            );
+        }
 
         // The only App is picked without --app.
         assert_eq!(status_now(&status, &s), status);
@@ -428,7 +525,13 @@ fn a_new_binary_restarts_every_other_running_app_and_install_clears_the_staging_
     let calls = s.calls();
     let restarts = calls
         .iter()
-        .filter(|c| c.contains("restart slice-merge-app-a"))
+        .filter(|c| {
+            if cfg!(target_os = "macos") {
+                c.starts_with("launchctl bootstrap ") && c.contains("dev.slice.merge.app-a.plist")
+            } else {
+                c.contains("restart slice-merge-app-a")
+            }
+        })
         .count();
     assert_eq!(
         restarts, 1,
@@ -441,6 +544,11 @@ fn a_new_binary_restarts_every_other_running_app_and_install_clears_the_staging_
     let upload = staging.join(&id).join("slice-merge");
     std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
     std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), &upload).unwrap();
+    // Another client's fresh staging folder must survive this install.
+    let other_id = "fedcba9876543210".repeat(4);
+    let other_upload = staging.join(&other_id).join("slice-merge");
+    std::fs::create_dir_all(other_upload.parent().unwrap()).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), &other_upload).unwrap();
     std::fs::write(s.home.join(BIN), "the old build").unwrap();
     let keep = [
         staging.join(id.to_uppercase()),
@@ -459,29 +567,50 @@ fn a_new_binary_restarts_every_other_running_app_and_install_clears_the_staging_
         String::from_utf8_lossy(&out.stderr)
     );
     let calls = s.calls();
-    assert!(
-        calls
-            .iter()
-            .any(|c| c == "systemctl --user try-restart slice-merge-app-a.service"),
-        "only while it runs: {calls:?}"
-    );
-    assert!(
-        !calls
-            .iter()
-            .any(|c| c == "systemctl --user restart slice-merge-app-a.service"),
-        "{calls:?}"
-    );
-    assert!(
-        calls
-            .iter()
-            .any(|c| c == "systemctl --user restart slice-merge-app-b.service"),
-        "{calls:?}"
-    );
+    if cfg!(target_os = "macos") {
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.starts_with("launchctl bootstrap ")
+                    && c.contains("dev.slice.merge.app-a.plist")),
+            "running other app reloaded: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c.starts_with("launchctl bootstrap ")
+                    && c.contains("dev.slice.merge.app-b.plist")),
+            "{calls:?}"
+        );
+    } else {
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "systemctl --user try-restart slice-merge-app-a.service"),
+            "only while it runs: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|c| c == "systemctl --user restart slice-merge-app-a.service"),
+            "{calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "systemctl --user restart slice-merge-app-b.service"),
+            "{calls:?}"
+        );
+    }
     assert_eq!(
         std::fs::read(s.home.join(BIN)).unwrap(),
         std::fs::read(env!("CARGO_BIN_EXE_slice-merge")).unwrap()
     );
     assert!(!staging.join(&id).exists(), "the staging folder is gone");
+    assert!(
+        other_upload.exists(),
+        "a concurrent client's fresh staging folder is kept"
+    );
     for dir in &keep {
         assert!(dir.exists(), "{} is kept", dir.display());
     }
@@ -539,11 +668,7 @@ fn status_reports_the_last_poll_a_failed_service_and_a_broken_pause_file() {
         r#"{"at": 1700000000, "error": "rate limited"}"#,
     )
     .unwrap();
-    std::fs::write(
-        s.tools().join("show"),
-        "ActiveState=failed\nResult=exit-code\n",
-    )
-    .unwrap();
+    s.mark_failed_all();
     let status = s.ok(&["--app", "app-a", "status", "--json"], "");
     assert_eq!(status["last_poll"], 1700000000);
     assert_eq!(status["last_error"], "rate limited");
@@ -723,11 +848,16 @@ fn a_home_systemd_cannot_hold_is_refused_and_spaces_are_quoted() {
     let s = Server::with_home(false, "my home 100%");
     s.install("app-a", 1);
     let unit = std::fs::read_to_string(s.unit("app-a")).unwrap();
-    let bin = s.home.join(BIN).display().to_string().replace('%', "%%");
-    assert!(
-        unit.contains(&format!("ExecStart=\"{bin}\" --config \"")),
-        "{unit}"
-    );
+    if cfg!(target_os = "macos") {
+        let bin = s.home.join(BIN).display().to_string();
+        assert!(unit.contains(&format!("<string>{bin}</string>")), "{unit}");
+    } else {
+        let bin = s.home.join(BIN).display().to_string().replace('%', "%%");
+        assert!(
+            unit.contains(&format!("ExecStart=\"{bin}\" --config \"")),
+            "{unit}"
+        );
+    }
 }
 
 #[test]
@@ -823,16 +953,26 @@ fn upgrade_installs_the_staged_build_restarts_every_app_and_keeps_their_key_conf
     assert_eq!(mode(&s.home.join(BIN)), 0o700);
     assert!(!staging.join(&id).exists(), "the staging folder is gone");
     let calls = s.calls();
-    for restart in [
-        "systemctl --user restart slice-merge-app-a.service",
-        "systemctl --user try-restart slice-merge-app-b.service",
-    ] {
-        assert!(calls.iter().any(|c| c == restart), "{restart} in {calls:?}");
+    if cfg!(target_os = "macos") {
+        for app in ["app-a", "app-b"] {
+            assert!(
+                calls.iter().any(|c| c.starts_with("launchctl bootstrap ")
+                    && c.contains(&format!("dev.slice.merge.{app}.plist"))),
+                "{app} in {calls:?}"
+            );
+        }
+    } else {
+        for restart in [
+            "systemctl --user restart slice-merge-app-a.service",
+            "systemctl --user try-restart slice-merge-app-b.service",
+        ] {
+            assert!(calls.iter().any(|c| c == restart), "{restart} in {calls:?}");
+        }
+        assert!(
+            !calls.iter().any(|c| c.contains("enable")),
+            "the service files stay as they are: {calls:?}"
+        );
     }
-    assert!(
-        !calls.iter().any(|c| c.contains("enable")),
-        "the service files stay as they are: {calls:?}"
-    );
     assert_eq!(s.exchanges(), exchanges, "no code is exchanged");
     assert_eq!(
         (
@@ -853,12 +993,26 @@ fn upgrade_installs_the_staged_build_restarts_every_app_and_keeps_their_key_conf
     let restarts: Vec<String> = s
         .calls()
         .into_iter()
-        .filter(|c| c.contains("restart"))
+        .filter(|c| {
+            if cfg!(target_os = "macos") {
+                c.starts_with("launchctl bootstrap ")
+            } else {
+                c.contains("restart")
+            }
+        })
         .collect();
-    assert_eq!(
-        restarts,
-        ["systemctl --user restart slice-merge-app-a.service"]
-    );
+    if cfg!(target_os = "macos") {
+        assert_eq!(restarts.len(), 1, "{restarts:?}");
+        assert!(
+            restarts[0].contains("dev.slice.merge.app-a.plist"),
+            "{restarts:?}"
+        );
+    } else {
+        assert_eq!(
+            restarts,
+            ["systemctl --user restart slice-merge-app-a.service"]
+        );
+    }
     assert!(!staging.join(&id).exists());
 }
 
@@ -887,11 +1041,21 @@ fn upgrade_with_the_apps_config_broken_still_installs_restarts_and_clears_stagin
     );
     assert!(!staging.join(&id).exists(), "the staging folder is gone");
     let calls = s.calls();
-    for restart in [
-        "systemctl --user restart slice-merge-app-a.service",
-        "systemctl --user try-restart slice-merge-app-b.service",
-    ] {
-        assert!(calls.iter().any(|c| c == restart), "{restart} in {calls:?}");
+    if cfg!(target_os = "macos") {
+        for app in ["app-a", "app-b"] {
+            assert!(
+                calls.iter().any(|c| c.starts_with("launchctl bootstrap ")
+                    && c.contains(&format!("dev.slice.merge.{app}.plist"))),
+                "{app} in {calls:?}"
+            );
+        }
+    } else {
+        for restart in [
+            "systemctl --user restart slice-merge-app-a.service",
+            "systemctl --user try-restart slice-merge-app-b.service",
+        ] {
+            assert!(calls.iter().any(|c| c == restart), "{restart} in {calls:?}");
+        }
     }
 }
 
@@ -944,10 +1108,15 @@ fn a_service_manager_that_doesnt_answer_is_refused_before_the_code_is_spent() {
     assert!(!s.config_root().exists(), "nothing written");
     assert!(!s.home.join(BIN).exists());
 
-    // No systemctl at all.
-    std::fs::remove_file(s.tools().join("systemctl")).unwrap();
+    // No service manager binary at all.
+    let manager = if cfg!(target_os = "macos") {
+        "launchctl"
+    } else {
+        "systemctl"
+    };
+    std::fs::remove_file(s.tools().join(manager)).unwrap();
     let e = s.err(&["install"], &s.grant("app-a", 1));
-    assert!(e.contains("Can't run systemctl"), "{e}");
+    assert!(e.contains(&format!("Can't run {manager}")), "{e}");
     assert_eq!(s.exchanges(), 0);
     assert!(!s.config_root().exists());
 }
@@ -1003,14 +1172,23 @@ fn an_install_that_fails_after_the_exchange_reports_the_app_and_an_upgrade_finis
     assert_eq!(status["service"], json!({"state": "running"}));
     assert!(s.unit("app-a").exists());
     let calls = s.calls();
-    for call in [
-        "systemctl --user enable slice-merge-app-a.service",
-        "systemctl --user restart slice-merge-app-a.service",
-        "loginctl enable-linger",
-    ] {
-        assert!(calls.iter().any(|c| c == call), "{call} in {calls:?}");
+    if cfg!(target_os = "macos") {
+        assert!(
+            calls.iter().any(|c| c.starts_with("launchctl bootstrap ")
+                && c.contains("dev.slice.merge.app-a.plist")),
+            "{calls:?}"
+        );
+        assert_eq!(status["linger"], Value::Null);
+    } else {
+        for call in [
+            "systemctl --user enable slice-merge-app-a.service",
+            "systemctl --user restart slice-merge-app-a.service",
+            "loginctl enable-linger",
+        ] {
+            assert!(calls.iter().any(|c| c == call), "{call} in {calls:?}");
+        }
+        assert_eq!(status["linger"], true);
     }
-    assert_eq!(status["linger"], true);
     assert_eq!(s.exchanges(), 1, "no code is exchanged");
 }
 
@@ -1030,13 +1208,22 @@ fn an_upgrade_after_an_install_whose_service_wouldnt_restart_turns_on_linger() {
     let status = s.ok(&["--app", "app-a", "upgrade"], "");
     assert_eq!(status["service"], json!({"state": "running"}));
     let calls = s.calls();
-    for call in [
-        "systemctl --user restart slice-merge-app-a.service",
-        "loginctl enable-linger",
-    ] {
-        assert!(calls.iter().any(|c| c == call), "{call} in {calls:?}");
+    if cfg!(target_os = "macos") {
+        assert!(
+            calls.iter().any(|c| c.starts_with("launchctl bootstrap ")
+                && c.contains("dev.slice.merge.app-a.plist")),
+            "{calls:?}"
+        );
+        assert_eq!(status["linger"], Value::Null);
+    } else {
+        for call in [
+            "systemctl --user restart slice-merge-app-a.service",
+            "loginctl enable-linger",
+        ] {
+            assert!(calls.iter().any(|c| c == call), "{call} in {calls:?}");
+        }
+        assert_eq!(status["linger"], true);
     }
-    assert_eq!(status["linger"], true);
     assert_eq!(s.exchanges(), 1, "no code is exchanged");
 }
 
@@ -1046,11 +1233,7 @@ fn installs_and_upgrades_leave_a_stopped_app_stopped() {
     s.install("app-a", 1);
     s.install("app-b", 2);
     s.run(&["--app", "app-a", "status"], "");
-    std::fs::write(
-        s.tools().join("show-slice-merge-app-a.service"),
-        "ActiveState=inactive\nResult=success\n",
-    )
-    .unwrap();
+    stopped(&s, "app-a");
     for args in [&["install"][..], &["--app", "app-b", "upgrade"]] {
         std::fs::write(s.home.join(BIN), "the old build").unwrap();
         let upload = s.stage(&"0123456789abcdef".repeat(4));
@@ -1067,21 +1250,37 @@ fn installs_and_upgrades_leave_a_stopped_app_stopped() {
             String::from_utf8_lossy(&out.stderr)
         );
         let changes = s.changes();
-        assert!(
-            changes.contains(&"systemctl --user try-restart slice-merge-app-a.service".into()),
-            "{args:?}: {changes:?}"
-        );
-        assert!(
-            !changes
-                .iter()
-                .any(|c| c.ends_with(" restart slice-merge-app-a.service")
-                    || c.contains("start slice-merge-app-a") && !c.contains("try-restart")),
-            "{args:?}: {changes:?}"
-        );
-        assert!(
-            changes.contains(&"systemctl --user restart slice-merge-app-b.service".into()),
-            "the App asked for is started: {changes:?}"
-        );
+        if cfg!(target_os = "macos") {
+            assert!(
+                !changes
+                    .iter()
+                    .any(|c| c.contains("dev.slice.merge.app-a")),
+                "stopped app-a stays untouched: {args:?}: {changes:?}"
+            );
+            assert!(
+                changes
+                    .iter()
+                    .any(|c| c.starts_with("launchctl bootstrap ")
+                        && c.contains("dev.slice.merge.app-b.plist")),
+                "the App asked for is started: {args:?}: {changes:?}"
+            );
+        } else {
+            assert!(
+                changes.contains(&"systemctl --user try-restart slice-merge-app-a.service".into()),
+                "{args:?}: {changes:?}"
+            );
+            assert!(
+                !changes
+                    .iter()
+                    .any(|c| c.ends_with(" restart slice-merge-app-a.service")
+                        || c.contains("start slice-merge-app-a") && !c.contains("try-restart")),
+                "{args:?}: {changes:?}"
+            );
+            assert!(
+                changes.contains(&"systemctl --user restart slice-merge-app-b.service".into()),
+                "the App asked for is started: {changes:?}"
+            );
+        }
     }
 }
 
@@ -1094,22 +1293,25 @@ fn an_upgrade_whose_build_stops_an_app_puts_the_previous_build_back_and_names_it
     std::fs::write(s.home.join(BIN), &old).unwrap();
     let prev = s.home.join(".local/share/slice/merge/slice-merge.prev");
     // app-b keeps exiting once it runs the new build.
-    std::fs::write(
-        s.tools().join("after-restart-slice-merge-app-b.service"),
-        "ActiveState=activating\nResult=exit-code\n",
-    )
-    .unwrap();
+    s.mark_fail_after_restart("app-b");
     let upload = s.stage(&"fedcba9876543210".repeat(4));
     s.clear_calls();
     let out = s.run_exe(&upload, &["--app", "app-a", "upgrade"], "");
     assert_eq!(out.status.code(), Some(1));
     assert!(out.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        stderr,
-        "slice-merge: The new build didn't keep app-b running (it keeps exiting and systemd is restarting it \
-         (exit-code)), so the previous build is back.\n"
-    );
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            stderr,
+            "slice-merge: The new build didn't keep app-b running (it exited with 1), so the previous build is back.\n"
+        );
+    } else {
+        assert_eq!(
+            stderr,
+            "slice-merge: The new build didn't keep app-b running (it keeps exiting and systemd is restarting it \
+             (exit-code)), so the previous build is back.\n"
+        );
+    }
     assert_eq!(std::fs::read(s.home.join(BIN)).unwrap(), old, "rolled back");
     assert_eq!(mode(&s.home.join(BIN)), 0o700);
     assert_eq!(
@@ -1118,31 +1320,42 @@ fn an_upgrade_whose_build_stops_an_app_puts_the_previous_build_back_and_names_it
         "the previous build is kept"
     );
     // The Apps that ran are restarted again on the previous build.
-    let restarts = s
-        .changes()
-        .into_iter()
-        .filter(|c| c.contains("slice-merge-app-b") && c.contains("restart"))
-        .count();
-    assert_eq!(restarts, 2, "{:?}", s.calls());
-    // The bad build left app-b failed, so the rollback starts it whatever state it is in: a try-restart would leave
-    // it down.
-    for app in ["app-a", "app-b"] {
-        let last = s
+    if cfg!(target_os = "macos") {
+        let reloads = s
             .changes()
             .into_iter()
-            .rfind(|c| c.contains(&format!("slice-merge-{app}.service")));
-        assert_eq!(
-            last,
-            Some(format!(
-                "systemctl --user restart slice-merge-{app}.service"
-            )),
-            "{:?}",
-            s.calls()
-        );
+            .filter(|c| {
+                c.starts_with("launchctl bootstrap ") && c.contains("dev.slice.merge.app-b.plist")
+            })
+            .count();
+        assert_eq!(reloads, 2, "{:?}", s.calls());
+    } else {
+        let restarts = s
+            .changes()
+            .into_iter()
+            .filter(|c| c.contains("slice-merge-app-b") && c.contains("restart"))
+            .count();
+        assert_eq!(restarts, 2, "{:?}", s.calls());
+        // The bad build left app-b failed, so the rollback starts it whatever state it is in: a try-restart would leave
+        // it down.
+        for app in ["app-a", "app-b"] {
+            let last = s
+                .changes()
+                .into_iter()
+                .rfind(|c| c.contains(&format!("slice-merge-{app}.service")));
+            assert_eq!(
+                last,
+                Some(format!(
+                    "systemctl --user restart slice-merge-{app}.service"
+                )),
+                "{:?}",
+                s.calls()
+            );
+        }
     }
 
     // A good build: upgrade succeeds and keeps the build it replaced.
-    std::fs::remove_file(s.tools().join("show-slice-merge-app-b.service")).unwrap();
+    s.clear_app_state("app-b");
     let upload = s.stage(&"fedcba9876543210".repeat(4));
     let out = s.run_exe(&upload, &["--app", "app-a", "upgrade"], "");
     assert!(
@@ -1176,10 +1389,21 @@ fn uninstall_stops_the_service_and_moves_the_folder_aside_with_its_key() {
             && stdout.trim_end().ends_with("Delete the App on GitHub too."),
         "{stdout}"
     );
-    assert_eq!(
-        s.changes()[..1],
-        ["systemctl --user disable --now slice-merge-app-a.service".to_string()]
-    );
+    if cfg!(target_os = "macos") {
+        assert!(
+            s.changes()
+                .iter()
+                .any(|c| c.starts_with("launchctl bootout gui/")
+                    && c.ends_with("/dev.slice.merge.app-a")),
+            "{:?}",
+            s.changes()
+        );
+    } else {
+        assert_eq!(
+            s.changes()[..1],
+            ["systemctl --user disable --now slice-merge-app-a.service".to_string()]
+        );
+    }
     assert!(!s.unit("app-a").exists());
     assert!(!s.app_dir("app-a").exists());
     let removed: Vec<PathBuf> = std::fs::read_dir(s.config_root().join("slice-merge/removed"))
@@ -1234,11 +1458,16 @@ fn uninstall_needs_app_and_a_service_that_wont_stop_keeps_the_folder() {
     assert!(!s.app_dir("app-a").exists());
 }
 
-/// Marks `app`'s service as stopped for the fake `systemctl show`.
+/// Marks `app`'s service as stopped for the fake service manager.
 fn stopped(s: &Server, app: &str) {
     std::fs::write(
         s.tools().join(format!("show-slice-merge-{app}.service")),
         "ActiveState=inactive\nResult=success\n",
+    )
+    .unwrap();
+    std::fs::write(
+        s.tools().join(format!("show-launch-{app}")),
+        "\tstate = not running\n\tlast exit code = 0\n",
     )
     .unwrap();
 }
@@ -1273,10 +1502,9 @@ fn apps_lists_every_app_with_a_config_and_its_id() {
 fn an_install_whose_answer_never_arrives_is_still_listed_by_apps() {
     let s = Server::new(false);
     let grant = s.grant("app-a", 9);
-    // stdout on a full disk: what a dropped ssh does to the last line.
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", "exec \"$0\" install > /dev/full"])
-        .arg(env!("CARGO_BIN_EXE_slice-merge"))
+    // A pipe whose reader already closed (what a dropped ssh does to the last line), portable across Linux and macOS.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_slice-merge"))
+        .arg("install")
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &s.home)
@@ -1284,9 +1512,11 @@ fn an_install_whose_answer_never_arrives_is_still_listed_by_apps() {
         .env("SLICE_MERGE_API_URL", &s.github.url)
         .env("SLICE_MERGE_WATCH_SECS", "0")
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    drop(child.stdout.take());
     child
         .stdin
         .take()
@@ -1330,11 +1560,7 @@ fn an_upgrade_that_starts_a_stopped_app_on_a_bad_build_puts_the_previous_build_b
     let old = b"the old build".to_vec();
     std::fs::write(s.home.join(BIN), &old).unwrap();
     stopped(&s, "app-a");
-    std::fs::write(
-        s.tools().join("after-restart-slice-merge-app-a.service"),
-        "ActiveState=activating\nResult=exit-code\n",
-    )
-    .unwrap();
+    s.mark_fail_after_restart("app-a");
     let upload = s.stage(&"fedcba9876543210".repeat(4));
     let out = s.run_exe(&upload, &["--app", "app-a", "upgrade"], "");
     assert_eq!(out.status.code(), Some(1));
@@ -1360,10 +1586,21 @@ fn uninstall_of_an_app_whose_folder_is_gone_still_removes_its_service() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!s.unit("app-a").exists());
-    assert!(
-        s.changes()
-            .contains(&"systemctl --user disable --now slice-merge-app-a.service".to_string())
-    );
+    if cfg!(target_os = "macos") {
+        assert!(
+            s.changes()
+                .iter()
+                .any(|c| c.starts_with("launchctl bootout gui/")
+                    && c.ends_with("/dev.slice.merge.app-a")),
+            "{:?}",
+            s.changes()
+        );
+    } else {
+        assert!(
+            s.changes()
+                .contains(&"systemctl --user disable --now slice-merge-app-a.service".to_string())
+        );
+    }
     // A folder with the key but no config (an install that stopped there) is moved aside too.
     std::fs::create_dir_all(s.app_dir("app-b")).unwrap();
     std::fs::write(s.app_dir("app-b").join("app.pem"), KEY).unwrap();

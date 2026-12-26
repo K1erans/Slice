@@ -235,6 +235,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("settings-merge-app-unfinished", views::settings::merge_app::scene_unfinished),
     ("settings-merge-app-unfinished-lost", views::settings::merge_app::scene_unfinished_lost),
     ("settings-merge-app-failed-kept", views::settings::merge_app::scene_failed_kept),
+    ("settings-merge-app-unchecked", views::settings::merge_app::scene_unchecked),
     ("settings-merge-app-replaced", views::settings::merge_app::scene_replaced),
     ("settings-merge-app-replaced-confirm", views::settings::merge_app::scene_replaced_confirm),
     ("settings-merge-app-removed", views::settings::merge_app::scene_removed),

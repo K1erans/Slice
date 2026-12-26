@@ -440,38 +440,17 @@ fn app_row(s: &State, a: &SetUp, k: &Kit) -> El {
                     .truncate(),
             )
         })))
-        .child(
-            text(sentence)
-                .key(format!("{key}/status"))
-                .font(ty::LABEL)
-                .color(color)
-                .wrap()
-                .w_full(),
-        );
+        .child(line(format!("{key}/status"), sentence, color));
     if let Some((_, e)) = s
         .merge_apps
         .upgrade_error
         .as_ref()
         .filter(|(x, _)| *x == a.app)
     {
-        info = info.child(
-            text(e.clone())
-                .key(format!("{key}/upgrade-error"))
-                .font(ty::LABEL)
-                .color(m.danger)
-                .wrap()
-                .w_full(),
-        );
+        info = info.child(line(format!("{key}/upgrade-error"), e.clone(), m.danger));
     }
-    if let Some(line) = status.and_then(paused_line) {
-        info = info.child(
-            text(line)
-                .key(format!("{key}/paused"))
-                .font(ty::LABEL)
-                .color(m.warning)
-                .wrap()
-                .w_full(),
-        );
+    if let Some(paused_text) = status.and_then(paused_line) {
+        info = info.child(line(format!("{key}/paused"), paused_text, m.warning));
     }
     if let Some(e) = remove_error(s, a) {
         info = info.child(line(format!("{key}/remove-error"), e.clone(), m.danger));
@@ -580,38 +559,21 @@ fn list(s: &State, k: &Kit) -> El {
         );
     }
     if let Some(e) = &s.merge_apps.store_error {
-        rows.push(
-            row()
-                .key("settings/merge-app/store-error")
-                .w_full()
-                .px(16.0)
-                .py(12.0)
-                .child(
-                    text(e.clone())
-                        .font(ty::LABEL)
-                        .color(m.warning)
-                        .wrap()
-                        .w_full(),
-                ),
-        );
+        rows.push(notice_row("settings/merge-app/store-error", e.clone(), m.warning));
     }
     if let Some(e) = &s.merge_apps.send_error {
-        rows.push(
-            row()
-                .key("settings/merge-app/send-error")
-                .w_full()
-                .px(16.0)
-                .py(12.0)
-                .child(
-                    text(e.clone())
-                        .font(ty::LABEL)
-                        .color(m.danger)
-                        .wrap()
-                        .w_full(),
-                ),
-        );
+        rows.push(notice_row("settings/merge-app/send-error", e.clone(), m.danger));
     }
     group("settings/merge-app/list", "Your merge Apps", rows)
+}
+
+fn notice_row(key: &str, words: String, color: rune::Color) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .child(text(words).font(ty::LABEL).color(color).wrap().w_full())
 }
 
 /// The form: owner, server and Create on GitHub.
@@ -776,6 +738,14 @@ fn body(line: String, color: rune::Color) -> El {
     text(line).font(ty::LABEL).color(color).wrap().w_full()
 }
 
+fn close_button(k: &Kit) -> El {
+    Button::new("Close")
+        .variant(ButtonVariant::Ghost)
+        .on_press(|s: &mut State| s.merge_apps.cancel_setup())
+        .build(k)
+        .key("settings/merge-app/close")
+}
+
 /// The running or finished setup.
 fn step(s: &State, setup: &Setup, k: &Kit) -> El {
     let m = colors();
@@ -854,142 +824,138 @@ fn step(s: &State, setup: &Setup, k: &Kit) -> El {
                         "Next, choose the repositories it may merge in.".into(),
                         m.fg_muted,
                     )),
-                vec![
-                    install,
-                    Button::new("Close")
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|s: &mut State| s.merge_apps.cancel_setup())
-                        .build(k)
-                        .key("settings/merge-app/close"),
-                ],
+                vec![install, close_button(k)],
             )
         }
         Step::Unfinished {
             set_up,
             error,
-            key_saved: false,
+            key_saved,
         } => {
             let app = set_up.app.clone();
-            let forgetting = s.merge_apps.removing.as_ref() == Some(&app);
-            let error = match &s.merge_apps.remove_error {
-                Some((x, e)) if *x == app => e.clone(),
-                _ => error.clone(),
-            };
-            let forget = ui::primary_when_actionable(
-                Button::new(if forgetting {
-                    "Forgetting…"
-                } else {
-                    "Forget it"
-                })
-                .disabled(s.merge_apps.busy())
-                .on_press(move |s: &mut State| remove(s, &app)),
-                !s.merge_apps.busy(),
-                k,
-            )
-            .key("settings/merge-app/forget");
-            step_block(
-                "unfinished",
-                format!("{} can't run", set_up.app),
-                col()
-                    .w_full()
-                    .gap(2.0)
-                    .child(body(error, m.danger).key("settings/merge-app/unfinished/error"))
-                    .child(
-                        body(
-                            format!(
-                                "GitHub created it, but its key never reached {host}, so it can't be finished. Forget it here, then set up again. {}",
-                                delete_on_github(&set_up.app)
-                            ),
-                            m.fg_muted,
-                        )
-                        .key("settings/merge-app/unfinished/lost"),
+            let (title, action, hint) = if *key_saved {
+                let finishing = s.merge_apps.upgrading.as_ref() == Some(&app);
+                let action = ui::primary_when_actionable(
+                    Button::new(if finishing {
+                        "Finishing…"
+                    } else {
+                        "Finish install"
+                    })
+                    .disabled(s.merge_apps.busy())
+                    .on_press(move |s: &mut State| s.merge_apps.finish_install(&app)),
+                    !s.merge_apps.busy(),
+                    k,
+                )
+                .key("settings/merge-app/finish");
+                let hint = body(
+                    format!(
+                        "GitHub created it and {host} has its key, so Slice keeps it in the list. Fix what the error says, then finish the install."
                     ),
-                vec![
-                    forget,
-                    Button::new("Close")
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|s: &mut State| s.merge_apps.cancel_setup())
-                        .build(k)
-                        .key("settings/merge-app/close"),
-                ],
-            )
-        }
-        Step::Unfinished { set_up, error, .. } => {
-            let app = set_up.app.clone();
-            let finishing = s.merge_apps.upgrading.as_ref() == Some(&app);
-            let error = match &s.merge_apps.upgrade_error {
-                Some((x, e)) if *x == app => e.clone(),
+                    m.fg_muted,
+                );
+                (format!("{} isn't running yet", set_up.app), action, hint)
+            } else {
+                let forgetting = s.merge_apps.removing.as_ref() == Some(&app);
+                let action = ui::primary_when_actionable(
+                    Button::new(if forgetting {
+                        "Forgetting…"
+                    } else {
+                        "Forget it"
+                    })
+                    .disabled(s.merge_apps.busy())
+                    .on_press(move |s: &mut State| remove(s, &app)),
+                    !s.merge_apps.busy(),
+                    k,
+                )
+                .key("settings/merge-app/forget");
+                let hint = body(
+                    format!(
+                        "GitHub created it, but its key never reached {host}, so it can't be finished. Forget it here, then set up again. {}",
+                        delete_on_github(&set_up.app)
+                    ),
+                    m.fg_muted,
+                )
+                .key("settings/merge-app/unfinished/lost");
+                (format!("{} can't run", set_up.app), action, hint)
+            };
+            let latest = if *key_saved {
+                &s.merge_apps.upgrade_error
+            } else {
+                &s.merge_apps.remove_error
+            };
+            let error = match latest {
+                Some((x, e)) if *x == set_up.app => e.clone(),
                 _ => error.clone(),
             };
-            let finish = ui::primary_when_actionable(
-                Button::new(if finishing {
-                    "Finishing…"
-                } else {
-                    "Finish install"
-                })
-                .disabled(s.merge_apps.busy())
-                .on_press(move |s: &mut State| s.merge_apps.finish_install(&app)),
-                !s.merge_apps.busy(),
-                k,
-            )
-            .key("settings/merge-app/finish");
             step_block(
                 "unfinished",
-                format!("{} isn't running yet", set_up.app),
+                title,
                 col()
                     .w_full()
                     .gap(2.0)
                     .child(body(error, m.danger).key("settings/merge-app/unfinished/error"))
-                    .child(body(
-                        format!(
-                            "GitHub created it and {host} has its key, so Slice keeps it in the list. Fix what the error says, then finish the install."
-                        ),
-                        m.fg_muted,
-                    )),
-                vec![
-                    finish,
-                    Button::new("Close")
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|s: &mut State| s.merge_apps.cancel_setup())
-                        .build(k)
-                        .key("settings/merge-app/close"),
-                ],
+                    .child(hint),
+                vec![action, close_button(k)],
             )
         }
         Step::Failed(e) => {
-            let (owner, host) = (setup.owner.clone(), setup.host.clone());
-            let mut text = col()
-                .w_full()
-                .gap(2.0)
-                .child(body(e.clone(), m.danger).key("settings/merge-app/failed/error"));
-            if s.merge_apps.keeps_code(&setup.owner) {
-                text = text.child(
-                    body(
-                        "GitHub already created the App. Try again installs that one, without opening GitHub, for up to an hour.".into(),
-                        m.fg_muted,
-                    )
-                    .key("settings/merge-app/failed/kept"),
-                );
-            }
-            step_block(
-                "failed",
-                "Setup stopped".into(),
-                text,
-                vec![
-                    small("Try again", ButtonVariant::Neutral)
-                        .on_press(move |s: &mut State| {
-                            s.merge_apps.start_setup(owner.clone(), host.clone())
-                        })
-                        .build(k)
-                        .key("settings/merge-app/retry"),
-                    small("Close", ButtonVariant::Ghost)
-                        .on_press(|s: &mut State| s.merge_apps.cancel_setup())
-                        .build(k)
-                        .key("settings/merge-app/close"),
-                ],
+            let kept = s.merge_apps.keeps_code(&setup.owner).then(|| {
+                body(
+                    "GitHub already created the App. Try again installs that one, without opening GitHub, for up to an hour.".into(),
+                    m.fg_muted,
+                )
+                .key("settings/merge-app/failed/kept")
+            });
+            stopped(setup, e, kept, None, k)
+        }
+        Step::Unchecked { on, error } => {
+            let on = on.as_str();
+            let risk = body(
+                format!(
+                    "That install may have put an App on {on}. Set up anyway creates a new one on {host} without checking. If the older App is there, it keeps running and can merge: delete it on GitHub."
+                ),
+                m.warning,
             )
+            .key("settings/merge-app/unchecked/risk");
+            let anyway = small("Set up anyway", ButtonVariant::Neutral)
+                .on_press(|s: &mut State| s.merge_apps.set_up_anyway());
+            stopped(setup, error, Some(risk), Some(anyway), k)
         }
     }
+}
+
+/// The setup stopped with `error`: `more` says what else there is to know.
+fn stopped(
+    setup: &Setup,
+    error: &str,
+    more: Option<El>,
+    anyway: Option<Button>,
+    k: &Kit,
+) -> El {
+    let (owner, host) = (setup.owner.clone(), setup.host.clone());
+    let mut buttons = vec![
+        small("Try again", ButtonVariant::Neutral)
+            .on_press(move |s: &mut State| s.merge_apps.start_setup(owner.clone(), host.clone()))
+            .build(k)
+            .key("settings/merge-app/retry"),
+    ];
+    buttons.extend(anyway.map(|b| b.build(k).key("settings/merge-app/anyway")));
+    buttons.push(
+        small("Close", ButtonVariant::Ghost)
+            .on_press(|s: &mut State| s.merge_apps.cancel_setup())
+            .build(k)
+            .key("settings/merge-app/close"),
+    );
+    step_block(
+        "failed",
+        "Setup stopped".into(),
+        col()
+            .w_full()
+            .gap(2.0)
+            .child(body(error.to_owned(), colors().danger).key("settings/merge-app/failed/error"))
+            .children(more),
+        buttons,
+    )
 }
 
 /// Stop and remove's confirmation.
@@ -1143,6 +1109,17 @@ pub fn scene_creating(s: &mut State) {
 /// Copying the App to the server.
 pub fn scene_deploying(s: &mut State) {
     with_setup(s, Step::Deploying);
+}
+
+/// The server an earlier install may have reached doesn't answer: Set up anyway.
+pub fn scene_unchecked(s: &mut State) {
+    with_setup(
+        s,
+        Step::Unchecked {
+            on: Host::parse("build-01").expect("scene host"),
+            error: "Slice has to check build-01 first, where the last install's answer was lost: Slice couldn't reach build-01. ssh: connect to host build-01 port 22: No route to host".into(),
+        },
+    );
 }
 
 /// Running on the server; next, install it on repositories.

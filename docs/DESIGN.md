@@ -684,10 +684,12 @@ Sets up, lists, pauses and removes the self-hosted merge App
   ("Setup stopped", the error in coral, **Try again**, **Close**). When GitHub
   already created the App but the server didn't use its code, Failed adds a
   muted line: Try again installs that App without opening GitHub, for up to
-  an hour.
+  an hour. When an earlier install's answer was lost and its server can't be
+  asked, Failed adds a gold line that an App may be running there and a neutral
+  **Set up anyway** after Try again, which creates a new App without checking.
 - Opening the page re-reads each App's status unless a read is fresh (30 s) or
   running. Scenes: `settings-merge-app-*` (empty, list, preparing, creating,
-  deploying, done, unfinished, unfinished-lost, failed, failed-kept, current, upgrade,
+  deploying, done, unfinished, unfinished-lost, failed, failed-kept, unchecked, current, upgrade,
   upgrading, upgrade-failed, replaced, replaced-confirm, removed).
 
 ### Review tools prototype

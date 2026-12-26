@@ -21,7 +21,7 @@
 
 use crate::github::{Auth, Error, Github, Reply, Token};
 use serde_json::Value;
-use slice_core::rules::{RulesFile, SETTINGS_PATH, SettingsFile, Snapshot};
+use slice_core::rules::{Mergeable, ReviewDecision, RulesFile, SETTINGS_PATH, SettingsFile, Snapshot};
 use std::collections::HashMap;
 
 mod graphql;
@@ -64,6 +64,8 @@ pub struct PrRead {
     pub patches: Vec<FilePatch>,
     /// The App's own `Slice merge` check run on the head, left out of `snapshot.checks`.
     pub own_check: Option<OwnCheck>,
+    /// Whether branch protection or a ruleset requires the App's own `Slice merge` check run on this pull request.
+    pub own_check_required: bool,
     /// The base commit `/pulls/{n}` gave: a new one (the base branch moved on) is worth another merge attempt.
     pub base_sha: String,
     /// The commit the diff starts from (`compare`'s merge base, else the base commit): removed lines are read there.
@@ -175,6 +177,7 @@ impl Reader {
             bot_login,
             now,
             access: HashMap::new(),
+            branch_requires_own: HashMap::new(),
         };
         let mut prs = Vec::new();
         let mut errors = Vec::new();
@@ -305,6 +308,7 @@ pub fn recheck(
         bot_login,
         now: crate::now(),
         access: HashMap::new(),
+        branch_requires_own: HashMap::new(),
     };
     let pull = gh.get(read.auth, &format!("/repos/{repo}/pulls/{n}"))?;
     let p = &pull.body;
@@ -329,6 +333,9 @@ struct PrReader<'a> {
     now: i64,
     /// Login -> their role in the repository, looked up once per poll.
     access: HashMap<String, Access>,
+    /// Base branch -> whether a repository ruleset requires `Slice merge`, looked up at most once per poll when a
+    /// blocked pull request has no `Slice merge` check run yet.
+    branch_requires_own: HashMap<String, bool>,
 }
 
 /// One login's role in a repository.
@@ -366,6 +373,7 @@ impl PrReader<'_> {
             },
             patches: Vec::new(),
             own_check,
+            own_check_required: false,
             base_sha: String::new(),
             merge_base: String::new(),
         })
@@ -444,11 +452,11 @@ impl PrReader<'_> {
             Some(known) => known,
             None => (
                 self.now,
-                graphql::read(self.gh, self.auth, self.repo, n, &head)?,
+                graphql::read(self.gh, self.auth, self.repo, n, &head, self.bot_login)?,
             ),
         };
         // Before the role lookups: one that keeps failing mustn't cost a GraphQL query per poll.
-        let (_, extras) = &*cache.entry(key).or_insert(current);
+        let extras = cache.entry(key).or_insert(current).1.clone();
 
         let statuses = rest::newest_statuses(&statuses);
         let mut maintainers = HashMap::new();
@@ -457,11 +465,11 @@ impl PrReader<'_> {
         }
         // GraphQL knows the write access of the first 100 reviews only: ask about every other approver.
         let mut writers = HashMap::new();
-        for login in rest::approvers_unknown(&reviews, extras) {
+        for login in rest::approvers_unknown(&reviews, &extras) {
             writers.insert(login.to_string(), self.access(login)?.write);
         }
-        let (mut checks, own_check) = rest::check_runs(&runs, self.bot_login, extras);
-        checks.extend(rest::statuses(&statuses, &head, extras, &maintainers));
+        let (mut checks, own_check) = rest::check_runs(&runs, self.bot_login, &extras);
+        checks.extend(rest::statuses(&statuses, &head, &extras, &maintainers));
         checks.sort_by_key(|c| c.updated_at);
         let (files, too_many_files, moved_from, patches) = match files {
             Files::Listed(l) => (Some(l.changed), false, l.moved_from, l.patches),
@@ -469,10 +477,20 @@ impl PrReader<'_> {
             Files::TooMany => (None, true, vec![], vec![]),
         };
         let p = &pull.body;
+        let base_ref = rest::text(&p["base"]["ref"]).to_string();
+        let mergeable = rest::mergeable(p);
+        let own_check_required = extras.own_required
+            || (own_check.is_none()
+                && mergeable == Mergeable::Blocked
+                && !matches!(
+                    extras.review_decision,
+                    Some(ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested)
+                )
+                && self.branch_requires_own(&base_ref));
         let head_since = rest::earliest_suite(&suites).max(extras.pushed_onto(&head));
         let snapshot = Snapshot {
             author: rest::login(&p["user"]).to_string(),
-            base: rest::text(&p["base"]["ref"]).to_string(),
+            base: base_ref,
             head_ref: rest::text(&p["head"]["ref"]).to_string(),
             head_since,
             state: rest::state(p),
@@ -482,9 +500,9 @@ impl PrReader<'_> {
             files,
             too_many_files,
             moved_from,
-            mergeable: rest::mergeable(p),
+            mergeable,
             review_decision: extras.review_decision,
-            reviews: rest::reviews(&reviews, extras, &writers),
+            reviews: rest::reviews(&reviews, &extras, &writers),
             unresolved_threads: extras.unresolved_threads,
             checks,
             comments: rest::comments(&comments),
@@ -498,6 +516,7 @@ impl PrReader<'_> {
             snapshot,
             patches,
             own_check,
+            own_check_required,
             base_sha,
             merge_base,
         })
@@ -547,6 +566,31 @@ impl PrReader<'_> {
         };
         self.access.insert(login.to_string(), access);
         Ok(access)
+    }
+
+    /// Whether a repository ruleset on `branch` requires `Slice merge` (`GET /repos/{repo}/rules/branches/{branch}`,
+    /// which needs only `metadata: read`). Errors or 404s count as false so classic-only repos and tests never fail.
+    fn branch_requires_own(&mut self, branch: &str) -> bool {
+        if branch.is_empty() {
+            return false;
+        }
+        if let Some(&known) = self.branch_requires_own.get(branch) {
+            return known;
+        }
+        let path = format!("/repos/{}/rules/branches/{}", self.repo, encode(branch));
+        let required = self
+            .gh
+            .get(self.auth, &path)
+            .ok()
+            .is_some_and(|reply| {
+                rest::list(&reply.body).any(|rule| {
+                    rule["type"] == "required_status_checks"
+                        && rest::list(&rule["parameters"]["required_status_checks"])
+                            .any(|check| check["context"] == CHECK_NAME)
+                })
+            });
+        self.branch_requires_own.insert(branch.to_string(), required);
+        required
     }
 }
 

@@ -37,6 +37,28 @@ impl BuildId {
         BuildId(slice_core::protocol::build_id(server))
     }
 
+    /// A unique 64-hex staging folder id for one merge App upload, so concurrent clients uploading even the same
+    /// build never share or delete each other's staging folder.
+    pub fn staging(binary: &[u8]) -> BuildId {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let mut h = blake3::Hasher::new();
+        h.update(binary);
+        h.update(&std::process::id().to_le_bytes());
+        h.update(&SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
+            h.update(&d.as_nanos().to_le_bytes());
+        }
+        let mut r = RandomState::new().build_hasher();
+        r.write_u8(0);
+        h.update(&r.finish().to_le_bytes());
+        BuildId(h.finalize().to_hex().to_string())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -170,6 +192,11 @@ const SAFE: &str = r#"safe() { [ -O "$1" ] && [ ! -L "$1" ] || exit 4; case "$(l
 /// failed redirection on a special builtin like `:` ends a POSIX shell.)
 const INSTALL: &str = r#"umask 077; [ -d "$HOME/.local/share" ] || mkdir -p "$HOME/.local/share" || exit 7; cd "$HOME/.local/share" || exit 7; for p in slice @DIR@ @ID@; do if [ -e "$p" ] || [ -L "$p" ]; then safe "$p"; [ -d "$p" ] || exit 8; else mkdir "$p" || exit 7; fi; cd "$p" || exit 7; safe .; done; [ ! -d @FILE@ ] || exit 8; t=".upload.$$"; trap "rm -f $t" EXIT; trap "exit 6" HUP INT TERM; read -r c n || exit 6; true > "$t" || exit 7; cat > "$t" || exit 5; set -- $(cksum < "$t"); [ "$1 $2" = "$c $n" ] || exit 6; chmod 700 "$t" && mv -f "$t" @FILE@ || exit 5"#;
 
+/// After an upload, from the build folder: deletes the uploads of setups that never got to install, which would
+/// otherwise pile up, once nothing in them changed for two hours (`slice-merge` clears them at the same age after an
+/// install). Best effort: it never fails the upload, and a `find` that can't tell ages deletes nothing.
+const MERGE_SWEEP: &str = r#"; cd .. || exit 0; for d in *; do [ ${#d} = 64 ] && [ "$d" != @ID@ ] && [ -d "$d" ] && [ ! -L "$d" ] || continue; case "$d" in *[!0123456789abcdef]*) continue;; esac; n=$(find "$d" -mmin -120 2>/dev/null) && [ -z "$n" ] && rm -rf "$d" 2>/dev/null; done; true"#;
+
 /// The server runs in a subshell that `exec`s it, not in place of this shell: a server that
 /// crashes then ends this shell with the status for its signal rather than with ssh's 255,
 /// so the client can tell a crash from ssh failing.
@@ -243,7 +270,9 @@ pub fn command(script: Script) -> String {
         Script::Run(id) => home(NO_HOME) + SAFE + &RUN.replace("@ID@", id.as_str()),
         // Without a home there is no app in it.
         Script::RunApp => home(MISSING) + SAFE + &RUN_APP.replace("@APP@", APP),
-        Script::MergeUpload(id) => install(id, "merge", "slice-merge"),
+        Script::MergeUpload(id) => {
+            install(id, "merge", "slice-merge") + &MERGE_SWEEP.replace("@ID@", id.as_str())
+        }
         Script::MergeInstall(id) => {
             home(NO_HOME)
                 + SAFE

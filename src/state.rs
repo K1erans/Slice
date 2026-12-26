@@ -686,6 +686,7 @@ impl State {
     }
 
     pub fn navigate(&mut self, route: Route) {
+        views::settings::flush(self);
         self.route = route;
     }
 

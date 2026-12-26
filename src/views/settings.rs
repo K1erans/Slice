@@ -39,8 +39,9 @@ pub struct SettingsUi {
     /// Git identity edits, saved into `s.settings` by Save.
     pub git_name: TextEdit,
     pub git_email: TextEdit,
-    /// Clone folder (applied as you type).
+    /// Clone folder (applied as you type, flushed to disk on submit/blur/leave/quit).
     pub clone_dir: TextEdit,
+    pub clone_dir_dirty: bool,
     /// Standing instructions (applied as you type).
     pub instructions: TextEdit,
     /// The open Select, by key.
@@ -94,6 +95,7 @@ fn tab_slug(t: SettingsTab) -> &'static str {
 
 /// Open Settings on `tab`, remembering the page to go back to.
 pub fn open(s: &mut State, tab: SettingsTab) {
+    flush(s);
     if !matches!(s.route, Route::Settings(_) | Route::Welcome) {
         s.settings_ui.back = Some(s.route.clone());
     }
@@ -125,6 +127,7 @@ pub fn sync_edits(s: &mut State) {
     if ui.clone_dir.text != st.clone_dir {
         ui.clone_dir = TextEdit::new(&st.clone_dir);
     }
+    ui.clone_dir_dirty = false;
     if ui.instructions.text != st.guide.instructions {
         ui.instructions = TextEdit::new(&st.guide.instructions);
     }
@@ -926,16 +929,20 @@ mod tests {
             );
             return;
         }
-        // Session 1: change settings through the UI.
+        // Session 1: change settings through the UI, leaving Git settings via shortcut navigate().
         let mut rt = App::new(crate::spec()).headless_runtime((1440.0, 1400.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt.update(|s, _| open(s, SettingsTab::Git));
         run(&mut rt, 0.2);
         choose(&mut rt, "settings/git/default-branch", 2); // trunk
         rt.state.settings_ui.clone_dir = TextEdit::new("  /srv/clones  ");
+        rt.state.settings_ui.clone_dir_dirty = true;
         rt.click("settings/git/auto-fetch");
         run(&mut rt, 0.1);
-        rt.click("settings/tab/appearance");
+        // Leave Settings via Ctrl+1 / navigate() without hitting Done, Enter or blur first.
+        rt.update(|s, _| s.navigate(Route::Changes));
+        run(&mut rt, 0.1);
+        rt.update(|s, _| open(s, SettingsTab::Appearance));
         run(&mut rt, 0.2);
         set_font_size(&mut rt.state, Some(15.0));
         rt.click("settings/appearance/whitespace");

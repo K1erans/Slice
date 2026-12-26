@@ -30,12 +30,14 @@ pub(super) fn apply_identity(s: &mut State, _tx: &mut Tx) {
     }
 }
 
-/// Persist the clone folder once editing settles (Enter, blur, tab switch, Done or quit),
-/// avoiding an fsync on every keystroke and keeping memory aligned with the saved default.
+/// Persist the clone folder once editing settles (Enter, blur, tab switch, navigation,
+/// Done or quit), avoiding an fsync on every keystroke and keeping memory aligned with the
+/// saved default.
 pub(super) fn flush_clone_dir(s: &mut State) {
-    if !matches!(s.route, Route::Settings(SettingsTab::Git)) {
+    if !s.settings_ui.clone_dir_dirty {
         return;
     }
+    s.settings_ui.clone_dir_dirty = false;
     let trimmed = s.settings_ui.clone_dir.text.trim();
     let next = if trimmed.is_empty()
         || trimmed.len() > crate::prefs::CLONE_DIR_MAX
@@ -132,6 +134,7 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_edit(|s: &mut State| &mut s.settings_ui.clone_dir)
         .on_change(|s: &mut State, _: &mut Tx| {
             s.settings.clone_dir = s.settings_ui.clone_dir.text.trim().to_owned();
+            s.settings_ui.clone_dir_dirty = true;
         })
         .on_submit(apply_clone_dir)
         .on_blur(apply_clone_dir)

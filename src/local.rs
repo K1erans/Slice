@@ -77,9 +77,17 @@ struct Drafts {
 }
 
 enum Reply {
-    Open(Result<(Location, Snapshot)>, bool),
-    Refresh(Result<Snapshot>, Option<(Action, Result<()>)>, bool),
+    Open(Result<(Location, Snapshot)>, Option<Result<()>>),
+    Refresh(Result<Snapshot>, Option<(Action, Result<()>)>, Option<Result<()>>),
     Patch(String, Result<Vec<FileDiff>>),
+}
+
+fn join_bg_fetch(prev: Option<JoinHandle<auto_fetch::BgReply>>) -> Option<Result<()>> {
+    prev.map(|handle| match handle.join() {
+        Ok(auto_fetch::BgReply::Ok(_)) => Ok(()),
+        Ok(auto_fetch::BgReply::Err(err)) => Err(err),
+        Err(_) => Err("Background fetch stopped.".into()),
+    })
 }
 
 impl Workspace {
@@ -221,9 +229,7 @@ pub fn open(s: &mut State, source: Open, tx: &mut Tx) {
         .as_ref()
         .and_then(|loc| s.local.auto_fetch.take_in_flight(loc));
     start_open(s, tx, move || {
-        let fetched = prev_bg_fetch
-            .and_then(|prev| prev.join().ok())
-            .is_some_and(|r| matches!(r, auto_fetch::BgReply::Ok(_)));
+        let fetched = join_bg_fetch(prev_bg_fetch);
         (
             source
                 .prepare()
@@ -243,16 +249,14 @@ pub fn open_remote(s: &mut State, host: Host, source: Open, tx: &mut Tx) {
             let result = backend
                 .connect()
                 .and_then(|()| load(on_host.at(backend.prepare(source)?), false));
-            (result, false)
+            (result, None)
         });
     };
     let location = Location::Remote { host, path };
     let known = s.local.knows(&location);
     let prev_bg_fetch = s.local.auto_fetch.take_in_flight(&location);
     start_open(s, tx, move || {
-        let fetched = prev_bg_fetch
-            .and_then(|prev| prev.join().ok())
-            .is_some_and(|r| matches!(r, auto_fetch::BgReply::Ok(_)));
+        let fetched = join_bg_fetch(prev_bg_fetch);
         (load(location, known), fetched)
     });
 }
@@ -260,7 +264,7 @@ pub fn open_remote(s: &mut State, host: Host, source: Open, tx: &mut Tx) {
 fn start_open(
     s: &mut State,
     tx: &mut Tx,
-    job: impl FnOnce() -> (Result<(Location, Snapshot)>, bool) + Send + 'static,
+    job: impl FnOnce() -> (Result<(Location, Snapshot)>, Option<Result<()>>) + Send + 'static,
 ) {
     if !ready(s, tx) {
         return;
@@ -292,9 +296,7 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
     if let Some(location) = s.local.paths.get(&i).cloned() {
         let prev_bg_fetch = s.local.auto_fetch.take_in_flight(&location);
         start_open(s, tx, move || {
-            let fetched = prev_bg_fetch
-                .and_then(|prev| prev.join().ok())
-                .is_some_and(|r| matches!(r, auto_fetch::BgReply::Ok(_)));
+            let fetched = join_bg_fetch(prev_bg_fetch);
             (load(location, true), fetched)
         });
     } else {
@@ -601,9 +603,7 @@ pub fn refresh(s: &mut State, tx: &mut Tx) {
         crate::accounts::recheck_host(s, tx);
         let prev_bg_fetch = s.local.auto_fetch.take_in_flight(&location);
         s.local.start("Refreshing…", tx, move || {
-            let fetched = prev_bg_fetch
-                .and_then(|prev| prev.join().ok())
-                .is_some_and(|r| matches!(r, auto_fetch::BgReply::Ok(_)));
+            let fetched = join_bg_fetch(prev_bg_fetch);
             let backend = location.backend();
             Reply::Refresh(
                 backend.connect().and_then(|()| reload(&backend, location.path())),
@@ -648,19 +648,20 @@ pub fn dispatch(s: &mut State, action: Action, tx: &mut Tx) {
     };
     s.local.start(label, tx, move || {
         let mut target = t;
-        let mut fetched = false;
-        if let Some(prev) = prev_bg_fetch
-            && let Ok(auto_fetch::BgReply::Ok(bg_snap)) = prev.join()
-        {
-            fetched = true;
-            if allow_ref_advance
-                && bg_snap.target.same_local_state(&target)
-                && bg_snap.merge.is_some() == expected_merge
-            {
-                // Only remote-tracking refs or tags moved during the background fetch; adopt its fresh stamp.
-                target = bg_snap.target;
+        let fetched = prev_bg_fetch.map(|prev| match prev.join() {
+            Ok(auto_fetch::BgReply::Ok(bg_snap)) => {
+                if allow_ref_advance
+                    && bg_snap.target.same_local_state(&target)
+                    && bg_snap.merge.is_some() == expected_merge
+                {
+                    // Only remote-tracking refs or tags moved during the background fetch; adopt its fresh stamp.
+                    target = bg_snap.target;
+                }
+                Ok(())
             }
-        }
+            Ok(auto_fetch::BgReply::Err(err)) => Err(err),
+            Err(_) => Err("Background fetch stopped.".into()),
+        });
         let backend = location.backend();
         let result = backend.apply(&target, &action);
         Reply::Refresh(reload(&backend, location.path()), Some((action, result)), fetched)
@@ -801,8 +802,10 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Ok(Reply::Open(Ok((location, snapshot)), fetched)) => {
                 activate(s, location, tx);
                 replace(s, snapshot);
-                if fetched {
-                    auto_fetch::record_manual_ok(s, now);
+                match fetched {
+                    Some(Ok(())) => auto_fetch::record_manual_ok(s, now),
+                    Some(Err(err)) => auto_fetch::record_manual_err(s, now, &err),
+                    None => {}
                 }
             }
             Ok(Reply::Open(Err(err), _)) => errors.push(err),
@@ -819,8 +822,8 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 {
                     errors.push("Your Git configuration overrides the saved identity. Check the effective author in Settings → Git.".to_owned());
                 }
-                let is_fetch_op = fetched || matches!(op, Some((Action::Fetch | Action::Pull, _)));
-                let is_fetch_only = matches!(op, Some((Action::Fetch, _)));
+                let manual_fetch_op = matches!(op, Some((Action::Fetch | Action::Pull, _)));
+                let manual_fetch_only = matches!(op, Some((Action::Fetch, _)));
                 if let Some((op, result)) = op {
                     match result {
                         Err(e) => errors.push(e),
@@ -828,16 +831,23 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                         _ => {}
                     }
                 }
+                let snapshot_ok = snapshot.is_ok();
                 match snapshot {
                     // A lost connection fails the action and the refresh alike: say it once.
                     Err(e) if errors.contains(&e) => {}
                     Err(e) => errors.push(format!("Refresh failed. {e}")),
                     Ok(snapshot) => replace(s, snapshot),
                 }
-                if is_fetch_op && errors.is_empty() {
+                if manual_fetch_op && errors.is_empty() {
                     auto_fetch::record_manual_ok(s, now);
-                } else if is_fetch_only && let Some(err) = errors.first() {
+                } else if manual_fetch_only && let Some(err) = errors.first() {
                     auto_fetch::record_manual_err(s, now, err);
+                } else if !manual_fetch_op {
+                    match fetched {
+                        Some(Ok(())) if snapshot_ok => auto_fetch::record_manual_ok(s, now),
+                        Some(Err(err)) => auto_fetch::record_manual_err(s, now, &err),
+                        _ => {}
+                    }
                 }
             }
             Ok(Reply::Patch(sha, files)) => {

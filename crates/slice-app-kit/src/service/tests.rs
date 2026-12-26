@@ -188,8 +188,7 @@ fn a_child_left_holding_the_output_doesnt_outlast_the_timeout() {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
-fn linger_reads_loginctl_and_enables_it_when_asked() {
+fn linger_reads_loginctl_on_systemd_and_is_none_on_launchd() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path().display();
     let loginctl = script(
@@ -200,8 +199,9 @@ fn linger_reads_loginctl_and_enables_it_when_asked() {
         ),
     );
     let tools = Tools {
+        manager: Manager::Systemd,
         systemctl: dir.path().join("none"),
-        loginctl,
+        loginctl: loginctl.clone(),
         launchctl: dir.path().join("none"),
         watch: std::time::Duration::ZERO,
     };
@@ -217,9 +217,55 @@ fn linger_reads_loginctl_and_enables_it_when_asked() {
     );
     let broken = Tools {
         loginctl: dir.path().join("none"),
-        ..tools
+        ..tools.clone()
     };
     assert_eq!(enable_linger(&broken), None);
+
+    // Launchd never queries or enables linger.
+    let mac = Tools {
+        manager: Manager::Launchd,
+        loginctl,
+        ..tools
+    };
+    assert_eq!(lingers(&mac), None);
+    assert_eq!(enable_linger(&mac), None);
+}
+
+#[test]
+fn launchd_answers_and_try_restart_follow_launchctl() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().display();
+    let launchctl = script(
+        dir.path(),
+        "launchctl",
+        &format!(
+            "echo \"$*\" >> {d}/calls\ncase \"$1\" in\n\
+             print) if [ -e {d}/no-bus ]; then echo 'No gui domain' >&2; exit 1; fi; [ -e {d}/out ] && cat {d}/out || echo 'state = running' ;;\n\
+             bootstrap) if [ -e {d}/old ]; then echo 'bootstrap failed' >&2; exit 1; fi ;;\n\
+             esac\nexit 0"
+        ),
+    );
+    let tools = Tools {
+        manager: Manager::Launchd,
+        systemctl: dir.path().join("none"),
+        loginctl: dir.path().join("none"),
+        launchctl,
+        watch: std::time::Duration::ZERO,
+    };
+    assert_eq!(answers(&SPEC, &tools), Ok(()));
+    std::fs::write(dir.path().join("no-bus"), "").unwrap();
+    assert!(answers(&SPEC, &tools).unwrap_err().contains("No gui domain"));
+    std::fs::remove_file(dir.path().join("no-bus")).unwrap();
+
+    // load() falls back to unload/load -w when bootstrap fails.
+    let plist_path = dir.path().join("dev.slice.merge.octo.plist");
+    std::fs::write(&plist_path, "<plist/>").unwrap();
+    std::fs::write(dir.path().join("old"), "").unwrap();
+    let app = AppName::parse("octo").unwrap();
+    assert_eq!(load(&SPEC, &app, &plist_path, &tools), Ok(()));
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(calls.contains("bootstrap gui/"), "{calls}");
+    assert!(calls.contains("load -w "), "{calls}");
 }
 
 fn ran(success: bool, stderr: &str) -> Result<Ran, String> {

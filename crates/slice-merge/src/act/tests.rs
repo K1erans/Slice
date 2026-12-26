@@ -502,6 +502,29 @@ fn a_long_reason_makes_a_one_line_title_of_at_most_100_characters() {
 }
 
 #[test]
+fn a_long_prose_title_breaks_between_words_instead_of_mid_word() {
+    let mut d = decide(&docs_pr());
+    // Cutting blindly at 99 splits "protection" into "prote…".
+    let reason = "The review settings file .github/slice-review.yml can't be read because this branch protection rejected something extra";
+    d.shared.as_mut().expect("Docs applies").verdict =
+        Verdict::Blocked(vec![rules::Reason::blocked(rules::Id::Draft, "", reason)]);
+    let out = judged(&d);
+    assert_eq!(
+        out.title,
+        "Blocked: The review settings file .github/slice-review.yml can't be read because this branch…"
+    );
+    assert!(out.title.chars().count() <= 100, "{}", out.title);
+
+    // Fits at the limit, or ends on a word right at max - 1: kept whole or cut cleanly after the word.
+    assert_eq!(clip("one two three", 13), "one two three");
+    assert_eq!(clip("one two three", 10), "one two…");
+    assert_eq!(clip("one two three", 8), "one two…");
+    // A single huge word with no space still falls back to filling the limit.
+    assert_eq!(clip("superlongtokenwithoutspaces", 10), "superlong…");
+    assert_eq!(clip("x", 0), "");
+}
+
+#[test]
 fn a_huge_verdict_is_cut_to_githubs_summary_limit_and_says_how_many_were_left_out() {
     let mut d = decide(&docs_pr());
     let reasons: Vec<rules::Reason> = (0..5_000)

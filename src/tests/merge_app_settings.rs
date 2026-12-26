@@ -567,6 +567,26 @@ fn failed_shows_the_sentence_and_try_again() {
 }
 
 #[test]
+fn a_server_that_cant_be_checked_offers_set_up_anyway_and_says_the_risk() {
+    let mut rt = app();
+    rt.update(|s, _| crate::views::settings::merge_app::scene_unchecked(s));
+    run(&mut rt, 0.2);
+    assert!(
+        text_at(&rt, "settings/merge-app/failed/error").is_some_and(|t| t.contains("build-01"))
+    );
+    assert!(
+        text_at(&rt, "settings/merge-app/unchecked/risk")
+            .is_some_and(|t| t.contains("may have put an App on build-01") && t.contains("on devbox"))
+    );
+    for button in ["retry", "anyway", "close"] {
+        assert!(rt.find(&format!("settings/merge-app/{button}")).is_some(), "{button}");
+    }
+    // Any other failure has nothing to skip.
+    with_setup(&mut rt, Step::Failed("Slice couldn't reach devbox.".into()));
+    assert!(rt.find("settings/merge-app/anyway").is_none());
+}
+
+#[test]
 fn set_up_again_is_off_while_a_setup_runs() {
     let mut rt = app();
     let a = set_up("acme", "slice-merge-acme", "devbox");

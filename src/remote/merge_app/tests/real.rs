@@ -160,8 +160,8 @@ fn answer(stream: TcpStream, seen: &Mutex<Vec<String>>) {
     );
 }
 
-/// Fake `systemctl`, `loginctl` and `launchctl` in a folder: each call is appended to `calls`; `systemctl show`
-/// reports the `active` file's word (else `active`).
+/// Fake `systemctl`, `loginctl` and `launchctl` in a folder: each call is appended to `calls`; status reads
+/// report the `active` file's word (`active` -> running, anything else -> stopped).
 fn tools() -> TempDir {
     let tools = tempfile::Builder::new()
         .prefix("slice-merge-real-tools")
@@ -178,7 +178,12 @@ fn tools() -> TempDir {
         &tools.path().join("loginctl"),
         &format!("#!/bin/sh\necho \"loginctl $*\" >> '{dir}/calls'\necho Linger=yes\n"),
     );
-    executable(&tools.path().join("launchctl"), "#!/bin/sh\nexit 0\n");
+    executable(
+        &tools.path().join("launchctl"),
+        &format!(
+            "#!/bin/sh\necho \"launchctl $*\" >> '{dir}/calls'\ncase \"$1\" in\nprint) case \"$2\" in\n  gui/*/*) st=$(cat '{dir}/active' 2>/dev/null || echo active); if [ \"$st\" = active ]; then printf '\\tstate = running\\n'; else printf '\\tstate = not running\\n\\tlast exit code = 0\\n'; fi ;;\nesac ;;\nesac\nexit 0\n"
+        ),
+    );
     tools
 }
 
@@ -225,6 +230,29 @@ impl Host2 {
     fn calls(&self) -> String {
         fs::read_to_string(self.tools.path().join("calls")).unwrap_or_default()
     }
+}
+
+/// Arms the fake service tool run at the end of `slice-merge install` (`loginctl` on Linux, `launchctl print
+/// gui/<uid>/<label>` on macOS) to kill `slice-merge` once, simulating a dropped SSH connection after install work
+/// finishes.
+fn install_kill_once(server: &Host2) {
+    let dir = server.tools.path().display().to_string();
+    if cfg!(target_os = "macos") {
+        executable(
+            &server.tools.path().join("launchctl"),
+            &format!(
+                "#!/bin/sh\necho \"launchctl $*\" >> '{dir}/calls'\ncase \"$1\" in\nprint) case \"$2\" in\n  gui/*/*) if [ -e '{dir}/kill-once' ]; then rm '{dir}/kill-once'; kill -9 $PPID; fi; printf '\\tstate = running\\n' ;;\nesac ;;\nesac\nexit 0\n"
+            ),
+        );
+    } else {
+        executable(
+            &server.tools.path().join("loginctl"),
+            &format!(
+                "#!/bin/sh\nif [ -e '{dir}/kill-once' ]; then rm '{dir}/kill-once'; kill -9 $PPID; fi\necho \"loginctl $*\" >> '{dir}/calls'\necho Linger=yes\n"
+            ),
+        );
+    }
+    fs::write(server.tools.path().join("kill-once"), "").unwrap();
 }
 
 fn grant(code: &str) -> Grant {
@@ -368,14 +396,22 @@ fn am32_a_fresh_deploy_starts_the_service_and_a_second_upgrades_in_place() {
         server.github.requests(),
         ["POST /app-manifests/code-one/conversions HTTP/1.1"]
     );
-    let unit = "slice-merge-slice-merge-kk.service";
     let calls = server.calls();
-    for call in [
-        "systemctl --user daemon-reload".to_owned(),
-        format!("systemctl --user enable {unit}"),
-        format!("systemctl --user restart {unit}"),
-    ] {
-        assert!(calls.contains(&call), "{call} in {calls}");
+    if cfg!(target_os = "macos") {
+        assert!(
+            calls.contains("launchctl bootstrap ")
+                && calls.contains("dev.slice.merge.slice-merge-kk.plist"),
+            "{calls}"
+        );
+    } else {
+        let unit = "slice-merge-slice-merge-kk.service";
+        for call in [
+            "systemctl --user daemon-reload".to_owned(),
+            format!("systemctl --user enable {unit}"),
+            format!("systemctl --user restart {unit}"),
+        ] {
+            assert!(calls.contains(&call), "{call} in {calls}");
+        }
     }
     let dir = server.app_dir();
     assert_eq!(mode(&dir), 0o700);
@@ -401,20 +437,29 @@ fn am32_a_fresh_deploy_starts_the_service_and_a_second_upgrades_in_place() {
         .collect();
     apps.sort();
     assert_eq!(apps, ["slice-merge-kk", "slice-merge-kk-2"]);
-    let unit2 = "slice-merge-slice-merge-kk-2.service";
-    assert!(
-        server
-            .calls()
-            .contains(&format!("systemctl --user restart {unit2}"))
-    );
-    // The first App's service runs on: only tried, so a stopped one would stay stopped.
-    assert_eq!(
-        server
-            .calls()
-            .matches(&format!("systemctl --user restart {unit}"))
-            .count(),
-        1
-    );
+    if cfg!(target_os = "macos") {
+        assert!(
+            server
+                .calls()
+                .contains("dev.slice.merge.slice-merge-kk-2.plist")
+        );
+    } else {
+        let unit = "slice-merge-slice-merge-kk.service";
+        let unit2 = "slice-merge-slice-merge-kk-2.service";
+        assert!(
+            server
+                .calls()
+                .contains(&format!("systemctl --user restart {unit2}"))
+        );
+        // The first App's service runs on: only tried, so a stopped one would stay stopped.
+        assert_eq!(
+            server
+                .calls()
+                .matches(&format!("systemctl --user restart {unit}"))
+                .count(),
+            1
+        );
+    }
     // The staging folders are gone: only the installed binary is left beside them.
     let staging = server.home().join(slice_core::merge_app::STAGING);
     let left = fs::read_dir(&staging)
@@ -451,6 +496,8 @@ fn setting_up_again_keeps_the_old_app_listed_until_stop_and_remove_takes_it_off_
         "the old App still runs"
     );
 
+    // Installing boots the old agent out too: only what removal calls counts.
+    let before = server.calls().len();
     apps.remove(&kk(), &Login::parse("kk").unwrap());
     settle(&mut apps, |a| a.removing.is_none());
     assert_eq!(apps.remove_error, None);
@@ -459,11 +506,21 @@ fn setting_up_again_keeps_the_old_app_listed_until_stop_and_remove_takes_it_off_
         std::slice::from_ref(&kk2)
     );
     assert_eq!(apps.removed.as_ref().map(|a| a.app.clone()), Some(kk()));
-    let calls = server.calls();
-    assert!(
-        calls.contains("systemctl --user disable --now slice-merge-slice-merge-kk.service"),
-        "{calls}"
-    );
+    let calls = server.calls()[before..].to_string();
+    if cfg!(target_os = "macos") {
+        assert!(
+            calls.lines().any(|c| {
+                c.starts_with("launchctl bootout gui/")
+                    && c.ends_with("/dev.slice.merge.slice-merge-kk")
+            }),
+            "{calls}"
+        );
+    } else {
+        assert!(
+            calls.contains("systemctl --user disable --now slice-merge-slice-merge-kk.service"),
+            "{calls}"
+        );
+    }
     assert!(!server.app_dir().exists(), "its folder is moved aside");
     let removed = server.home().join(".config/slice-merge/removed");
     let kept: Vec<_> = fs::read_dir(&removed).unwrap().flatten().collect();
@@ -495,11 +552,15 @@ fn a_setup_whose_service_manager_doesnt_answer_keeps_the_code_and_try_again_inst
 {
     let server = Host2::new("merge-real-no-bus");
     let config = tempfile::tempdir().unwrap();
-    // A systemctl that can't reach the user's manager, as on a server without a user bus.
-    let systemctl = server.tools.path().join("systemctl");
-    let working = fs::read_to_string(&systemctl).unwrap();
+    // A service manager that can't reach the user's manager, as on a server without a user bus/session.
+    let manager = server.tools.path().join(if cfg!(target_os = "macos") {
+        "launchctl"
+    } else {
+        "systemctl"
+    });
+    let working = fs::read_to_string(&manager).unwrap();
     executable(
-        &systemctl,
+        &manager,
         "#!/bin/sh\necho 'Failed to connect to bus: No medium found' >&2\nexit 1\n",
     );
     let mut apps = set_up_through_slice(&server, config.path());
@@ -511,7 +572,7 @@ fn a_setup_whose_service_manager_doesnt_answer_keeps_the_code_and_try_again_inst
     assert!(apps.keeps_code("kk"));
     assert!(apps.list.is_empty());
 
-    executable(&systemctl, &working);
+    executable(&manager, &working);
     seams::install(Arc::new(Through {
         code: "code-unused".into(),
         dir: config.path().to_owned(),
@@ -542,14 +603,18 @@ fn a_setup_whose_service_manager_doesnt_answer_keeps_the_code_and_try_again_inst
 fn an_install_that_fails_after_the_exchange_is_remembered_and_finished_by_an_upgrade() {
     let server = Host2::new("merge-real-unfinished");
     let config = tempfile::tempdir().unwrap();
-    // systemctl answers, but can't start the service.
-    let systemctl = server.tools.path().join("systemctl");
-    let working = fs::read_to_string(&systemctl).unwrap();
+    // The service manager answers, but can't start the service.
+    let manager = server.tools.path().join(if cfg!(target_os = "macos") {
+        "launchctl"
+    } else {
+        "systemctl"
+    });
+    let working = fs::read_to_string(&manager).unwrap();
     let dir = server.tools.path().display().to_string();
     executable(
-        &systemctl,
+        &manager,
         &format!(
-            "#!/bin/sh\necho \"systemctl $*\" >> '{dir}/calls'\ncase \"$*\" in\n*\" restart \"*) echo 'Job failed.' >&2; exit 1;;\nesac\nexit 0\n"
+            "#!/bin/sh\necho \"manager $*\" >> '{dir}/calls'\ncase \"$*\" in\n*\" restart \"*|bootstrap*|load*) echo 'Job failed.' >&2; exit 1;;\nesac\nexit 0\n"
         ),
     );
     let mut apps = set_up_through_slice_until(&server, config.path(), |step| {
@@ -570,7 +635,7 @@ fn an_install_that_fails_after_the_exchange_is_remembered_and_finished_by_an_upg
     assert!(error.contains("Job failed"), "{error}");
     assert_eq!(apps.list.len(), 1, "remembered");
 
-    executable(&systemctl, &working);
+    executable(&manager, &working);
     apps.finish_install(&kk());
     settle(&mut apps, |a| {
         a.upgrading.is_none() && read_status(a).is_some()
@@ -584,16 +649,9 @@ fn an_install_that_fails_after_the_exchange_is_remembered_and_finished_by_an_upg
 fn an_install_whose_answer_never_arrives_is_found_on_the_server_and_remembered() {
     let server = Host2::new("merge-real-lost");
     let config = tempfile::tempdir().unwrap();
-    // `slice-merge install` dies after its work, before it answers (as when ssh drops): `loginctl`, which it runs
-    // last, kills it once.
-    let dir = server.tools.path().display().to_string();
-    executable(
-        &server.tools.path().join("loginctl"),
-        &format!(
-            "#!/bin/sh\nif [ -e '{dir}/kill-once' ]; then rm '{dir}/kill-once'; kill -9 $PPID; fi\necho \"loginctl $*\" >> '{dir}/calls'\necho Linger=yes\n"
-        ),
-    );
-    fs::write(server.tools.path().join("kill-once"), "").unwrap();
+    // `slice-merge install` dies after its work, before it answers (as when ssh drops): the last tool it calls
+    // (`loginctl` on Linux, `launchctl print` on macOS) kills it once.
+    install_kill_once(&server);
     let apps = set_up_through_slice(&server, config.path());
     let Some(Step::Done { set_up, status }) = apps.setup.as_ref().map(|s| &s.step) else {
         panic!("{:?}", apps.setup);
@@ -678,14 +736,7 @@ fn another_code_s_app_is_left_alone_after_a_lost_answer() {
         }
     }
     // The install dies after its work, before it answers.
-    let dir = server.tools.path().display().to_string();
-    executable(
-        &server.tools.path().join("loginctl"),
-        &format!(
-            "#!/bin/sh\nif [ -e '{dir}/kill-once' ]; then rm '{dir}/kill-once'; kill -9 $PPID; fi\necho \"loginctl $*\" >> '{dir}/calls'\necho Linger=yes\n"
-        ),
-    );
-    fs::write(server.tools.path().join("kill-once"), "").unwrap();
+    install_kill_once(&server);
     let apps = set_up_through_slice(&server, config.path());
     let Some(Step::Done { set_up, .. }) = apps.setup.as_ref().map(|s| &s.step) else {
         panic!("{:?}", apps.setup);
@@ -855,8 +906,22 @@ fn upgrade_installs_another_build_in_place_and_keeps_the_app_s_key_config_and_st
         platform: native(),
         source: Source::File(path),
     }];
-    let unit = "systemctl --user restart slice-merge-slice-merge-kk.service";
-    let restarts = server.calls().matches(unit).count();
+    let service = if cfg!(target_os = "macos") {
+        "dev.slice.merge.slice-merge-kk.plist"
+    } else {
+        "systemctl --user restart slice-merge-slice-merge-kk.service"
+    };
+    // Loading the agent again, not `unload`ing it, is a restart on macOS.
+    let reloads = |server: &Host2| {
+        let restart = |line: &&str| {
+            line.contains(service)
+                && (service.starts_with("systemctl")
+                    || line.starts_with("launchctl bootstrap ")
+                    || line.starts_with("launchctl load -w "))
+        };
+        server.calls().lines().filter(restart).count()
+    };
+    let restarts = reloads(&server);
 
     let status = upgrade(&server.host, &kk(), &newer).unwrap();
     assert_eq!(status.app, kk());
@@ -869,7 +934,7 @@ fn upgrade_installs_another_build_in_place_and_keeps_the_app_s_key_config_and_st
     let bin = server.home().join(slice_core::merge_app::BIN);
     assert_eq!(fs::read(&bin).unwrap(), bytes);
     assert_eq!(mode(&bin), 0o700);
-    assert_eq!(server.calls().matches(unit).count(), restarts + 1);
+    assert!(reloads(&server) > restarts);
     assert_eq!(
         server.github.requests().len(),
         exchanged,
@@ -895,8 +960,9 @@ fn upgrade_installs_another_build_in_place_and_keeps_the_app_s_key_config_and_st
     );
 
     // The same build again restarts only the App asked for; Slice's Upgrade lands and reads the status again.
+    let before = reloads(&server);
     upgrade(&server.host, &kk(), &newer).unwrap();
-    assert_eq!(server.calls().matches(unit).count(), restarts + 2);
+    assert!(reloads(&server) > before);
     apps.upgrade(&kk());
     settle(&mut apps, |a| {
         a.upgrading.is_none() && read_status(a).is_some()

@@ -26,7 +26,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 #[cfg(test)]
 mod tests;
@@ -129,7 +129,7 @@ pub fn run(
     if result.is_err()
         && let Ok(home) = home()
     {
-        clear_staging(&home.join(spec.staging));
+        clear_staging(&home.join(spec.staging), spec.program);
     }
     result
 }
@@ -274,7 +274,7 @@ pub fn install(
         .map_err(|e| format!("Can't create the state folder {}: {e}", state_dir.display()))?;
 
     let changed = copy_binary(spec, &current_exe()?, &bin)?;
-    clear_staging(&home.join(spec.staging));
+    clear_staging(&home.join(spec.staging), spec.program);
 
     service::start(spec, app, parsed.state_dir.clone(), tools)?;
     if changed {
@@ -319,7 +319,7 @@ pub fn upgrade(
         .cloned()
         .collect();
     let changed = service::holdable(&bin).and_then(|_| copy_binary(spec, &current_exe()?, &bin));
-    clear_staging(&home.join(spec.staging));
+    clear_staging(&home.join(spec.staging), spec.program);
     let changed = changed?;
     let this = app
         .cloned()
@@ -636,18 +636,86 @@ fn temp_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Deletes the upload folders in `staging`: only folders named by a build id (64 lowercase hex digits). Best
-/// effort: a folder left behind is only disk space.
-pub(crate) fn clear_staging(staging: &Path) {
+/// How long another client's staging folder stays untouched before [`clear_staging`] reclaims it: past GitHub's
+/// 1-hour manifest flow so a concurrent setup sitting on GitHub's Create page never loses its staged upload.
+const STAGING_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Deletes this process's own staging folder (when running from one) and any other staging folder in `staging` that
+/// has been idle for [`STAGING_TTL`]: only folders named by a build id (64 lowercase hex digits). Best effort: a
+/// folder left behind is only disk space.
+pub(crate) fn clear_staging(staging: &Path, program: &str) {
+    let own = own_staging_dir(staging);
+    clear_staging_with(staging, program, own.as_deref(), STAGING_TTL);
+}
+
+/// [`clear_staging`] with explicit `own` folder and staleness threshold (for unit tests).
+pub(crate) fn clear_staging_with(staging: &Path, program: &str, own: Option<&Path>, stale_after: Duration) {
     let Ok(entries) = fs::read_dir(staging) else {
         return;
     };
+    let own_canon = own.and_then(|p| fs::canonicalize(p).ok());
+    let now = SystemTime::now();
     for entry in entries.flatten() {
-        let is_id = entry.file_name().to_str().is_some_and(|name| {
-            name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        });
-        if is_id && entry.file_type().is_ok_and(|t| t.is_dir()) {
-            let _ = fs::remove_dir_all(entry.path());
+        let is_id = entry.file_name().to_str().is_some_and(is_build_id);
+        if !is_id || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let is_own = own_canon
+            .as_ref()
+            .is_some_and(|o| fs::canonicalize(&path).ok().as_ref() == Some(o));
+        if is_own {
+            // Remove only our binary and the folder if empty: never clobber another client's in-flight `.upload.*`.
+            let _ = fs::remove_file(path.join(program));
+            let _ = fs::remove_dir(&path);
+        } else if is_stale_dir(&path, now, stale_after) {
+            let _ = fs::remove_dir_all(&path);
         }
     }
+}
+
+fn is_build_id(name: &str) -> bool {
+    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The staging folder (`<staging>/<64-hex-id>`) that holds this running executable, if any.
+fn own_staging_dir(staging: &Path) -> Option<PathBuf> {
+    let exe = current_exe().ok()?;
+    let dir = exe.parent()?;
+    let parent = dir.parent()?;
+    let staging = fs::canonicalize(staging).ok()?;
+    let parent = fs::canonicalize(parent).ok()?;
+    (parent == staging && is_build_id(dir.file_name()?.to_str()?)).then(|| dir.to_path_buf())
+}
+
+/// Whether `dir` and every entry directly inside it were last modified at least `stale_after` before `now`.
+/// An unreadable mtime or a clock skew (`modified > now`) counts as fresh, the safe side.
+fn is_stale_dir(dir: &Path, now: SystemTime, stale_after: Duration) -> bool {
+    let old = |meta: fs::Metadata| {
+        meta.modified()
+            .ok()
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age >= stale_after)
+    };
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if !old(meta) {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let Ok(meta) = entry.metadata() else {
+            return false;
+        };
+        if !old(meta) {
+            return false;
+        }
+    }
+    true
 }

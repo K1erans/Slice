@@ -141,6 +141,16 @@ pub fn resolve(
         if handled.contains_key(repo_api.id.as_str()) || repo_api.disabled {
             continue;
         }
+        if repo_api.preset.is_none() && repo_api.sources.is_empty() {
+            warnings.push(ResolveWarning {
+                file: crate::api_bot::APIS_PATH.into(),
+                message: format!(
+                    "Override `{}` has no preset or sources and did not match any org API for `{repo_name}`.",
+                    repo_api.id
+                ),
+            });
+            continue;
+        }
         apis.push(expand_entry(repo_api, repo_origin, default_auto_issue));
     }
 
@@ -315,5 +325,26 @@ apis:
         assert_eq!(res.warnings.len(), 1);
         assert_eq!(res.apis.len(), 1);
         assert_eq!(res.apis[0].id, "resend");
+    }
+
+    #[test]
+    fn orphan_repo_override_for_excluded_org_api_warns_instead_of_leaking_ghost_api() {
+        let org = parse_registry(
+            "version: 1\napis:\n  - id: stripe\n    preset: stripe\n    repos: [\"billing-*\", \"!*-archive\"]\n",
+        )
+        .unwrap();
+        let repo = parse_registry(
+            "version: 1\napis:\n  - id: stripe\n    pin: \"2025-03-31.basil\"\n",
+        )
+        .unwrap();
+        let res = resolve(
+            &RegistryFile::Loaded(org),
+            &RegistryFile::Loaded(repo),
+            "acme/billing-archive",
+            Origin::Repo,
+        );
+        assert!(res.apis.is_empty(), "excluded org api must not leak as 0-source ghost");
+        assert_eq!(res.warnings.len(), 1);
+        assert!(res.warnings[0].message.contains("stripe"));
     }
 }

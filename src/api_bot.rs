@@ -107,8 +107,7 @@ enum Event {
     DesktopDropConfirmed {
         drop_key: String,
         api_id: String,
-        new_spec: CanonicalSpec,
-        alerts: Vec<AlertRecord>,
+        result: Result<(CanonicalSpec, Vec<AlertRecord>), String>,
     },
     ManualSnapshot(Result<ManualOutcome, String>),
 }
@@ -824,7 +823,17 @@ impl ApiBot {
                                 ManualOutcome::SuspiciousDrop(key, drop, Box::new(new_spec)),
                             ),
                             DiffOutcome::Changes(changes) => {
-                                let snapshot = local_root.as_deref().and_then(DefaultBranchSnapshot::open);
+                                let snapshot = match local_root.as_deref() {
+                                    Some(root) => match DefaultBranchSnapshot::open(root) {
+                                        Some(s) => Some(s),
+                                        None => {
+                                            return Event::ManualSnapshot(Err(
+                                                "Couldn't snapshot this repository's default branch for API search.".into(),
+                                            ));
+                                        }
+                                    },
+                                    None => None,
+                                };
                                 let snap_root = snapshot.as_ref().map(DefaultBranchSnapshot::path);
                                 persisted.openapi_snapshots.insert(key, new_spec);
                                 let mut added = 0;
@@ -1041,18 +1050,17 @@ impl ApiBot {
     }
 
     /// Confirms a held >50% OpenAPI drop in desktop-only mode on a background worker thread so snapshotting
-    /// and diffing a large repository never freezes the UI window.
+    /// and diffing a large repository never freezes the UI window. The held drop and candidate spec stay
+    /// persisted until the background job lands so switching repositories or closing Slice never loses them.
     pub fn confirm_desktop_drop(&mut self, drop_key: &str, local_root: Option<PathBuf>) {
         if self.busy.is_some() {
             return;
         }
-        let Some(drop) = self.held_drops.remove(drop_key) else {
+        let Some(drop) = self.held_drops.get(drop_key).cloned() else {
             return;
         };
-        self.persisted.held_drops.remove(drop_key);
-        self.persisted.http_cache.remove(drop_key);
         if let (Some(new_spec), Some(old_spec)) = (
-            self.persisted.held_drop_specs.remove(drop_key),
+            self.persisted.held_drop_specs.get(drop_key).cloned(),
             self.persisted.openapi_snapshots.get(drop_key).cloned(),
         ) {
             let api = self
@@ -1068,14 +1076,27 @@ impl ApiBot {
             let scope = api.map(|a| a.scope).unwrap_or_default();
             let key = drop_key.to_string();
             let api_id = drop.api_id;
-            self.save_persisted();
             self.spawn_job(Busy::Checking, move || {
+                let snapshot = match local_root.as_deref() {
+                    Some(root) => match DefaultBranchSnapshot::open(root) {
+                        Some(s) => Some(s),
+                        None => {
+                            return Event::DesktopDropConfirmed {
+                                drop_key: key,
+                                api_id,
+                                result: Err(
+                                    "Couldn't snapshot this repository's default branch for drop confirmation.".into(),
+                                ),
+                            };
+                        }
+                    },
+                    None => None,
+                };
+                let snap_root = snapshot.as_ref().map(DefaultBranchSnapshot::path);
                 let mut alerts = Vec::new();
                 if let DiffOutcome::Changes(changes) =
                     diff_openapi(&api_id, "OpenAPI", &old_spec, &new_spec, unix_now(), true)
                 {
-                    let snapshot = local_root.as_deref().and_then(DefaultBranchSnapshot::open);
-                    let snap_root = snapshot.as_ref().map(DefaultBranchSnapshot::path);
                     for c in changes {
                         if !matches_notify(notify, c.kind) {
                             continue;
@@ -1115,11 +1136,13 @@ impl ApiBot {
                 Event::DesktopDropConfirmed {
                     drop_key: key,
                     api_id,
-                    new_spec,
-                    alerts,
+                    result: Ok((new_spec, alerts)),
                 }
             });
         } else {
+            self.held_drops.remove(drop_key);
+            self.persisted.held_drops.remove(drop_key);
+            self.persisted.http_cache.remove(drop_key);
             self.persisted.allow_drop_once.insert(drop_key.to_string());
             self.last_notice = Some(format!(
                 "Confirmed spec drop for {}; next check will accept it.",
@@ -1342,22 +1365,28 @@ impl ApiBot {
             Event::DesktopDropConfirmed {
                 drop_key,
                 api_id,
-                new_spec,
-                alerts,
-            } => {
-                self.persisted.openapi_snapshots.insert(drop_key, new_spec);
-                let mut added = 0;
-                for alert in alerts {
-                    if !self.alerts.iter().any(|a| a.change.id == alert.change.id) {
-                        self.alerts.push(alert);
-                        added += 1;
+                result,
+            } => match result {
+                Ok((new_spec, alerts)) => {
+                    self.held_drops.remove(&drop_key);
+                    self.persisted.held_drops.remove(&drop_key);
+                    self.persisted.held_drop_specs.remove(&drop_key);
+                    self.persisted.http_cache.remove(&drop_key);
+                    self.persisted.openapi_snapshots.insert(drop_key, new_spec);
+                    let mut added = 0;
+                    for alert in alerts {
+                        if !self.alerts.iter().any(|a| a.change.id == alert.change.id) {
+                            self.alerts.push(alert);
+                            added += 1;
+                        }
                     }
+                    self.last_notice = Some(format!(
+                        "Confirmed spec drop for {api_id}; recorded {added} change(s)."
+                    ));
+                    self.save_persisted();
                 }
-                self.last_notice = Some(format!(
-                    "Confirmed spec drop for {api_id}; recorded {added} change(s)."
-                ));
-                self.save_persisted();
-            }
+                Err(e) => self.last_error = Some(e),
+            },
             Event::ManualSnapshot(Ok(outcome)) => match outcome {
                 ManualOutcome::OpenapiBaseline { api_id, persisted } => {
                     self.persisted.openapi_snapshots = persisted.openapi_snapshots;
@@ -1523,7 +1552,12 @@ fn run_desktop_poll(
     let mut new_alerts = 0usize;
     let mut new_feeds = 0usize;
     let mut warnings = Vec::new();
-    let snapshot = local_root.and_then(DefaultBranchSnapshot::open);
+    let snapshot = match local_root {
+        Some(root) => Some(DefaultBranchSnapshot::open(root).ok_or_else(|| {
+            "Couldn't snapshot this repository's default branch for API checks; watermarks were left unchanged so the next check will retry.".to_string()
+        })?),
+        None => None,
+    };
     let snap_root = snapshot.as_ref().map(DefaultBranchSnapshot::path);
 
     for api in apis {

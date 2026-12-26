@@ -704,6 +704,8 @@ pub(super) fn build_ai_runner(s: &State) -> Option<AiRunner> {
         _ => slice_core::harness::Harness::Claude,
     };
     let choice = s.settings.guide.choice(harness);
+    // Note: for local repositories, `ai_jobs::map_impact` always replaces `cwd` with a clean `0700`
+    // `DefaultBranchSnapshot` checkout so impact analysis never runs against an unmerged feature branch.
     Some(AiRunner {
         backend: location.backend(),
         tools: Tools::system(),

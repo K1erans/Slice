@@ -4,10 +4,12 @@
 
 use serde_json::{Value, json};
 use slice_app_kit::testing::FakeGithub;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 const KEY: &str =
     "-----BEGIN RSA PRIVATE KEY-----\nTESTKEYMATERIALxyz123\n-----END RSA PRIVATE KEY-----\n";
@@ -423,4 +425,166 @@ fn legacy_unit_still_migrates_and_rolls_back_when_slice_app_was_already_installe
         legacy_bytes,
         "legacy unit rolled back even when binary bytes didn't change"
     );
+}
+
+#[test]
+fn legacy_app_status_reports_legacy_until_upgraded() {
+    let s = Server::new();
+    // Installing api-a puts the new `slice-app` binary on disk while `legacy-m` still runs a legacy unit.
+    s.install("api", "api-a", 2);
+    s.seed_legacy_merge("legacy-m", 7);
+
+    let bin = s.home.join(UNIFIED_BIN);
+    let out = s.run_exe(&bin, "merge", &["--app", "legacy-m", "status", "--json"], "");
+    assert!(
+        out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let before: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(before["version"], "legacy");
+    assert!(
+        before.get("build").is_none(),
+        "legacy unit must not report slice-app's build: {before}"
+    );
+
+    // Already-unified api-a reports the current version.
+    let api_out = s.run_exe(&bin, "api", &["--app", "api-a", "status", "--json"], "");
+    assert!(api_out.status.success());
+    let api_st: Value = serde_json::from_slice(&api_out.stdout).unwrap();
+    assert_eq!(api_st["version"], env!("CARGO_PKG_VERSION"));
+
+    // Upgrading migrates `legacy-m` to `slice-app`; status now reports the current version.
+    let upload = s.stage(&"66".repeat(32));
+    let up = s.run_exe(&upload, "merge", &["--app", "legacy-m", "upgrade"], "");
+    assert!(
+        up.status.success(),
+        "upgrade failed: {}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    let up_st: Value = serde_json::from_slice(&up.stdout).unwrap();
+    assert_eq!(up_st["version"], env!("CARGO_PKG_VERSION"));
+
+    let after_out = s.run_exe(&bin, "merge", &["--app", "legacy-m", "status", "--json"], "");
+    assert!(after_out.status.success());
+    let after: Value = serde_json::from_slice(&after_out.stdout).unwrap();
+    assert_eq!(after["version"], env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn terminal_api_setup_restarts_running_merge_peers_when_binary_changes() {
+    let s = Server::new();
+    s.install("merge", "merge-a", 1);
+
+    // Simulate an older shared binary already installed on the server.
+    std::fs::write(s.home.join(UNIFIED_BIN), b"older unified binary").unwrap();
+    s.github.route(
+        "POST",
+        "/app-manifests/setup-code/conversions",
+        201,
+        json!({
+            "id": 99,
+            "slug": "api-setup",
+            "name": "Slice API Bot (octo)",
+            "owner": {"login": "octo"},
+            "html_url": "https://github.com/apps/api-setup",
+            "pem": KEY,
+            "webhook_secret": "whsec-test",
+        }),
+    );
+    s.clear_calls();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_slice-app"))
+        .args(["api", "setup", "--port", "0", "--owner", "octo"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &s.home)
+        .env("USER", "tester")
+        .env("SLICE_APP_TOOLS", s.tools())
+        .env("SLICE_APP_WATCH_SECS", "0")
+        .env("SLICE_API_API_URL", &s.github.url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let port: u16 = loop {
+        line.clear();
+        let n = stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "setup exited before printing callback URL");
+        if let Some(at) = line.find("http://127.0.0.1:") {
+            let url = line[at..].split_whitespace().next().unwrap();
+            break url["http://127.0.0.1:".len()..]
+                .trim_end_matches('/')
+                .parse()
+                .unwrap();
+        }
+    };
+
+    let get = |path: &str| {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        write!(
+            stream,
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        reply
+    };
+    let page = get("/");
+    let at = page.find("?state=").unwrap() + "?state=".len();
+    let state: String = page[at..]
+        .chars()
+        .take_while(char::is_ascii_alphanumeric)
+        .collect();
+    let done = get(&format!("/done?code=setup-code&state={state}"));
+    assert!(done.starts_with("HTTP/1.1 200"), "{done}");
+
+    let mut rest = String::new();
+    let _ = stdout.read_to_string(&mut rest);
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "api setup failed: {stderr}");
+
+    assert_eq!(
+        std::fs::read(s.home.join(UNIFIED_BIN)).unwrap(),
+        std::fs::read(env!("CARGO_BIN_EXE_slice-app")).unwrap()
+    );
+    let calls = s.calls();
+    if cfg!(target_os = "macos") {
+        assert!(
+            calls.iter().any(|c| c.contains("dev.slice.api.api-setup.plist")),
+            "{calls:?}"
+        );
+        assert!(
+            calls.iter().any(|c| c.contains("dev.slice.merge.merge-a.plist")),
+            "api setup must restart running merge peer when shared binary changes: {calls:?}"
+        );
+    } else {
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "systemctl --user restart slice-api-api-setup.service"),
+            "{calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "systemctl --user try-restart slice-merge-merge-a.service"),
+            "api setup must restart running merge peer when shared binary changes: {calls:?}"
+        );
+    }
 }

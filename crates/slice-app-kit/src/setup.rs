@@ -34,6 +34,30 @@ pub fn run(
     version: &str,
     build: Option<Build>,
 ) -> Result<(), String> {
+    run_with_peers(
+        spec,
+        &[spec],
+        port,
+        owner,
+        form_page,
+        validate_config,
+        version,
+        build,
+    )
+}
+
+/// Like [`run`], restarting any running Apps across `all_specs` that already run the shared binary when it changes.
+#[allow(clippy::too_many_arguments)]
+pub fn run_with_peers(
+    spec: &AppSpec,
+    all_specs: &[&AppSpec],
+    port: u16,
+    owner: Option<Owner>,
+    form_page: impl Fn(&Owner, &str, &str) -> String,
+    validate_config: impl Fn(&str) -> Result<ConfigMeta, String>,
+    version: &str,
+    build: Option<Build>,
+) -> Result<(), String> {
     let api = Github::with_user_agent(
         &api_url(spec, std::env::var(spec.api_url_env).ok())?,
         spec.program,
@@ -68,8 +92,9 @@ pub fn run(
         "GitHub created the App {}. Installing it here.",
         created.name
     );
-    let status = crate::install::install(
+    let status = crate::install::install_with_peers(
         spec,
+        all_specs,
         &created.bundle(),
         &code,
         &tools,

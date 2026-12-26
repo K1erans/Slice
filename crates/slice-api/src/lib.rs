@@ -4,6 +4,9 @@
 //! `metadata: read`), polling registered OpenAPI specs, `git_spec` files, RSS/Atom changelogs, and official SDK
 //! GitHub Releases. Uses `slice-app-kit` for GitHub App auth, manifest setup, `systemd`/`launchd`, pause/resume,
 //! status, and in-place upgrades with rollback.
+//!
+//! Built into the unified multi-call `slice-app` binary (`cargo build --release -p slice-app --target
+//! x86_64-unknown-linux-musl`, installed at `~/.local/share/slice/app/slice-app` and invoked as `slice-app api …`).
 
 pub use slice_app_kit::{auth, github, install, service, setup, status};
 

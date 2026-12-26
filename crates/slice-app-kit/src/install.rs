@@ -302,7 +302,9 @@ pub fn install_with_peers(
     create_dir(&state_dir)
         .map_err(|e| format!("Can't create the state folder {}: {e}", state_dir.display()))?;
 
-    let changed = copy_binary(spec, &current_exe()?, &bin)?;
+    let exe = current_exe()?;
+    let _upgrade_lock = acquire_install_lock(&bin, &exe)?;
+    let changed = copy_binary(spec, &exe, &bin)?;
     clear_staging(&home.join(spec.staging), spec.bin_file_name());
 
     service::start(spec, app, parsed.state_dir.clone(), tools)?;
@@ -371,6 +373,18 @@ pub fn upgrade_all<'a>(
     if !specs.iter().any(|s| s.dir_name == spec.dir_name) {
         specs.insert(0, spec);
     }
+    let _upgrade_lock = match service::holdable(&bin).and_then(|_| acquire_upgrade_lock(&bin)) {
+        Ok(lock) => lock,
+        Err(e) => {
+            clear_staging(&home.join(spec.staging), spec.bin_file_name());
+            for s in &specs {
+                if let Some(legacy) = s.legacy_staging() {
+                    clear_staging(&home.join(legacy), s.program);
+                }
+            }
+            return Err(e);
+        }
+    };
     // Collect every installed App across all specs, and record which ones ran before anything changes.
     let mut all_apps: Vec<(&'a AppSpec, AppName)> = Vec::new();
     let mut running: Vec<(&'a AppSpec, AppName)> = Vec::new();
@@ -383,7 +397,7 @@ pub fn upgrade_all<'a>(
         }
     }
     let had_prev = bin.exists();
-    let changed = service::holdable(&bin).and_then(|_| copy_binary(spec, &current_exe()?, &bin));
+    let changed = copy_binary(spec, &current_exe()?, &bin);
     clear_staging(&home.join(spec.staging), spec.bin_file_name());
     for s in &specs {
         if let Some(legacy) = s.legacy_staging() {
@@ -706,6 +720,70 @@ fn private_dir(dir: &Path) -> Result<(), String> {
 /// Replaces the file at `path` with `text`, 0600. The error names the path only.
 fn write(path: &Path, text: &str) -> Result<(), String> {
     replace(path, text.as_bytes()).map_err(|e| format!("Can't write {}: {e}", path.display()))
+}
+
+/// The lock file held beside the shared binary during install/upgrade binary replacement, unit migration, restarts,
+/// and rollback so concurrent merge/api operations cannot overwrite `slice-app.prev` or interleave rollbacks.
+const UPGRADE_LOCK: &str = ".upgrade.lock";
+
+/// Acquires an exclusive advisory lock on `<bin parent>/.upgrade.lock` (0600), creating `<bin parent>` if needed.
+/// Kept held until the returned [`fs::File`] is dropped.
+pub(crate) fn acquire_upgrade_lock(bin: &Path) -> Result<fs::File, String> {
+    let dir = bin.parent().expect("BIN has a folder");
+    let path = dir.join(UPGRADE_LOCK);
+    let fail = |e: io::Error| format!("Can't lock the upgrade file ({}): {e}", path.display());
+    own(dir)?;
+    create_dir(dir).map_err(fail)?;
+    own(&path)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(fail)?;
+    file.lock().map_err(fail)?;
+    Ok(file)
+}
+
+/// Like [`acquire_upgrade_lock`], allowing a read-only binary folder when `bin` already holds `exe`'s exact bytes
+/// (so `copy_binary` won't write to the folder).
+fn acquire_install_lock(bin: &Path, exe: &Path) -> Result<Option<fs::File>, String> {
+    let dir = bin.parent().expect("BIN has a folder");
+    let path = dir.join(UPGRADE_LOCK);
+    let fail = |e: io::Error| format!("Can't lock the upgrade file ({}): {e}", path.display());
+    own(dir)?;
+    create_dir(dir).map_err(fail)?;
+    own(&path)?;
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) && binary_matches(exe, bin) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(fail(e)),
+    };
+    file.lock().map_err(fail)?;
+    Ok(Some(file))
+}
+
+fn binary_matches(exe: &Path, bin: &Path) -> bool {
+    let Ok(new) = fs::read(exe) else {
+        return false;
+    };
+    fs::read(bin).is_ok_and(|old| old == new)
 }
 
 /// Copies `exe` to `bin` (temp file + rename, 0700) unless its bytes are already there, keeping the file it replaces

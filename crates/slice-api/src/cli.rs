@@ -58,8 +58,9 @@ fn run(mut args: Vec<String>, all_specs: &[&AppSpec]) -> Result<(), Failed> {
             );
         }
         Command::Setup { port, owner } if explicit.is_none() && app.is_none() => {
-            return Ok(setup::run(
+            return Ok(setup::run_with_peers(
                 &SPEC,
+                all_specs,
                 port,
                 owner,
                 crate::form_page,

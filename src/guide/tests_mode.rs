@@ -71,6 +71,7 @@ fn is_test_name(name: &str) -> bool {
     }
     if lower == "conftest.py"
         || lower == "tests.py"
+        || lower == "tests.rs"
         || (lower.starts_with("test_") && lower.ends_with(".py"))
     {
         return true;
@@ -88,7 +89,9 @@ fn is_test_name(name: &str) -> bool {
     }
     if parts.len() >= 2 && is_code_ext(parts[parts.len() - 1]) {
         let stem = &lower[..lower.len() - parts[parts.len() - 1].len() - 1];
-        if stem.len() > 5 && stem.ends_with("_test") {
+        if (stem.len() > 5 && stem.ends_with("_test"))
+            || (stem.len() > 6 && stem.ends_with("_tests"))
+        {
             return true;
         }
     }
@@ -258,7 +261,9 @@ pub(crate) fn separate_tests(mut guide: Guide, mode: TestsMode) -> Guide {
         }
     }
 
-    if sections.is_empty() {
+    let has_non_test_files =
+        sections.iter().any(|s| !s.diffs.is_empty()) || !unplaced.is_empty();
+    if sections.is_empty() || (!tests.is_empty() && !has_non_test_files) {
         return guide;
     }
 
@@ -317,6 +322,8 @@ mod tests {
         for yes in [
             "src/a.test.ts",
             "src/a_test.go",
+            "src/guide/format/tests.rs",
+            "src/local/actions_tests.rs",
             "tests/integration.rs",
             "src/testing/harness.rs",
             "src/test-utils/clock.ts",
@@ -434,5 +441,33 @@ mod tests {
             assert_eq!(out.sections[0].diffs[0].file, "tests/a.rs");
             assert!(out.tests.is_empty());
         }
+
+        // A prose-only context chapter does not count as remaining product files.
+        let with_prose = sample_guide(
+            vec![
+                section("Context", "Background only", &[]),
+                section("Tests", "Covers edge cases", &["tests/a.rs"]),
+            ],
+            &[],
+        );
+        for mode in [TestsMode::Last, TestsMode::Hide] {
+            let out = separate_tests(with_prose.clone(), mode);
+            assert_eq!(out.sections.len(), 2);
+            assert_eq!(out.sections[1].diffs[0].file, "tests/a.rs");
+            assert!(out.tests.is_empty());
+        }
+
+        // If unplaced holds a non-test file, separating tests still proceeds.
+        let with_unplaced = sample_guide(
+            vec![
+                section("Context", "Background only", &[]),
+                section("Tests", "Covers edge cases", &["tests/a.rs"]),
+            ],
+            &["src/app.rs"],
+        );
+        let hidden = separate_tests(with_unplaced, TestsMode::Hide);
+        assert_eq!(hidden.sections.len(), 1);
+        assert_eq!(hidden.unplaced, vec!["src/app.rs"]);
+        assert!(hidden.tests.is_empty());
     }
 }

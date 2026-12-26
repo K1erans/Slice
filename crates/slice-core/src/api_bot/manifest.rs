@@ -21,8 +21,10 @@ pub const MAX_POLL_HOURS: u32 = 168;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiRegistry {
     pub version: u32,
-    pub poll_interval_hours: u32,
-    pub auto_issue: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_hours: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_issue: Option<bool>,
     pub apis: Vec<ApiEntry>,
 }
 
@@ -30,8 +32,8 @@ impl Default for ApiRegistry {
     fn default() -> Self {
         ApiRegistry {
             version: VERSION,
-            poll_interval_hours: DEFAULT_POLL_HOURS,
-            auto_issue: true,
+            poll_interval_hours: None,
+            auto_issue: None,
             apis: Vec::new(),
         }
     }
@@ -194,7 +196,7 @@ pub fn parse_registry(yaml: &str) -> Result<ApiRegistry, ParseError> {
     }
 
     let poll_interval_hours = match raw.poll_interval_hours {
-        Some(h) if (MIN_POLL_HOURS..=MAX_POLL_HOURS).contains(&h.value) => h.value,
+        Some(h) if (MIN_POLL_HOURS..=MAX_POLL_HOURS).contains(&h.value) => Some(h.value),
         Some(h) => {
             return Err(at(
                 &h,
@@ -204,7 +206,7 @@ pub fn parse_registry(yaml: &str) -> Result<ApiRegistry, ParseError> {
                 ),
             ));
         }
-        None => DEFAULT_POLL_HOURS,
+        None => None,
     };
 
     let mut seen_ids = HashSet::new();
@@ -307,7 +309,7 @@ pub fn parse_registry(yaml: &str) -> Result<ApiRegistry, ParseError> {
     Ok(ApiRegistry {
         version: VERSION,
         poll_interval_hours,
-        auto_issue: raw.auto_issue.unwrap_or(true),
+        auto_issue: raw.auto_issue,
         apis,
     })
 }
@@ -507,14 +509,11 @@ pub fn safe_spec_url(url: &str, allow_loopback: bool) -> bool {
 pub fn to_yaml(registry: &ApiRegistry) -> String {
     let mut out = String::new();
     out.push_str(&format!("version: {}\n", registry.version));
-    if registry.poll_interval_hours != DEFAULT_POLL_HOURS {
-        out.push_str(&format!(
-            "poll_interval_hours: {}\n",
-            registry.poll_interval_hours
-        ));
+    if let Some(hours) = registry.poll_interval_hours {
+        out.push_str(&format!("poll_interval_hours: {hours}\n"));
     }
-    if !registry.auto_issue {
-        out.push_str("auto_issue: false\n");
+    if let Some(auto_issue) = registry.auto_issue {
+        out.push_str(&format!("auto_issue: {auto_issue}\n"));
     }
     if registry.apis.is_empty() {
         out.push_str("apis: []\n");
@@ -652,7 +651,7 @@ apis:
           ref: main
 "#;
         let parsed = parse_registry(yaml).expect("valid manifest");
-        assert_eq!(parsed.poll_interval_hours, 12);
+        assert_eq!(parsed.poll_interval_hours, Some(12));
         assert_eq!(parsed.apis.len(), 3);
         let serialized = to_yaml(&parsed);
         let reparsed = parse_registry(&serialized).expect("round-trip");

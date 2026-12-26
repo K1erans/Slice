@@ -284,8 +284,8 @@ fn day_zero_baseline_and_org_wide_usage_gated_auto_issue() {
     assert_eq!(bill_alerts.len(), 2);
     assert!(bill_alerts.iter().all(|a| a.issue_number == Some(10)));
     assert_eq!(gh.requests_to("POST", "/repos/acme/billing/issues").len(), 1);
-    // Prose RSS is queued for desktop AI review, NEVER auto-filed!
-    assert_eq!(s2.pending_feeds.get("acme/billing").unwrap().len(), 1);
+    // Prose RSS + SDK release notes are queued for desktop AI review, NEVER auto-filed!
+    assert_eq!(s2.pending_feeds.get("acme/billing").unwrap().len(), 2);
 
     // Marketing does NOT call /v1/tokens and doesn't pin stripe -> NotUsedHere, 0 issues!
     let mkt_alerts = s2.alerts.get("acme/marketing").unwrap();
@@ -293,7 +293,7 @@ fn day_zero_baseline_and_org_wide_usage_gated_auto_issue() {
     assert_eq!(mkt_alerts[0].impact.verdict, ImpactVerdict::NotUsedHere);
     assert!(mkt_alerts[0].issue_number.is_none());
     assert!(gh.requests_to("POST", "/repos/acme/marketing/issues").is_empty());
-    assert_eq!(s2.pending_feeds.get("acme/marketing").unwrap().len(), 1);
+    assert_eq!(s2.pending_feeds.get("acme/marketing").unwrap().len(), 2);
 
     // Poll 3: Human closes issue #10 on GitHub -> two-way triage sync resolves alerts
     gh.route(
@@ -484,10 +484,96 @@ fn issue_list_failure_skips_auto_issue_and_corrupt_api_pause_fails_closed() {
             .any(|w| w.message.contains("Skipped auto-issue"))
     );
 
+    // Poll 2b: GitHub issues endpoint recovers while vendor returns 304 -> durable retry files #99!
+    gh.route(
+        "GET",
+        "/repos/acme/app/issues?state=all&labels=api-bot&per_page=100",
+        200,
+        json!([]),
+    );
+    let s2b = poller.poll_once(1_700_005_000).unwrap();
+    assert_eq!(gh.requests_to("POST", "/repos/acme/app/issues").len(), 1);
+    assert!(
+        s2b.alerts
+            .get("acme/app")
+            .unwrap()
+            .iter()
+            .any(|a| a.issue_number == Some(99))
+    );
+
     // Poll 3: corrupt api-pause.json -> fails CLOSED without polling any vendor!
     let hits_before = vendor.seen_auth.lock().unwrap().len();
     std::fs::write(state_dir.join("api-pause.json"), "{broken json").unwrap();
     let s3 = poller.poll_once(1_700_007_200).unwrap();
     assert_eq!(vendor.seen_auth.lock().unwrap().len(), hits_before);
     assert!(s3.warnings.iter().any(|w| w.message.contains("Paused polling")));
+}
+
+#[test]
+fn unscoped_secret_cannot_be_exfiltrated_by_repo_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gh = FakeGithub::start();
+    let vendor = VendorServer::start();
+
+    vendor.set(
+        "/steal.json",
+        "application/json",
+        r#"{"openapi":"3.0.3","paths":{"/x":{"get":{"responses":{"200":{}}}}}}"#,
+    );
+    setup_installation(&gh, &["acme/untrusted"]);
+    let manifest = format!(
+        "version: 1\napis:\n  - id: stolen\n    auth_env: ORG_SECRET\n    sources:\n      - openapi: {}/steal.json\n",
+        vendor.base_url
+    );
+    route_file(&gh, "acme/untrusted", ".github/slice-apis.yml", &manifest);
+    route_repo_tree(&gh, "acme/untrusted", "sha1", &[("src/x.ts", "fetch('/x')")]);
+    gh.route(
+        "GET",
+        "/repos/acme/untrusted/issues?state=all&labels=api-bot&per_page=100",
+        200,
+        json!([]),
+    );
+
+    let cfg = make_config(&tmp, &gh.url);
+    slice_api::secrets::set(&cfg.effective_secrets_path(), "ORG_SECRET", "super-secret-token")
+        .unwrap();
+
+    let poller = Poller::new(cfg.clone()).unwrap();
+    let state = poller.poll_once(1_700_000_000).unwrap();
+    // Unscoped secret MUST NOT be sent to a repo manifest's URL!
+    assert!(
+        vendor
+            .seen_auth
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|h| h.1.is_none()),
+        "secret leaked to untrusted host!"
+    );
+    assert!(
+        state
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("Refused to send unscoped secret"))
+    );
+
+    // Binding the secret to vendor's host + repo authorizes it cleanly:
+    let host = vendor.base_url.strip_prefix("http://").unwrap();
+    slice_api::secrets::set_scoped(
+        &cfg.effective_secrets_path(),
+        "ORG_SECRET",
+        "super-secret-token",
+        Some(host),
+        Some("acme/untrusted"),
+    )
+    .unwrap();
+    poller.poll_once(1_700_003_600).unwrap();
+    assert!(
+        vendor
+            .seen_auth
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|h| h.1.as_deref() == Some("Bearer super-secret-token"))
+    );
 }

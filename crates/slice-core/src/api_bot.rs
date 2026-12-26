@@ -25,7 +25,9 @@ pub use manifest::{
     valid_auth_env,
 };
 pub use openapi::{CanonicalSpec, DiffOutcome, diff_openapi, parse_openapi};
-pub use presets::{PRESETS, Preset, find_preset, presets_for_package};
+pub use presets::{
+    PRESETS, Preset, SdkEcosystem, find_preset, presets_for_package, sdk_packages_for_repo,
+};
 pub use search::{
     DiscoveredApi, SearchMatch, discover_from_tree, installed_sdk_versions, search_files,
     search_tree, verify_call_sites,

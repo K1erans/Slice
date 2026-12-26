@@ -94,29 +94,100 @@ pub fn read_registry_from_github(repo: &str) -> (RegistryFile, Option<String>) {
     }
 }
 
-/// Lists all open + closed issues labeled `api-bot` on `repo`.
-pub fn list_api_bot_issues(repo: &str) -> Result<Vec<GhIssue>, String> {
-    let val = gh_api(
-        "GET",
-        &format!("repos/{repo}/issues?state=all&labels=api-bot&per_page=100"),
-        None,
-    )?;
-    let mut out = Vec::new();
-    if let Some(items) = val.as_array() {
-        for item in items {
-            if item.get("pull_request").is_some() {
-                continue;
+fn gh_api_paginated(endpoint: &str) -> Result<Vec<Value>, String> {
+    let out = Command::new("gh")
+        .args([
+            "api",
+            "--hostname",
+            "github.com",
+            "--paginate",
+            "--slurp",
+            endpoint,
+        ])
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|_| "Slice needs the GitHub CLI (`gh`) installed and signed in.".to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() {
+            format!("gh exited with status {}", out.status)
+        } else {
+            err
+        });
+    }
+    let pages: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("GitHub returned unexpected JSON for {endpoint}: {e}"))?;
+    let mut items = Vec::new();
+    if let Some(arr) = pages.as_array() {
+        for page in arr {
+            if let Some(inner) = page.as_array() {
+                items.extend(inner.iter().cloned());
+            } else {
+                items.push(page.clone());
             }
-            let Some(number) = item["number"].as_u64() else {
-                continue;
-            };
-            out.push(GhIssue {
-                number,
-                state: item["state"].as_str().unwrap_or("open").to_string(),
-                url: item["html_url"].as_str().unwrap_or_default().to_string(),
-                body: item["body"].as_str().unwrap_or_default().to_string(),
-            });
         }
+    }
+    Ok(items)
+}
+
+/// Reads an arbitrary UTF-8 file from a GitHub repository (`Ok(None)` when absent).
+pub fn read_file_from_github(
+    repo: &str,
+    path: &str,
+    git_ref: Option<&str>,
+) -> Result<Option<String>, String> {
+    let clean = path.trim_start_matches('/');
+    let endpoint = match git_ref {
+        Some(r) => format!("repos/{repo}/contents/{clean}?ref={r}"),
+        None => format!("repos/{repo}/contents/{clean}"),
+    };
+    let val = match gh_api("GET", &endpoint, None) {
+        Ok(v) => v,
+        Err(e) if e.contains("404") || e.contains("Not Found") => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some(encoded) = val["content"].as_str() else {
+        return Err(format!("{repo}:{path} is not a readable text file"));
+    };
+    decode_base64_utf8(encoded).map(Some)
+}
+
+/// Fetches recent GitHub releases for an SDK repository (`github:owner/repo` or `owner/repo`).
+pub fn list_github_releases(sdk_repo: &str) -> Result<Value, String> {
+    let repo = sdk_repo.strip_prefix("github:").unwrap_or(sdk_repo);
+    gh_api("GET", &format!("repos/{repo}/releases?per_page=20"), None)
+}
+
+/// Checks whether a pull request is `"MERGED"`, `"CLOSED"`, or `"OPEN"`.
+pub fn pr_state(repo: &str, number: u64) -> Option<String> {
+    let val = gh_api("GET", &format!("repos/{repo}/pulls/{number}"), None).ok()?;
+    if val["merged"].as_bool() == Some(true) {
+        return Some("MERGED".into());
+    }
+    val["state"].as_str().map(|s| s.to_ascii_uppercase())
+}
+
+/// Lists all open + closed issues labeled `api-bot` on `repo` (paginated across all pages).
+pub fn list_api_bot_issues(repo: &str) -> Result<Vec<GhIssue>, String> {
+    let items = gh_api_paginated(&format!(
+        "repos/{repo}/issues?state=all&labels=api-bot&per_page=100"
+    ))?;
+    let mut out = Vec::new();
+    for item in items {
+        if item.get("pull_request").is_some() {
+            continue;
+        }
+        let Some(number) = item["number"].as_u64() else {
+            continue;
+        };
+        out.push(GhIssue {
+            number,
+            state: item["state"].as_str().unwrap_or("open").to_string(),
+            url: item["html_url"].as_str().unwrap_or_default().to_string(),
+            body: item["body"].as_str().unwrap_or_default().to_string(),
+        });
     }
     Ok(out)
 }

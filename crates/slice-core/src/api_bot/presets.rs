@@ -248,6 +248,66 @@ pub const PRESETS: &[Preset] = &[
     },
 ];
 
+/// Package ecosystem for exact SDK-to-release matching (so e.g. `stripe/stripe-go` is never compared against npm
+/// `stripe` or Cargo `async-stripe`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SdkEcosystem {
+    Npm,
+    Cargo,
+    PyPi,
+    Go,
+}
+
+/// Maps a known GitHub SDK release repository (`owner/repo` or `github:owner/repo`) to its exact
+/// `(ecosystem, package_name)` pairs so unrelated ecosystems never trigger false major-bump alerts.
+pub fn sdk_packages_for_repo(sdk_repo: &str) -> &'static [(SdkEcosystem, &'static str)] {
+    let repo = sdk_repo.strip_prefix("github:").unwrap_or(sdk_repo);
+    match repo {
+        "stripe/stripe-node" => &[(SdkEcosystem::Npm, "stripe")],
+        "stripe/stripe-python" => &[(SdkEcosystem::PyPi, "stripe")],
+        "stripe/stripe-go" => &[(SdkEcosystem::Go, "github.com/stripe/stripe-go")],
+        "octokit/rest.js" => &[(SdkEcosystem::Npm, "@octokit/rest")],
+        "octokit/octokit.js" => &[(SdkEcosystem::Npm, "octokit"), (SdkEcosystem::Npm, "@octokit/core")],
+        "openai/openai-node" => &[(SdkEcosystem::Npm, "openai")],
+        "openai/openai-python" => &[(SdkEcosystem::PyPi, "openai")],
+        "anthropics/anthropic-sdk-typescript" => &[(SdkEcosystem::Npm, "@anthropic-ai/sdk")],
+        "anthropics/anthropic-sdk-python" => &[(SdkEcosystem::PyPi, "anthropic")],
+        "twilio/twilio-node" => &[(SdkEcosystem::Npm, "twilio")],
+        "twilio/twilio-python" => &[(SdkEcosystem::PyPi, "twilio")],
+        "resend/resend-node" => &[(SdkEcosystem::Npm, "resend")],
+        "resend/resend-python" => &[(SdkEcosystem::PyPi, "resend")],
+        "resend/resend-rust" => &[(SdkEcosystem::Cargo, "resend-rs")],
+        "cloudflare/cloudflare-typescript" => &[(SdkEcosystem::Npm, "cloudflare")],
+        "cloudflare/cloudflare-python" => &[(SdkEcosystem::PyPi, "cloudflare")],
+        "slackapi/node-slack-sdk" => &[(SdkEcosystem::Npm, "@slack/web-api"), (SdkEcosystem::Npm, "@slack/bolt")],
+        "slackapi/python-slack-sdk" => &[(SdkEcosystem::PyPi, "slack-sdk"), (SdkEcosystem::PyPi, "slack_sdk")],
+        "Shopify/shopify-api-js" => &[(SdkEcosystem::Npm, "@shopify/shopify-api")],
+        "Shopify/shopify_python_api" => &[(SdkEcosystem::PyPi, "ShopifyAPI")],
+        "linear/linear" => &[(SdkEcosystem::Npm, "@linear/sdk")],
+        "sendgrid/sendgrid-nodejs" => &[(SdkEcosystem::Npm, "@sendgrid/mail")],
+        "sendgrid/sendgrid-python" => &[(SdkEcosystem::PyPi, "sendgrid")],
+        "supabase/supabase-js" => &[(SdkEcosystem::Npm, "@supabase/supabase-js")],
+        "supabase/supabase-py" => &[(SdkEcosystem::PyPi, "supabase")],
+        "vercel/sdk" => &[(SdkEcosystem::Npm, "@vercel/sdk")],
+        "clerk/javascript" => &[
+            (SdkEcosystem::Npm, "@clerk/backend"),
+            (SdkEcosystem::Npm, "@clerk/nextjs"),
+            (SdkEcosystem::Npm, "@clerk/express"),
+        ],
+        "plaid/plaid-node" => &[(SdkEcosystem::Npm, "plaid")],
+        "plaid/plaid-python" => &[(SdkEcosystem::PyPi, "plaid-python")],
+        "ActiveCampaign/postmark.js" => &[(SdkEcosystem::Npm, "postmark")],
+        "DataDog/datadog-api-client-typescript" => &[(SdkEcosystem::Npm, "@datadog/datadog-api-client")],
+        "DataDog/datadog-api-client-python" => &[(SdkEcosystem::PyPi, "datadog-api-client")],
+        "getsentry/sentry-javascript" => &[(SdkEcosystem::Npm, "@sentry/node"), (SdkEcosystem::Npm, "@sentry/browser")],
+        "getsentry/sentry-python" => &[(SdkEcosystem::PyPi, "sentry-sdk")],
+        "getsentry/sentry-rust" => &[(SdkEcosystem::Cargo, "sentry")],
+        "PagerDuty/pdpyras" => &[(SdkEcosystem::PyPi, "pdpyras")],
+        "MrRefactoring/jira.js" => &[(SdkEcosystem::Npm, "jira.js")],
+        _ => &[],
+    }
+}
+
 /// Looks up a built-in preset by slug (case-insensitive).
 pub fn find_preset(slug: &str) -> Option<&'static Preset> {
     PRESETS

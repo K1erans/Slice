@@ -18,6 +18,16 @@ pub struct TrackedIssue {
     pub body: String,
 }
 
+/// Per-issue linkage returned by [`ensure_batch_issues`] so each alert links to its own exact GitHub Issue.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssueLink {
+    pub change_ids: Vec<String>,
+    pub number: u64,
+    pub url: String,
+    pub closed: bool,
+    pub created: bool,
+}
+
 /// Outcome of ensuring an auto-filed issue for a batch of changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IssueOutcome {
@@ -89,13 +99,13 @@ pub struct BatchIssue<'a> {
     pub existing: &'a [TrackedIssue],
 }
 
-/// Files (or finds) one batched GitHub Issue for `req.changes` on `req.repo`. Never duplicates and never reopens
-/// a closed issue.
-pub fn ensure_batch_issue(
+/// Files (or finds) GitHub Issue(s) for `req.changes`, returning exact per-change linkages so covered changes
+/// link to their existing issues and uncovered changes link to the newly filed issue.
+pub fn ensure_batch_issues(
     github: &Github,
     token: &Token,
     req: &BatchIssue<'_>,
-) -> Result<IssueOutcome, String> {
+) -> Result<Vec<IssueLink>, String> {
     let BatchIssue {
         repo,
         api_name,
@@ -107,64 +117,57 @@ pub fn ensure_batch_issue(
     let bid = batch_id(api_id, changes);
     let marker = issue_marker(&bid);
     if let Some(found) = existing.iter().find(|i| i.body.contains(&marker)) {
-        if found.state == "closed" {
-            return Ok(IssueOutcome::ClosedByHuman {
-                number: found.number,
-            });
-        }
-        return Ok(IssueOutcome::AlreadyOpen {
+        return Ok(vec![IssueLink {
+            change_ids: changes.iter().map(|c| c.id.clone()).collect(),
             number: found.number,
             url: found.html_url.clone(),
-        });
+            closed: found.state == "closed",
+            created: false,
+        }]);
     }
 
-    // Filter out individual changes already tracked in any existing (open or closed) issue so a closed sibling
-    // never suppresses brand-new changes in the same batch.
-    let uncovered: Vec<ApiChange> = changes
-        .iter()
-        .filter(|c| {
-            let single = issue_marker(&c.id);
-            !existing.iter().any(|i| i.body.contains(&single))
-        })
-        .cloned()
-        .collect();
-    if uncovered.is_empty() {
-        let first_single = changes
-            .first()
-            .map(|c| issue_marker(&c.id))
-            .unwrap_or_default();
-        if let Some(found) = existing.iter().find(|i| i.body.contains(&first_single)) {
-            if found.state == "closed" {
-                return Ok(IssueOutcome::ClosedByHuman {
+    let mut links: Vec<IssueLink> = Vec::new();
+    let mut uncovered: Vec<ApiChange> = Vec::new();
+    for c in changes {
+        let single = issue_marker(&c.id);
+        if let Some(found) = existing.iter().find(|i| i.body.contains(&single)) {
+            if let Some(link) = links.iter_mut().find(|l| l.number == found.number) {
+                link.change_ids.push(c.id.clone());
+            } else {
+                links.push(IssueLink {
+                    change_ids: vec![c.id.clone()],
                     number: found.number,
+                    url: found.html_url.clone(),
+                    closed: found.state == "closed",
+                    created: false,
                 });
             }
-            return Ok(IssueOutcome::AlreadyOpen {
-                number: found.number,
-                url: found.html_url.clone(),
-            });
+        } else {
+            uncovered.push(c.clone());
         }
     }
-    let changes = uncovered.as_slice();
-    let bid = batch_id(api_id, changes);
-    let eff_marker = issue_marker(&bid);
-    if let Some(found) = existing.iter().find(|i| i.body.contains(&eff_marker)) {
-        if found.state == "closed" {
-            return Ok(IssueOutcome::ClosedByHuman {
-                number: found.number,
-            });
-        }
-        return Ok(IssueOutcome::AlreadyOpen {
-            number: found.number,
-            url: found.html_url.clone(),
-        });
+    if uncovered.is_empty() {
+        return Ok(links);
     }
 
-    let breaking = changes
+    let eff_bid = batch_id(api_id, &uncovered);
+    let eff_marker = issue_marker(&eff_bid);
+    if let Some(found) = existing.iter().find(|i| i.body.contains(&eff_marker)) {
+        links.push(IssueLink {
+            change_ids: uncovered.iter().map(|c| c.id.clone()).collect(),
+            number: found.number,
+            url: found.html_url.clone(),
+            closed: found.state == "closed",
+            created: false,
+        });
+        return Ok(links);
+    }
+
+    let breaking = uncovered
         .iter()
         .filter(|c| c.kind == ChangeKind::Breaking)
         .count();
-    let deprecations = changes
+    let deprecations = uncovered
         .iter()
         .filter(|c| c.kind == ChangeKind::Deprecation)
         .count();
@@ -175,10 +178,10 @@ pub fn ensure_batch_issue(
     } else if deprecations > 0 {
         format!("[API Bot] {api_name}: {deprecations} deprecation(s)")
     } else {
-        format!("[API Bot] {api_name}: {} update(s)", changes.len())
+        format!("[API Bot] {api_name}: {} update(s)", uncovered.len())
     };
 
-    let body = render_issue_body(&bid, api_name, changes, matches);
+    let body = render_issue_body(&eff_bid, api_name, &uncovered, matches);
     let reply = github
         .send(
             Auth::Token(token),
@@ -204,7 +207,43 @@ pub fn ensure_batch_issue(
         .as_str()
         .unwrap_or_default()
         .to_string();
-    Ok(IssueOutcome::Created { number, url })
+    links.push(IssueLink {
+        change_ids: uncovered.into_iter().map(|c| c.id).collect(),
+        number,
+        url,
+        closed: false,
+        created: true,
+    });
+    Ok(links)
+}
+
+/// Files (or finds) one batched GitHub Issue for `req.changes` on `req.repo`. Never duplicates and never reopens
+/// a closed issue.
+pub fn ensure_batch_issue(
+    github: &Github,
+    token: &Token,
+    req: &BatchIssue<'_>,
+) -> Result<IssueOutcome, String> {
+    let links = ensure_batch_issues(github, token, req)?;
+    if let Some(created) = links.iter().find(|l| l.created) {
+        return Ok(IssueOutcome::Created {
+            number: created.number,
+            url: created.url.clone(),
+        });
+    }
+    if let Some(first) = links.first() {
+        return Ok(if first.closed {
+            IssueOutcome::ClosedByHuman {
+                number: first.number,
+            }
+        } else {
+            IssueOutcome::AlreadyOpen {
+                number: first.number,
+                url: first.url.clone(),
+            }
+        });
+    }
+    Err("No changes provided for issue batch".into())
 }
 
 /// Checks if an open issue has a sunset date within 30 days or 7 days and posts one idempotent reminder comment +

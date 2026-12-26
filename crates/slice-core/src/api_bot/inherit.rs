@@ -87,8 +87,8 @@ pub fn resolve(
             (None, None, Vec::new())
         }
         RegistryFile::Loaded(reg) => (
-            Some(reg.poll_interval_hours),
-            Some(reg.auto_issue),
+            reg.poll_interval_hours,
+            reg.auto_issue,
             reg.apis
                 .iter()
                 .filter(|a| !a.disabled && repo_matches(&a.repos, short_name, repo_name))
@@ -107,8 +107,8 @@ pub fn resolve(
             (None, None, Vec::new())
         }
         RegistryFile::Loaded(reg) => (
-            Some(reg.poll_interval_hours),
-            Some(reg.auto_issue),
+            reg.poll_interval_hours,
+            reg.auto_issue,
             reg.apis.iter().collect(),
         ),
     };

@@ -33,6 +33,27 @@ pub fn candidates() -> Vec<Candidate> {
     SPEC.program.candidates()
 }
 
+#[cfg(feature = "embedded-api-app")]
+fn embedded(platform: Platform) -> Option<&'static [u8]> {
+    use super::servers::{Arch, Os};
+    match (platform.os, platform.arch) {
+        (Os::Linux, Arch::X86_64) => Some(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/target/api-app/linux-x86_64/slice-api"
+        ))),
+        (Os::Linux, Arch::Aarch64) => Some(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/target/api-app/linux-aarch64/slice-api"
+        ))),
+        (Os::MacOs, Arch::Aarch64) => Some(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/target/api-app/macos-aarch64/slice-api"
+        ))),
+        (Os::MacOs, Arch::X86_64) => None,
+    }
+}
+
+#[cfg(not(feature = "embedded-api-app"))]
 fn embedded(_: Platform) -> Option<&'static [u8]> {
     None
 }
@@ -97,14 +118,47 @@ pub fn confirm_drop(host: &Host, app: &AppName, api_id: &str) -> Result<()> {
         .map(drop)
 }
 
-pub fn secret_set(host: &Host, app: &AppName, name: &str, value: &Secret) -> Result<()> {
+pub fn secret_set(
+    host: &Host,
+    app: &AppName,
+    name: &str,
+    allowed_host: Option<&str>,
+    value: &Secret,
+) -> Result<()> {
     if !slice_core::api_bot::valid_auth_env(name) {
         return Err(format!(
             "Secret name `{name}` must use uppercase letters, digits, and `_`."
         ));
     }
+    let clean_host = allowed_host
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| {
+            h.split_once("://")
+                .map(|(_, rest)| rest)
+                .unwrap_or(h)
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        });
+    if let Some(ref h) = clean_host
+        && (h.is_empty()
+            || !h
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-_:".contains(c)))
+    {
+        return Err(format!("Invalid allowed host `{h}`."));
+    }
     let mut bytes = value.expose().as_bytes().to_vec();
-    let done = SPEC.run(host, &command(Script::Api(app, Api::SecretSet(name))), &bytes);
+    let done = SPEC.run(
+        host,
+        &command(Script::Api(
+            app,
+            Api::SecretSet(name, clean_host.as_deref()),
+        )),
+        &bytes,
+    );
     bytes.fill(0);
     let done = done?;
     match done.code {

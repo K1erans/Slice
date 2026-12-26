@@ -67,6 +67,11 @@ enum SetupEvent {
     Creating(String),
     Deploying,
     Done(SetUp, Box<Status>),
+    Unfinished {
+        app: SetUp,
+        error: String,
+        key_saved: bool,
+    },
     Failed(String),
 }
 
@@ -256,12 +261,18 @@ impl ApiApps {
         });
     }
 
-    pub fn secret_set(&mut self, app: &AppName, name: &str, value: String) {
+    pub fn secret_set(
+        &mut self,
+        app: &AppName,
+        name: &str,
+        allowed_host: Option<String>,
+        value: String,
+    ) {
         let name = name.trim().to_string();
         let secret = Secret::new(value);
         self.secret_notice = None;
         self.send_action(app, move |host, a| {
-            api_app::secret_set(&host, &a, &name, &secret)?;
+            api_app::secret_set(&host, &a, &name, allowed_host.as_deref(), &secret)?;
             Ok(Some(format!("Saved secret {name} on {}.", host.as_str())))
         });
     }
@@ -395,6 +406,25 @@ impl ApiApps {
                     );
                     if let Some(s) = &mut self.setup {
                         s.step = Step::Done { set_up, status: st };
+                    }
+                    drop_rx = true;
+                    changed = true;
+                }
+                SetupEvent::Unfinished {
+                    app: set_up,
+                    error,
+                    key_saved,
+                } => {
+                    // Remember the GitHub App that was created so the user can upgrade/finish or remove it.
+                    self.list.retain(|a| a.app != set_up.app);
+                    self.list.push(set_up.clone());
+                    let _ = self.save();
+                    if let Some(s) = &mut self.setup {
+                        s.step = Step::Unfinished {
+                            set_up,
+                            error,
+                            key_saved,
+                        };
                     }
                     drop_rx = true;
                     changed = true;
@@ -619,7 +649,21 @@ fn run_setup(
             let _ = tx.send(SetupEvent::Done(set_up, Box::new(status)));
         }
         Err(failed) => {
-            let _ = tx.send(SetupEvent::Failed(failed.error));
+            if let Some((app, app_id)) = failed.app {
+                let _ = tx.send(SetupEvent::Unfinished {
+                    app: SetUp {
+                        owner,
+                        app,
+                        app_id,
+                        host,
+                        replaced_by: None,
+                    },
+                    error: failed.error,
+                    key_saved: failed.key_saved,
+                });
+            } else {
+                let _ = tx.send(SetupEvent::Failed(failed.error));
+            }
         }
     }
 }

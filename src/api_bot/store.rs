@@ -48,6 +48,12 @@ pub struct PersistedState {
     pub seen_feeds: BTreeMap<String, HashSet<String>>,
     #[serde(default)]
     pub held_drops: BTreeMap<String, SuspiciousDrop>,
+    /// Held candidate snapshots for desktop-mode drops so confirming applies the diff immediately.
+    #[serde(default)]
+    pub held_drop_specs: BTreeMap<String, CanonicalSpec>,
+    /// Source keys explicitly confirmed for desktop-mode >50% drop bypass on the next diff.
+    #[serde(default)]
+    pub allow_drop_once: HashSet<String>,
     #[serde(default)]
     pub http_cache: BTreeMap<String, DesktopHttpCache>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

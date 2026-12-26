@@ -34,7 +34,11 @@ enum Command {
     Pause { target: PauseTarget, by: String },
     Resume { target: PauseTarget, by: String },
     Log(Option<String>),
-    SecretSet(String),
+    SecretSet {
+        name: String,
+        host: Option<String>,
+        repo: Option<String>,
+    },
     SecretList,
     ConfirmDrop(String),
     Export,
@@ -208,13 +212,19 @@ fn run_command(command: Command, config: config::Config) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::SecretSet(name) => {
+        Command::SecretSet { name, host, repo } => {
             let mut buf = String::new();
             std::io::stdin()
                 .take(16 * 1024)
                 .read_to_string(&mut buf)
                 .map_err(|e| format!("Can't read secret from stdin: {e}"))?;
-            secrets::set(&config.effective_secrets_path(), &name, &buf)?;
+            secrets::set_scoped(
+                &config.effective_secrets_path(),
+                &name,
+                &buf,
+                host.as_deref(),
+                repo.as_deref(),
+            )?;
             println!("Saved secret {name}");
             Ok(())
         }
@@ -261,7 +271,33 @@ fn parse(args: &[String]) -> Result<Command, String> {
             let (port, owner) = cli::parse_setup_args(rest, USAGE)?;
             Ok(Command::Setup { port, owner })
         }
-        ("secret", [sub, name]) if sub == "set" => Ok(Command::SecretSet(name.clone())),
+        ("secret", [sub, name, extra @ ..]) if sub == "set" => {
+            let mut host = None;
+            let mut repo = None;
+            let mut i = 0;
+            while i < extra.len() {
+                match extra[i].as_str() {
+                    "--host" if host.is_none() && i + 1 < extra.len() => {
+                        host = Some(extra[i + 1].clone());
+                        i += 1;
+                    }
+                    "--repo" if repo.is_none() && i + 1 < extra.len() => {
+                        if !valid_repo(&extra[i + 1]) {
+                            return Err(format!("invalid repo `{}`", extra[i + 1]));
+                        }
+                        repo = Some(extra[i + 1].clone());
+                        i += 1;
+                    }
+                    _ => return Err(USAGE.into()),
+                }
+                i += 1;
+            }
+            Ok(Command::SecretSet {
+                name: name.clone(),
+                host,
+                repo,
+            })
+        }
         ("secret", [sub]) if sub == "list" => Ok(Command::SecretList),
         ("confirm-drop", [id]) if slice_core::api_bot::manifest::valid_api_id(id) => {
             Ok(Command::ConfirmDrop(id.clone()))

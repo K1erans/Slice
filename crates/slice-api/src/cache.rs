@@ -8,6 +8,7 @@ use crate::fetch::fetch_github_file;
 use serde::{Deserialize, Serialize};
 use slice_app_kit::fs::{create_dir, replace};
 use slice_app_kit::github::{Auth, Github, Token};
+use slice_core::api_bot::SdkEcosystem;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +16,10 @@ use std::path::{Path, PathBuf};
 const MAX_CACHED_FILES: usize = 300;
 /// Maximum size of a single cached file (256 KiB).
 const MAX_BLOB_BYTES: u64 = 256 * 1024;
+
+fn default_true() -> bool {
+    true
+}
 
 /// Cached text files for one repository at a specific default-branch commit SHA.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,11 +29,16 @@ pub struct RepoTreeCache {
     pub head_sha: String,
     /// `(relative_path, utf8_content)`
     pub files: Vec<(String, String)>,
+    /// True only when all candidate source files fit within [`MAX_CACHED_FILES`] and every download succeeded.
+    /// When false, zero search hits must be classified as `NeedsCheck` rather than `NotUsedHere`.
+    #[serde(default = "default_true")]
+    pub complete: bool,
 }
 
 impl RepoTreeCache {
-    /// Extracts installed SDK versions (`package -> version`) from the cached manifests.
-    pub fn sdk_versions(&self) -> BTreeMap<String, String> {
+    /// Extracts installed SDK versions keyed by `(ecosystem, package)` so e.g. `stripe/stripe-go` is never
+    /// compared against npm `stripe` or Cargo `async-stripe`.
+    pub fn sdk_versions_by_ecosystem(&self) -> BTreeMap<(SdkEcosystem, String), String> {
         let mut out = BTreeMap::new();
         for (path, content) in &self.files {
             let file = path.rsplit('/').next().unwrap_or(path);
@@ -39,7 +49,7 @@ impl RepoTreeCache {
                     if let Some(map) = val.get(sec).and_then(|v| v.as_object()) {
                         for (k, v) in map {
                             if let Some(s) = v.as_str() {
-                                out.insert(k.clone(), s.to_string());
+                                out.insert((SdkEcosystem::Npm, k.clone()), s.to_string());
                             }
                         }
                     }
@@ -57,12 +67,12 @@ impl RepoTreeCache {
                         if let Some(rest) = v.strip_prefix('"')
                             && let Some(ver) = rest.split('"').next()
                         {
-                            out.insert(k.trim().to_string(), ver.to_string());
+                            out.insert((SdkEcosystem::Cargo, k.trim().to_string()), ver.to_string());
                         } else if let Some(idx) = v.find("version")
                             && let Some(after) = v[idx + "version".len()..].split_once('"').map(|(_, r)| r)
                             && let Some(ver) = after.split('"').next()
                         {
-                            out.insert(k.trim().to_string(), ver.to_string());
+                            out.insert((SdkEcosystem::Cargo, k.trim().to_string()), ver.to_string());
                         }
                     }
                 }
@@ -74,7 +84,8 @@ impl RepoTreeCache {
                             let pkg = pkg.trim().split('[').next().unwrap_or("").trim();
                             let ver = ver.trim().split([',', ';', ' ']).next().unwrap_or("").trim();
                             if !pkg.is_empty() && !ver.is_empty() {
-                                out.entry(pkg.to_string()).or_insert_with(|| ver.to_string());
+                                out.entry((SdkEcosystem::PyPi, pkg.to_string()))
+                                    .or_insert_with(|| ver.to_string());
                             }
                             break;
                         }
@@ -84,13 +95,35 @@ impl RepoTreeCache {
                 for line in content.lines() {
                     let parts: Vec<&str> = line.split_whitespace().collect();
                     if parts.len() >= 2 && parts[0].contains('.') && parts[1].starts_with('v') {
-                        out.insert(parts[0].to_string(), parts[1].to_string());
+                        // Normalize Go major module suffix (`/v79`) so `github.com/stripe/stripe-go/v79` matches
+                        // `github.com/stripe/stripe-go`.
+                        let base = strip_go_major_suffix(parts[0]).to_string();
+                        out.insert((SdkEcosystem::Go, base), parts[1].to_string());
                     }
                 }
             }
         }
         out
     }
+
+    /// Flat `package -> version` view across all ecosystems.
+    pub fn sdk_versions(&self) -> BTreeMap<String, String> {
+        self.sdk_versions_by_ecosystem()
+            .into_iter()
+            .map(|((_, pkg), ver)| (pkg, ver))
+            .collect()
+    }
+}
+
+fn strip_go_major_suffix(module: &str) -> &str {
+    if let Some((prefix, last)) = module.rsplit_once('/')
+        && let Some(digits) = last.strip_prefix('v')
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+    {
+        return prefix;
+    }
+    module
 }
 
 /// Loads the cached tree for `repo` if its stored `head_sha` matches the live default-branch SHA; otherwise refreshes
@@ -138,6 +171,8 @@ pub fn sync_repo_tree(
         .map_err(|e| format!("Can't read git tree for {repo}@{head_sha}: {e}"))?;
 
     let mut files = Vec::new();
+    let mut truncated = tree_reply.body["truncated"].as_bool().unwrap_or(false);
+    let mut fetch_failed = false;
     if let Some(entries) = tree_reply.body["tree"].as_array() {
         // Two-pass selection: ALWAYS cache manifests/lockfiles first so large alphabetical trees never hide
         // `package.json` or `pyproject.toml` behind 300 files under `app/` or `crates/`.
@@ -149,6 +184,9 @@ pub fn sync_repo_tree(
             }
             let size = entry["size"].as_u64().unwrap_or(0);
             if size == 0 || size > MAX_BLOB_BYTES {
+                if size > MAX_BLOB_BYTES {
+                    truncated = true;
+                }
                 continue;
             }
             let Some(rel) = entry["path"].as_str() else {
@@ -160,25 +198,34 @@ pub fn sync_repo_tree(
                 sources.push(rel);
             }
         }
+        if sources.len() > MAX_CACHED_FILES {
+            truncated = true;
+        }
         for rel in manifests.into_iter().chain(sources.into_iter().take(MAX_CACHED_FILES)) {
-            if let Ok(Some((text, _))) = fetch_github_file(github, token, repo, rel, Some(&head_sha))
-            {
-                files.push((rel.to_string(), text));
+            match fetch_github_file(github, token, repo, rel, Some(&head_sha)) {
+                Ok(Some((text, _))) => files.push((rel.to_string(), text)),
+                Ok(None) => {}
+                Err(_) => fetch_failed = true,
             }
         }
     }
 
+    let complete = !truncated && !fetch_failed;
     let cache = RepoTreeCache {
         repo: repo.to_string(),
         default_branch,
         head_sha,
         files,
+        complete,
     };
-    let trees_dir = state_dir.join("trees");
-    if create_dir(&trees_dir).is_ok()
-        && let Ok(bytes) = serde_json::to_vec(&cache)
-    {
-        let _ = replace(&path, &bytes);
+    // Only persist when every selected blob downloaded cleanly so transient network failures retry on the next pass.
+    if !fetch_failed {
+        let trees_dir = state_dir.join("trees");
+        if create_dir(&trees_dir).is_ok()
+            && let Ok(bytes) = serde_json::to_vec(&cache)
+        {
+            let _ = replace(&path, &bytes);
+        }
     }
     Ok(cache)
 }
@@ -228,6 +275,7 @@ mod tests {
             repo: "acme/mono".into(),
             default_branch: "main".into(),
             head_sha: "abc".into(),
+            complete: true,
             files: vec![
                 (
                     "apps/web/package.json".into(),

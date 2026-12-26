@@ -151,7 +151,7 @@ pub enum Api<'a> {
     ConfirmDrop(&'a str),
     Log(Option<&'a RepoName>, usize),
     Export,
-    SecretSet(&'a str),
+    SecretSet(&'a str, Option<&'a str>),
     SecretList,
     PollOnce,
 }
@@ -285,9 +285,19 @@ fn api_command(app: &AppName, what: Api) -> String {
             "o=$(./slice-api --app {app} log) || exit $?; printf %s \"$o\" | tail -n {limit}"
         ),
         Api::Export => format!("./slice-api --app {app} export"),
-        Api::SecretSet(name) => {
+        Api::SecretSet(name, host) => {
             assert!(slice_core::api_bot::valid_auth_env(name));
-            format!("./slice-api --app {app} secret set {name}")
+            match host {
+                Some(h) => {
+                    assert!(
+                        !h.is_empty()
+                            && h.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || ".-_:".contains(c))
+                    );
+                    format!("./slice-api --app {app} secret set {name} --host {h}")
+                }
+                None => format!("./slice-api --app {app} secret set {name}"),
+            }
         }
         Api::SecretList => format!("./slice-api --app {app} secret list"),
         Api::PollOnce => format!("./slice-api --app {app} poll-once"),

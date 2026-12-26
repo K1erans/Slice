@@ -4,8 +4,8 @@
 use rune::{El, TextEdit, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Field, Kit, TextInput};
 use slice_core::api_bot::{
-    ApiEntry, ApiSource, GitSpec, PRESETS, ResolvedApi, manifest::valid_api_id, safe_spec_url,
-    valid_auth_env,
+    ApiEntry, ApiRegistry, ApiSource, GitSpec, NotifyLevel, PRESETS, ResolvedApi,
+    manifest::valid_api_id, parse_registry, safe_spec_url, to_yaml, valid_auth_env,
 };
 
 use super::primary_btn;
@@ -26,6 +26,9 @@ pub struct ApiEditor {
     pub sdk_repo: TextEdit,
     pub git_spec_repo: TextEdit,
     pub git_spec_path: TextEdit,
+    pub git_spec_ref: Option<String>,
+    pub extra_sources: Vec<ApiSource>,
+    pub preserved_notify: Option<NotifyLevel>,
     pub auth_env: TextEdit,
     pub auto_issue: bool,
 }
@@ -44,6 +47,9 @@ impl ApiEditor {
             sdk_repo: TextEdit::default(),
             git_spec_repo: TextEdit::default(),
             git_spec_path: TextEdit::default(),
+            git_spec_ref: None,
+            extra_sources: Vec::new(),
+            preserved_notify: None,
             auth_env: TextEdit::default(),
             auto_issue: true,
         }
@@ -55,6 +61,7 @@ impl ApiEditor {
         ed.id = TextEdit::new(&api.id);
         ed.name = TextEdit::new(&api.name);
         ed.preset = api.preset.clone();
+        ed.preserved_notify = Some(api.notify);
         if let Some(p) = &api.pin {
             ed.pin = TextEdit::new(p);
         }
@@ -81,8 +88,9 @@ impl ApiEditor {
                         ed.git_spec_repo = TextEdit::new(r);
                     }
                     ed.git_spec_path = TextEdit::new(&gs.path);
+                    ed.git_spec_ref = gs.git_ref.clone();
                 }
-                _ => {}
+                other => ed.extra_sources.push(other.clone()),
             }
         }
         ed
@@ -124,8 +132,13 @@ impl ApiEditor {
             sources.push(ApiSource::GitSpec(GitSpec {
                 repo: (!gs_repo.is_empty()).then(|| gs_repo.to_string()),
                 path: gs_path.to_string(),
-                git_ref: None,
+                git_ref: self.git_spec_ref.clone(),
             }));
+        }
+        for extra in &self.extra_sources {
+            if !sources.contains(extra) {
+                sources.push(extra.clone());
+            }
         }
         if self.preset.is_none() && sources.is_empty() {
             return Err("Pick a preset or enter at least one change source (OpenAPI, RSS, GitHub Releases, or git_spec).".into());
@@ -140,19 +153,27 @@ impl ApiEditor {
             .collect();
         let name = self.name.text.trim();
         let pin = self.pin.text.trim();
-        Ok(ApiEntry {
+        let entry = ApiEntry {
             id,
             name: (!name.is_empty()).then(|| name.to_string()),
             preset: self.preset.clone(),
             pin: (!pin.is_empty()).then(|| pin.to_string()),
             scope,
-            notify: None,
+            notify: self.preserved_notify,
             auto_issue: Some(self.auto_issue),
             disabled: false,
             repos: vec![],
             sources,
             auth_env: (!auth_env.is_empty()).then(|| auth_env.to_string()),
-        })
+        };
+        // Round-trip through the exact manifest parser so invalid globs, bad sdk_repo names, or unsafe URLs can
+        // never corrupt local apis.yml on reload.
+        let yaml = to_yaml(&ApiRegistry {
+            apis: vec![entry.clone()],
+            ..Default::default()
+        });
+        parse_registry(&yaml).map_err(|e| e.message)?;
+        Ok(entry)
     }
 }
 

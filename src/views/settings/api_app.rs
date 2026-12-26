@@ -23,6 +23,7 @@ pub struct ApiAppUi {
     pub owner: TextEdit,
     pub host: TextEdit,
     pub secret_name: TextEdit,
+    pub secret_host: TextEdit,
     pub secret_value: TextEdit,
     pub confirm_remove: Option<AppName>,
 }
@@ -201,6 +202,20 @@ pub fn view(s: &State, k: &Kit) -> El {
                         )
                         .child(
                             Field::new()
+                                .label("Allowed host (recommended)")
+                                .control(
+                                    TextInput::new(&ui_state.secret_host)
+                                        .placeholder("docs.partner.example")
+                                        .width(None)
+                                        .on_edit(|s: &mut State| &mut s.settings_ui.api_app.secret_host)
+                                        .build(k),
+                                )
+                                .build(k)
+                                .grow(1.0)
+                                .min_w(160.0),
+                        )
+                        .child(
+                            Field::new()
                                 .label("Secret value")
                                 .control(
                                     TextInput::new(&ui_state.secret_value)
@@ -225,9 +240,11 @@ pub fn view(s: &State, k: &Kit) -> El {
                                 .disabled(!can_save)
                                 .on_press(move |s: &mut State| {
                                     let name = s.settings_ui.api_app.secret_name.text.trim().to_string();
+                                    let allowed = s.settings_ui.api_app.secret_host.text.trim().to_string();
+                                    let allowed = (!allowed.is_empty()).then_some(allowed);
                                     let val = s.settings_ui.api_app.secret_value.text.trim().to_string();
                                     s.settings_ui.api_app.secret_value.clear();
-                                    s.api_apps.secret_set(&app_name, &name, val);
+                                    s.api_apps.secret_set(&app_name, &name, allowed, val);
                                 })
                                 .build(k),
                         )
@@ -377,7 +394,9 @@ pub fn view(s: &State, k: &Kit) -> El {
                             .build(k),
                     )
             }
-            Step::Failed(err) | Step::Unfinished { error: err, .. } => row()
+            Step::Failed(err)
+            | Step::Unfinished { error: err, .. }
+            | Step::Unchecked { error: err, .. } => row()
                 .gap(8.0)
                 .center_y()
                 .child(text(err).font(ty::META).color(m.danger).wrap().grow(1.0).min_w(0.0))

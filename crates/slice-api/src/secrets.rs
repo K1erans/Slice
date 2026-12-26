@@ -1,13 +1,30 @@
-//! Private `secrets.env` storage (mode `0600`) for `auth_env` tokens on the server.
+//! Private `secrets.env` storage (mode `0600`) and optional host/repo scopes (`secrets-scope.json`, mode `0600`)
+//! for `auth_env` tokens on the server.
 //!
-//! Secret values never appear in logs, error messages, or command-line arguments: `slice-api secret set <NAME>`
-//! reads the token from stdin and atomically rewrites `secrets.env` with mode `0600`.
+//! Secret values never appear in logs, error messages, or command-line arguments: `slice-api secret set <NAME>
+//! [--host <host>] [--repo <owner/name>]` reads the token from stdin and atomically rewrites `secrets.env` under
+//! an advisory `secrets.lock`.
 
+use serde::{Deserialize, Serialize};
 use slice_app_kit::fs::{create_dir, read_private, replace};
 use slice_core::api_bot::valid_auth_env;
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Optional host and repository allowlist bound to a server secret so an untrusted repository manifest can never
+/// redirect another API's secret to an attacker-controlled host.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+}
+
+fn scope_path(path: &Path) -> PathBuf {
+    path.with_extension("scopes.json")
+}
 
 /// Loads all `NAME=VALUE` pairs from `path` (checking mode `0600`). Missing file -> empty map.
 pub fn load(path: &Path) -> Result<BTreeMap<String, String>, String> {
@@ -31,6 +48,18 @@ pub fn load(path: &Path) -> Result<BTreeMap<String, String>, String> {
     Ok(map)
 }
 
+/// Loads optional host/repo scopes associated with secrets stored at `path`.
+pub fn load_scopes(path: &Path) -> BTreeMap<String, SecretScope> {
+    let sp = scope_path(path);
+    if !sp.exists() {
+        return BTreeMap::new();
+    }
+    read_private(&sp)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
 /// Dedicated advisory lock for `secrets.env` so concurrent `secret set` calls never lose updates.
 fn lock_secrets(path: &Path) -> Result<std::fs::File, String> {
     if let Some(parent) = path.parent() {
@@ -50,8 +79,20 @@ fn lock_secrets(path: &Path) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-/// Sets `name` to `value` in `path` (mode `0600`). Refuses invalid env names or empty/multiline values.
+/// Sets `name` to `value` in `path` (mode `0600`) without an explicit host/repo scope (org-manifest only).
 pub fn set(path: &Path, name: &str, value: &str) -> Result<(), String> {
+    set_scoped(path, name, value, None, None)
+}
+
+/// Sets `name` to `value` in `path` (mode `0600`), optionally binding it to an allowed `host` (e.g.
+/// `docs.partner.com` or `127.0.0.1:8080`) and/or `repo` (`owner/name`).
+pub fn set_scoped(
+    path: &Path,
+    name: &str,
+    value: &str,
+    host: Option<&str>,
+    repo: Option<&str>,
+) -> Result<(), String> {
     let name = name.trim();
     if !valid_auth_env(name) {
         return Err(format!(
@@ -62,6 +103,24 @@ pub fn set(path: &Path, name: &str, value: &str) -> Result<(), String> {
     if value.is_empty() || value.contains(['\n', '\r']) {
         return Err(format!("Secret value for {name} must be a single non-empty line."));
     }
+    let clean_host = host
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| {
+            h.split_once("://")
+                .map(|(_, rest)| rest)
+                .unwrap_or(h)
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        })
+        .filter(|h| !h.is_empty());
+    let clean_repo = repo
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(str::to_string);
+
     let _lock = lock_secrets(path)?;
     let mut map = load(path)?;
     map.insert(name.to_string(), value.to_string());
@@ -72,9 +131,25 @@ pub fn set(path: &Path, name: &str, value: &str) -> Result<(), String> {
         text.push_str(v);
         text.push('\n');
     }
-    replace(path, text.as_bytes()).map_err(|e: io::Error| {
-        format!("Can't write secrets file {}: {e}", path.display())
-    })
+    replace(path, text.as_bytes())
+        .map_err(|e: io::Error| format!("Can't write secrets file {}: {e}", path.display()))?;
+
+    let mut scopes = load_scopes(path);
+    if clean_host.is_some() || clean_repo.is_some() {
+        scopes.insert(
+            name.to_string(),
+            SecretScope {
+                host: clean_host,
+                repo: clean_repo,
+            },
+        );
+    } else {
+        scopes.remove(name);
+    }
+    let sp = scope_path(path);
+    let scope_bytes = serde_json::to_vec(&scopes).map_err(|e| e.to_string())?;
+    replace(&sp, &scope_bytes)
+        .map_err(|e: io::Error| format!("Can't write secret scopes {}: {e}", sp.display()))
 }
 
 /// Lists configured secret names (never their values).
@@ -93,7 +168,14 @@ mod tests {
         let path = dir.path().join("secrets.env");
         assert!(list(&path).unwrap().is_empty());
 
-        set(&path, "ACME_DOCS_TOKEN", "s3cret-value\n").unwrap();
+        set_scoped(
+            &path,
+            "ACME_DOCS_TOKEN",
+            "s3cret-value\n",
+            Some("https://docs.acme.example/openapi.yaml"),
+            Some("acme/billing"),
+        )
+        .unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -102,6 +184,14 @@ mod tests {
         assert_eq!(
             load(&path).unwrap().get("ACME_DOCS_TOKEN").map(String::as_str),
             Some("s3cret-value")
+        );
+        let scopes = load_scopes(&path);
+        assert_eq!(
+            scopes.get("ACME_DOCS_TOKEN"),
+            Some(&SecretScope {
+                host: Some("docs.acme.example".into()),
+                repo: Some("acme/billing".into()),
+            })
         );
 
         assert!(set(&path, "bad-name", "x").is_err());

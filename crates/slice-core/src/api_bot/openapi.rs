@@ -23,6 +23,9 @@ pub struct CanonicalSpec {
     pub security_schemes: BTreeMap<String, String>,
 }
 
+/// One security requirement group (`scheme -> required scopes`), combined with AND within the map.
+pub type SecurityGroup = BTreeMap<String, BTreeSet<String>>;
+
 /// One canonical HTTP operation.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operation {
@@ -35,12 +38,15 @@ pub struct Operation {
     pub sunset: Option<String>,
     /// `in:name` -> parameter shape.
     pub params: BTreeMap<String, Param>,
+    /// Whether the request body itself is marked `required: true`.
+    #[serde(default)]
+    pub request_body_required: bool,
     /// Request body content types -> canonical property map.
     pub request_bodies: BTreeMap<String, BTreeMap<String, Field>>,
     /// Status code -> response property map (flattened across JSON/primary media type).
     pub responses: BTreeMap<String, BTreeMap<String, Field>>,
-    /// Required security scheme names for this operation.
-    pub security: BTreeSet<String>,
+    /// Accepted security requirement alternatives (OR across set, AND within each map).
+    pub security: BTreeSet<SecurityGroup>,
 }
 
 /// One canonical query/header/path/cookie parameter.
@@ -53,8 +59,8 @@ pub struct Param {
     pub field_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub enum_values: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enum_values: Option<BTreeSet<String>>,
 }
 
 /// One canonical request or response object property.
@@ -66,8 +72,8 @@ pub struct Field {
     pub field_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub enum_values: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enum_values: Option<BTreeSet<String>>,
 }
 
 /// Result of diffing two [`CanonicalSpec`] snapshots.
@@ -178,9 +184,14 @@ pub fn parse_openapi(raw: &str) -> Result<CanonicalSpec, String> {
             }
 
             let mut request_bodies = BTreeMap::new();
+            let mut request_body_required = false;
             // OpenAPI 3.x requestBody
             if let Some(rb_raw) = op_obj.get("requestBody") {
                 let rb = resolve_ref(&doc, rb_raw, 0);
+                request_body_required = rb
+                    .get("required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 if let Some(content) = rb.get("content").and_then(Value::as_object) {
                     for (media, media_obj) in content {
                         if let Some(schema) = media_obj.get("schema") {
@@ -190,16 +201,23 @@ pub fn parse_openapi(raw: &str) -> Result<CanonicalSpec, String> {
                     }
                 }
             }
-            // Swagger 2.0 body parameter
-            if let Some(raw_params) = op_obj.get("parameters").and_then(Value::as_array) {
-                for raw_p in raw_params {
-                    let p = resolve_ref(&doc, raw_p, 0);
-                    if p.get("in").and_then(Value::as_str) == Some("body")
-                        && let Some(schema) = p.get("schema")
-                    {
-                        let fields = extract_object_fields(&doc, schema, 0);
-                        request_bodies.insert("application/json".into(), fields);
+            // Swagger 2.0 body parameter (path or operation level)
+            for raw_p in path_params.iter().chain(
+                op_obj
+                    .get("parameters")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            ) {
+                let p = resolve_ref(&doc, raw_p, 0);
+                if p.get("in").and_then(Value::as_str) == Some("body")
+                    && let Some(schema) = p.get("schema")
+                {
+                    if p.get("required").and_then(Value::as_bool).unwrap_or(false) {
+                        request_body_required = true;
                     }
+                    let fields = extract_object_fields(&doc, schema, 0);
+                    request_bodies.insert("application/json".into(), fields);
                 }
             }
 
@@ -251,6 +269,7 @@ pub fn parse_openapi(raw: &str) -> Result<CanonicalSpec, String> {
                         .unwrap_or(false),
                     sunset,
                     params,
+                    request_body_required,
                     request_bodies,
                     responses,
                     security,
@@ -412,30 +431,50 @@ pub fn diff_openapi(
                             new_p.field_type.clone(),
                         );
                     }
-                    if old_p.enum_values.is_empty() && !new_p.enum_values.is_empty() {
+                    if new_p.format.is_some() && new_p.format != old_p.format {
                         ctx.push_op(
                             new_op,
                             Some(&new_p.name),
                             ChangeKind::Breaking,
-                            format!("param:{op_key}:{p_key}:enum:restricted"),
-                            format!("Parameter `{}` on `{op_key}` is now restricted to an enum", new_p.name),
-                            "unrestricted",
-                            format!("enum {:?}", new_p.enum_values),
+                            format!("param:{op_key}:{p_key}:format"),
+                            format!(
+                                "Parameter `{}` on `{op_key}` changed format from {:?} to {:?}",
+                                new_p.name, old_p.format, new_p.format
+                            ),
+                            format!("{:?}", old_p.format),
+                            format!("{:?}", new_p.format),
                         );
                     }
-                    for removed_val in old_p.enum_values.difference(&new_p.enum_values) {
-                        ctx.push_op(
+                    match (&old_p.enum_values, &new_p.enum_values) {
+                        (None, Some(new_vals)) => ctx.push_op(
                             new_op,
-                            Some(removed_val),
+                            Some(&new_p.name),
                             ChangeKind::Breaking,
-                            format!("param:{op_key}:{p_key}:enum:{removed_val}"),
+                            format!("param:{op_key}:{p_key}:enum:restricted"),
                             format!(
-                                "Enum value `{removed_val}` removed from parameter `{}` on `{op_key}`",
+                                "Parameter `{}` on `{op_key}` is now restricted to an enum",
                                 new_p.name
                             ),
-                            format!("enum includes `{removed_val}`"),
-                            "enum value removed",
-                        );
+                            "unrestricted",
+                            format!("enum {new_vals:?}"),
+                        ),
+                        (Some(old_vals), Some(new_vals)) => {
+                            for removed_val in old_vals.difference(new_vals) {
+                                ctx.push_op(
+                                    new_op,
+                                    Some(removed_val),
+                                    ChangeKind::Breaking,
+                                    format!("param:{op_key}:{p_key}:enum:{removed_val}"),
+                                    format!(
+                                        "Enum value `{removed_val}` removed from parameter `{}` on `{op_key}`",
+                                        new_p.name
+                                    ),
+                                    format!("enum includes `{removed_val}`"),
+                                    "enum value removed",
+                                );
+                            }
+                        }
+                        _ => {}
                     }
                     if !old_p.deprecated && new_p.deprecated {
                         ctx.push_op(
@@ -465,7 +504,18 @@ pub fn diff_openapi(
             }
         }
 
-        // Request body media types & fields
+        // Request body requirement & media types / fields
+        if !old_op.request_body_required && new_op.request_body_required {
+            ctx.push_op(
+                new_op,
+                None,
+                ChangeKind::Breaking,
+                format!("reqbody:{op_key}:required"),
+                format!("Request body on `{op_key}` became required"),
+                "required: false",
+                "required: true",
+            );
+        }
         for (media, old_fields) in &old_op.request_bodies {
             let Some(new_fields) = new_op.request_bodies.get(media) else {
                 ctx.push_op(
@@ -480,6 +530,23 @@ pub fn diff_openapi(
                 continue;
             };
             diff_request_fields(&mut ctx, new_op, media, old_fields, new_fields);
+        }
+        if old_op.request_bodies.is_empty() && !new_op.request_bodies.is_empty() {
+            for (media, new_fields) in &new_op.request_bodies {
+                for (name, f) in new_fields {
+                    if f.required {
+                        ctx.push_op(
+                            new_op,
+                            Some(name),
+                            ChangeKind::Breaking,
+                            format!("req:{op_key}:{media}:{name}:req_added"),
+                            format!("Required request field `{name}` added to `{op_key}`"),
+                            "absent",
+                            format!("required {name}: {}", f.field_type),
+                        );
+                    }
+                }
+            }
         }
 
         // Response status codes & fields
@@ -501,8 +568,8 @@ pub fn diff_openapi(
             diff_response_fields(&mut ctx, new_op, status, old_fields, new_fields);
         }
 
-        // Operation security changed (either new requirement added or accepted auth alternative removed)
-        if !new_op.security.is_empty() && new_op.security != old_op.security {
+        // Operation security tightened (new required auth, removed alternative, combined requirement, or scope change)
+        if security_narrowed(&old_op.security, &new_op.security) {
             ctx.push_op(
                 new_op,
                 None,
@@ -638,27 +705,46 @@ fn diff_request_fields(
                         new_f.field_type.clone(),
                     );
                 }
-                if old_f.enum_values.is_empty() && !new_f.enum_values.is_empty() {
+                if new_f.format.is_some() && new_f.format != old_f.format {
                     ctx.push_op(
+                        op,
+                        Some(name),
+                        ChangeKind::Breaking,
+                        format!("req:{op_key}:{media}:{name}:format"),
+                        format!(
+                            "Request field `{name}` on `{op_key}` changed format from {:?} to {:?}",
+                            old_f.format, new_f.format
+                        ),
+                        format!("{:?}", old_f.format),
+                        format!("{:?}", new_f.format),
+                    );
+                }
+                match (&old_f.enum_values, &new_f.enum_values) {
+                    (None, Some(new_vals)) => ctx.push_op(
                         op,
                         Some(name),
                         ChangeKind::Breaking,
                         format!("req:{op_key}:{media}:{name}:enum:restricted"),
                         format!("Request field `{name}` on `{op_key}` is now restricted to an enum"),
                         "unrestricted",
-                        format!("enum {:?}", new_f.enum_values),
-                    );
-                }
-                for removed_val in old_f.enum_values.difference(&new_f.enum_values) {
-                    ctx.push_op(
-                        op,
-                        Some(removed_val),
-                        ChangeKind::Breaking,
-                        format!("req:{op_key}:{media}:{name}:enum:{removed_val}"),
-                        format!("Enum value `{removed_val}` removed from request field `{name}` on `{op_key}`"),
-                        format!("enum includes `{removed_val}`"),
-                        "enum value removed",
-                    );
+                        format!("enum {new_vals:?}"),
+                    ),
+                    (Some(old_vals), Some(new_vals)) => {
+                        for removed_val in old_vals.difference(new_vals) {
+                            ctx.push_op(
+                                op,
+                                Some(removed_val),
+                                ChangeKind::Breaking,
+                                format!("req:{op_key}:{media}:{name}:enum:{removed_val}"),
+                                format!(
+                                    "Enum value `{removed_val}` removed from request field `{name}` on `{op_key}`"
+                                ),
+                                format!("enum includes `{removed_val}`"),
+                                "enum value removed",
+                            );
+                        }
+                    }
+                    _ => {}
                 }
                 if !old_f.deprecated && new_f.deprecated {
                     ctx.push_op(
@@ -864,34 +950,41 @@ fn extract_object_fields_inner(
     {
         all_required.insert(req.to_string());
     }
+    if let Some(items_raw) = obj.get("items") {
+        let item_prop = resolve_ref(doc, items_raw, 0);
+        fields.insert("[]".into(), field_from_schema(item_prop, false));
+        let (child_fields, _) =
+            extract_object_fields_inner(doc, items_raw, depth + 1, visits, visiting);
+        for (ck, cv) in child_fields {
+            fields.insert(format!("[].{ck}"), cv);
+        }
+    }
     if let Some(props) = obj.get("properties").and_then(Value::as_object) {
         for (name, prop_raw) in props {
             let prop = resolve_ref(doc, prop_raw, 0);
-            let nullable = prop
-                .get("nullable")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || prop
-                    .get("type")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("null")));
             fields.insert(
                 name.clone(),
-                Field {
-                    required: all_required.contains(name.as_str()),
-                    nullable,
-                    deprecated: prop
-                        .get("deprecated")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    field_type: schema_type(prop),
-                    format: prop
-                        .get("format")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                    enum_values: extract_enum(prop),
-                },
+                field_from_schema(prop, all_required.contains(name.as_str())),
             );
+            // Flatten nested object properties (`customer.id`) and array item schemas (`items[]`, `items[].id`).
+            if prop.get("properties").is_some() || prop.get("allOf").is_some() {
+                let (child_fields, _) =
+                    extract_object_fields_inner(doc, prop_raw, depth + 1, visits, visiting);
+                for (ck, cv) in child_fields {
+                    fields.insert(format!("{name}.{ck}"), cv);
+                }
+            }
+            if let Some(items_raw) = prop.get("items") {
+                let item_prop = resolve_ref(doc, items_raw, 0);
+                fields.insert(format!("{name}[]"), field_from_schema(item_prop, false));
+                if item_prop.get("properties").is_some() || item_prop.get("allOf").is_some() {
+                    let (child_fields, _) =
+                        extract_object_fields_inner(doc, items_raw, depth + 1, visits, visiting);
+                    for (ck, cv) in child_fields {
+                        fields.insert(format!("{name}[].{ck}"), cv);
+                    }
+                }
+            }
         }
     }
     for req in &all_required {
@@ -903,6 +996,49 @@ fn extract_object_fields_inner(
         visiting.remove(&ptr);
     }
     (fields, all_required)
+}
+
+fn field_from_schema(prop: &Value, required: bool) -> Field {
+    let nullable = prop
+        .get("nullable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || prop
+            .get("type")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("null")));
+    Field {
+        required,
+        nullable,
+        deprecated: prop
+            .get("deprecated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        field_type: schema_type(prop),
+        format: prop
+            .get("format")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        enum_values: extract_enum(prop),
+    }
+}
+
+fn security_narrowed(old: &BTreeSet<SecurityGroup>, new: &BTreeSet<SecurityGroup>) -> bool {
+    if new.is_empty() {
+        return false;
+    }
+    if old.is_empty() {
+        return true;
+    }
+    old.iter().any(|old_group| {
+        !new.iter().any(|new_group| {
+            new_group.iter().all(|(scheme, new_scopes)| {
+                old_group
+                    .get(scheme)
+                    .is_some_and(|old_scopes| new_scopes.is_subset(old_scopes))
+            })
+        })
+    })
 }
 
 fn schema_type(schema: &Value) -> String {
@@ -926,25 +1062,37 @@ fn schema_type(schema: &Value) -> String {
     }
 }
 
-fn extract_enum(schema: &Value) -> BTreeSet<String> {
-    schema
-        .get("enum")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|v| match v {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        })
-        .collect()
+fn extract_enum(schema: &Value) -> Option<BTreeSet<String>> {
+    let arr = schema.get("enum")?.as_array()?;
+    Some(
+        arr.iter()
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .collect(),
+    )
 }
 
-fn extract_security(val: Option<&Value>) -> BTreeSet<String> {
+fn extract_security(val: Option<&Value>) -> BTreeSet<SecurityGroup> {
     val.and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_object)
-        .flat_map(|obj| obj.keys().cloned())
+        .map(|obj| {
+            obj.iter()
+                .map(|(scheme, scopes)| {
+                    let set: BTreeSet<String> = scopes
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    (scheme.clone(), set)
+                })
+                .collect()
+        })
         .collect()
 }
 
@@ -1233,5 +1381,128 @@ paths:
         assert!(summaries.iter().any(|s| s.contains("currency") && s.contains("enum")), "{summaries:?}");
         assert!(summaries.iter().any(|s| s.contains("trace_id") && s.contains("removed")), "{summaries:?}");
         assert!(summaries.iter().any(|s| s.contains("Auth requirements changed")), "{summaries:?}");
+    }
+
+    #[test]
+    fn detects_nested_array_required_body_format_scope_and_ignores_relaxed_enum() {
+        let old = parse_openapi(
+            r##"{
+              "openapi": "3.0.3",
+              "paths": {
+                "/v1/orders": {
+                  "post": {
+                    "security": [{ "oauth2": ["read"] }],
+                    "requestBody": {
+                      "required": false,
+                      "content": {
+                        "application/json": {
+                          "schema": {
+                            "type": "object",
+                            "properties": {
+                              "code": { "type": "string", "enum": ["a", "b"] },
+                              "ref_id": { "type": "string" },
+                              "customer": {
+                                "type": "object",
+                                "properties": { "id": { "type": "string" } }
+                              },
+                              "items": {
+                                "type": "array",
+                                "items": { "type": "integer" }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "responses": {
+                      "200": {
+                        "content": {
+                          "application/json": {
+                            "schema": {
+                              "type": "object",
+                              "properties": {
+                                "customer": {
+                                  "type": "object",
+                                  "properties": { "id": { "type": "string" } }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }"##,
+        )
+        .unwrap();
+        let new = parse_openapi(
+            r##"{
+              "openapi": "3.0.3",
+              "paths": {
+                "/v1/orders": {
+                  "post": {
+                    "security": [{ "oauth2": ["write"] }],
+                    "requestBody": {
+                      "required": true,
+                      "content": {
+                        "application/json": {
+                          "schema": {
+                            "type": "object",
+                            "properties": {
+                              "code": { "type": "string" },
+                              "ref_id": { "type": "string", "format": "uuid" },
+                              "customer": {
+                                "type": "object",
+                                "required": ["email"],
+                                "properties": { "id": { "type": "string" }, "email": { "type": "string" } }
+                              },
+                              "items": {
+                                "type": "array",
+                                "items": { "type": "string" }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    },
+                    "responses": {
+                      "200": {
+                        "content": {
+                          "application/json": {
+                            "schema": {
+                              "type": "object",
+                              "properties": {
+                                "customer": {
+                                  "type": "object",
+                                  "properties": {}
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }"##,
+        )
+        .unwrap();
+        let DiffOutcome::Changes(changes) =
+            diff_openapi("api", "OpenAPI", &old, &new, 100, false)
+        else {
+            panic!("expected changes");
+        };
+        let summaries: Vec<&str> = changes.iter().map(|c| c.summary.as_str()).collect();
+        assert!(summaries.iter().any(|s| s.contains("Request body") && s.contains("required")), "{summaries:?}");
+        assert!(summaries.iter().any(|s| s.contains("ref_id") && s.contains("format")), "{summaries:?}");
+        assert!(summaries.iter().any(|s| s.contains("customer.email") && s.contains("Required")), "{summaries:?}");
+        assert!(summaries.iter().any(|s| s.contains("items[]") && s.contains("changed type")), "{summaries:?}");
+        assert!(summaries.iter().any(|s| s.contains("customer.id") && s.contains("removed")), "{summaries:?}");
+        assert!(summaries.iter().any(|s| s.contains("Auth requirements changed")), "{summaries:?}");
+        // Relaxed enum (`code`: enum [a, b] -> unrestricted string) must NOT emit a breaking alert!
+        assert!(!summaries.iter().any(|s| s.contains("code")), "relaxed enum falsely alerted: {summaries:?}");
     }
 }

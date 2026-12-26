@@ -14,13 +14,14 @@ use crate::api_bot::store::{PersistedState, PendingSharePr, Store};
 use crate::remote::api_app::{ExportedState, PendingFeedEntry, ServerWarning};
 use crate::state::State;
 use slice_core::api_bot::feeds::{
-    FeedEntry, dedupe_entries, parse_rss_or_atom,
+    FeedEntry, check_sdk_major_bumps, dedupe_entries, parse_github_releases, parse_rss_or_atom,
 };
 use slice_core::api_bot::{
-    AlertRecord, ApiChange, ApiEntry, ApiRegistry, ApiSource, CallSite, ChangeKind, Detection,
-    DiffOutcome, DiscoveredApi, Evidence, ImpactReport, ImpactVerdict, NotifyLevel, Origin,
-    RegistryFile, ResolvedApi, ResolvedRegistry, SuspiciousDrop, TriageStatus, diff_openapi,
-    discover_from_tree, parse_openapi, resolve, search_tree, to_yaml,
+    AlertRecord, ApiChange, ApiEntry, ApiRegistry, ApiSource, CallSite, CanonicalSpec, ChangeKind,
+    Detection, DiffOutcome, DiscoveredApi, Evidence, ImpactReport, ImpactVerdict, NotifyLevel,
+    Origin, RegistryFile, ResolvedApi, ResolvedRegistry, SuspiciousDrop, TriageStatus,
+    diff_openapi, discover_from_tree, installed_sdk_versions, parse_openapi, resolve,
+    sdk_packages_for_repo, search_tree, to_yaml,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -62,6 +63,7 @@ pub struct ApiBot {
     pub last_notice: Option<String>,
     store: Option<Store>,
     persisted: PersistedState,
+    manifest_rx: Option<Receiver<Event>>,
     events: Option<Receiver<Event>>,
 }
 
@@ -71,6 +73,7 @@ enum Event {
         repo: RegistryFile,
         sha: Option<String>,
         closed_issues: Vec<u64>,
+        share_pr_state: Option<String>,
     },
     Scanned(Vec<DiscoveredApi>),
     DesktopChecked(Result<DesktopPollOut, String>),
@@ -115,7 +118,7 @@ enum ManualOutcome {
         persisted: PersistedState,
         added: usize,
     },
-    SuspiciousDrop(String, SuspiciousDrop),
+    SuspiciousDrop(String, SuspiciousDrop, Box<CanonicalSpec>),
     ProseQueued(PendingFeedEntry),
 }
 
@@ -196,6 +199,7 @@ impl ApiBot {
             last_notice: None,
             store,
             persisted,
+            manifest_rx: None,
             events: None,
         };
         bot.recompute_resolved();
@@ -441,6 +445,7 @@ impl ApiBot {
             last_notice: None,
             store: None,
             persisted: PersistedState::default(),
+            manifest_rx: None,
             events: None,
         }
     }
@@ -600,12 +605,16 @@ impl ApiBot {
     }
 
     /// Fetches `<org>/.github` and `<repo>` `.github/slice-apis.yml` manifests and syncs closed `api-bot` issues
-    /// on a worker thread.
+    /// on a dedicated worker thread so user actions never discard in-flight manifest loads.
     pub fn load_github_manifests(&mut self) {
-        if cfg!(test) || self.events.is_some() || slice_core::merge_app::RepoName::parse(&self.repo_slug).is_err() {
+        if cfg!(test)
+            || self.manifest_rx.is_some()
+            || slice_core::merge_app::RepoName::parse(&self.repo_slug).is_err()
+        {
             return;
         }
         let repo = self.repo_slug.clone();
+        let pending_pr = self.pending_share_pr.as_ref().map(|p| p.number);
         let org_repo = repo
             .split_once('/')
             .map(|(owner, _)| format!("{owner}/.github"));
@@ -622,14 +631,16 @@ impl ApiBot {
                 .filter(|i| i.state == "closed")
                 .map(|i| i.number)
                 .collect();
+            let share_pr_state = pending_pr.and_then(|num| gh::pr_state(&repo, num));
             let _ = tx.send(Event::ManifestsLoaded {
                 org,
                 repo: repo_reg,
                 sha,
                 closed_issues,
+                share_pr_state,
             });
         });
-        self.events = Some(rx);
+        self.manifest_rx = Some(rx);
     }
 
     fn spawn_job(&mut self, busy: Busy, work: impl FnOnce() -> Event + Send + 'static) {
@@ -760,9 +771,9 @@ impl ApiBot {
                     if let Some(old) = persisted.openapi_snapshots.get(&key).cloned() {
                         match diff_openapi(&api_id, "Manual snapshot", &old, &new_spec, now, false)
                         {
-                            DiffOutcome::SuspiciousDrop(drop) => {
-                                Ok(ManualOutcome::SuspiciousDrop(api_id, drop))
-                            }
+                            DiffOutcome::SuspiciousDrop(drop) => Ok(
+                                ManualOutcome::SuspiciousDrop(key, drop, Box::new(new_spec)),
+                            ),
                             DiffOutcome::Changes(changes) => {
                                 persisted.openapi_snapshots.insert(key, new_spec);
                                 let mut added = 0;
@@ -950,34 +961,156 @@ impl ApiBot {
         }
     }
 
-    pub fn land(&mut self) -> bool {
-        let Some(rx) = &self.events else { return false };
-        let event = match rx.try_recv() {
-            Ok(ev) => ev,
-            Err(TryRecvError::Empty) => return false,
-            Err(TryRecvError::Disconnected) => {
-                self.events = None;
-                self.busy = None;
-                return true;
-            }
+    /// Confirms a held >50% OpenAPI drop in desktop-only mode: immediately processes the held snapshot (when
+    /// present) with `force_confirm = true`, records resulting alerts, and arms a one-time bypass for the source.
+    pub fn confirm_desktop_drop(&mut self, drop_key: &str, local_root: Option<PathBuf>) {
+        let Some(drop) = self.held_drops.remove(drop_key) else {
+            return;
         };
-        self.events = None;
-        self.busy = None;
+        self.persisted.held_drops.remove(drop_key);
+        self.persisted.http_cache.remove(drop_key);
+        if let (Some(new_spec), Some(old_spec)) = (
+            self.persisted.held_drop_specs.remove(drop_key),
+            self.persisted.openapi_snapshots.get(drop_key).cloned(),
+        ) {
+            let api = self
+                .resolved
+                .apis
+                .iter()
+                .find(|a| a.id == drop.api_id)
+                .cloned();
+            let notify = api
+                .as_ref()
+                .map(|a| a.notify)
+                .unwrap_or(NotifyLevel::BreakingAndDeprecations);
+            let scope = api.as_ref().map(|a| a.scope.as_slice()).unwrap_or(&[]);
+            if let DiffOutcome::Changes(changes) = diff_openapi(
+                &drop.api_id,
+                "OpenAPI",
+                &old_spec,
+                &new_spec,
+                unix_now(),
+                true,
+            ) {
+                self.persisted
+                    .openapi_snapshots
+                    .insert(drop_key.to_string(), new_spec);
+                let mut added = 0;
+                for c in changes {
+                    if !matches_notify(notify, c.kind) {
+                        continue;
+                    }
+                    let hits = local_root
+                        .as_deref()
+                        .map(|r| search_tree(r, &c.targets, scope))
+                        .unwrap_or_default();
+                    let verdict = if local_root.is_some() && hits.is_empty() {
+                        ImpactVerdict::NotUsedHere
+                    } else {
+                        verdict_for_kind(c.kind)
+                    };
+                    let sites = hits
+                        .into_iter()
+                        .take(10)
+                        .map(|h| CallSite {
+                            path: h.path,
+                            start_line: h.line,
+                            end_line: h.line,
+                            excerpt: h.text,
+                        })
+                        .collect();
+                    if !self.alerts.iter().any(|a| a.change.id == c.id) {
+                        self.alerts.push(AlertRecord {
+                            change: c,
+                            impact: ImpactReport {
+                                verdict,
+                                explanation: "Accepted confirmed >50% OpenAPI drop.".into(),
+                                call_sites: sites,
+                                ai_verified: false,
+                            },
+                            issue_number: None,
+                            issue_url: None,
+                            triage: TriageStatus::Open,
+                        });
+                        added += 1;
+                    }
+                }
+                self.last_notice = Some(format!(
+                    "Confirmed spec drop for {}; recorded {added} change(s).",
+                    drop.api_id
+                ));
+            }
+        } else {
+            self.persisted.allow_drop_once.insert(drop_key.to_string());
+            self.last_notice = Some(format!(
+                "Confirmed spec drop for {}; next check will accept it.",
+                drop.api_id
+            ));
+        }
+        self.save_persisted();
+    }
+
+    pub fn land(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.manifest_rx {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    self.manifest_rx = None;
+                    self.apply_event(ev);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.manifest_rx = None;
+                    changed = true;
+                }
+            }
+        }
+        if let Some(rx) = &self.events {
+            match rx.try_recv() {
+                Ok(ev) => {
+                    self.events = None;
+                    self.busy = None;
+                    self.apply_event(ev);
+                    changed = true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.events = None;
+                    self.busy = None;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    fn apply_event(&mut self, event: Event) {
         match event {
             Event::ManifestsLoaded {
                 org,
                 repo,
                 sha,
                 closed_issues,
+                share_pr_state,
             } => {
                 self.org_registry = org;
                 self.repo_registry = repo;
                 self.repo_manifest_sha = sha;
-                // If shared PR merged and .github/slice-apis.yml is now loaded, clear pending PR badge.
-                if matches!(self.repo_registry, RegistryFile::Loaded(_))
-                    && self.pending_share_pr.is_some()
-                {
-                    self.pending_share_pr = None;
+                // Only retire local apis.yml once the share PR actually merged (leaving it active while still open!).
+                match share_pr_state.as_deref() {
+                    Some("MERGED") => {
+                        self.pending_share_pr = None;
+                        self.local_registry = ApiRegistry::default();
+                        self.has_local_file = false;
+                        if let Some(st) = &self.store {
+                            let _ = st.remove_local_registry();
+                        }
+                    }
+                    Some("CLOSED") => {
+                        self.pending_share_pr = None;
+                    }
+                    _ => {}
                 }
                 for alert in &mut self.alerts {
                     if let Some(num) = alert.issue_number
@@ -1025,7 +1158,8 @@ impl ApiBot {
                                     verdict,
                                     explanation: "Extracted with verified verbatim quote. Run impact check to map exact call sites.".into(),
                                     call_sites: vec![],
-                                    ai_verified: true,
+                                    // Keep ai_verified = false until code-usage impact check runs!
+                                    ai_verified: false,
                                 },
                                 issue_number: None,
                                 issue_url: None,
@@ -1114,8 +1248,9 @@ impl ApiBot {
                     self.last_notice = Some(format!("Manual OpenAPI diff found {added} change(s)."));
                     self.save_persisted();
                 }
-                ManualOutcome::SuspiciousDrop(api_id, drop) => {
-                    self.held_drops.insert(api_id, drop);
+                ManualOutcome::SuspiciousDrop(drop_key, drop, held_spec) => {
+                    self.held_drops.insert(drop_key.clone(), drop);
+                    self.persisted.held_drop_specs.insert(drop_key, *held_spec);
                     self.save_persisted();
                 }
                 ManualOutcome::ProseQueued(pf) => {
@@ -1126,16 +1261,22 @@ impl ApiBot {
             },
             Event::ManualSnapshot(Err(e)) => self.last_error = Some(e),
         }
-        true
     }
 }
 
 pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     if let Some(slug) = github_repo(s) {
-        s.api_bot.sync_repo_slug(slug);
+        s.api_bot.sync_repo_slug(slug.clone());
+        // Kick off an initial server export refresh once an API Bot App is known for this owner.
+        if let Some((owner, _)) = slug.split_once('/')
+            && let Some(app) = s.api_apps.for_owner(owner).map(|a| a.app.clone())
+            && !s.api_apps.exports.contains_key(&app)
+        {
+            s.api_apps.refresh(&app);
+        }
     }
     let changed = s.api_bot.land();
-    if s.api_bot.events.is_some() {
+    if s.api_bot.events.is_some() || s.api_bot.manifest_rx.is_some() {
         tx.wake_at(now + 0.15);
     }
     changed
@@ -1188,19 +1329,23 @@ fn run_desktop_poll(
                                 Ok(new_spec) => {
                                     if let Some(old) = persisted.openapi_snapshots.get(&key).cloned()
                                     {
+                                        let allow_drop = persisted.allow_drop_once.remove(&key);
                                         match diff_openapi(
                                             &api.id,
-                                            "OpenAPI",
+                                            &format!("OpenAPI ({url})"),
                                             &old,
                                             &new_spec,
                                             now,
-                                            false,
+                                            allow_drop,
                                         ) {
                                             DiffOutcome::SuspiciousDrop(drop) => {
-                                                persisted.held_drops.insert(api.id.clone(), drop);
+                                                persisted.http_cache.remove(&key);
+                                                persisted.held_drops.insert(key.clone(), drop);
+                                                persisted.held_drop_specs.insert(key, new_spec);
                                             }
                                             DiffOutcome::Changes(changes) => {
-                                                persisted.held_drops.remove(&api.id);
+                                                persisted.held_drops.remove(&key);
+                                                persisted.held_drop_specs.remove(&key);
                                                 persisted.openapi_snapshots.insert(key, new_spec);
                                                 for c in changes {
                                                     if !matches_notify(api.notify, c.kind) {
@@ -1301,7 +1446,196 @@ fn run_desktop_poll(
                         }),
                     }
                 }
-                ApiSource::GitSpec(_) | ApiSource::SdkReleases(_) => {}
+                ApiSource::GitSpec(gs) => {
+                    let target_repo = gs.repo.as_deref().unwrap_or(repo_slug);
+                    let key = format!(
+                        "git_spec:{}:{target_repo}:{}:{}",
+                        api.id,
+                        gs.path,
+                        gs.git_ref.as_deref().unwrap_or("")
+                    );
+                    match gh::read_file_from_github(target_repo, &gs.path, gs.git_ref.as_deref()) {
+                        Ok(Some(body)) => match parse_openapi(&body) {
+                            Ok(new_spec) => {
+                                if let Some(old) = persisted.openapi_snapshots.get(&key).cloned() {
+                                    let allow_drop = persisted.allow_drop_once.remove(&key);
+                                    match diff_openapi(
+                                        &api.id,
+                                        &format!("git_spec ({target_repo}:{})", gs.path),
+                                        &old,
+                                        &new_spec,
+                                        now,
+                                        allow_drop,
+                                    ) {
+                                        DiffOutcome::SuspiciousDrop(drop) => {
+                                            persisted.held_drops.insert(key.clone(), drop);
+                                            persisted.held_drop_specs.insert(key, new_spec);
+                                        }
+                                        DiffOutcome::Changes(changes) => {
+                                            persisted.held_drops.remove(&key);
+                                            persisted.held_drop_specs.remove(&key);
+                                            persisted.openapi_snapshots.insert(key, new_spec);
+                                            for c in changes {
+                                                if !matches_notify(api.notify, c.kind) {
+                                                    continue;
+                                                }
+                                                let hits = local_root
+                                                    .map(|r| search_tree(r, &c.targets, &api.scope))
+                                                    .unwrap_or_default();
+                                                let verdict = if local_root.is_some()
+                                                    && hits.is_empty()
+                                                {
+                                                    ImpactVerdict::NotUsedHere
+                                                } else {
+                                                    verdict_for_kind(c.kind)
+                                                };
+                                                let sites = hits
+                                                    .into_iter()
+                                                    .take(10)
+                                                    .map(|h| CallSite {
+                                                        path: h.path,
+                                                        start_line: h.line,
+                                                        end_line: h.line,
+                                                        excerpt: h.text,
+                                                    })
+                                                    .collect();
+                                                if !persisted
+                                                    .alerts
+                                                    .iter()
+                                                    .any(|a| a.change.id == c.id)
+                                                {
+                                                    persisted.alerts.push(AlertRecord {
+                                                        change: c,
+                                                        impact: ImpactReport {
+                                                            verdict,
+                                                            explanation: "Detected by desktop git_spec diff.".into(),
+                                                            call_sites: sites,
+                                                            ai_verified: false,
+                                                        },
+                                                        issue_number: None,
+                                                        issue_url: None,
+                                                        triage: TriageStatus::Open,
+                                                    });
+                                                    new_alerts += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    persisted.openapi_snapshots.insert(key, new_spec);
+                                }
+                            }
+                            Err(e) => warnings.push(ServerWarning {
+                                repo: repo_slug.to_string(),
+                                api_id: Some(api.id.clone()),
+                                message: e,
+                            }),
+                        },
+                        Ok(None) => warnings.push(ServerWarning {
+                            repo: repo_slug.to_string(),
+                            api_id: Some(api.id.clone()),
+                            message: format!("git_spec `{target_repo}:{}` not found.", gs.path),
+                        }),
+                        Err(e) => warnings.push(ServerWarning {
+                            repo: repo_slug.to_string(),
+                            api_id: Some(api.id.clone()),
+                            message: e,
+                        }),
+                    }
+                }
+                ApiSource::SdkReleases(sdk_repo) => {
+                    let key = format!("sdk:{}:{sdk_repo}", api.id);
+                    match gh::list_github_releases(sdk_repo)
+                        .and_then(|v| parse_github_releases(&v))
+                    {
+                        Ok(releases) => {
+                            let new_releases: Vec<_> = if let Some(seen) =
+                                persisted.seen_feeds.get_mut(&key)
+                            {
+                                let fresh: Vec<_> = releases
+                                    .into_iter()
+                                    .filter(|r| !seen.contains(&r.content_hash))
+                                    .collect();
+                                for r in &fresh {
+                                    seen.insert(r.content_hash.clone());
+                                }
+                                fresh
+                            } else {
+                                let baseline: HashSet<String> =
+                                    releases.into_iter().map(|r| r.content_hash).collect();
+                                persisted.seen_feeds.insert(key, baseline);
+                                Vec::new()
+                            };
+                            if !new_releases.is_empty() {
+                                if let Some(root) = local_root {
+                                    let installed = installed_sdk_versions(root);
+                                    let bindings = sdk_packages_for_repo(sdk_repo);
+                                    let candidate_pkgs: Vec<&str> = if !bindings.is_empty() {
+                                        bindings.iter().map(|(_, pkg)| *pkg).collect()
+                                    } else {
+                                        vec![api.id.as_str()]
+                                    };
+                                    for pkg in candidate_pkgs {
+                                        if let Some(ver) = installed.get(pkg) {
+                                            for change in check_sdk_major_bumps(
+                                                &api.id,
+                                                sdk_repo,
+                                                pkg,
+                                                ver,
+                                                &new_releases,
+                                                now,
+                                            ) {
+                                                if !persisted
+                                                    .alerts
+                                                    .iter()
+                                                    .any(|a| a.change.id == change.id)
+                                                {
+                                                    persisted.alerts.push(AlertRecord {
+                                                        change,
+                                                        impact: ImpactReport {
+                                                            verdict: ImpactVerdict::AffectsBreaking,
+                                                            explanation: "Lockfile pins an older SDK major version.".into(),
+                                                            call_sites: Vec::new(),
+                                                            ai_verified: false,
+                                                        },
+                                                        issue_number: None,
+                                                        issue_url: None,
+                                                        triage: TriageStatus::Open,
+                                                    });
+                                                    new_alerts += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                for rel in &new_releases {
+                                    if !rel.body.trim().is_empty() {
+                                        persisted.pending_feeds.push(PendingFeedEntry {
+                                            api_id: api.id.clone(),
+                                            source_url: rel.html_url.clone(),
+                                            entry: FeedEntry {
+                                                id: format!("{sdk_repo}:{}", rel.tag_name),
+                                                title: format!("{} {}", api.name, rel.tag_name),
+                                                url: (!rel.html_url.is_empty())
+                                                    .then(|| rel.html_url.clone()),
+                                                published: rel.published_at.clone(),
+                                                body: rel.body.clone(),
+                                                content_hash: rel.content_hash.clone(),
+                                            },
+                                            fetched_at: now,
+                                        });
+                                        new_feeds += 1;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => warnings.push(ServerWarning {
+                            repo: repo_slug.to_string(),
+                            api_id: Some(api.id.clone()),
+                            message: e,
+                        }),
+                    }
+                }
             }
         }
     }

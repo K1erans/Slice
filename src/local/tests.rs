@@ -1141,4 +1141,25 @@ fn background_fetch_rejects_discard_after_external_binary_edit_and_syncs_refresh
         "annotated tag metadata edit must stay rejected: {:?}",
         rt.state.local.error
     );
+
+    // 6. Changing the branch's configured remote while a fetch is in flight and refreshing
+    // must not attribute the old remote's fetch result to the new remote.
+    let upstream_url = _host.root.join("remote.git");
+    rt.update(|s, tx| refresh(s, tx));
+    settle(&mut rt);
+    rt.frame(auto_fetch::INTERVAL_SECS + 1.0);
+    assert!(rt.state.local.auto_fetch.running());
+    local.git(&["remote", "add", "upstream", upstream_url.to_str().unwrap()]);
+    local.git(&["config", "branch.main.remote", "upstream"]);
+    rt.update(|s, tx| refresh(s, tx));
+    settle(&mut rt);
+    assert_eq!(
+        rt.state.local.target.as_ref().and_then(|t| t.remote.as_deref()),
+        Some("upstream")
+    );
+    assert_eq!(
+        rt.state.local.auto_fetch.last,
+        auto_fetch::LastFetch::Never,
+        "fetch for origin must not be attributed to upstream"
+    );
 }

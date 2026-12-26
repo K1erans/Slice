@@ -77,16 +77,21 @@ struct Drafts {
 }
 
 enum Reply {
-    Open(Result<(Location, Snapshot)>, Option<Result<()>>),
-    Refresh(Result<Snapshot>, Option<(Action, Result<()>)>, Option<Result<()>>),
+    Open(Result<(Location, Snapshot)>, Option<(String, Result<()>)>),
+    Refresh(Result<Snapshot>, Option<(Action, Result<()>)>, Option<(String, Result<()>)>),
     Patch(String, Result<Vec<FileDiff>>),
 }
 
-fn join_bg_fetch(prev: Option<JoinHandle<auto_fetch::BgReply>>) -> Option<Result<()>> {
-    prev.map(|handle| match handle.join() {
-        Ok(auto_fetch::BgReply::Ok(_)) => Ok(()),
-        Ok(auto_fetch::BgReply::Err(err)) => Err(err),
-        Err(_) => Err("Background fetch stopped.".into()),
+fn join_bg_fetch(
+    prev: Option<(String, JoinHandle<auto_fetch::BgReply>)>,
+) -> Option<(String, Result<()>)> {
+    prev.map(|(remote, handle)| {
+        let outcome = match handle.join() {
+            Ok(auto_fetch::BgReply::Ok(_)) => Ok(()),
+            Ok(auto_fetch::BgReply::Err(err)) => Err(err),
+            Err(_) => Err("Background fetch stopped.".into()),
+        };
+        (remote, outcome)
     })
 }
 
@@ -270,7 +275,7 @@ pub fn open_remote(s: &mut State, host: Host, source: Open, tx: &mut Tx) {
 fn start_open(
     s: &mut State,
     tx: &mut Tx,
-    job: impl FnOnce() -> (Result<(Location, Snapshot)>, Option<Result<()>>) + Send + 'static,
+    job: impl FnOnce() -> (Result<(Location, Snapshot)>, Option<(String, Result<()>)>) + Send + 'static,
 ) {
     if !ready(s, tx) {
         return;
@@ -676,22 +681,25 @@ pub fn dispatch(s: &mut State, action: Action, tx: &mut Tx) {
     };
     s.local.start(label, tx, move || {
         let mut target = t;
-        let fetched = prev_bg_fetch.map(|prev| match prev.join() {
-            Ok(auto_fetch::BgReply::Ok(bg_snap)) => {
-                if allow_ref_advance
-                    && bg_snap.target.same_local_state(&target)
-                    && bg_snap.merge.is_some() == expected_merge
-                    && expected_tags
-                        .as_deref()
-                        .is_some_and(|old| tags_only_added(old, &bg_snap.tags))
-                {
-                    // Only remote-tracking refs or new tags moved during the background fetch; adopt its fresh stamp.
-                    target = bg_snap.target;
+        let fetched = prev_bg_fetch.map(|(remote, prev)| {
+            let outcome = match prev.join() {
+                Ok(auto_fetch::BgReply::Ok(bg_snap)) => {
+                    if allow_ref_advance
+                        && bg_snap.target.same_local_state(&target)
+                        && bg_snap.merge.is_some() == expected_merge
+                        && expected_tags
+                            .as_deref()
+                            .is_some_and(|old| tags_only_added(old, &bg_snap.tags))
+                    {
+                        // Only remote-tracking refs or new tags moved during the background fetch; adopt its fresh stamp.
+                        target = bg_snap.target;
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            Ok(auto_fetch::BgReply::Err(err)) => Err(err),
-            Err(_) => Err("Background fetch stopped.".into()),
+                Ok(auto_fetch::BgReply::Err(err)) => Err(err),
+                Err(_) => Err("Background fetch stopped.".into()),
+            };
+            (remote, outcome)
         });
         let backend = location.backend();
         let result = backend.apply(&target, &action);
@@ -833,10 +841,15 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Ok(Reply::Open(Ok((location, snapshot)), fetched)) => {
                 activate(s, location, tx);
                 replace(s, snapshot);
+                let active_remote = s.local.target.as_ref().and_then(|t| t.remote.as_deref());
                 match fetched {
-                    Some(Ok(())) => auto_fetch::record_manual_ok(s, now),
-                    Some(Err(err)) => auto_fetch::record_manual_err(s, now, &err),
-                    None => {}
+                    Some((remote, Ok(()))) if active_remote == Some(remote.as_str()) => {
+                        auto_fetch::record_manual_ok(s, now);
+                    }
+                    Some((remote, Err(err))) if active_remote == Some(remote.as_str()) => {
+                        auto_fetch::record_manual_err(s, now, &err);
+                    }
+                    _ => {}
                 }
             }
             Ok(Reply::Open(Err(err), _)) => errors.push(err),
@@ -874,11 +887,20 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 } else if manual_fetch_only && let Some(err) = errors.first() {
                     auto_fetch::record_manual_err(s, now, err);
                 } else if !manual_fetch_op {
+                    let active_remote = s.local.target.as_ref().and_then(|t| t.remote.as_deref());
                     match fetched {
-                        Some(Ok(())) if snapshot_ok => auto_fetch::record_manual_ok(s, now),
-                        Some(Ok(())) => auto_fetch::defer_next(s, now),
-                        Some(Err(err)) => auto_fetch::record_manual_err(s, now, &err),
-                        None => {}
+                        Some((remote, Ok(())))
+                            if snapshot_ok && active_remote == Some(remote.as_str()) =>
+                        {
+                            auto_fetch::record_manual_ok(s, now);
+                        }
+                        Some((remote, Ok(()))) if active_remote == Some(remote.as_str()) => {
+                            auto_fetch::defer_next(s, now);
+                        }
+                        Some((remote, Err(err))) if active_remote == Some(remote.as_str()) => {
+                            auto_fetch::record_manual_err(s, now, &err);
+                        }
+                        _ => {}
                     }
                 }
             }

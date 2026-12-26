@@ -47,6 +47,7 @@ pub struct AutoFetch {
 
 struct BgJob {
     runs: u64,
+    remote: String,
     handle: JoinHandle<BgReply>,
 }
 
@@ -76,18 +77,17 @@ impl AutoFetch {
         !self.inflight.is_empty()
     }
 
-    /// Takes any in-flight background fetch handle for `location` so a foreground Git action,
-    /// Refresh or reopen can wait for it on its own worker thread before touching `.git` locks
-    /// or reading a fresh snapshot.
-    pub(super) fn take_in_flight(&mut self, location: &Location) -> Option<JoinHandle<BgReply>> {
+    /// Takes any in-flight background fetch handle (with the remote it fetched) for `location`
+    /// so a foreground Git action, Refresh or reopen can wait for it on its own worker thread.
+    pub(super) fn take_in_flight(&mut self, location: &Location) -> Option<(String, JoinHandle<BgReply>)> {
         if let Some(job) = self.inflight.remove(location) {
-            return Some(job.handle);
+            return Some((job.remote, job.handle));
         }
         if let Location::Local(path) = location
             && let Ok(canon) = path.canonicalize()
             && let Some(job) = self.inflight.remove(&Location::Local(canon))
         {
-            return Some(job.handle);
+            return Some((job.remote, job.handle));
         }
         None
     }
@@ -301,7 +301,9 @@ pub(super) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             continue;
         }
         completed_current = true;
-        let stale = job.runs != s.local.runs || blocked_by_app_mode(s);
+        let stale = job.runs != s.local.runs
+            || s.local.target.as_ref().and_then(|t| t.remote.as_deref()) != Some(job.remote.as_str())
+            || blocked_by_app_mode(s);
         if stale {
             if s.settings.auto_fetch {
                 let af = &mut s.local.auto_fetch;
@@ -364,7 +366,10 @@ pub(super) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let (Some(target), Some(location)) = (s.local.target.clone(), s.local.location.clone()) else {
         return changed;
     };
-    if target.remote.is_none() || s.local.auto_fetch.inflight.contains_key(&location) {
+    let Some(remote) = target.remote.clone() else {
+        return changed;
+    };
+    if s.local.auto_fetch.inflight.contains_key(&location) {
         return changed;
     }
 
@@ -398,7 +403,7 @@ pub(super) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     });
     s.local.auto_fetch.next_due = None;
-    s.local.auto_fetch.inflight.insert(location, BgJob { runs, handle });
+    s.local.auto_fetch.inflight.insert(location, BgJob { runs, remote, handle });
     tx.wake_at(now + 0.05);
     changed
 }

@@ -222,6 +222,23 @@ fn undo_works_after_fetching_an_empty_remote() {
 }
 
 #[test]
+fn fetch_tolerates_external_worktree_edits_but_rejects_remote_change() {
+    let r = Repo::new();
+    let remote = Repo::new();
+    remote.git(&["init", "--bare", "origin.git"]);
+    commit(&r, "base");
+    let url = remote.root.join("origin.git");
+    r.git(&["remote", "add", "origin", url.to_str().unwrap()]);
+    let snapshot_target = read::target(&r.root).unwrap();
+    // An edit outside Slice changes the worktree stamp, which must not block a fetch.
+    fs::write(r.root.join("file"), "edited outside Slice\n").unwrap();
+    crate::worktree::apply(&snapshot_target, &Action::Fetch).unwrap();
+    // Removing the configured remote invalidates the target for fetch.
+    r.git(&["remote", "remove", "origin"]);
+    assert!(crate::worktree::apply(&snapshot_target, &Action::Fetch).is_err());
+}
+
+#[test]
 fn a_hand_resolved_file_with_an_underlined_heading_can_be_marked_resolved() {
     let r = Repo::new();
     commit(&r, "Title\n=======\n\nbase\n");

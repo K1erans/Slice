@@ -129,7 +129,13 @@ pub(super) fn push_destination(path: &Path, remote: &str) -> Result<()> {
 
 pub fn apply(t: &Target, op: &Action) -> Result<()> {
     let path = &t.root;
-    if read::target(path)? != *t {
+    let current = read::target(path)?;
+    let unchanged = match op {
+        // Fetch updates only remote-tracking refs and never modifies HEAD, the index or working files.
+        Action::Fetch => current.root == t.root && current.remote == t.remote,
+        _ => current == *t,
+    };
+    if !unchanged {
         return Err(
             "The repository changed outside Slice. Review the refreshed changes and try again."
                 .into(),

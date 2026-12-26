@@ -21,10 +21,17 @@ use std::fmt;
 mod tests;
 mod web;
 
-/// Where Slice installs `slice-merge` on a server, relative to `$HOME`. Every App on the server runs this binary.
-pub const BIN: &str = ".local/share/slice/merge/slice-merge";
-/// Where an upload is staged before `install` copies it to [`BIN`], relative to `$HOME`: `<STAGING>/<build id>/slice-merge`.
-pub const STAGING: &str = ".local/share/slice/merge";
+/// Where Slice installs the unified server App binary (`slice-app`) on a server, relative to `$HOME`.
+/// Every self-hosted Slice GitHub App (`slice-merge`, `slice-api`, …) runs this single binary.
+pub const BIN: &str = ".local/share/slice/app/slice-app";
+/// Where an upload is staged before `install` copies it to [`BIN`], relative to `$HOME`: `<STAGING>/<build id>/slice-app`.
+pub const STAGING: &str = ".local/share/slice/app";
+/// Previous build filename beside [`BIN`], used for automatic upgrade rollback.
+pub const PREV_BIN: &str = "slice-app.prev";
+/// Legacy standalone binary path for `slice-merge` before unified `slice-app` migration.
+pub const LEGACY_MERGE_BIN: &str = ".local/share/slice/merge/slice-merge";
+/// Legacy standalone binary path for `slice-api` before unified `slice-app` migration.
+pub const LEGACY_API_BIN: &str = ".local/share/slice/api/slice-api";
 
 /// A GitHub App's slug, which names the App's folders and service on the server: 1 to 64 of `a-z`, `0-9` and `-`,
 /// not starting with `-`. It is safe in a path, a service name and a shell word.

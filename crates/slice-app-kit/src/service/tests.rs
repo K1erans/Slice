@@ -2,10 +2,12 @@ use super::*;
 
 const SPEC: AppSpec = AppSpec {
     program: "slice-merge",
+    subcommand: "merge",
     label: "merge App",
     bin: slice_core::merge_app::BIN,
+    legacy_bin: slice_core::merge_app::LEGACY_MERGE_BIN,
     staging: slice_core::merge_app::STAGING,
-    prev_bin: "slice-merge.prev",
+    prev_bin: slice_core::merge_app::PREV_BIN,
     dir_name: "slice-merge",
     config_env: "SLICE_MERGE_CONFIG",
     api_url_env: "SLICE_MERGE_API_URL",
@@ -33,7 +35,7 @@ fn the_unit_runs_the_binary_with_the_apps_config_and_restarts_it() {
     assert_eq!(
         text,
         "[Unit]\nDescription=Slice merge App octo\n\n[Service]\n\
-         ExecStart=\"/home/u/.local/share/slice/merge/slice-merge\" --config \"/home/u/.config/slice-merge/apps/octo/config.json\" run\n\
+         ExecStart=\"/home/u/.local/share/slice/app/slice-app\" merge --config \"/home/u/.config/slice-merge/apps/octo/config.json\" run\n\
          Restart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n"
     );
 }
@@ -42,7 +44,7 @@ fn the_unit_runs_the_binary_with_the_apps_config_and_restarts_it() {
 fn unit_paths_with_spaces_percent_and_dollar_are_quoted_and_escaped() {
     let text = unit(&SPEC, &job("/home/my user/100%/$x")).unwrap();
     assert!(
-        text.contains("ExecStart=\"/home/my user/100%%/$$x/.local/share/slice/merge/slice-merge\" --config \"/home/my user/100%%/$$x/"),
+        text.contains("ExecStart=\"/home/my user/100%%/$$x/.local/share/slice/app/slice-app\" merge --config \"/home/my user/100%%/$$x/"),
         "{text}"
     );
 }
@@ -69,7 +71,8 @@ fn the_plist_keeps_the_agent_alive_and_logs_to_the_state_folder_with_xml_escaped
     let text = plist(&SPEC, &job("/Users/a&b <c>")).unwrap();
     for part in [
         "<string>dev.slice.merge.octo</string>",
-        "<string>/Users/a&amp;b &lt;c&gt;/.local/share/slice/merge/slice-merge</string>",
+        "<string>/Users/a&amp;b &lt;c&gt;/.local/share/slice/app/slice-app</string>",
+        "<string>merge</string>",
         "<string>--config</string>",
         "<key>KeepAlive</key>\n  <true/>",
         "<key>RunAtLoad</key>\n  <true/>",

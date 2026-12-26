@@ -1,9 +1,8 @@
 //! The API Bot App (`slice-api`) on a server, over the user's own `ssh`. Shared SSH transport, staging,
 //! installation, upgrade, uninstall, status, and error formatting live in [`super::app_ssh`].
 
-use super::app_ssh::{InstallFailed, RemoteAppSpec, leaks};
+use super::app_ssh::{APP_PROGRAM, InstallFailed, RemoteAppSpec, leaks};
 use super::script::{Api, Script, command};
-use super::servers::{Platform, Program};
 use super::{Candidate, ssh};
 use crate::local::Result;
 use crate::remote::Host;
@@ -16,46 +15,19 @@ pub use slice_core::api_bot::{
 
 const SPEC: RemoteAppSpec = RemoteAppSpec {
     label: "API Bot App",
-    program: Program {
-        folder: "api-app",
-        file: "slice-api",
-        embedded,
-    },
+    stderr_prefix: "slice-api: ",
+    program: APP_PROGRAM,
     keep: 4 << 20,
     upload: |id| Script::ApiUpload(id),
     install: |id| Script::ApiInstall(id),
     upgrade: |id, app| Script::ApiUpgrade(id, app),
     uninstall: |app| Script::Api(app, Api::Uninstall),
     status: |app| Script::Api(app, Api::Status),
+    apps: |id| Script::ApiApps(id),
 };
 
 pub fn candidates() -> Vec<Candidate> {
-    SPEC.program.candidates()
-}
-
-#[cfg(feature = "embedded-api-app")]
-fn embedded(platform: Platform) -> Option<&'static [u8]> {
-    use super::servers::{Arch, Os};
-    match (platform.os, platform.arch) {
-        (Os::Linux, Arch::X86_64) => Some(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/target/api-app/linux-x86_64/slice-api"
-        ))),
-        (Os::Linux, Arch::Aarch64) => Some(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/target/api-app/linux-aarch64/slice-api"
-        ))),
-        (Os::MacOs, Arch::Aarch64) => Some(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/target/api-app/macos-aarch64/slice-api"
-        ))),
-        (Os::MacOs, Arch::X86_64) => None,
-    }
-}
-
-#[cfg(not(feature = "embedded-api-app"))]
-fn embedded(_: Platform) -> Option<&'static [u8]> {
-    None
+    super::app_ssh::candidates()
 }
 
 pub fn stage(host: &Host, binaries: &[Candidate]) -> Result<BuildId> {

@@ -17,7 +17,7 @@ use std::process::{Command, Output, Stdio};
 const KEY: &str =
     "-----BEGIN RSA PRIVATE KEY-----\nTESTKEYMATERIALxyz123\n-----END RSA PRIVATE KEY-----\n";
 const SECRET: &str = "webhook-SECRET-value";
-const BIN: &str = ".local/share/slice/merge/slice-merge";
+const BIN: &str = ".local/share/slice/app/slice-app";
 
 const SYSTEMCTL: &str = r#"#!/bin/sh
 d=$(dirname "$0")
@@ -199,13 +199,14 @@ impl Server {
 
     /// Runs the built binary as [`Server::run`] does, with `var` set to `value` on top of the usual environment.
     fn run_with(&self, args: &[&str], stdin: &str, (var, value): (&str, &Path)) -> Output {
-        let exe = Path::new(env!("CARGO_BIN_EXE_slice-merge"));
+        let exe = Path::new(env!("CARGO_BIN_EXE_slice-app"));
         self.run_env(exe, args, stdin, &[(var, value)])
     }
 
     fn run_env(&self, exe: &Path, args: &[&str], stdin: &str, env: &[(&str, &Path)]) -> Output {
         let mut command = Command::new(exe);
         command
+            .arg("merge")
             .args(args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -254,7 +255,7 @@ impl Server {
     }
 
     fn run(&self, args: &[&str], stdin: &str) -> Output {
-        self.run_exe(Path::new(env!("CARGO_BIN_EXE_slice-merge")), args, stdin)
+        self.run_exe(Path::new(env!("CARGO_BIN_EXE_slice-app")), args, stdin)
     }
 
     fn ok(&self, args: &[&str], stdin: &str) -> Value {
@@ -298,11 +299,11 @@ impl Server {
     fn stage(&self, id: &str) -> PathBuf {
         let upload = self
             .home
-            .join(".local/share/slice/merge")
+            .join(".local/share/slice/app")
             .join(id)
-            .join("slice-merge");
+            .join("slice-app");
         std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
-        std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), &upload).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_slice-app"), &upload).unwrap();
         upload
     }
 
@@ -417,7 +418,7 @@ fn install_writes_the_app_starts_its_service_and_status_reports_it() {
         assert_eq!(mode(&bin), 0o700);
         assert_eq!(
             std::fs::read(&bin).unwrap(),
-            std::fs::read(env!("CARGO_BIN_EXE_slice-merge")).unwrap()
+            std::fs::read(env!("CARGO_BIN_EXE_slice-app")).unwrap()
         );
         let unit = std::fs::read_to_string(s.unit("slice-merge-octo")).unwrap();
         if cfg!(target_os = "macos") {
@@ -437,7 +438,7 @@ fn install_writes_the_app_starts_its_service_and_status_reports_it() {
             );
         } else {
             let exec = format!(
-                "ExecStart=\"{}\" --config \"{}\" run",
+                "ExecStart=\"{}\" merge --config \"{}\" run",
                 bin.display(),
                 dir.join("config.json").display()
             );
@@ -536,16 +537,16 @@ fn a_new_binary_restarts_every_other_running_app_and_install_clears_the_staging_
     );
 
     // Slice uploads a new build to a staging folder and runs install from there.
-    let staging = s.home.join(".local/share/slice/merge");
+    let staging = s.home.join(".local/share/slice/app");
     let id = "0123456789abcdef".repeat(4);
-    let upload = staging.join(&id).join("slice-merge");
+    let upload = staging.join(&id).join("slice-app");
     std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), &upload).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_slice-app"), &upload).unwrap();
     // Another client's fresh staging folder must survive this install.
     let other_id = "fedcba9876543210".repeat(4);
-    let other_upload = staging.join(&other_id).join("slice-merge");
+    let other_upload = staging.join(&other_id).join("slice-app");
     std::fs::create_dir_all(other_upload.parent().unwrap()).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), &other_upload).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_slice-app"), &other_upload).unwrap();
     std::fs::write(s.home.join(BIN), "the old build").unwrap();
     let keep = [
         staging.join(id.to_uppercase()),
@@ -601,7 +602,7 @@ fn a_new_binary_restarts_every_other_running_app_and_install_clears_the_staging_
     }
     assert_eq!(
         std::fs::read(s.home.join(BIN)).unwrap(),
-        std::fs::read(env!("CARGO_BIN_EXE_slice-merge")).unwrap()
+        std::fs::read(env!("CARGO_BIN_EXE_slice-app")).unwrap()
     );
     assert!(!staging.join(&id).exists(), "the staging folder is gone");
     assert!(
@@ -773,10 +774,10 @@ fn a_code_github_refuses_says_to_start_again_and_installs_nothing() {
 #[test]
 fn a_failed_install_still_clears_the_staging_folders() {
     let s = Server::new(true);
-    let staging = s.home.join(".local/share/slice/merge");
-    let upload = staging.join("ab".repeat(32)).join("slice-merge");
+    let staging = s.home.join(".local/share/slice/app");
+    let upload = staging.join("ab".repeat(32)).join("slice-app");
     std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), &upload).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_slice-app"), &upload).unwrap();
     let out = s.run_exe(&upload, &["install"], "{\"code\"");
     assert!(!out.status.success());
     assert!(
@@ -829,7 +830,7 @@ fn install_refuses_symlinked_app_folders_keys_and_binaries() {
     std::os::unix::fs::symlink(elsewhere.join("bin"), &bin).unwrap();
     let e = s.err(&["install"], &s.grant("app-a", 1));
     assert!(
-        e.contains("symbolic link") && e.contains("slice-merge"),
+        e.contains("symbolic link") && e.contains("slice-app"),
         "{e}"
     );
     assert!(!elsewhere.join("bin").exists());
@@ -851,7 +852,7 @@ fn a_home_systemd_cannot_hold_is_refused_and_spaces_are_quoted() {
     } else {
         let bin = s.home.join(BIN).display().to_string().replace('%', "%%");
         assert!(
-            unit.contains(&format!("ExecStart=\"{bin}\" --config \"")),
+            unit.contains(&format!("ExecStart=\"{bin}\" merge --config \"")),
             "{unit}"
         );
     }
@@ -922,11 +923,11 @@ fn upgrade_installs_the_staged_build_restarts_every_app_and_keeps_their_key_conf
 
     // An older build runs; Slice uploads this one to a staging folder and runs upgrade from there.
     std::fs::write(s.home.join(BIN), "the old build").unwrap();
-    let staging = s.home.join(".local/share/slice/merge");
+    let staging = s.home.join(".local/share/slice/app");
     let id = "fedcba9876543210".repeat(4);
-    let upload = staging.join(&id).join("slice-merge");
+    let upload = staging.join(&id).join("slice-app");
     std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), &upload).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_slice-app"), &upload).unwrap();
     let exchanges = s.exchanges();
     s.clear_calls();
 
@@ -945,7 +946,7 @@ fn upgrade_installs_the_staged_build_restarts_every_app_and_keeps_their_key_conf
     assert_eq!(status["pause"]["all"]["by"], "kk");
     assert_eq!(
         std::fs::read(s.home.join(BIN)).unwrap(),
-        std::fs::read(env!("CARGO_BIN_EXE_slice-merge")).unwrap()
+        std::fs::read(env!("CARGO_BIN_EXE_slice-app")).unwrap()
     );
     assert_eq!(mode(&s.home.join(BIN)), 0o700);
     assert!(!staging.join(&id).exists(), "the staging folder is gone");
@@ -983,7 +984,7 @@ fn upgrade_installs_the_staged_build_restarts_every_app_and_keeps_their_key_conf
     // The same build again: nothing to install; only the App asked for restarts, so a second Upgrade fixes a service
     // that didn't restart the first time.
     std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), &upload).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_slice-app"), &upload).unwrap();
     s.clear_calls();
     let again = s.run_exe(&upload, &["--app", "app-a", "upgrade"], "");
     assert!(again.status.success());
@@ -1020,11 +1021,11 @@ fn upgrade_with_the_apps_config_broken_still_installs_restarts_and_clears_stagin
     s.install("app-b", 2);
     std::fs::write(s.app_dir("app-a").join("config.json"), "garbage").unwrap();
     std::fs::write(s.home.join(BIN), "the old build").unwrap();
-    let staging = s.home.join(".local/share/slice/merge");
+    let staging = s.home.join(".local/share/slice/app");
     let id = "0123456789abcdef".repeat(4);
-    let upload = staging.join(&id).join("slice-merge");
+    let upload = staging.join(&id).join("slice-app");
     std::fs::create_dir_all(upload.parent().unwrap()).unwrap();
-    std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), &upload).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_slice-app"), &upload).unwrap();
     s.clear_calls();
 
     let out = s.run_exe(&upload, &["--app", "app-a", "upgrade"], "");
@@ -1033,7 +1034,7 @@ fn upgrade_with_the_apps_config_broken_still_installs_restarts_and_clears_stagin
     assert!(stderr.contains("is invalid"), "{stderr}");
     assert!(
         std::fs::read(s.home.join(BIN)).unwrap()
-            == std::fs::read(env!("CARGO_BIN_EXE_slice-merge")).unwrap(),
+            == std::fs::read(env!("CARGO_BIN_EXE_slice-app")).unwrap(),
         "the new build is installed"
     );
     assert!(!staging.join(&id).exists(), "the staging folder is gone");
@@ -1136,7 +1137,7 @@ fn no_room_for_the_binary_is_refused_before_the_code_is_spent() {
         "no temp file left"
     );
     // The same bytes already there need no room.
-    std::fs::copy(env!("CARGO_BIN_EXE_slice-merge"), s.home.join(BIN)).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_slice-app"), s.home.join(BIN)).unwrap();
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
     let out = s.run(&["install"], &s.grant("app-a", 1));
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1288,7 +1289,7 @@ fn an_upgrade_whose_build_stops_an_app_puts_the_previous_build_back_and_names_it
     s.install("app-b", 2);
     let old = b"the old build".to_vec();
     std::fs::write(s.home.join(BIN), &old).unwrap();
-    let prev = s.home.join(".local/share/slice/merge/slice-merge.prev");
+    let prev = s.home.join(".local/share/slice/app/slice-app.prev");
     // app-b keeps exiting once it runs the new build.
     s.mark_fail_after_restart("app-b");
     let upload = s.stage(&"fedcba9876543210".repeat(4));
@@ -1363,7 +1364,7 @@ fn an_upgrade_whose_build_stops_an_app_puts_the_previous_build_back_and_names_it
     assert_eq!(std::fs::read(&prev).unwrap(), old);
     assert_eq!(
         std::fs::read(s.home.join(BIN)).unwrap(),
-        std::fs::read(env!("CARGO_BIN_EXE_slice-merge")).unwrap()
+        std::fs::read(env!("CARGO_BIN_EXE_slice-app")).unwrap()
     );
 }
 
@@ -1500,8 +1501,8 @@ fn an_install_whose_answer_never_arrives_is_still_listed_by_apps() {
     let s = Server::new(false);
     let grant = s.grant("app-a", 9);
     // A pipe whose reader already closed (what a dropped ssh does to the last line), portable across Linux and macOS.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_slice-merge"))
-        .arg("install")
+    let mut child = Command::new(env!("CARGO_BIN_EXE_slice-app"))
+        .args(["merge", "install"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &s.home)

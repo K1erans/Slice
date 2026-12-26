@@ -1,0 +1,18 @@
+[package]
+name = "slice-app"
+version = "0.1.0"
+edition = "2024"
+description = "Unified multi-call binary for Slice's self-hosted GitHub Apps (merge, api, ...)"
+license = "MIT"
+
+[dependencies]
+slice-app-kit = { path = "../slice-app-kit" }
+slice-api = { path = "../slice-api" }
+slice-merge = { path = "../slice-merge" }
+
+[dev-dependencies]
+base64 = "0.23"
+slice-app-kit = { path = "../slice-app-kit", features = ["testing"] }
+slice-core = { path = "../slice-core" }
+serde_json = "1"
+tempfile = "3"

@@ -7,6 +7,10 @@ publish = false
 # Tear models for remote repositories. Kept out of desktop and server builds.
 [workspace]
 
+[features]
+embedded-apps = []
+embedded-server = []
+
 [dependencies]
 slice-core = { path = "../../crates/slice-core", features = ["fixture"] }
 blake3 = "1"

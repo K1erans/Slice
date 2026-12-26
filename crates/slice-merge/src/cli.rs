@@ -1,14 +1,15 @@
-//! `slice-merge`: the merge App's command line.
+//! `slice-app merge`: the merge App's command line.
 
+use crate::{SPEC, auth, build, config, install, now, poll, setup, state};
+use slice_app_kit::AppSpec;
 use slice_app_kit::cli::{self, Failed};
-use slice_merge::{SPEC, auth, build, config, install, now, poll, setup, state};
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: slice-merge [--config <path> | --app <name>] <run | check | status [--json] | pause [<owner/name> | --all] [--by <name>] [--keep-updating-branches] | resume [<owner/name> | --all] [--by <name>] | log [<owner/name>] | upgrade> | slice-merge --app <name> uninstall | slice-merge install | slice-merge apps | slice-merge setup [--port <n>] [--owner <login> [--org]]";
+const USAGE: &str = "usage: slice-app merge [--config <path> | --app <name>] <run | check | status [--json] | pause [<owner/name> | --all] [--by <name>] [--keep-updating-branches] | resume [<owner/name> | --all] [--by <name>] | log [<owner/name>] | upgrade> | slice-app merge --app <name> uninstall | slice-app merge install | slice-app merge apps | slice-app merge setup [--port <n>] [--owner <login> [--org]]";
 
-fn main() -> ExitCode {
-    cli::finish(&SPEC, "merge App", run(std::env::args().skip(1).collect()))
+pub fn run_cli(args: Vec<String>, all_specs: &[&AppSpec]) -> ExitCode {
+    cli::finish(&SPEC, "merge App", run(args, all_specs))
 }
 
 enum Command {
@@ -35,16 +36,23 @@ enum Command {
     Apps,
 }
 
-fn run(mut args: Vec<String>) -> Result<(), Failed> {
+fn run(mut args: Vec<String>, all_specs: &[&AppSpec]) -> Result<(), Failed> {
     let (explicit, app) = cli::strip_selector(&mut args, USAGE)?;
     let command = parse(&args)?;
     match command {
         Command::Install if explicit.is_none() && app.is_none() => {
-            return cli::run_install(&SPEC, parse_meta, env!("CARGO_PKG_VERSION"), build());
+            return cli::run_install(
+                &SPEC,
+                all_specs,
+                parse_meta,
+                env!("CARGO_PKG_VERSION"),
+                build(),
+            );
         }
         Command::Setup { port, owner } if explicit.is_none() && app.is_none() => {
-            return Ok(setup::run(
+            return Ok(setup::run_with_peers(
                 &SPEC,
+                all_specs,
                 port,
                 owner,
                 slice_core::merge_app::form_page,
@@ -76,6 +84,7 @@ fn run(mut args: Vec<String>) -> Result<(), Failed> {
     if let Command::Upgrade = command {
         return cli::run_upgrade(
             &SPEC,
+            all_specs,
             app.as_ref(),
             config.map(meta_of),
             env!("CARGO_PKG_VERSION"),

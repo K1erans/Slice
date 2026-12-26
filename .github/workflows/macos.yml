@@ -60,17 +60,11 @@ jobs:
             cargo zigbuild --locked --release -p slice-server --target "$arch-unknown-linux-musl"
             install -D -m 755 "target/$arch-unknown-linux-musl/release/slice-server" "target/server/linux-$arch/slice-server"
           done
-      - name: Build static merge Apps
+      - name: Build static server App binaries
         run: |
           for arch in x86_64 aarch64; do
-            cargo zigbuild --locked --release -p slice-merge --target "$arch-unknown-linux-musl"
-            install -D -m 755 "target/$arch-unknown-linux-musl/release/slice-merge" "target/merge-app/linux-$arch/slice-merge"
-          done
-      - name: Build static API Bot Apps
-        run: |
-          for arch in x86_64 aarch64; do
-            cargo zigbuild --locked --release -p slice-api --target "$arch-unknown-linux-musl"
-            install -D -m 755 "target/$arch-unknown-linux-musl/release/slice-api" "target/api-app/linux-$arch/slice-api"
+            cargo zigbuild --locked --release -p slice-app --target "$arch-unknown-linux-musl"
+            install -D -m 755 "target/$arch-unknown-linux-musl/release/slice-app" "target/server-apps/linux-$arch/slice-app"
           done
       - name: Upload Slice servers
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -79,18 +73,11 @@ jobs:
           path: target/server/
           if-no-files-found: error
           overwrite: true
-      - name: Upload merge Apps
+      - name: Upload server App binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: slice-merge-linux
-          path: target/merge-app/
-          if-no-files-found: error
-          overwrite: true
-      - name: Upload API Bot Apps
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: slice-api-linux
-          path: target/api-app/
+          name: slice-app-linux
+          path: target/server-apps/
           if-no-files-found: error
           overwrite: true
 
@@ -129,39 +116,27 @@ jobs:
         with:
           name: slice-server-linux
           path: target/server
-      - name: Download merge Apps
+      - name: Download server App binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: slice-merge-linux
-          path: target/merge-app
-      - name: Download API Bot Apps
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: slice-api-linux
-          path: target/api-app
+          name: slice-app-linux
+          path: target/server-apps
       # Native on this Apple silicon runner: the server for macOS repository hosts.
       - name: Build the Slice server for macOS hosts
         run: |
           cargo build --release --locked -p slice-server
           mkdir -p target/server/macos-aarch64
           install -m 755 target/release/slice-server target/server/macos-aarch64/slice-server
-      # Native too: the merge App for macOS servers.
-      - name: Build the merge App for macOS hosts
+      # Native too: the unified server App binary for macOS hosts.
+      - name: Build the server App binary for macOS hosts
         run: |
-          cargo build --release --locked -p slice-merge
-          mkdir -p target/merge-app/macos-aarch64
-          install -m 755 target/release/slice-merge target/merge-app/macos-aarch64/slice-merge
-      # Native too: the API Bot App for macOS servers.
-      - name: Build the API Bot App for macOS hosts
-        run: |
-          cargo build --release --locked -p slice-api
-          mkdir -p target/api-app/macos-aarch64
-          install -m 755 target/release/slice-api target/api-app/macos-aarch64/slice-api
-      # embedded-server, embedded-merge-app, and embedded-api-app build the helper binaries into
-      # `slice` itself, so the bundle keeps the four files the updater accepts
-      # (src/updates/install.rs).
+          cargo build --release --locked -p slice-app
+          mkdir -p target/server-apps/macos-aarch64
+          install -m 755 target/release/slice-app target/server-apps/macos-aarch64/slice-app
+      # embedded-server and embedded-apps build the helper binaries into `slice` itself, so the
+      # bundle keeps the four files the updater accepts (src/updates/install.rs).
       - name: Build Slice
-        run: cargo build --release --locked --features embedded-server,embedded-merge-app,embedded-api-app
+        run: cargo build --release --locked --features embedded-server,embedded-apps
       - name: Package and sign
         run: bash scripts/macos/package.sh
       - name: Exercise the updater on disposable app bundles
@@ -170,7 +145,7 @@ jobs:
         # The optimized app is the package under test. Compiling Slice itself unoptimized for the
         # test runner saves minutes and still reuses the cached release dependencies.
         run: >-
-          cargo test --locked --release --bin slice --features embedded-server,embedded-merge-app,embedded-api-app
+          cargo test --locked --release --bin slice --features embedded-server,embedded-apps
           --config 'profile.release.package.slice.opt-level=0'
           --config 'profile.release.package.slice-core.opt-level=0'
           updates::

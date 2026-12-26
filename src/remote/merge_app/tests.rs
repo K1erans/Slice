@@ -143,7 +143,7 @@ impl Rig {
         self.home()
             .join(slice_core::merge_app::STAGING)
             .join(id.as_str())
-            .join("slice-merge")
+            .join("slice-app")
     }
 }
 
@@ -184,7 +184,7 @@ fn deploy_uploads_the_binary_and_hands_the_code_only_to_install() {
         ]
     );
     assert_eq!(fs::read_to_string(rig.staged(&id)).unwrap(), binary);
-    assert_eq!(rig.argv(), ["install"]);
+    assert_eq!(rig.argv(), ["merge install"]);
     // A second stage of the same binary gets a distinct staging folder, so concurrent clients never collide.
     let id2 = stage(&rig.host, &binaries).unwrap();
     assert_ne!(id, id2);
@@ -218,7 +218,7 @@ fn deploy_again_uploads_and_installs_again() {
     let binaries = [rig.binary(native(), "slice-merge", &printing(&status_line()))];
     deploy(&rig.host, &grant(), &binaries).unwrap();
     deploy(&rig.host, &grant(), &binaries).unwrap();
-    assert_eq!(rig.argv(), ["install", "install"]);
+    assert_eq!(rig.argv(), ["merge install", "merge install"]);
     assert_eq!(rig.ssh.commands().len(), 6);
 }
 
@@ -295,7 +295,7 @@ fn a_host_without_a_binary_for_its_platform_names_the_folder() {
         }],
     ] {
         let error = deploy(&rig.host, &grant(), &binaries).unwrap_err();
-        let folder = format!("merge-app/{}/slice-merge", native().dir());
+        let folder = format!("server-apps/{}/slice-app", native().dir());
         assert!(error.contains(&folder), "{error}");
         assert!(
             error.starts_with(&format!(
@@ -365,7 +365,7 @@ fn status_reads_the_last_line_past_a_login_banner() {
     let rig = Rig::new("merge-status", "echo Welcome to devbox; ");
     rig.installed(&printing(&format!("a warning first\n{}", status_line())));
     assert_eq!(status(&rig.host, &app()).unwrap(), status_of(&app()));
-    assert_eq!(rig.argv(), ["--app slice-merge-kk status --json"]);
+    assert_eq!(rig.argv(), ["merge --app slice-merge-kk status --json"]);
     assert_eq!(
         rig.ssh.commands(),
         [command(Script::Merge(&app(), Merge::Status))]
@@ -490,10 +490,10 @@ fn pause_and_resume_pass_checked_words() {
     assert_eq!(
         rig.argv(),
         [
-            "--app slice-merge-kk pause Kk-1/my.repo_x --by k-k",
-            "--app slice-merge-kk pause --all --by k-k --keep-updating-branches",
-            "--app slice-merge-kk resume Kk-1/my.repo_x --by k-k",
-            "--app slice-merge-kk resume --all --by k-k",
+            "merge --app slice-merge-kk pause Kk-1/my.repo_x --by k-k",
+            "merge --app slice-merge-kk pause --all --by k-k --keep-updating-branches",
+            "merge --app slice-merge-kk resume Kk-1/my.repo_x --by k-k",
+            "merge --app slice-merge-kk resume --all --by k-k",
         ]
     );
 }
@@ -583,7 +583,7 @@ fn log_keeps_the_last_entries_and_skips_bad_lines() {
     let all = log(&rig.host, &app(), &repo, 1_000_000).unwrap();
     assert_eq!(all.len(), 12);
     assert_eq!(all[..10], entries[..]);
-    assert_eq!(rig.argv()[0], "--app slice-merge-kk log kk/repo");
+    assert_eq!(rig.argv()[0], "merge --app slice-merge-kk log kk/repo");
     // No entries asked for: no ssh.
     let runs = rig.ssh.commands().len();
     assert_eq!(log(&rig.host, &app(), &repo, 0).unwrap(), []);
@@ -613,13 +613,16 @@ fn the_merge_app_is_looked_for_in_its_own_folders() {
         };
         assert_eq!(
             path.file_name().unwrap(),
-            "slice-merge",
+            "slice-app",
             "{}",
             path.display()
         );
         let parent = path.parent().unwrap();
         if parent.file_name().unwrap() == candidate.platform.dir().as_str() {
-            assert_eq!(parent.parent().unwrap().file_name().unwrap(), "merge-app");
+            assert_eq!(
+                parent.parent().unwrap().file_name().unwrap(),
+                "server-apps"
+            );
         }
     }
     // The Slice server's own lookup is unchanged.
@@ -630,14 +633,14 @@ fn the_merge_app_is_looked_for_in_its_own_folders() {
     }
 }
 
-/// Every place this Slice looks for `slice-merge`, then a file on disk for each platform: the dev fallback's place.
+/// Every place this Slice looks for `slice-app`, then a file on disk for each platform: the dev fallback's place.
 /// The folder holding the files is deleted when the returned [`TempDir`] drops.
 fn with_one_on_disk() -> (TempDir, Vec<Candidate>) {
     let dir = tempfile::tempdir().unwrap();
     let mut list = candidates();
     for platform in Platform::ALL {
         let path = dir.path().join(platform.dir());
-        fs::write(&path, b"slice-merge on disk").unwrap();
+        fs::write(&path, b"slice-app on disk").unwrap();
         list.push(Candidate {
             platform,
             source: Source::File(path),
@@ -646,28 +649,39 @@ fn with_one_on_disk() -> (TempDir, Vec<Candidate>) {
     (dir, list)
 }
 
-#[cfg(feature = "embedded-merge-app")]
+#[cfg(feature = "embedded-apps")]
 #[test]
 fn the_built_in_merge_app_wins_over_one_on_disk() {
     let (_dir, list) = with_one_on_disk();
     for platform in Platform::ALL {
         let built = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/merge-app")
+            .join("target/server-apps")
             .join(platform.dir())
-            .join("slice-merge");
+            .join("slice-app");
         let found = crate::remote::servers::find(platform, &list).unwrap();
         assert_eq!(*found, fs::read(&built).unwrap()[..], "{}", platform.dir());
     }
 }
 
-#[cfg(not(feature = "embedded-merge-app"))]
+#[cfg(not(feature = "embedded-apps"))]
 #[test]
 fn without_a_built_in_merge_app_the_one_on_disk_is_used() {
     let (_dir, list) = with_one_on_disk();
     for platform in Platform::ALL {
         let found = crate::remote::servers::find(platform, &list).unwrap();
-        assert_eq!(*found, b"slice-merge on disk"[..], "{}", platform.dir());
+        assert_eq!(*found, b"slice-app on disk"[..], "{}", platform.dir());
     }
+}
+
+#[test]
+fn a_legacy_standalone_slice_merge_binary_still_answers_before_upgrade() {
+    let rig = Rig::new("merge-legacy", "");
+    executable(
+        &rig.home().join(slice_core::merge_app::LEGACY_MERGE_BIN),
+        &printing(&status_line()),
+    );
+    assert_eq!(status(&rig.host, &app()).unwrap(), status_of(&app()));
+    assert_eq!(rig.argv(), ["--app slice-merge-kk status --json"]);
 }
 
 #[test]
@@ -704,7 +718,7 @@ fn an_upload_deletes_uploads_idle_for_two_hours_and_nothing_else() {
     for dir in [&other, &upper] {
         fs::create_dir(dir).unwrap();
     }
-    fs::write(merge.join("slice-merge"), "installed").unwrap();
+    fs::write(merge.join("slice-app"), "installed").unwrap();
     // The busy folder is old, but another upload is being written in it.
     fs::write(folder(&busy).join(".upload.1"), "half").unwrap();
     let ago = std::time::SystemTime::now() - Duration::from_secs(3 * 60 * 60);
@@ -713,7 +727,7 @@ fn an_upload_deletes_uploads_idle_for_two_hours_and_nothing_else() {
         age(&rig.staged(id));
         age(&folder(id));
     }
-    for path in [&other, &upper, &merge.join("slice-merge")] {
+    for path in [&other, &upper, &merge.join("slice-app")] {
         age(path);
     }
 
@@ -723,5 +737,5 @@ fn an_upload_deletes_uploads_idle_for_two_hours_and_nothing_else() {
     for kept in [&recent, &busy, &new] {
         assert!(rig.staged(kept).exists());
     }
-    assert!(other.exists() && upper.exists() && merge.join("slice-merge").exists());
+    assert!(other.exists() && upper.exists() && merge.join("slice-app").exists());
 }

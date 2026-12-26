@@ -85,11 +85,16 @@ pub fn read_with(
         }),
         ..Pause::default()
     });
+    let (version, build) = if service::needs_migration(spec, &app, tools) {
+        ("legacy".into(), None)
+    } else {
+        (version.into(), build)
+    };
     Status {
         service: service::state(spec, &app, tools),
         app,
         app_id,
-        version: version.into(),
+        version,
         build,
         interval_secs,
         last_poll,

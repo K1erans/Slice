@@ -11,18 +11,20 @@
 //! - [`read`]: GitHub -> snapshots; [`act`]: check runs, merges, branch updates.
 //! - [`state`]: the pause file and the decision log; [`jev`]: Jev on the server; [`webhook`]: optional deliveries.
 //! - [`poll`]: the loop that ties them together.
-//! - [`install`]: installs or upgrades an App on this server from a bundle Slice sends (AM-32); [`service`]: its
+//! - [`install`]: installs or upgrades an App on this server from a grant Slice sends (AM-32); [`service`]: its
 //!   `systemd --user` unit or launchd agent; [`status`]: what `status` prints and what the poller records;
-//!   [`setup`]: `slice-merge setup` from a terminal (AM-36).
+//!   [`setup`]: `slice-app merge setup` from a terminal (AM-36).
 //!
-//! Building for a server: `cargo build --release -p slice-merge --target x86_64-unknown-linux-musl` gives one static
-//! binary. `ring` (TLS, the App's JWT, webhook signatures) compiles C, and Rust's build tools look for a musl C
-//! compiler (`x86_64-linux-musl-gcc`); on a machine without one, point them at the system compiler with
+//! Building for a server: `cargo build --release -p slice-app --target x86_64-unknown-linux-musl` produces the
+//! single static multi-call `slice-app` binary (installed at `~/.local/share/slice/app/slice-app` and invoked as
+//! `slice-app merge …`). `ring` (TLS, the App's JWT, webhook signatures) compiles C, and Rust's build tools look for
+//! a musl C compiler (`x86_64-linux-musl-gcc`); on a machine without one, point them at the system compiler with
 //! `CC_x86_64_unknown_linux_musl=gcc`. `cargo zigbuild` brings its own, for both musl targets.
 
 pub use slice_app_kit::{auth, github, install, service, setup, status};
 
 pub mod act;
+pub mod cli;
 pub mod config;
 pub mod jev;
 pub mod poll;
@@ -45,10 +47,12 @@ pub enum Wake {
 /// `slice-merge`'s server App identity and layout, shared with [`slice_app_kit`].
 pub const SPEC: slice_app_kit::AppSpec = slice_app_kit::AppSpec {
     program: "slice-merge",
+    subcommand: "merge",
     label: "merge App",
     bin: slice_core::merge_app::BIN,
+    legacy_bin: slice_core::merge_app::LEGACY_MERGE_BIN,
     staging: slice_core::merge_app::STAGING,
-    prev_bin: "slice-merge.prev",
+    prev_bin: slice_core::merge_app::PREV_BIN,
     dir_name: "slice-merge",
     config_env: "SLICE_MERGE_CONFIG",
     api_url_env: "SLICE_MERGE_API_URL",

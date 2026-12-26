@@ -3,10 +3,12 @@ use std::os::unix::fs::PermissionsExt;
 
 const SPEC: AppSpec = AppSpec {
     program: "slice-merge",
+    subcommand: "merge",
     label: "merge App",
     bin: slice_core::merge_app::BIN,
+    legacy_bin: slice_core::merge_app::LEGACY_MERGE_BIN,
     staging: slice_core::merge_app::STAGING,
-    prev_bin: "slice-merge.prev",
+    prev_bin: slice_core::merge_app::PREV_BIN,
     dir_name: "slice-merge",
     config_env: "SLICE_MERGE_CONFIG",
     api_url_env: "SLICE_MERGE_API_URL",
@@ -217,4 +219,50 @@ fn only_build_id_folders_are_cleared_from_staging() {
     );
 
     clear_staging(&dir.path().join("missing"), "slice-merge");
+}
+
+#[test]
+fn upgrade_lock_serializes_overlapping_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("app/slice-app");
+    let first = acquire_upgrade_lock(&bin).unwrap();
+    let lock_path = dir.path().join("app").join(UPGRADE_LOCK);
+    assert_eq!(
+        std::fs::metadata(&lock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+    let bin2 = bin.clone();
+    let handle = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let _second = acquire_upgrade_lock(&bin2).unwrap();
+        acquired_tx.send(()).unwrap();
+    });
+    started_rx.recv().unwrap();
+    assert!(
+        acquired_rx
+            .recv_timeout(Duration::from_millis(100))
+            .is_err(),
+        "second operation must wait while first holds the upgrade lock"
+    );
+    drop(first);
+    acquired_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second operation acquires the upgrade lock once released");
+    handle.join().unwrap();
+
+    // A symlinked lock file is refused.
+    std::fs::remove_file(&lock_path).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("outside"), &lock_path).unwrap();
+    assert!(
+        acquire_upgrade_lock(&bin)
+            .unwrap_err()
+            .contains("symbolic link")
+    );
 }

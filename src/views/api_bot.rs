@@ -25,7 +25,7 @@ use crate::api_bot::ai_jobs::AiRunner;
 use crate::icons;
 use crate::local::Location;
 use crate::merge_app::Reading;
-use crate::state::{Route, SettingsTab, State};
+use crate::state::{Route, State};
 use crate::theme::{colors, size, ty};
 use crate::ui;
 use slice_core::harness::Tools;
@@ -318,7 +318,10 @@ fn status_strip(s: &State, k: &Kit) -> El {
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut State| {
-                        crate::views::settings::open(s, SettingsTab::ApiApp);
+                        crate::views::settings::open_server_apps(
+                            s,
+                            crate::views::settings::server_apps::AppKind::ApiBot,
+                        );
                     })
                     .build(k)
                     .key("api-bot/app-settings"),
@@ -409,7 +412,10 @@ fn status_strip(s: &State, k: &Kit) -> El {
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut State| {
-                        crate::views::settings::open(s, SettingsTab::ApiApp);
+                        crate::views::settings::open_server_apps(
+                            s,
+                            crate::views::settings::server_apps::AppKind::ApiBot,
+                        );
                     })
                     .build(k)
                     .key("api-bot/setup-server"),

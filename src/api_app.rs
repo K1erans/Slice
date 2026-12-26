@@ -39,6 +39,7 @@ pub struct ApiApps {
     pub send_error: Option<String>,
     pub secret_notice: Option<String>,
     pub upgrading: Option<AppName>,
+    upgraded_host: Option<Host>,
     pub upgrade_error: Option<(AppName, String)>,
     pub removing: Option<AppName>,
     pub remove_error: Option<(AppName, String)>,
@@ -172,6 +173,19 @@ impl ApiApps {
         }
     }
 
+    /// Refreshes every API Bot App installed on `host` (e.g. after a shared `slice-app` upgrade).
+    pub fn refresh_host(&mut self, host: &Host) {
+        let apps: Vec<AppName> = self
+            .list
+            .iter()
+            .filter(|a| &a.host == host)
+            .map(|a| a.app.clone())
+            .collect();
+        for app in apps {
+            self.refresh(&app);
+        }
+    }
+
     /// Runs `slice-api poll-once` on the server and updates the exported state immediately.
     pub fn poll_now(&mut self, app: &AppName) {
         if cfg!(test) || self.work.exports.contains_key(app) {
@@ -290,6 +304,10 @@ impl ApiApps {
         self.send_error = None;
         let a = app.clone();
         self.work.send = Some((app.clone(), std::thread::spawn(move || f(host, a))));
+    }
+
+    pub fn finish_install(&mut self, app: &AppName) {
+        self.upgrade(app);
     }
 
     pub fn upgrade(&mut self, app: &AppName) {
@@ -490,14 +508,27 @@ impl ApiApps {
             match handle.join() {
                 Ok(Ok(st)) => {
                     self.clear_unfinished(&app);
+                    let host = self.host(&app);
                     self.status.insert(
-                        app,
+                        app.clone(),
                         Reading::Read {
                             value: st,
                             at: Instant::now(),
                             again: false,
                         },
                     );
+                    if let Some(host) = host {
+                        let peers: Vec<AppName> = self
+                            .list
+                            .iter()
+                            .filter(|a| a.host == host && a.app != app)
+                            .map(|a| a.app.clone())
+                            .collect();
+                        for peer in peers {
+                            self.refresh(&peer);
+                        }
+                        self.upgraded_host = Some(host);
+                    }
                 }
                 Ok(Err(e)) => self.upgrade_error = Some((app, e)),
                 Err(_) => {
@@ -556,6 +587,9 @@ impl ApiApps {
 
 pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     let changed = s.api_apps.land();
+    if let Some(host) = s.api_apps.upgraded_host.take() {
+        s.merge_apps.refresh_host(&host);
+    }
     if changed
         && let Some(repo_slug) = crate::api_bot::github_repo(s)
         && let Some((owner, _)) = repo_slug.split_once('/')

@@ -1,6 +1,6 @@
 # API Bot spec
 
-**Status: v1 implemented** (`slice-core::api_bot`, `crates/slice-app-kit`, `crates/slice-api`, desktop `src/api_bot/`, `src/views/api_bot/`, and **Settings → API Bot App**).
+**Status: v1 implemented** (`slice-core::api_bot`, `crates/slice-app-kit`, `crates/slice-api`, desktop `src/api_bot/`, `src/views/api_bot/`, and **Settings → Server Apps**).
 
 API Bot is **Dependabot for external APIs**. A team registers the external and internal APIs a repository (or organization) depends on. A small self-hosted App polls those APIs around the clock for breaking changes, deprecations, sunset dates, and SDK shifts; Slice maps each detected change to the exact lines of your code that use it, shows the blast radius across your organization, and lets you triage alerts, file GitHub issues, or hand a migration brief to a coding tool.
 
@@ -204,7 +204,7 @@ API Bot lives at `Route::ApiBot` ([`src/views/api_bot.rs`](../src/views/api_bot.
   - **Detail pane (flex):**
     - Top status strip (matching the merge queue's App line): `API Bot App: running on devbox, last poll 14 min ago` with **Check now**, **Pause**, and **History** (340 px right-hand log panel) — or `Desktop polling · Set up server App` when no server App is configured.
     - Alert detail, API config/snapshot inspector, or Org blast-radius matrix depending on the selected row.
-- **Settings → API Bot App:** mirrors **Settings → Merge App** for creating, deploying over SSH, upgrading, pausing, and removing `slice-api`.
+- **Settings → Server Apps:** unified tab grouping all self-hosted Apps (`Merge App`, `API Bot`, …) by server host with one server-wide **Upgrade** button, per-App status/pause/removal, and API Bot server secrets (`auth_env`).
 
 ---
 
@@ -225,7 +225,7 @@ API Bot lives at `Route::ApiBot` ([`src/views/api_bot.rs`](../src/views/api_bot.
 
 | What | Where |
 | --- | --- |
-| Binary | `~/.local/share/slice/api/slice-api` |
+| Binary (shared multi-call `slice-app api`) | `~/.local/share/slice/app/slice-app` |
 | App config & key (`0700` / `0600`) | `~/.config/slice-api/apps/<app>/` (`config.json`, `app.pem`, optional `secrets.env`) |
 | State, snapshots, cached default-branch trees, poll log, pause | `~/.local/state/slice-api/apps/<app>/` |
 | Service | `~/.config/systemd/user/slice-api-<app>.service` or `~/Library/LaunchAgents/dev.slice.api.<app>.plist` |
@@ -289,7 +289,7 @@ Poll installed repositories (skipping archived ones) and `<org>/.github` on `pol
 - Depends on AB-04, AB-06, AB-07, AB-08.
 
 **AB-10 · Setup, secrets, status, pause & upgrade from Slice (SSH)**
-Add **Settings → API Bot App** reusing `AppKind` plumbing (pre-filling existing server host from `slice-merge`), plus **Set secret on `<server>`** (`auth_env`) over SSH stdin, partial App install warnings, per-API/repo/global pause, log viewer, upgrade, and remove.
+Add **Settings → Server Apps** reusing `AppKind` plumbing (pre-filling existing server host from `slice-merge`), plus **Set secret on `<server>`** (`auth_env`) over SSH stdin, partial App install warnings, per-API/repo/global pause, log viewer, upgrade, and remove.
 - Done when: fresh setup on a test host starts `slice-api` without its private key ever reaching Slice, secrets write as `0600` over stdin, and Slice reads status, warnings, and detected changes over SSH.
 - Depends on AB-09, AB-22.
 

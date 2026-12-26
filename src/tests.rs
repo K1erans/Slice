@@ -225,14 +225,21 @@ fn api_bot_opens_in_every_layout_at_minimum_size() {
 fn api_bot_tabs_and_settings_render_and_fit_at_minimum_size() {
     let mut rt = app();
     rt.set_viewport((960.0, 600.0), 1.0);
-    let scenes: [(&str, fn(&mut crate::state::State)); 7] = [
+    let scenes: [(&str, fn(&mut crate::state::State)); 8] = [
         ("api-bot", crate::views::api_bot::scene),
         ("api-bot-apis", crate::views::api_bot::scene_apis),
         ("api-bot-org", crate::views::api_bot::scene_org),
         ("api-bot-prose", crate::views::api_bot::scene_prose),
         ("api-bot-empty", crate::views::api_bot::scene_empty),
         ("api-bot-editor", crate::views::api_bot::scene_editor),
-        ("settings-api-app", crate::views::settings::api_app::scene),
+        (
+            "settings-server-apps-multi",
+            crate::views::settings::server_apps::scene_multi_app,
+        ),
+        (
+            "settings-server-apps-api-bot",
+            crate::views::settings::server_apps::scene_api_bot,
+        ),
     ];
     for (name, scene) in scenes {
         for layout in crate::state::Layout::ALL {

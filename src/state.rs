@@ -54,8 +54,7 @@ pub enum SettingsTab {
     Git,
     GuidedReview,
     Connectors,
-    MergeApp,
-    ApiApp,
+    ServerApps,
     Appearance,
     Shortcuts,
     #[cfg(any(target_os = "macos", all(test, unix)))]

@@ -8,11 +8,10 @@
 //! `settings/theme.rs`.
 
 mod account;
-pub(crate) mod api_app;
 mod connectors;
 mod git;
 mod guide;
-pub(crate) mod merge_app;
+pub(crate) mod server_apps;
 mod theme;
 
 use rune::{Color, El, Icon, ScrollSpec, TextEdit, col, row, text};
@@ -55,10 +54,8 @@ pub struct SettingsUi {
     pub guide: guide::GuideUi,
     /// Connectors: the one being edited and its fields.
     pub connectors: connectors::ConnectorsUi,
-    /// Merge App: the Set up form's owner and server fields.
-    pub merge_app: merge_app::MergeAppUi,
-    /// API Bot App: the Set up and server secrets fields.
-    pub api_app: api_app::ApiAppUi,
+    /// Server Apps: unified Set up form, host confirmation, and API Bot secrets fields.
+    pub server_apps: server_apps::ServerAppsUi,
     /// The theme colour selected for the picker (a `theme::ROLES` key), and its colour.
     pub color: Option<(&'static str, rune_kit::Hsv)>,
     /// The colour group tab shown (index into `theme::RoleGroup::ALL`).
@@ -72,8 +69,7 @@ const TABS: &[(SettingsTab, &str, &Icon)] = &[
     (SettingsTab::Git, "Git", &icons::GIT_BRANCH),
     (SettingsTab::GuidedReview, "Guided review", &icons::SPARKLES),
     (SettingsTab::Connectors, "Connectors", &icons::SEND),
-    (SettingsTab::MergeApp, "Merge App", &icons::GIT_MERGE),
-    (SettingsTab::ApiApp, "API Bot App", &icons::BOT),
+    (SettingsTab::ServerApps, "Server Apps", &icons::CLOUD),
     (SettingsTab::Appearance, "Appearance", &icons::PALETTE),
     (SettingsTab::Shortcuts, "Shortcuts", &icons::KEYBOARD),
     #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -86,8 +82,7 @@ fn tab_slug(t: SettingsTab) -> &'static str {
         SettingsTab::Git => "git",
         SettingsTab::GuidedReview => "guide",
         SettingsTab::Connectors => "connectors",
-        SettingsTab::MergeApp => "merge-app",
-        SettingsTab::ApiApp => "api-app",
+        SettingsTab::ServerApps => "server-apps",
         SettingsTab::Appearance => "appearance",
         SettingsTab::Shortcuts => "shortcuts",
         #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -105,18 +100,24 @@ pub fn open(s: &mut State, tab: SettingsTab) {
         s.settings_ui.back = Some(s.route.clone());
     }
     sync_edits(s);
-    if tab == SettingsTab::ApiApp {
-        api_app::prefill(s);
+    if tab == SettingsTab::ServerApps {
+        server_apps::prefill(s);
     }
     s.route = Route::Settings(tab);
+}
+
+/// Open Settings → Server Apps with the Set up form pre-selected to `kind`.
+pub fn open_server_apps(s: &mut State, kind: server_apps::AppKind) {
+    s.settings_ui.server_apps.setup_kind = kind;
+    open(s, SettingsTab::ServerApps);
 }
 
 fn switch_tab(s: &mut State, tab: SettingsTab) {
     flush(s);
     s.settings_ui.open_select = None;
     sync_edits(s);
-    if tab == SettingsTab::ApiApp {
-        api_app::prefill(s);
+    if tab == SettingsTab::ServerApps {
+        server_apps::prefill(s);
     }
     s.route = Route::Settings(tab);
 }
@@ -184,8 +185,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         SettingsTab::Git => git::view(s, k, layer),
         SettingsTab::GuidedReview => guide::view(s, k, layer),
         SettingsTab::Connectors => connectors::view(s, k),
-        SettingsTab::MergeApp => merge_app::view(s, k, layer),
-        SettingsTab::ApiApp => api_app::view(s, k),
+        SettingsTab::ServerApps => server_apps::view(s, k, layer),
         SettingsTab::Appearance => appearance(s, k),
         SettingsTab::Shortcuts => shortcuts(s,k),
         #[cfg(any(target_os = "macos", all(test, unix)))]

@@ -111,7 +111,7 @@ Collaboration while the open repository's GitHub inbox is connected. Each reposi
 AutoWiki pages and drafts, saved on this device. They come back when Slice
 reopens. **API Bot** (`Route::ApiBot`, see [API Bot spec](API_BOT.md)) is a three-pane view
 (**Alerts | APIs | Org**) for tracking external API breaking changes, deprecations, verified call
-sites, and org-wide blast radius, paired with **Settings → API Bot App** for the optional 24/7
+sites, and org-wide blast radius, paired with **Settings → Server Apps** for the optional 24/7
 self-hosted `slice-api` server App. **Auto-merge** shows the live merge queue while a
 GitHub inbox is connected. With a local repository open it previews rules
 against sample pull requests, and updating the preview never merges a PR.
@@ -631,78 +631,56 @@ lives in `src/automations/`. Keys are `automations/…`.
   queue's `auto-merge-live-*` (mix, no-rules, broken). Snap the review editor
   scenes at 1440×1500: they sit below the fold at 900.
 
-### Settings → Merge App (SettingsTab::MergeApp)
+### Settings → Server Apps (SettingsTab::ServerApps)
 
-Sets up, lists, pauses and removes the self-hosted merge App
-([MERGE_APP.md](MERGE_APP.md)). Code: `views/settings/merge_app.rs`; it draws
-`State.merge_apps` and calls its methods, SSH stays in the model. Keys are
-`settings/merge-app/…`.
-- Two groups. **Your merge Apps**: one row per App this Slice set up, with its
-  name, then "owner · on host" in meta, then `Status::sentence` (muted; gold
-  unless `Status::healthy`; coral for a failed read; "Reading its status on
-  devbox…" while the first read runs). The meta row ends with
-  `merge_app::version_line`, gold when `merge_app::outdated`. A gold line
-  "Everything is paused by kk · 5 min ago" when it is, plus " · still updating
-  branches" for such a pause: the only place the row states the pause. Small
-  buttons: **Upgrade to build 413** (Neutral, first, only when the versions
-  differ; "Upgrading…" while it runs; off while any upgrade or a setup runs),
-  or in its place **Finish install** when the versions match but the read
-  service isn't running, such as after closing an unfinished setup (it
-  upgrades in place; "Finishing…" while it runs),
-  **Pause everything** / **Resume everything** ("Pausing…" / "Resuming…"
-  while sent) with the **Keep updating branches** switch beside it while
-  nothing is paused (one switch per App), then on a line of their own, from
-  the left like the buttons above them on every row, **Install on
-  repositories** and **Set up again** (key `…/actions` for both lines). Set up again
-  and **Create on GitHub** are off while an upgrade runs, with a tooltip. A failed
-  upgrade shows its error as a coral line. A live row whose status read
-  failed also gets the Danger **Stop and remove from server…** below, with the
-  same confirmation, and a failed removal shows its error as a coral line.
-  Without a GitHub login a
-  muted line under the list says "Connect GitHub to pause or resume from here:
-  the App records who did it." and the pause buttons are off. No Apps: "No
-  merge App yet. Set one up below." When `merge-apps.json` can't be read, one
-  gold line under the list says so and where Slice keeps it.
-- **A replaced App** (Set up again made a new App for its owner) keeps its
-  row: a gold **Replaced** badge, its status, and a gold line "Replaced by X,
-  but it still runs on devbox and can merge. Stop it there, then delete it on
-  GitHub." Its only button is a Danger **Stop and remove from server…**
-  ("Removing…" while it runs), behind a confirmation "Stop and remove X?"
-  that says Slice pauses it, stops its service and moves its folder aside,
-  key included. Afterwards a gold note "X is stopped on devbox and its folder
-  there is kept aside. Delete it on GitHub too: Developer settings → GitHub
-  Apps → X → Advanced." with a Ghost **Dismiss**.
-- **Set up merge App**: **Owner** (GitHub account, filled from the connected
-  repository or the GitHub account) and **Server** (mono, filled from the
-  open remote repository or the first known one; up to 6 known hosts as small
-  **Your servers** buttons). Invalid values show the field's error; an empty
-  field shows none. An owner that already has an App says "acme already has
-  X on devbox. Setting up again creates a new App; the old one stays listed
-  until you stop and remove it." **Create on GitHub** is primary only when both fields are
-  valid, next to a muted line saying the server collects the App's key from
-  GitHub and the key never reaches this computer.
-- A running setup replaces the form with one step block: Preparing ("Getting
-  devbox ready": Slice checks the server and copies the App there before
-  GitHub's page opens; static text), Creating (**Open
-  GitHub again**, **Cancel**), Deploying ("Installing the App on devbox":
-  the App's name is known once the server answers; static text, no buttons, no
-  spinner), Done ("<app> is set up", the sentence, primary **Install on
-  repositories**, **Close**), Unfinished ("<app> isn't running yet": GitHub
-  created it and the server has its key, so Slice keeps it; the error in
-  coral, primary **Finish install**, which upgrades it, and **Close**; when the
-  key never reached the server: "<app> can't run", the error in coral, a muted
-  line to forget it and delete it on GitHub, primary **Forget it**
-  ("Forgetting…" while it runs) and **Close**), Failed
-  ("Setup stopped", the error in coral, **Try again**, **Close**). When GitHub
-  already created the App but the server didn't use its code, Failed adds a
-  muted line: Try again installs that App without opening GitHub, for up to
-  an hour. When an earlier install's answer was lost and its server can't be
-  asked, Failed adds a gold line that an App may be running there and a neutral
-  **Set up anyway** after Try again, which creates a new App without checking.
+Sets up, lists, upgrades, pauses and removes Slice's self-hosted GitHub Apps
+([MERGE_APP.md](MERGE_APP.md), [API_BOT.md](API_BOT.md)) sharing one `slice-app`
+binary (`slice-app merge …`, `slice-app api …`). Code:
+`views/settings/server_apps.rs`; it draws `State.merge_apps` and
+`State.api_apps` and calls their methods, SSH stays in the models. Keys are
+`settings/server-apps/…`.
+- **Your servers & Apps**: Apps grouped by server host (`devbox`, `build-01`).
+  Each server begins with a header row showing the host in mono, the shared
+  build line (`merge_app::version_line`, gold when any live App on that host is
+  `merge_app::outdated`), and **one** Neutral **Upgrade to build 413** button
+  ("Upgrading…" while it runs; off while any upgrade or setup runs) that
+  upgrades the shared `slice-app` binary and restarts every running App on that
+  host. A failed upgrade shows its error in coral under the server header.
+  Each App row under its server shows a subtle kind badge (`Merge App` / `API
+  Bot`), App name, owner, `Status::sentence` (muted; gold unless
+  `Status::healthy`; coral for a failed read; "Reading its status on devbox…"
+  while the first read runs), and a gold pause line when paused. Small buttons:
+  **Finish install** (Neutral, only when versions match and the service isn't
+  running; "Finishing…" while it runs), **Pause everything** / **Resume
+  everything** (with the **Keep updating branches** switch beside it on Merge
+  App rows while nothing is paused), then on a line of their own from the left,
+  **Install on repositories** and **Set up again**. Set up again and **Create
+  on GitHub** are off while an upgrade runs, with a tooltip. A live row whose
+  status read failed also gets Danger **Stop and remove from server…** behind a
+  confirmation dialog. Without a GitHub login a muted line under the list says
+  "Connect GitHub to pause or resume from here: the App records who did it."
+  and pause buttons are off. No Apps: "No server Apps yet. Set one up below."
+- **A replaced App** keeps its row under its server: gold **Replaced** badge,
+  its status, a gold line warning it still runs and what to do, and Danger
+  **Stop and remove from server…** behind confirmation. Afterwards a gold note
+  with GitHub deletion instructions and Ghost **Dismiss**.
+- **API Bot secrets (`auth_env`)**: shown when at least one active API Bot App
+  exists; pipes partner tokens over SSH stdin (mode `0600`) and lists saved
+  variable names as badges.
+- **Set up an App**: segmented **App type** picker (**Merge App** | **API
+  Bot**) with a one-line least-privilege permission summary, **Owner** (filled
+  from the connected repository or GitHub account; warns if that owner already
+  has an App of the chosen type), and **Server** (mono, with up to 6 **Your
+  servers** buttons putting hosts already running another Slice App first).
+  **Create on GitHub** is primary only when both fields are valid and nothing
+  is busy. A running setup replaces the form with the step block (`Preparing`,
+  `Creating`, `Deploying`, `Done`, `Unfinished`, `Failed`, `Unchecked`).
 - Opening the page re-reads each App's status unless a read is fresh (30 s) or
-  running. Scenes: `settings-merge-app-*` (empty, list, preparing, creating,
-  deploying, done, unfinished, unfinished-lost, failed, failed-kept, unchecked, current, upgrade,
-  upgrading, upgrade-failed, replaced, replaced-confirm, removed).
+  running. Deep links from the Auto-merge queue and API Bot pre-select the
+  matching App type. Scenes: `settings-server-apps-*` (empty, multi, list,
+  api-bot, preparing, creating, deploying, done, unfinished, unfinished-lost,
+  failed, failed-kept, unchecked, current, upgrade, upgrading, upgrade-failed,
+  replaced, replaced-confirm, removed).
 
 ### Review tools prototype
 

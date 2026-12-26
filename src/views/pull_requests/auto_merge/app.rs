@@ -5,7 +5,7 @@
 
 use super::{Ui, ui_mut};
 use crate::merge_app::{Reading, SetUp, carried, outdated, version_line, viewer};
-use crate::state::{Route, SettingsTab, State};
+use crate::state::{Route, State};
 use crate::theme::{colors, ty};
 use crate::views::review::dialogs::posted::ago;
 use crate::{icons, ui};
@@ -163,8 +163,13 @@ pub(super) fn line(s: &State, ui: &Ui, k: &Kit) -> El {
         let setup = Button::new("Set up merge App")
             .variant(ButtonVariant::Ghost)
             .icon(&icons::SETTINGS)
-            .help("Create and deploy a merge App in Settings → Merge App")
-            .on_press(|s: &mut State| crate::views::settings::open(s, SettingsTab::MergeApp))
+            .help("Create and deploy a merge App in Settings → Server Apps")
+            .on_press(|s: &mut State| {
+                crate::views::settings::open_server_apps(
+                    s,
+                    crate::views::settings::server_apps::AppKind::Merge,
+                )
+            })
             .build(k)
             .key("queue/app/setup");
         return row()

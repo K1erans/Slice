@@ -31,7 +31,8 @@ impl RepoTreeCache {
     pub fn sdk_versions(&self) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
         for (path, content) in &self.files {
-            if path == "package.json"
+            let file = path.rsplit('/').next().unwrap_or(path);
+            if file == "package.json"
                 && let Ok(val) = serde_json::from_str::<serde_json::Value>(content)
             {
                 for sec in ["dependencies", "peerDependencies", "optionalDependencies"] {
@@ -43,7 +44,7 @@ impl RepoTreeCache {
                         }
                     }
                 }
-            } else if path == "Cargo.toml" {
+            } else if file == "Cargo.toml" {
                 let mut in_deps = false;
                 for line in content.lines() {
                     let t = line.trim();
@@ -65,7 +66,7 @@ impl RepoTreeCache {
                         }
                     }
                 }
-            } else if path == "pyproject.toml" || path == "requirements.txt" {
+            } else if file == "pyproject.toml" || file == "requirements.txt" {
                 for line in content.lines() {
                     let t = line.trim().trim_matches(['"', '\'', ',']);
                     for sep in ["==", ">=", "~="] {
@@ -79,7 +80,7 @@ impl RepoTreeCache {
                         }
                     }
                 }
-            } else if path == "go.mod" {
+            } else if file == "go.mod" {
                 for line in content.lines() {
                     let parts: Vec<&str> = line.split_whitespace().collect();
                     if parts.len() >= 2 && parts[0].contains('.') && parts[1].starts_with('v') {
@@ -215,4 +216,36 @@ fn worth_caching(path: &str) -> bool {
         path.rsplit('.').next().unwrap_or(""),
         "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "rb" | "java" | "kt" | "cs" | "php"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdk_versions_extracts_from_nested_monorepo_manifests() {
+        let cache = RepoTreeCache {
+            repo: "acme/mono".into(),
+            default_branch: "main".into(),
+            head_sha: "abc".into(),
+            files: vec![
+                (
+                    "apps/web/package.json".into(),
+                    r#"{"dependencies":{"stripe":"^14.2.0"}}"#.into(),
+                ),
+                (
+                    "crates/billing/Cargo.toml".into(),
+                    "[dependencies]\nasync-stripe = \"0.34.0\"\n".into(),
+                ),
+                (
+                    "services/ai/requirements.txt".into(),
+                    "openai==1.50.0\n".into(),
+                ),
+            ],
+        };
+        let vers = cache.sdk_versions();
+        assert_eq!(vers.get("stripe").map(String::as_str), Some("^14.2.0"));
+        assert_eq!(vers.get("async-stripe").map(String::as_str), Some("0.34.0"));
+        assert_eq!(vers.get("openai").map(String::as_str), Some("1.50.0"));
+    }
 }

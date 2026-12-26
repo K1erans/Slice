@@ -452,12 +452,13 @@ fn detail_body(s: &State, k: &Kit) -> El {
     }
 
     // Held >50% suspicious drop confirmation cards
-    for (api_id, drop) in &s.api_bot.held_drops {
-        let id = api_id.clone();
+    for (drop_key, drop) in &s.api_bot.held_drops {
+        let id = drop_key.clone();
+        let display_id = drop.api_id.clone();
         let owner = crate::api_bot::github_owner(s).unwrap_or_default();
         content = content.child(
             col()
-                .key(format!("api-bot/held-drop/{api_id}"))
+                .key(format!("api-bot/held-drop/{drop_key}"))
                 .w_full()
                 .px(14.0)
                 .py(14.0)
@@ -471,7 +472,7 @@ fn detail_body(s: &State, k: &Kit) -> El {
                         .center_y()
                         .child(ui::icon(&icons::SHIELD_ALERT, m.warning))
                         .child(
-                            text(format!("Held suspicious spec drop for `{api_id}`"))
+                            text(format!("Held suspicious spec drop for `{display_id}`"))
                                 .font(ty::ROW_TITLE)
                                 .color(m.fg),
                         ),
@@ -488,7 +489,7 @@ fn detail_body(s: &State, k: &Kit) -> El {
                                         s.api_apps.confirm_drop(&app, &id);
                                     } else {
                                         s.api_bot.held_drops.remove(&id);
-                                        s.toast(format!("Cleared held drop for {id}."), false, tx);
+                                        s.toast(format!("Cleared held drop for {display_id}."), false, tx);
                                     }
                                 })
                                 .build(k),

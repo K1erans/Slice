@@ -437,6 +437,23 @@ pub fn diff_openapi(
                             now,
                         ));
                     }
+                    if old_p.enum_values.is_empty() && !new_p.enum_values.is_empty() {
+                        changes.push(make_spec_change(
+                            api_id,
+                            source_label,
+                            ChangeKind::Breaking,
+                            format!("param:{op_key}:{p_key}:enum:restricted"),
+                            format!(
+                                "Parameter `{}` on `{op_key}` is now restricted to an enum",
+                                new_p.name
+                            ),
+                            op_targets(new_op, Some(&new_p.name)),
+                            None,
+                            "unrestricted".into(),
+                            format!("enum {:?}", new_p.enum_values),
+                            now,
+                        ));
+                    }
                     for removed_val in old_p.enum_values.difference(&new_p.enum_values) {
                         changes.push(make_spec_change(
                             api_id,
@@ -469,6 +486,25 @@ pub fn diff_openapi(
                         ));
                     }
                 }
+            }
+        }
+        for (p_key, old_p) in &old_op.params {
+            if !new_op.params.contains_key(p_key) {
+                changes.push(make_spec_change(
+                    api_id,
+                    source_label,
+                    ChangeKind::Breaking,
+                    format!("param:{op_key}:{p_key}:removed"),
+                    format!(
+                        "{} parameter `{}` removed from `{op_key}`",
+                        old_p.location, old_p.name
+                    ),
+                    op_targets(new_op, Some(&old_p.name)),
+                    None,
+                    format!("{} {} ({})", old_p.location, old_p.name, old_p.field_type),
+                    "removed".into(),
+                    now,
+                ));
             }
         }
 
@@ -514,23 +550,20 @@ pub fn diff_openapi(
             diff_response_fields(api_id, source_label, new_op, status, old_fields, new_fields, now, &mut changes);
         }
 
-        // Operation security tightened
+        // Operation security changed (either new requirement added or accepted auth alternative removed)
         if !new_op.security.is_empty() && new_op.security != old_op.security {
-            let added: Vec<&String> = new_op.security.difference(&old_op.security).collect();
-            if !added.is_empty() {
-                changes.push(make_spec_change(
-                    api_id,
-                    source_label,
-                    ChangeKind::Breaking,
-                    format!("op:{op_key}:security"),
-                    format!("Auth requirements changed on `{op_key}`"),
-                    op_targets(new_op, None),
-                    None,
-                    format!("{:?}", old_op.security),
-                    format!("{:?}", new_op.security),
-                    now,
-                ));
-            }
+            changes.push(make_spec_change(
+                api_id,
+                source_label,
+                ChangeKind::Breaking,
+                format!("op:{op_key}:security"),
+                format!("Auth requirements changed on `{op_key}`"),
+                op_targets(new_op, None),
+                None,
+                format!("{:?}", old_op.security),
+                format!("{:?}", new_op.security),
+                now,
+            ));
         }
     }
 
@@ -625,6 +658,22 @@ fn diff_request_fields(
                         now,
                     ));
                 }
+                if old_f.enum_values.is_empty() && !new_f.enum_values.is_empty() {
+                    out.push(make_spec_change(
+                        api_id,
+                        source_label,
+                        ChangeKind::Breaking,
+                        format!("req:{op_key}:{media}:{name}:enum:restricted"),
+                        format!(
+                            "Request field `{name}` on `{op_key}` is now restricted to an enum"
+                        ),
+                        op_targets(op, Some(name)),
+                        None,
+                        "unrestricted".into(),
+                        format!("enum {:?}", new_f.enum_values),
+                        now,
+                    ));
+                }
                 for removed_val in old_f.enum_values.difference(&new_f.enum_values) {
                     out.push(make_spec_change(
                         api_id,
@@ -656,6 +705,22 @@ fn diff_request_fields(
                     ));
                 }
             }
+        }
+    }
+    for (name, old_f) in old_fields {
+        if !new_fields.contains_key(name) {
+            out.push(make_spec_change(
+                api_id,
+                source_label,
+                ChangeKind::Breaking,
+                format!("req:{op_key}:{media}:{name}:removed"),
+                format!("Request field `{name}` removed from `{op_key}`"),
+                op_targets(op, Some(name)),
+                None,
+                format!("{name}: {}", old_f.field_type),
+                "removed".into(),
+                now,
+            ));
         }
     }
 }
@@ -816,7 +881,14 @@ const MAX_SCHEMA_VISITS: usize = 256;
 fn extract_object_fields(doc: &Value, raw_schema: &Value, depth: usize) -> BTreeMap<String, Field> {
     let mut visits = 0usize;
     let mut visiting = BTreeSet::new();
-    extract_object_fields_inner(doc, raw_schema, depth, &mut visits, &mut visiting)
+    let (mut fields, required) =
+        extract_object_fields_inner(doc, raw_schema, depth, &mut visits, &mut visiting);
+    for req in required {
+        if let Some(f) = fields.get_mut(&req) {
+            f.required = true;
+        }
+    }
+    fields
 }
 
 fn extract_object_fields_inner(
@@ -825,10 +897,11 @@ fn extract_object_fields_inner(
     depth: usize,
     visits: &mut usize,
     visiting: &mut BTreeSet<String>,
-) -> BTreeMap<String, Field> {
+) -> (BTreeMap<String, Field>, BTreeSet<String>) {
     let mut fields = BTreeMap::new();
+    let mut all_required = BTreeSet::new();
     if depth >= 10 || *visits >= MAX_SCHEMA_VISITS {
-        return fields;
+        return (fields, all_required);
     }
     *visits += 1;
 
@@ -840,7 +913,7 @@ fn extract_object_fields_inner(
     if let Some(ref ptr) = ref_ptr
         && !visiting.insert(ptr.clone())
     {
-        return fields;
+        return (fields, all_required);
     }
 
     let schema = resolve_ref(doc, raw_schema, 0);
@@ -848,29 +921,28 @@ fn extract_object_fields_inner(
         if let Some(ptr) = ref_ptr {
             visiting.remove(&ptr);
         }
-        return fields;
+        return (fields, all_required);
     };
     if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
         for sub in all_of {
             if *visits >= MAX_SCHEMA_VISITS {
                 break;
             }
-            fields.extend(extract_object_fields_inner(
-                doc,
-                sub,
-                depth + 1,
-                visits,
-                visiting,
-            ));
+            let (sub_fields, sub_req) =
+                extract_object_fields_inner(doc, sub, depth + 1, visits, visiting);
+            fields.extend(sub_fields);
+            all_required.extend(sub_req);
         }
     }
-    let required: BTreeSet<&str> = obj
+    for req in obj
         .get("required")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
-        .collect();
+    {
+        all_required.insert(req.to_string());
+    }
     if let Some(props) = obj.get("properties").and_then(Value::as_object) {
         for (name, prop_raw) in props {
             let prop = resolve_ref(doc, prop_raw, 0);
@@ -885,7 +957,7 @@ fn extract_object_fields_inner(
             fields.insert(
                 name.clone(),
                 Field {
-                    required: required.contains(name.as_str()),
+                    required: all_required.contains(name.as_str()),
                     nullable,
                     deprecated: prop
                         .get("deprecated")
@@ -901,10 +973,15 @@ fn extract_object_fields_inner(
             );
         }
     }
+    for req in &all_required {
+        if let Some(f) = fields.get_mut(req) {
+            f.required = true;
+        }
+    }
     if let Some(ptr) = ref_ptr {
         visiting.remove(&ptr);
     }
-    fields
+    (fields, all_required)
 }
 
 fn schema_type(schema: &Value) -> String {
@@ -1146,5 +1223,94 @@ paths:
         }"##;
         let spec = parse_openapi(evil).unwrap();
         assert_eq!(spec.operations.len(), 1);
+    }
+
+    #[test]
+    fn detects_allof_outer_required_removed_fields_enum_restriction_and_dropped_auth() {
+        let old = parse_openapi(
+            r##"{
+              "openapi": "3.0.3",
+              "paths": {
+                "/v1/pay": {
+                  "post": {
+                    "security": [{ "apiKey": [] }, { "oauth2": [] }],
+                    "parameters": [
+                      { "name": "trace_id", "in": "header", "required": false, "schema": { "type": "string" } }
+                    ],
+                    "requestBody": {
+                      "content": {
+                        "application/json": {
+                          "schema": {
+                            "allOf": [{ "$ref": "#/components/schemas/Base" }]
+                          }
+                        }
+                      }
+                    },
+                    "responses": { "200": {} }
+                  }
+                }
+              },
+              "components": {
+                "schemas": {
+                  "Base": {
+                    "type": "object",
+                    "properties": {
+                      "amount": { "type": "integer" },
+                      "currency": { "type": "string" },
+                      "legacy_note": { "type": "string" }
+                    }
+                  }
+                }
+              }
+            }"##,
+        )
+        .unwrap();
+        let new = parse_openapi(
+            r##"{
+              "openapi": "3.0.3",
+              "paths": {
+                "/v1/pay": {
+                  "post": {
+                    "security": [{ "oauth2": [] }],
+                    "parameters": [],
+                    "requestBody": {
+                      "content": {
+                        "application/json": {
+                          "schema": {
+                            "allOf": [{ "$ref": "#/components/schemas/BaseNew" }],
+                            "required": ["amount"]
+                          }
+                        }
+                      }
+                    },
+                    "responses": { "200": {} }
+                  }
+                }
+              },
+              "components": {
+                "schemas": {
+                  "BaseNew": {
+                    "type": "object",
+                    "properties": {
+                      "amount": { "type": "integer" },
+                      "currency": { "type": "string", "enum": ["usd", "eur"] }
+                    }
+                  }
+                }
+              }
+            }"##,
+        )
+        .unwrap();
+        let DiffOutcome::Changes(changes) =
+            diff_openapi("api", "OpenAPI", &old, &new, 100, false)
+        else {
+            panic!("expected changes");
+        };
+        let summaries: Vec<&str> = changes.iter().map(|c| c.summary.as_str()).collect();
+        assert!(summaries.iter().any(|s| s.contains("amount") && s.contains("required")), "{summaries:?}");
+        assert!(summaries.iter().any(|s| s.contains("legacy_note") && s.contains("removed")), "{summaries:?}");
+        assert!(summaries.iter().any(|s| s.contains("currency") && s.contains("enum")), "{summaries:?}");
+        assert!(summaries.iter().any(|s| s.contains("trace_id") && s.contains("removed")), "{summaries:?}");
+        assert!(summaries.iter().any(|s| s.contains("Auth requirements changed")), "{summaries:?}");
     }
 }

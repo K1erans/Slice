@@ -21,9 +21,14 @@ struct Ep {
     path: String,
     deprecated: bool,
     sunset: Option<String>,
+    has_param: bool,
     param_required: bool,
     param_type: String,
+    has_currency: bool,
+    currency_enum: bool,
     field_required: bool,
+    use_all_of: bool,
+    security_both: bool,
     doc_rev: u32,
 }
 
@@ -36,7 +41,12 @@ enum Action {
     Deprecate { idx: usize, with_sunset: bool },
     MakeParamRequired { idx: usize },
     ChangeParamType { idx: usize },
+    RemoveParam { idx: usize },
     MakeFieldRequired { idx: usize },
+    RemoveRequestField { idx: usize },
+    RestrictFreeformEnum { idx: usize },
+    AllOfPromoteRequired { idx: usize },
+    DropAuthMethod { idx: usize },
     CosmeticEdit { reverse: bool, use_ref: bool },
     ConfirmDrop,
 }
@@ -57,7 +67,19 @@ impl OpenApiApp {
             self.endpoints.iter().collect()
         };
         for ep in iter {
-            let schema = if use_ref {
+            let schema = if ep.use_all_of {
+                let req: Vec<&str> = if ep.field_required {
+                    vec!["amount", "currency"]
+                } else {
+                    vec!["amount"]
+                };
+                json!({
+                    "allOf": [
+                        { "$ref": format!("#/components/schemas/Base{}", ep.path.replace('/', "_")) }
+                    ],
+                    "required": req
+                })
+            } else if use_ref {
                 json!({ "$ref": format!("#/components/schemas/Req{}", ep.path.replace('/', "_")) })
             } else {
                 req_schema(ep)
@@ -71,15 +93,22 @@ impl OpenApiApp {
             if let Some(s) = &ep.sunset {
                 post.insert("x-sunset".into(), json!(s));
             }
-            post.insert(
-                "parameters".into(),
+            if ep.security_both {
+                post.insert("security".into(), json!([{ "apiKey": [] }, { "oauth2": [] }]));
+            } else {
+                post.insert("security".into(), json!([{ "oauth2": [] }]));
+            }
+            let params_val = if ep.has_param {
                 json!([{
                     "name": "idempotency_key",
                     "in": "header",
                     "required": ep.param_required,
                     "schema": { "type": ep.param_type }
-                }]),
-            );
+                }])
+            } else {
+                json!([])
+            };
+            post.insert("parameters".into(), params_val);
             post.insert(
                 "requestBody".into(),
                 json!({
@@ -97,30 +126,65 @@ impl OpenApiApp {
         let mut schemas = Map::new();
         for ep in &self.endpoints {
             schemas.insert(format!("Req{}", ep.path.replace('/', "_")), req_schema(ep));
+            schemas.insert(format!("Base{}", ep.path.replace('/', "_")), base_props_schema(ep));
         }
         let doc = json!({
             "openapi": "3.0.3",
             "info": { "title": "Test", "version": format!("1.0.{}", self.doc_rev) },
             "paths": paths,
-            "components": { "schemas": schemas }
+            "components": {
+                "schemas": schemas,
+                "securitySchemes": {
+                    "apiKey": { "type": "apiKey", "in": "header", "name": "X-API-Key" },
+                    "oauth2": { "type": "http", "scheme": "bearer" }
+                }
+            }
         });
         serde_json::to_string(&doc).unwrap()
     }
 }
 
+fn base_props_schema(ep: &Ep) -> Value {
+    let mut props = Map::new();
+    props.insert(
+        "amount".into(),
+        json!({ "type": "integer", "description": format!("rev {}", ep.doc_rev) }),
+    );
+    if ep.has_currency {
+        if ep.currency_enum {
+            props.insert("currency".into(), json!({ "type": "string", "enum": ["usd", "eur"] }));
+        } else {
+            props.insert("currency".into(), json!({ "type": "string" }));
+        }
+    }
+    json!({
+        "type": "object",
+        "properties": props
+    })
+}
+
 fn req_schema(ep: &Ep) -> Value {
-    let req: Vec<&str> = if ep.field_required {
+    let req: Vec<&str> = if ep.field_required && ep.has_currency {
         vec!["amount", "currency"]
     } else {
         vec!["amount"]
     };
+    let mut props = Map::new();
+    props.insert(
+        "amount".into(),
+        json!({ "type": "integer", "description": format!("rev {}", ep.doc_rev) }),
+    );
+    if ep.has_currency {
+        if ep.currency_enum {
+            props.insert("currency".into(), json!({ "type": "string", "enum": ["usd", "eur"] }));
+        } else {
+            props.insert("currency".into(), json!({ "type": "string" }));
+        }
+    }
     json!({
         "type": "object",
         "required": req,
-        "properties": {
-            "amount": { "type": "integer", "description": format!("rev {}", ep.doc_rev) },
-            "currency": { "type": "string" }
-        }
+        "properties": props
     })
 }
 
@@ -139,9 +203,14 @@ impl Host for Model {
                 path: (*p).to_string(),
                 deprecated: false,
                 sunset: None,
+                has_param: true,
                 param_required: false,
                 param_type: "string".into(),
+                has_currency: true,
+                currency_enum: false,
                 field_required: false,
+                use_all_of: false,
+                security_both: true,
                 doc_rev: 1,
             })
             .collect();
@@ -169,9 +238,14 @@ impl Host for Model {
                     path,
                     deprecated: false,
                     sunset: None,
+                    has_param: true,
                     param_required: false,
                     param_type: "string".into(),
+                    has_currency: true,
+                    currency_enum: false,
                     field_required: false,
+                    use_all_of: false,
+                    security_both: true,
                     doc_rev: app.doc_rev,
                 });
                 let new_spec = parse_openapi(&app.render_json(false, false))
@@ -321,6 +395,7 @@ impl Host for Model {
                             ));
                         }
                         app.baseline = new_spec;
+                        app.held_drop_json = None;
                     }
                     DiffOutcome::SuspiciousDrop(d) => {
                         return Err(Failure::assert("dep-no-drop", format!("{d:?}")));
@@ -344,6 +419,7 @@ impl Host for Model {
                             ));
                         }
                         app.baseline = new_spec;
+                        app.held_drop_json = None;
                     }
                     DiffOutcome::SuspiciousDrop(d) => {
                         return Err(Failure::assert("param-no-drop", format!("{d:?}")));
@@ -352,6 +428,9 @@ impl Host for Model {
             }
             Action::ChangeParamType { idx } => {
                 let pos = idx % app.endpoints.len();
+                if !app.endpoints[pos].has_param {
+                    return Ok(());
+                }
                 app.endpoints[pos].param_type = if app.endpoints[pos].param_type == "string" {
                     "integer".into()
                 } else {
@@ -368,15 +447,40 @@ impl Host for Model {
                             ));
                         }
                         app.baseline = new_spec;
+                        app.held_drop_json = None;
                     }
                     DiffOutcome::SuspiciousDrop(d) => {
                         return Err(Failure::assert("ptype-no-drop", format!("{d:?}")));
                     }
                 }
             }
+            Action::RemoveParam { idx } => {
+                let pos = idx % app.endpoints.len();
+                if !app.endpoints[pos].has_param {
+                    return Ok(());
+                }
+                app.endpoints[pos].has_param = false;
+                let new_spec = parse_openapi(&app.render_json(false, false))
+                    .map_err(|e| Failure::assert("parse-rmparam", e))?;
+                match diff_openapi("api", "OpenAPI", &app.baseline, &new_spec, 100, false) {
+                    DiffOutcome::Changes(changes) => {
+                        if !changes.iter().any(|c| c.kind == ChangeKind::Breaking) {
+                            return Err(Failure::assert(
+                                "param-removed-breaking",
+                                format!("removing parameter was not Breaking: {changes:?}"),
+                            ));
+                        }
+                        app.baseline = new_spec;
+                        app.held_drop_json = None;
+                    }
+                    DiffOutcome::SuspiciousDrop(d) => {
+                        return Err(Failure::assert("rmparam-no-drop", format!("{d:?}")));
+                    }
+                }
+            }
             Action::MakeFieldRequired { idx } => {
                 let pos = idx % app.endpoints.len();
-                if app.endpoints[pos].field_required {
+                if app.endpoints[pos].field_required || !app.endpoints[pos].has_currency {
                     return Ok(());
                 }
                 app.endpoints[pos].field_required = true;
@@ -391,9 +495,107 @@ impl Host for Model {
                             ));
                         }
                         app.baseline = new_spec;
+                        app.held_drop_json = None;
                     }
                     DiffOutcome::SuspiciousDrop(d) => {
                         return Err(Failure::assert("field-no-drop", format!("{d:?}")));
+                    }
+                }
+            }
+            Action::RemoveRequestField { idx } => {
+                let pos = idx % app.endpoints.len();
+                if !app.endpoints[pos].has_currency {
+                    return Ok(());
+                }
+                app.endpoints[pos].has_currency = false;
+                let new_spec = parse_openapi(&app.render_json(false, false))
+                    .map_err(|e| Failure::assert("parse-rmfield", e))?;
+                match diff_openapi("api", "OpenAPI", &app.baseline, &new_spec, 100, false) {
+                    DiffOutcome::Changes(changes) => {
+                        if !changes.iter().any(|c| c.kind == ChangeKind::Breaking) {
+                            return Err(Failure::assert(
+                                "req-field-removed-breaking",
+                                format!("removing request field was not Breaking: {changes:?}"),
+                            ));
+                        }
+                        app.baseline = new_spec;
+                        app.held_drop_json = None;
+                    }
+                    DiffOutcome::SuspiciousDrop(d) => {
+                        return Err(Failure::assert("rmfield-no-drop", format!("{d:?}")));
+                    }
+                }
+            }
+            Action::RestrictFreeformEnum { idx } => {
+                let pos = idx % app.endpoints.len();
+                if !app.endpoints[pos].has_currency || app.endpoints[pos].currency_enum {
+                    return Ok(());
+                }
+                app.endpoints[pos].currency_enum = true;
+                let new_spec = parse_openapi(&app.render_json(false, false))
+                    .map_err(|e| Failure::assert("parse-enum", e))?;
+                match diff_openapi("api", "OpenAPI", &app.baseline, &new_spec, 100, false) {
+                    DiffOutcome::Changes(changes) => {
+                        if !changes.iter().any(|c| c.kind == ChangeKind::Breaking) {
+                            return Err(Failure::assert(
+                                "freeform-to-enum-breaking",
+                                format!("restricting freeform string to closed enum was not Breaking: {changes:?}"),
+                            ));
+                        }
+                        app.baseline = new_spec;
+                        app.held_drop_json = None;
+                    }
+                    DiffOutcome::SuspiciousDrop(d) => {
+                        return Err(Failure::assert("enum-no-drop", format!("{d:?}")));
+                    }
+                }
+            }
+            Action::AllOfPromoteRequired { idx } => {
+                let pos = idx % app.endpoints.len();
+                if app.endpoints[pos].field_required || !app.endpoints[pos].has_currency {
+                    return Ok(());
+                }
+                app.endpoints[pos].use_all_of = true;
+                app.endpoints[pos].field_required = true;
+                let new_spec = parse_openapi(&app.render_json(false, false))
+                    .map_err(|e| Failure::assert("parse-allof", e))?;
+                match diff_openapi("api", "OpenAPI", &app.baseline, &new_spec, 100, false) {
+                    DiffOutcome::Changes(changes) => {
+                        if !changes.iter().any(|c| c.kind == ChangeKind::Breaking) {
+                            return Err(Failure::assert(
+                                "allof-outer-required-breaking",
+                                format!("outer required on allOf-inherited field was not Breaking: {changes:?}"),
+                            ));
+                        }
+                        app.baseline = new_spec;
+                        app.held_drop_json = None;
+                    }
+                    DiffOutcome::SuspiciousDrop(d) => {
+                        return Err(Failure::assert("allof-no-drop", format!("{d:?}")));
+                    }
+                }
+            }
+            Action::DropAuthMethod { idx } => {
+                let pos = idx % app.endpoints.len();
+                if !app.endpoints[pos].security_both {
+                    return Ok(());
+                }
+                app.endpoints[pos].security_both = false;
+                let new_spec = parse_openapi(&app.render_json(false, false))
+                    .map_err(|e| Failure::assert("parse-auth", e))?;
+                match diff_openapi("api", "OpenAPI", &app.baseline, &new_spec, 100, false) {
+                    DiffOutcome::Changes(changes) => {
+                        if !changes.iter().any(|c| c.kind == ChangeKind::Breaking) {
+                            return Err(Failure::assert(
+                                "security-alternative-removed-breaking",
+                                format!("removing apiKey auth option was not Breaking: {changes:?}"),
+                            ));
+                        }
+                        app.baseline = new_spec;
+                        app.held_drop_json = None;
+                    }
+                    DiffOutcome::SuspiciousDrop(d) => {
+                        return Err(Failure::assert("auth-no-drop", format!("{d:?}")));
                     }
                 }
             }
@@ -510,12 +712,25 @@ impl Test for Model {
                     with_sunset: idx % 2 == 0,
                 }));
             }
-            if !app.endpoints[idx].param_required {
+            if app.endpoints[idx].has_param && !app.endpoints[idx].param_required {
                 out.push(Choice::exact(Action::MakeParamRequired { idx }));
             }
-            out.push(Choice::exact(Action::ChangeParamType { idx }));
-            if !app.endpoints[idx].field_required {
+            if app.endpoints[idx].has_param {
+                out.push(Choice::exact(Action::ChangeParamType { idx }));
+                out.push(Choice::exact(Action::RemoveParam { idx }));
+            }
+            if app.endpoints[idx].has_currency && !app.endpoints[idx].field_required {
                 out.push(Choice::exact(Action::MakeFieldRequired { idx }));
+                out.push(Choice::exact(Action::AllOfPromoteRequired { idx }));
+            }
+            if app.endpoints[idx].has_currency {
+                out.push(Choice::exact(Action::RemoveRequestField { idx }));
+                if !app.endpoints[idx].currency_enum {
+                    out.push(Choice::exact(Action::RestrictFreeformEnum { idx }));
+                }
+            }
+            if app.endpoints[idx].security_both {
+                out.push(Choice::exact(Action::DropAuthMethod { idx }));
             }
         }
         if app.baseline.operations.len() >= 4 {

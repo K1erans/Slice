@@ -480,7 +480,7 @@ impl ApiBot {
         self.server_warnings = exported
             .warnings
             .iter()
-            .filter(|w| w.repo.eq_ignore_ascii_case(repo_slug))
+            .filter(|w| w.repo == "*" || w.repo.eq_ignore_ascii_case(repo_slug))
             .cloned()
             .collect();
         self.last_poll = exported.last_poll.or(self.last_poll);
@@ -515,10 +515,11 @@ impl ApiBot {
             .find(|(k, _)| k.eq_ignore_ascii_case(repo_slug))
         {
             for pf in feeds {
-                if !self
-                    .pending_feeds
-                    .iter()
-                    .any(|p| p.entry.content_hash == pf.entry.content_hash)
+                if !self.persisted.handled_feeds.contains(&pf.entry.content_hash)
+                    && !self
+                        .pending_feeds
+                        .iter()
+                        .any(|p| p.entry.content_hash == pf.entry.content_hash)
                 {
                     self.pending_feeds.push(pf.clone());
                 }
@@ -560,8 +561,9 @@ impl ApiBot {
         merged
     }
 
-    /// Ignores a pending prose RSS entry and persists the removal across restarts.
+    /// Ignores a pending prose RSS entry and persists the removal across restarts and future server exports.
     pub fn ignore_pending_feed(&mut self, content_hash: &str) {
+        self.persisted.handled_feeds.insert(content_hash.to_string());
         self.pending_feeds
             .retain(|p| p.entry.content_hash != content_hash);
         self.save_persisted();
@@ -1042,6 +1044,7 @@ impl ApiBot {
             Event::DesktopChecked(Err(e)) => self.last_error = Some(e),
             Event::ProseExtracted { feed_hash, result } => match result {
                 Ok((changes, dropped)) => {
+                    self.persisted.handled_feeds.insert(feed_hash.clone());
                     self.pending_feeds
                         .retain(|p| p.entry.content_hash != feed_hash);
                     let added = changes.len();
@@ -1121,7 +1124,7 @@ impl ApiBot {
                 }
                 Ok(None) => {
                     if !as_pr {
-                        self.repo_registry = RegistryFile::Loaded(self.local_registry.clone());
+                        self.repo_registry = RegistryFile::Loaded(self.merged_share_registry());
                         self.has_local_file = false;
                         if let Some(st) = &self.store {
                             let _ = st.remove_local_registry();
@@ -1449,5 +1452,51 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(bot.alerts.len(), 1);
+    }
+
+    #[test]
+    fn server_export_never_resurrects_ignored_feeds_and_surfaces_global_warnings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::at(tmp.path().join("repo"));
+        let mut bot = ApiBot::open(Some(store.clone()), "acme/billing".into());
+
+        let exported = ExportedState {
+            pending_feeds: [(
+                "acme/billing".into(),
+                vec![PendingFeedEntry {
+                    api_id: "openai".into(),
+                    source_url: "https://example.com/rss".into(),
+                    entry: FeedEntry {
+                        id: "e1".into(),
+                        title: "Release".into(),
+                        url: None,
+                        published: None,
+                        body: "Notes".into(),
+                        content_hash: "hash_ignored_1".into(),
+                    },
+                    fetched_at: 100,
+                }],
+            )]
+            .into_iter()
+            .collect(),
+            warnings: vec![ServerWarning {
+                repo: "*".into(),
+                api_id: None,
+                message: "Paused polling: invalid api-pause.json".into(),
+            }],
+            ..Default::default()
+        };
+
+        bot.apply_server_export("acme/billing", &exported);
+        assert_eq!(bot.pending_feeds.len(), 1);
+        assert_eq!(bot.server_warnings.len(), 1);
+
+        bot.ignore_pending_feed("hash_ignored_1");
+        assert!(bot.pending_feeds.is_empty());
+
+        // Reload from disk and re-apply same server export -> ignored feed stays gone!
+        let mut reloaded = ApiBot::open(Some(store), "acme/billing".into());
+        reloaded.apply_server_export("acme/billing", &exported);
+        assert!(reloaded.pending_feeds.is_empty());
     }
 }

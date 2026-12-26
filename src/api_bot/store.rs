@@ -38,6 +38,10 @@ pub struct PersistedState {
     pub alerts: Vec<AlertRecord>,
     #[serde(default)]
     pub pending_feeds: Vec<PendingFeedEntry>,
+    /// Content hashes of prose feed entries already ignored or AI-extracted locally so server exports never
+    /// resurrect them.
+    #[serde(default)]
+    pub handled_feeds: HashSet<String>,
     #[serde(default)]
     pub openapi_snapshots: BTreeMap<String, CanonicalSpec>,
     #[serde(default)]

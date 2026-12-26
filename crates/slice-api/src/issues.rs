@@ -106,10 +106,49 @@ pub fn ensure_batch_issue(
     } = *req;
     let bid = batch_id(api_id, changes);
     let marker = issue_marker(&bid);
-    let single_markers: Vec<String> = changes.iter().map(|c| issue_marker(&c.id)).collect();
-    if let Some(found) = existing.iter().find(|i| {
-        i.body.contains(&marker) || single_markers.iter().any(|m| i.body.contains(m))
-    }) {
+    if let Some(found) = existing.iter().find(|i| i.body.contains(&marker)) {
+        if found.state == "closed" {
+            return Ok(IssueOutcome::ClosedByHuman {
+                number: found.number,
+            });
+        }
+        return Ok(IssueOutcome::AlreadyOpen {
+            number: found.number,
+            url: found.html_url.clone(),
+        });
+    }
+
+    // Filter out individual changes already tracked in any existing (open or closed) issue so a closed sibling
+    // never suppresses brand-new changes in the same batch.
+    let uncovered: Vec<ApiChange> = changes
+        .iter()
+        .filter(|c| {
+            let single = issue_marker(&c.id);
+            !existing.iter().any(|i| i.body.contains(&single))
+        })
+        .cloned()
+        .collect();
+    if uncovered.is_empty() {
+        let first_single = changes
+            .first()
+            .map(|c| issue_marker(&c.id))
+            .unwrap_or_default();
+        if let Some(found) = existing.iter().find(|i| i.body.contains(&first_single)) {
+            if found.state == "closed" {
+                return Ok(IssueOutcome::ClosedByHuman {
+                    number: found.number,
+                });
+            }
+            return Ok(IssueOutcome::AlreadyOpen {
+                number: found.number,
+                url: found.html_url.clone(),
+            });
+        }
+    }
+    let changes = uncovered.as_slice();
+    let bid = batch_id(api_id, changes);
+    let eff_marker = issue_marker(&bid);
+    if let Some(found) = existing.iter().find(|i| i.body.contains(&eff_marker)) {
         if found.state == "closed" {
             return Ok(IssueOutcome::ClosedByHuman {
                 number: found.number,
@@ -276,6 +315,10 @@ pub fn render_issue_body(
         "\nOpen **More tools → API Bot** in Slice for AI-verified call sites and a migration brief.\n\n{}\n",
         issue_marker(bid)
     ));
+    for c in changes {
+        out.push_str(&issue_marker(&c.id));
+        out.push('\n');
+    }
     out
 }
 
@@ -420,5 +463,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(w3, None);
+    }
+
+    #[test]
+    fn closed_sibling_does_not_suppress_new_change_in_same_batch() {
+        let gh = FakeGithub::start();
+        let client = Github::new(&gh.url);
+        let token = Token::new("tok", 0);
+        let old_change = sample_change(None);
+        let mut new_change = sample_change(None);
+        new_change.id = "ffff9999ffff9999".into();
+        new_change.summary = "Endpoint `POST /v1/charges` removed".into();
+
+        let closed_old = vec![TrackedIssue {
+            number: 77,
+            html_url: "https://github.com/acme/billing/issues/77".into(),
+            state: "closed".into(),
+            body: format!("old\n{}", issue_marker(&old_change.id)),
+        }];
+        gh.route(
+            "POST",
+            "/repos/acme/billing/issues",
+            201,
+            json!({"number": 78, "html_url": "https://github.com/acme/billing/issues/78"}),
+        );
+        let out = ensure_batch_issue(
+            &client,
+            &token,
+            &BatchIssue {
+                repo: "acme/billing",
+                api_name: "Stripe",
+                api_id: "stripe",
+                changes: &[old_change, new_change],
+                matches: &[],
+                existing: &closed_old,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            IssueOutcome::Created {
+                number: 78,
+                url: "https://github.com/acme/billing/issues/78".into()
+            }
+        );
+        let posts = gh.requests_to("POST", "/repos/acme/billing/issues");
+        assert_eq!(posts.len(), 1);
+        assert!(posts[0].body.contains("POST /v1/charges"));
+        assert!(!posts[0].body.contains("POST /v1/tokens"));
     }
 }

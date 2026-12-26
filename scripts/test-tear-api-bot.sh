@@ -9,11 +9,11 @@ if ! command -v tear >/dev/null; then
     exit 3
 fi
 
-models=(ab-openapi ab-inherit ab-poller ab-feeds-search)
+models=(ab-openapi ab-inherit ab-poller ab-feeds-search ab-concurrency ab-multirepo)
 case "${1:-all}" in
     all) ;;
-    ab-openapi|ab-inherit|ab-poller|ab-feeds-search) models=("$1") ;;
-    *) echo "Usage: $0 [all|ab-openapi|ab-inherit|ab-poller|ab-feeds-search] [Tear options...]" >&2; exit 3 ;;
+    ab-openapi|ab-inherit|ab-poller|ab-feeds-search|ab-concurrency|ab-multirepo) models=("$1") ;;
+    *) echo "Usage: $0 [all|ab-openapi|ab-inherit|ab-poller|ab-feeds-search|ab-concurrency|ab-multirepo] [Tear options...]" >&2; exit 3 ;;
 esac
 if (( $# )); then shift; fi
 if (( $# == 0 )); then set -- --seed 1 --runs 40; fi

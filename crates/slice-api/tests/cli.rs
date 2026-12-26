@@ -90,7 +90,26 @@ fn secret_set_list_pause_api_confirm_drop_export_and_status_json() {
     assert!(log_text.contains("\"pause_api\""));
     assert!(log_text.contains("\"resume_api\""));
 
-    // 4. confirm-drop + export
+    // 4. confirm-drop when idle is a no-op (must NOT arm allow_drop_once), then confirm-drop on a real held drop
+    let cd_idle = Command::new(bin())
+        .args(["--config", cfg.to_str().unwrap(), "confirm-drop", "idle-api"])
+        .output()
+        .unwrap();
+    assert!(cd_idle.status.success());
+
+    let state_dir = tmp.path().join("state");
+    let mut seeded = slice_api::poll::load_state(&state_dir);
+    seeded.held_drops.insert(
+        "openapi:https://example.com/stripe.json:".into(),
+        slice_core::api_bot::SuspiciousDrop {
+            api_id: "stripe".into(),
+            before_operations: 10,
+            after_operations: 2,
+            reason: "dropped".into(),
+        },
+    );
+    slice_api::poll::save_state(&state_dir, &seeded).unwrap();
+
     let cd = Command::new(bin())
         .args(["--config", cfg.to_str().unwrap(), "confirm-drop", "stripe"])
         .output()
@@ -104,7 +123,9 @@ fn secret_set_list_pause_api_confirm_drop_export_and_status_json() {
     let exp_text = String::from_utf8_lossy(&exp.stdout);
     assert!(!exp_text.contains("openapi_snapshots"), "export must stay lightweight");
     let state: slice_api::poll::ExportView = serde_json::from_slice(&exp.stdout).unwrap();
-    assert!(state.allow_drop_once.contains("stripe"));
+    assert!(!state.allow_drop_once.contains("idle-api"));
+    assert!(state.allow_drop_once.contains("openapi:https://example.com/stripe.json:"));
+    assert!(state.held_drops.is_empty());
 
     // 5. status --json parses into slice_core::merge_app::Status
     let st = Command::new(bin())

@@ -31,6 +31,25 @@ pub fn load(path: &Path) -> Result<BTreeMap<String, String>, String> {
     Ok(map)
 }
 
+/// Dedicated advisory lock for `secrets.env` so concurrent `secret set` calls never lose updates.
+fn lock_secrets(path: &Path) -> Result<std::fs::File, String> {
+    if let Some(parent) = path.parent() {
+        create_dir(parent)
+            .map_err(|e| format!("Can't create folder {}: {e}", parent.display()))?;
+    }
+    let lock_path = path.with_extension("lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("Can't open {}: {e}", lock_path.display()))?;
+    file.lock()
+        .map_err(|e| format!("Can't lock {}: {e}", lock_path.display()))?;
+    Ok(file)
+}
+
 /// Sets `name` to `value` in `path` (mode `0600`). Refuses invalid env names or empty/multiline values.
 pub fn set(path: &Path, name: &str, value: &str) -> Result<(), String> {
     let name = name.trim();
@@ -43,6 +62,7 @@ pub fn set(path: &Path, name: &str, value: &str) -> Result<(), String> {
     if value.is_empty() || value.contains(['\n', '\r']) {
         return Err(format!("Secret value for {name} must be a single non-empty line."));
     }
+    let _lock = lock_secrets(path)?;
     let mut map = load(path)?;
     map.insert(name.to_string(), value.to_string());
     let mut text = String::new();
@@ -51,10 +71,6 @@ pub fn set(path: &Path, name: &str, value: &str) -> Result<(), String> {
         text.push('=');
         text.push_str(v);
         text.push('\n');
-    }
-    if let Some(parent) = path.parent() {
-        create_dir(parent)
-            .map_err(|e| format!("Can't create folder {}: {e}", parent.display()))?;
     }
     replace(path, text.as_bytes()).map_err(|e: io::Error| {
         format!("Can't write secrets file {}: {e}", path.display())
@@ -90,5 +106,29 @@ mod tests {
 
         assert!(set(&path, "bad-name", "x").is_err());
         assert!(set(&path, "ACME_DOCS_TOKEN", "").is_err());
+    }
+
+    #[test]
+    fn concurrent_sets_preserve_all_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.env");
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                let b = &barrier;
+                let p = &path;
+                s.spawn(move || {
+                    b.wait();
+                    set(p, &format!("KEY_{i}"), &format!("val_{i}")).unwrap();
+                });
+            }
+        });
+        let loaded = load(&path).unwrap();
+        for i in 0..4 {
+            assert_eq!(
+                loaded.get(&format!("KEY_{i}")).map(String::as_str),
+                Some(format!("val_{i}").as_str())
+            );
+        }
     }
 }

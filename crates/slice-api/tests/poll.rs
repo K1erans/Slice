@@ -366,7 +366,7 @@ fn circuit_breaker_holds_large_drop_and_confirm_drop_releases_it() {
     // Poll 2: truncated spec (6 -> 1 endpoints) -> held by circuit breaker, 0 issues!
     vendor.set("/api.json", "application/json", spec_truncated);
     let s2 = poller.poll_once(1_700_003_600).unwrap();
-    assert!(s2.held_drops.contains_key("partner"));
+    assert!(s2.held_drops.values().any(|d| d.api_id == "partner"));
     assert!(s2.alerts.is_empty());
     assert!(gh.requests_to("POST", "/repos/acme/app/issues").is_empty());
 

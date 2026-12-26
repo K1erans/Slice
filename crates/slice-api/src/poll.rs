@@ -83,9 +83,10 @@ pub struct ServerState {
     pub alerts: BTreeMap<String, Vec<AlertRecord>>,
     /// `repo -> Vec<PendingFeedEntry>` (prose RSS waiting for desktop AI extraction).
     pub pending_feeds: BTreeMap<String, Vec<PendingFeedEntry>>,
-    /// `api_id -> SuspiciousDrop` held by the >50% circuit breaker.
+    /// `source_key -> SuspiciousDrop` held by the >50% circuit breaker (keyed by source so two repos using the
+    /// same `api_id` for different URLs never clobber each other's held drop).
     pub held_drops: BTreeMap<String, SuspiciousDrop>,
-    /// API IDs explicitly confirmed by the user to bypass the >50% drop circuit breaker on the next poll.
+    /// Source keys explicitly confirmed by the user to bypass the >50% drop circuit breaker on the next poll.
     #[serde(default)]
     pub allow_drop_once: HashSet<String>,
     /// `repo -> resolved API IDs` seen on the latest poll (powers org blast radius in Slice).
@@ -154,12 +155,24 @@ pub fn export_view(state_dir: &Path) -> ExportView {
     state.to_export_view(paused)
 }
 
-/// Marks `api_id` so the next poll accepts a held >50% OpenAPI endpoint drop.
-pub fn confirm_drop(state_dir: &Path, api_id: &str) -> Result<(), String> {
+/// Confirms currently held >50% OpenAPI endpoint drop(s) matching `target` (either a specific `source_key` or an
+/// `api_id`). No-op when no drop is currently held so idle calls can never arm a silent bypass for future drops.
+pub fn confirm_drop(state_dir: &Path, target: &str) -> Result<(), String> {
     let _lock = lock_state(state_dir)?;
     let mut state = load_state(state_dir);
-    state.allow_drop_once.insert(api_id.to_ascii_lowercase());
-    state.held_drops.remove(&api_id.to_ascii_lowercase());
+    let matching_keys: Vec<String> = state
+        .held_drops
+        .iter()
+        .filter(|(k, d)| k.as_str() == target || d.api_id.eq_ignore_ascii_case(target))
+        .map(|(k, _)| k.clone())
+        .collect();
+    if matching_keys.is_empty() {
+        return Ok(());
+    }
+    for key in matching_keys {
+        state.held_drops.remove(&key);
+        state.allow_drop_once.insert(key);
+    }
     save_state(state_dir, &state)
 }
 
@@ -810,12 +823,10 @@ impl Poller {
             state.openapi_snapshots.insert(key.to_string(), new_spec);
             return PassSource::BaselineOrNoChange;
         };
-        let allow_large_drop = state
-            .allow_drop_once
-            .remove(&api.id.to_ascii_lowercase());
+        let allow_large_drop = state.allow_drop_once.remove(key);
         match diff_openapi(&api.id, source_label, &old_spec, &new_spec, now, allow_large_drop) {
             DiffOutcome::SuspiciousDrop(drop) => {
-                state.held_drops.insert(api.id.to_ascii_lowercase(), drop.clone());
+                state.held_drops.insert(key.to_string(), drop.clone());
                 let _ = pause::append_log(
                     &self.config.state_dir,
                     &LogEntry {
@@ -829,7 +840,7 @@ impl Poller {
                 PassSource::SuspiciousDrop
             }
             DiffOutcome::Changes(changes) => {
-                state.held_drops.remove(&api.id.to_ascii_lowercase());
+                state.held_drops.remove(key);
                 state.openapi_snapshots.insert(key.to_string(), new_spec);
                 PassSource::OpenapiChanges(changes)
             }

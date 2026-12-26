@@ -1,0 +1,19 @@
+[package]
+name = "slice-api"
+version = "0.1.0"
+edition = "2024"
+description = "Polls registered external APIs for breaking changes and deprecations, as a least-privilege self-hosted GitHub App"
+license = "MIT"
+
+[dependencies]
+slice-app-kit = { path = "../slice-app-kit" }
+slice-core = { path = "../slice-core" }
+base64 = "0.23"
+blake3 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+
+[dev-dependencies]
+slice-app-kit = { path = "../slice-app-kit", features = ["testing"] }
+tempfile = "3"

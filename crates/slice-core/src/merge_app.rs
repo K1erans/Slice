@@ -370,18 +370,21 @@ impl Status {
     }
 
     /// One plain sentence for the queue header and Settings: "Merge App: running on devbox, last poll 12 s ago.", or
-    /// why it needs a look ("Merge App on devbox is stopped.", "... hasn't polled for 6 min: <last error>."), plus
-    /// the linger hint when `linger == Some(false)`. It says nothing of pauses: the queue banner and Settings show
-    /// who paused. `host` is how Slice names the server.
+    /// why it needs a look. Delegates to [`Status::sentence_for`].
     pub fn sentence(&self, host: &str) -> String {
+        self.sentence_for("Merge App", host)
+    }
+
+    /// [`Status::sentence`] parameterized by App display title (e.g. `"Merge App"` or `"API Bot App"`).
+    pub fn sentence_for(&self, title: &str, host: &str) -> String {
         let mut out = match &self.service {
-            Service::Running => self.poll_sentence(host),
-            Service::Stopped => format!("Merge App on {host} is stopped."),
-            Service::Failed { detail } => format!("Merge App on {host} failed: {}.", words(detail)),
-            Service::NotInstalled => format!("Merge App isn't installed on {host}."),
+            Service::Running => self.poll_sentence_for(title, host),
+            Service::Stopped => format!("{title} on {host} is stopped."),
+            Service::Failed { detail } => format!("{title} on {host} failed: {}.", words(detail)),
+            Service::NotInstalled => format!("{title} isn't installed on {host}."),
             Service::Unknown { detail } => {
                 format!(
-                    "Merge App on {host}: its service can't be checked ({}).",
+                    "{title} on {host}: its service can't be checked ({}).",
                     words(detail)
                 )
             }
@@ -395,22 +398,22 @@ impl Status {
     }
 
     /// The running service's sentence: how long since the last poll, and whether that is too long (3 intervals).
-    fn poll_sentence(&self, host: &str) -> String {
+    fn poll_sentence_for(&self, title: &str, host: &str) -> String {
         let error = self.last_error.as_deref().map(words);
         let Some(last) = self.last_poll else {
             return match error {
-                Some(e) => format!("Merge App on {host} hasn't polled yet: {e}."),
-                None => format!("Merge App: running on {host}, no poll yet."),
+                Some(e) => format!("{title} on {host} hasn't polled yet: {e}."),
+                None => format!("{title}: running on {host}, no poll yet."),
             };
         };
         let age = ago(self.age(last));
         match (self.stale(), error) {
-            (true, Some(e)) => format!("Merge App on {host} hasn't polled for {age}: {e}."),
-            (true, None) => format!("Merge App on {host} hasn't polled for {age}."),
+            (true, Some(e)) => format!("{title} on {host} hasn't polled for {age}: {e}."),
+            (true, None) => format!("{title} on {host} hasn't polled for {age}."),
             (false, Some(e)) => {
-                format!("Merge App: running on {host}, last poll {age} ago failed: {e}.")
+                format!("{title}: running on {host}, last poll {age} ago failed: {e}.")
             }
-            (false, None) => format!("Merge App: running on {host}, last poll {age} ago."),
+            (false, None) => format!("{title}: running on {host}, last poll {age} ago."),
         }
     }
 }
@@ -456,10 +459,12 @@ pub fn new_app_url(owner: &Owner, state: &str) -> String {
 /// The page [`Callback`] serves at its start URL: a form holding [`manifest`] that posts itself to
 /// [`new_app_url`], with a button for browsers that block the automatic post. Everything in it is escaped.
 pub fn form_page(owner: &Owner, redirect_url: &str, state: &str) -> String {
-    web::form_page(
-        &new_app_url(owner, state),
-        &manifest(owner, redirect_url).to_string(),
-    )
+    form_page_for_manifest(owner, &manifest(owner, redirect_url).to_string(), state)
+}
+
+/// [`form_page`] for any custom GitHub App manifest JSON (such as `Slice API Bot`).
+pub fn form_page_for_manifest(owner: &Owner, manifest_json: &str, state: &str) -> String {
+    web::form_page(&new_app_url(owner, state), manifest_json)
 }
 
 /// `app-manifests/<code>/conversions`, for `gh api` or an HTTPS client. Refuses a code with anything but

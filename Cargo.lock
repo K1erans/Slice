@@ -3485,6 +3485,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "slice-api"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "blake3",
+ "serde",
+ "serde_json",
+ "slice-app-kit",
+ "slice-core",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "slice-app-kit"
 version = "0.1.0"
 dependencies = [

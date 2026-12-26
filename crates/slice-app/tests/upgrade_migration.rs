@@ -20,8 +20,25 @@ const SYSTEMCTL: &str = r#"#!/bin/sh
 d=$(dirname "$0")
 echo "systemctl $*" >> "$d/calls"
 case "$*" in
+  *" daemon-reload"*)
+    if [ -e "$d/fail-next-daemon-reload" ]; then
+      rm -f "$d/fail-next-daemon-reload"
+      echo "Reload failed: bus disconnected" >&2
+      exit 1
+    elif [ -e "$d/arm-fail-second-daemon-reload" ]; then
+      rm -f "$d/arm-fail-second-daemon-reload"
+      : > "$d/fail-next-daemon-reload"
+    fi
+    ;;
   *" show "*) if [ -e "$d/show-$3" ]; then cat "$d/show-$3"; else printf 'ActiveState=active\nResult=success\n'; fi ;;
-  *" restart "*) [ ! -e "$d/after-restart-$3" ] || mv "$d/after-restart-$3" "$d/show-$3" ;;
+  *" restart "*)
+    [ ! -e "$d/after-restart-$3" ] || mv "$d/after-restart-$3" "$d/show-$3"
+    if [ -e "$d/corrupt-unit-$3" ]; then
+      target=$(cat "$d/corrupt-unit-$3")
+      rm -f "$d/corrupt-unit-$3" "$target"
+      mkdir -p "$target"
+    fi
+    ;;
   *" try-restart "*) [ ! -e "$d/after-restart-$3" ] || mv "$d/after-restart-$3" "$d/show-$3" ;;
   *" show-environment"*) ;;
 esac
@@ -56,6 +73,11 @@ case "$1" in
   bootstrap)
     label=$(basename "$3" .plist)
     [ ! -e "$d/after-restart-launch-$label" ] || mv "$d/after-restart-launch-$label" "$d/show-launch-$label"
+    if [ -e "$d/corrupt-unit-$label" ]; then
+      target=$(cat "$d/corrupt-unit-$label")
+      rm -f "$d/corrupt-unit-$label" "$target"
+      mkdir -p "$target"
+    fi
     ;;
 esac
 exit 0
@@ -585,6 +607,140 @@ fn terminal_api_setup_restarts_running_merge_peers_when_binary_changes() {
                 .iter()
                 .any(|c| c == "systemctl --user try-restart slice-merge-merge-a.service"),
             "api setup must restart running merge peer when shared binary changes: {calls:?}"
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn rollback_reports_daemon_reload_failure_and_restarts_only_non_migrated_apps() {
+    let s = Server::new();
+    s.install("api", "api-a", 2);
+    let legacy_bytes = s.seed_legacy_merge("legacy-m", 7);
+    let old = b"previous good build".to_vec();
+    std::fs::write(s.home.join(UNIFIED_BIN), &old).unwrap();
+
+    s.mark_fail_after_restart("merge", "legacy-m");
+    std::fs::write(s.tools().join("arm-fail-second-daemon-reload"), "").unwrap();
+
+    let upload = s.stage(&"77".repeat(32));
+    s.clear_calls();
+    let out = s.run_exe(&upload, "merge", &["--app", "legacy-m", "upgrade"], "");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("couldn't be put back") && stderr.contains("Reload failed: bus disconnected"),
+        "expected incomplete rollback error naming daemon-reload failure: {stderr}"
+    );
+    assert!(
+        !stderr.contains("previous build is back"),
+        "must not report complete rollback when daemon-reload failed: {stderr}"
+    );
+    assert_eq!(std::fs::read(s.home.join(UNIFIED_BIN)).unwrap(), old);
+    assert_eq!(
+        std::fs::read(s.unit_path("merge", "legacy-m")).unwrap(),
+        legacy_bytes
+    );
+
+    let calls = s.calls();
+    // Non-migrated unified App `api-a` is still restarted on the restored binary.
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == "systemctl --user restart slice-api-api-a.service"),
+        "non-migrated api-a must still be restarted during rollback: {calls:?}"
+    );
+    // Migrated `legacy-m` must NOT be restarted a second time because daemon-reload failed.
+    let legacy_restarts = calls
+        .iter()
+        .filter(|c| *c == "systemctl --user restart slice-merge-legacy-m.service")
+        .count();
+    assert_eq!(
+        legacy_restarts, 1,
+        "migrated legacy-m must not be restarted after failed daemon-reload: {calls:?}"
+    );
+}
+
+#[test]
+fn partial_unit_restore_failure_still_restarts_unaffected_apps() {
+    let s = Server::new();
+    s.install("api", "api-a", 2);
+    let _legacy1_bytes = s.seed_legacy_merge("legacy-m1", 7);
+    let legacy2_bytes = s.seed_legacy_merge("legacy-m2", 8);
+    let old = b"previous good build".to_vec();
+    std::fs::write(s.home.join(UNIFIED_BIN), &old).unwrap();
+
+    s.mark_fail_after_restart("merge", "legacy-m1");
+    // Replace legacy-m1's unit file with a directory right after its upgrade restart so restore_file fails with EISDIR.
+    let corrupt_marker = if cfg!(target_os = "macos") {
+        s.tools().join("corrupt-unit-dev.slice.merge.legacy-m1")
+    } else {
+        s.tools()
+            .join("corrupt-unit-slice-merge-legacy-m1.service")
+    };
+    std::fs::write(
+        &corrupt_marker,
+        s.unit_path("merge", "legacy-m1").to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+
+    let upload = s.stage(&"88".repeat(32));
+    s.clear_calls();
+    let out = s.run_exe(&upload, "merge", &["--app", "legacy-m1", "upgrade"], "");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("couldn't be put back") && stderr.contains("Can't restore the service file"),
+        "expected partial rollback error naming unit restore failure: {stderr}"
+    );
+    assert!(
+        !stderr.contains("previous build is back"),
+        "must not report complete rollback when unit restore failed: {stderr}"
+    );
+
+    // Binary and unaffected migrated unit are restored.
+    assert_eq!(std::fs::read(s.home.join(UNIFIED_BIN)).unwrap(), old);
+    assert_eq!(
+        std::fs::read(s.unit_path("merge", "legacy-m2")).unwrap(),
+        legacy2_bytes
+    );
+
+    let calls = s.calls();
+    if cfg!(target_os = "macos") {
+        assert!(
+            calls.iter().any(|c| c.contains("dev.slice.api.api-a.plist")),
+            "unaffected api-a must be restarted during rollback: {calls:?}"
+        );
+        let m2_restarts = calls
+            .iter()
+            .filter(|c| c.starts_with("launchctl bootstrap ") && c.contains("dev.slice.merge.legacy-m2.plist"))
+            .count();
+        assert_eq!(m2_restarts, 2, "restored legacy-m2 must be restarted during rollback: {calls:?}");
+        let m1_restarts = calls
+            .iter()
+            .filter(|c| c.starts_with("launchctl bootstrap ") && c.contains("dev.slice.merge.legacy-m1.plist"))
+            .count();
+        assert_eq!(m1_restarts, 1, "unrestored legacy-m1 must not be restarted during rollback: {calls:?}");
+    } else {
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "systemctl --user restart slice-api-api-a.service"),
+            "unaffected api-a must be restarted during rollback: {calls:?}"
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c| c == "systemctl --user restart slice-merge-legacy-m2.service"),
+            "restored legacy-m2 must be restarted during rollback: {calls:?}"
+        );
+        let m1_restarts = calls
+            .iter()
+            .filter(|c| *c == "systemctl --user restart slice-merge-legacy-m1.service")
+            .count();
+        assert_eq!(
+            m1_restarts, 1,
+            "unrestored legacy-m1 must not be restarted during rollback: {calls:?}"
         );
     }
 }

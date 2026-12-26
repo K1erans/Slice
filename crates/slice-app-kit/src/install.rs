@@ -491,28 +491,46 @@ pub fn upgrade_all<'a>(
             Ok(())
         };
         let mut unit_err = None;
+        let mut failed_restore: Vec<(&str, AppName)> = Vec::new();
         for (rs, ra, old_bytes) in &rewritten {
             if let Err(e) = service::restore_file(rs, ra, old_bytes, tools) {
+                failed_restore.push((rs.dir_name, ra.clone()));
                 if unit_err.is_none() {
                     unit_err = Some(e);
                 }
             }
         }
-        if migrated {
-            let _ = service::daemon_reload(tools);
-        }
-        return Err(match bin_rollback.and_then(|()| unit_err.map_or(Ok(()), Err)) {
-            Ok(()) => {
-                // Each ran before or was asked for, and the bad build may have stopped it: start it whatever its state.
-                for (ws, wa) in &watched {
-                    if let Err(e) = service::restart(ws, wa, tools) {
-                        eprintln!("{}: {e}", ws.program);
-                    }
+        let reload_err = if migrated {
+            service::daemon_reload(tools).err()
+        } else {
+            None
+        };
+        if bin_rollback.is_ok() {
+            // Each ran before or was asked for, and the bad build may have stopped it: start every unaffected App
+            // whose own rollback succeeded (on Linux, skip migrated Apps if `daemon-reload` failed so systemd doesn't
+            // restart them with stale unit definitions).
+            for (ws, wa) in &watched {
+                let restore_failed = failed_restore
+                    .iter()
+                    .any(|(dir, app)| *dir == ws.dir_name && app == wa);
+                let was_migrated = rewritten
+                    .iter()
+                    .any(|(rs, ra, _)| rs.dir_name == ws.dir_name && ra == wa);
+                if restore_failed || (reload_err.is_some() && was_migrated) {
+                    continue;
                 }
-                format!(
-                    "The new build didn't keep {bad_app} running ({why}), so the previous build is back."
-                )
+                if let Err(e) = service::restart(ws, wa, tools) {
+                    eprintln!("{}: {e}", ws.program);
+                }
             }
+        }
+        let rollback_result = bin_rollback
+            .and_then(|()| unit_err.map_or(Ok(()), Err))
+            .and_then(|()| reload_err.map_or(Ok(()), Err));
+        return Err(match rollback_result {
+            Ok(()) => format!(
+                "The new build didn't keep {bad_app} running ({why}), so the previous build is back."
+            ),
             Err(e) => format!(
                 "The new build didn't keep {bad_app} running ({why}), and the previous build couldn't be put back: {e}"
             ),

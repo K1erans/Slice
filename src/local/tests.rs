@@ -1112,4 +1112,33 @@ fn background_fetch_rejects_discard_after_external_binary_edit_and_syncs_refresh
         "external tag move must stay rejected: {:?}",
         rt.state.local.error
     );
+
+    // 5. Re-creating an annotated tag with only a different tagger email (same commit, name,
+    // message and tagger name) changes its tag object OID and must also stay rejected.
+    local.git(&["tag", "-a", "v2", "-m", "release"]);
+    rt.update(|s, tx| refresh(s, tx));
+    settle(&mut rt);
+    local.git(&[
+        "-c",
+        "user.email=other@example.test",
+        "tag",
+        "-a",
+        "-f",
+        "v2",
+        "-m",
+        "release",
+    ]);
+    rt.frame(auto_fetch::INTERVAL_SECS + 1.0);
+    wait_auto_fetch(&mut rt);
+    rt.update(|s, tx| dispatch(s, Action::DeleteTag("v2".into()), tx));
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .local
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("changed outside Slice")),
+        "annotated tag metadata edit must stay rejected: {:?}",
+        rt.state.local.error
+    );
 }

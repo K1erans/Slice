@@ -548,12 +548,14 @@ fn replace(s: &mut State, snap: Snapshot) {
 /// local tags. Reject background target adoption if any prior local tag changed outside Slice.
 fn tags_only_added(old: &[Tag], new: &[Tag]) -> bool {
     old.iter().all(|prev| {
-        new.iter().any(|cur| {
-            cur.name == prev.name
-                && cur.sha == prev.sha
-                && cur.message == prev.message
-                && cur.tagger == prev.tagger
-        })
+        !prev.oid.is_empty()
+            && new.iter().any(|cur| {
+                cur.name == prev.name
+                    && cur.oid == prev.oid
+                    && cur.sha == prev.sha
+                    && cur.message == prev.message
+                    && cur.tagger == prev.tagger
+            })
     })
 }
 

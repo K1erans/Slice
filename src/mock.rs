@@ -513,6 +513,7 @@ pub fn tags() -> Vec<Tag> {
     // someone whose initials History already shows (kk KK, sam SM, priya PR).
     let t = |name: &str, sha: String, message: &str, tagger: &str, age: &str, pushed: bool| Tag {
         name: name.into(),
+        oid: sha.clone(),
         sha,
         message: message.into(),
         tagger: tagger.into(),

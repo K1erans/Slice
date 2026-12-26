@@ -260,6 +260,7 @@ fn refs(target: &mut Target, stamp: &mut Stamps) -> Result<(Vec<Branch>, Vec<Tag
             tags.push(Tag {
                 name: name.into(),
                 sha: if peeled.is_empty() { sha } else { peeled }.into(),
+                oid: sha.into(),
                 message: message.trim_end().into(),
                 tagger: tagger.into(),
                 age: age.into(),

@@ -220,6 +220,9 @@ pub struct Stash {
 pub struct Tag {
     pub name: String,
     pub sha: String,
+    /// Raw `refs/tags/<name>` object ID (tag object for annotated tags, commit for lightweight).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub oid: String,
     /// Annotated tag message ("" for lightweight).
     pub message: String,
     pub tagger: String,

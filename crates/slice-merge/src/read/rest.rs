@@ -120,20 +120,15 @@ pub(super) fn labels(pull: &Value) -> Vec<String> {
         .collect()
 }
 
-/// A file's diff. A rename, copy or mode change with no line changed has no `patch` from GitHub, but nothing to
-/// score either: an empty diff. Any other file without one (binary, which GitHub counts as 0 lines too, or too large)
-/// is `None`.
+/// A file's diff: delegates to `slice_core::rules::jev::listed_patch` so the App and Slice classify renames and
+/// binaries identically.
 fn patch(f: &Value) -> Option<String> {
-    let unchanged = count(&f["additions"]) == 0 && count(&f["deletions"]) == 0;
-    let moved = matches!(
-        f["status"].as_str(),
-        Some("renamed" | "copied" | "changed" | "unchanged")
-    );
-    match f["patch"].as_str() {
-        Some(p) => Some(p.to_string()),
-        None if unchanged && moved => Some(String::new()),
-        None => None,
-    }
+    slice_core::rules::jev::listed_patch(
+        f["patch"].as_str(),
+        f["status"].as_str().unwrap_or_default(),
+        f["additions"].as_u64().unwrap_or(0),
+        f["deletions"].as_u64().unwrap_or(0),
+    )
 }
 
 /// A list of changed files as `compare` or `pulls/{n}/files` gives it.

@@ -1071,6 +1071,13 @@ fn head_checks(opened: Opened) {
     let mut p = pr(42, "@SHA@", "OPEN", &["backend"], "SUCCESS");
     p["commits"]["nodes"][0]["commit"]["oid"] = json!("0123abc");
     prs(&[(42, p)]);
+    gql(
+        "MergeRequiredChecks",
+        json!({"data": {"repository": {"object": {"statusCheckRollup": {"contexts": {
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": [{"__typename": "StatusContext", "context": "deploy", "isRequired": true}],
+        }}}}}}),
+    );
     fs::write(
         "rest/repos_test_project_commits_abc1234_check-runs_per_page_100.json",
         json!([{"total_count": 2, "check_runs": [
@@ -1093,8 +1100,12 @@ fn head_checks(opened: Opened) {
         .to_string(),
     )
     .unwrap();
-    let rt = open(opened);
+    let mut rt = open(opened);
     let snap = &q(&rt).entry(42).unwrap().snap;
+    let required: Vec<&str> = (snap.checks.iter().filter(|c| c.required))
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(required, ["deploy"]);
     let checks: Vec<(&str, &str, rules::CheckState, &str)> = snap
         .checks
         .iter()
@@ -1120,6 +1131,101 @@ fn head_checks(opened: Opened) {
             ("deploy", "", rules::CheckState::Passed, "abc1234"),
         ]
     );
+    let again = |rt: &mut Runtime<State>| {
+        rt.update(|s, _| merge_queue::refreshed(s));
+        wait(rt);
+    };
+    // GitHub not knowing the head isn't the same as the head requiring nothing.
+    gql("MergeRequiredChecks", json!({"data": {"repository": {"object": null}}}));
+    again(&mut rt);
+    let why = reasons(&rt, 42);
+    assert!(why.iter().any(|r| r.contains("left out a page")), "{why:?}");
+    // A head without any check has none to require.
+    gql(
+        "MergeRequiredChecks",
+        json!({"data": {"repository": {"object": {"statusCheckRollup": null}}}}),
+    );
+    again(&mut rt);
+    let why = reasons(&rt, 42);
+    assert!(!why.iter().any(|r| r.contains("left out a page")), "{why:?}");
+}
+
+one!(
+    review_threads_and_required_checks_past_the_first_hundred_are_paged,
+    paged_threads_and_required_checks
+);
+
+/// Review threads and required checks past the first 100 are paged over GraphQL so unresolved threads and late
+/// required checks still count in the queue.
+fn paged_threads_and_required_checks(opened: Opened) {
+    fixture(Some(
+        "version: 1
+rules:
+  - name: Backend
+    mode: ask
+    approvals: 0
+    when:
+      label: [backend]
+      no_unresolved_threads: true
+",
+    ));
+    let mut p = pr(42, "@SHA@", "OPEN", &["backend"], "SUCCESS");
+    p["reviewThreads"] = json!({
+        "totalCount": 102,
+        "pageInfo": {"hasNextPage": true, "endCursor": "t1"},
+        "nodes": [{"isResolved": true}],
+    });
+    p["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["pageInfo"] =
+        json!({"hasNextPage": true, "endCursor": "c1"});
+    prs(&[(42, p)]);
+    gql(
+        "MergeThreads",
+        json!({"data": {"repository": {"pullRequest": {"reviewThreads": {
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": [{"isResolved": true}, {"isResolved": false}],
+        }}}}}),
+    );
+    gql(
+        "MergeRequiredChecks",
+        json!({"data": {"repository": {"object": {"statusCheckRollup": {"contexts": {
+            "pageInfo": {"hasNextPage": false, "endCursor": null},
+            "nodes": [
+                {"__typename": "CheckRun", "name": "ci / late", "isRequired": true},
+            ],
+        }}}}}}),
+    );
+    fs::write(
+        "rest/repos_test_project_commits_abc1234_check-runs_per_page_100.json",
+        json!([{"total_count": 2, "check_runs": [
+            {"id": 1, "name": "ci / test", "status": "completed", "conclusion": "success",
+             "completed_at": "2026-12-01T10:05:00Z", "app": {"id": 15368, "slug": "github-actions"},
+             "check_suite": {"id": 222}, "output": {"title": "ok", "summary": "", "text": null}},
+            {"id": 2, "name": "ci / late", "status": "completed", "conclusion": "failure",
+             "completed_at": "2026-12-01T10:06:00Z", "app": {"id": 15368, "slug": "github-actions"},
+             "check_suite": {"id": 222}, "output": {"title": "failed", "summary": "", "text": null}},
+        ]}])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        "rest/repos_test_project_commits_abc1234_statuses_per_page_100.json",
+        json!([[]]).to_string(),
+    )
+    .unwrap();
+    let rt = open(opened);
+    let entry = q(&rt).entry(42).unwrap();
+    assert_eq!(entry.snap.unresolved_threads, Some(1));
+    let late = entry
+        .snap
+        .checks
+        .iter()
+        .find(|c| c.name == "ci / late")
+        .expect("late check read over REST");
+    assert!(late.required, "required flag paged from GraphQL");
+    assert_eq!(entry.status(), Status::Blocked);
+    let why = reasons(&rt, 42);
+    assert!(why.iter().any(|r| r.contains("ci / late")), "{why:?}");
+    assert!(why.iter().any(|r| r.contains("unresolved")), "{why:?}");
 }
 
 // ---------------------------------------------------------------------------

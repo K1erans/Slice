@@ -24,9 +24,28 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// How long an upgrade watches the services it restarted before it trusts the new build.
 pub const WATCH: Duration = Duration::from_secs(15);
 
+/// Which user service manager [`Tools`] speaks to. Defaults to [`Manager::native`] (`Launchd` on macOS, `Systemd`
+/// elsewhere); tests pass either one explicitly so both managers are exercised on every platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Manager {
+    Systemd,
+    Launchd,
+}
+
+impl Manager {
+    pub fn native() -> Manager {
+        if cfg!(target_os = "macos") {
+            Manager::Launchd
+        } else {
+            Manager::Systemd
+        }
+    }
+}
+
 /// The service-manager programs to run.
 #[derive(Clone, Debug)]
 pub struct Tools {
+    pub manager: Manager,
     pub systemctl: PathBuf,
     pub loginctl: PathBuf,
     pub launchctl: PathBuf,
@@ -48,6 +67,7 @@ impl Tools {
             None => PathBuf::from(name),
         };
         Tools {
+            manager: Manager::native(),
             systemctl: tool("systemctl"),
             loginctl: tool("loginctl"),
             launchctl: tool("launchctl"),
@@ -120,9 +140,9 @@ fn label(spec: &AppSpec, app: &AppName) -> String {
     format!("{}{app}", spec.launchd_prefix)
 }
 
-/// Where `app`'s unit or agent lives.
-fn service_file(spec: &AppSpec, app: &AppName) -> Result<PathBuf, String> {
-    if cfg!(target_os = "macos") {
+/// Where `app`'s unit or agent lives for `manager`.
+fn service_file(spec: &AppSpec, app: &AppName, manager: Manager) -> Result<PathBuf, String> {
+    if manager == Manager::Launchd {
         return Ok(home()?
             .join("Library/LaunchAgents")
             .join(format!("{}.plist", label(spec, app))));
@@ -196,17 +216,16 @@ pub fn plist(spec: &AppSpec, job: &Job) -> Result<String, String> {
 /// Writes `app`'s unit or agent, then enables and (re)starts it.
 pub fn start(spec: &AppSpec, app: &AppName, state_dir: PathBuf, tools: &Tools) -> Result<(), String> {
     let job = Job::of(spec, app, state_dir)?;
-    let path = service_file(spec, app)?;
-    let text = if cfg!(target_os = "macos") {
-        plist(spec, &job)?
-    } else {
-        unit(spec, &job)?
+    let path = service_file(spec, app, tools.manager)?;
+    let text = match tools.manager {
+        Manager::Launchd => plist(spec, &job)?,
+        Manager::Systemd => unit(spec, &job)?,
     };
     let dir = path.parent().expect("a service file has a folder");
     create_dir(dir)
         .and_then(|()| replace(&path, text.as_bytes()))
         .map_err(|e| format!("Can't write the service file {}: {e}", path.display()))?;
-    if cfg!(target_os = "macos") {
+    if tools.manager == Manager::Launchd {
         return load(spec, app, &path, tools);
     }
     let unit = unit_name(spec, app);
@@ -224,11 +243,11 @@ pub fn start(spec: &AppSpec, app: &AppName, state_dir: PathBuf, tools: &Tools) -
 /// Restarts `app`'s service if it is installed, starting it when it was stopped: the App an install or upgrade was
 /// asked for.
 pub fn restart(spec: &AppSpec, app: &AppName, tools: &Tools) -> Result<(), String> {
-    let path = service_file(spec, app)?;
+    let path = service_file(spec, app, tools.manager)?;
     if !path.exists() {
         return Ok(());
     }
-    if cfg!(target_os = "macos") {
+    if tools.manager == Manager::Launchd {
         return load(spec, app, &path, tools);
     }
     call(
@@ -242,11 +261,11 @@ pub fn restart(spec: &AppSpec, app: &AppName, tools: &Tools) -> Result<(), Strin
 /// Restarts `app`'s service only if it is running, so a new binary reaches it and a stopped App stays stopped:
 /// `systemctl --user try-restart`, or on macOS a reload only when `launchctl print` shows the agent running.
 pub fn try_restart(spec: &AppSpec, app: &AppName, tools: &Tools) -> Result<(), String> {
-    let path = service_file(spec, app)?;
+    let path = service_file(spec, app, tools.manager)?;
     if !path.exists() {
         return Ok(());
     }
-    if cfg!(target_os = "macos") {
+    if tools.manager == Manager::Launchd {
         let target = format!("gui/{}/{}", uid(), label(spec, app));
         let ran = call(&tools.launchctl, &["print", &target], TIMEOUT)?;
         if ran.success && from_launchctl(&ran.stdout) == Service::Running {
@@ -265,14 +284,13 @@ pub fn try_restart(spec: &AppSpec, app: &AppName, tools: &Tools) -> Result<(), S
 /// Whether the service manager answers this user (`systemctl --user show-environment`, which needs the user's
 /// manager and bus; `launchctl print gui/<uid>` on macOS). Install asks before GitHub's code is spent.
 pub fn answers(spec: &AppSpec, tools: &Tools) -> Result<(), String> {
-    let ran = if cfg!(target_os = "macos") {
-        call(
+    let ran = match tools.manager {
+        Manager::Launchd => call(
             &tools.launchctl,
             &["print", &format!("gui/{}", uid())],
             TIMEOUT,
-        )
-    } else {
-        call(&tools.systemctl, &["--user", "show-environment"], TIMEOUT)
+        ),
+        Manager::Systemd => call(&tools.systemctl, &["--user", "show-environment"], TIMEOUT),
     };
     ran.and_then(Ran::ok).map_err(|e| {
         format!(
@@ -286,11 +304,11 @@ pub fn answers(spec: &AppSpec, tools: &Tools) -> Result<(), String> {
 /// Stops and disables `app`'s service and deletes its unit or agent file. Not installed: nothing to do. When the
 /// service won't stop, the file stays and that is the error.
 pub fn remove(spec: &AppSpec, app: &AppName, tools: &Tools) -> Result<(), String> {
-    let path = service_file(spec, app)?;
+    let path = service_file(spec, app, tools.manager)?;
     if !path.exists() {
         return Ok(());
     }
-    if cfg!(target_os = "macos") {
+    if tools.manager == Manager::Launchd {
         let target = format!("gui/{}/{}", uid(), label(spec, app));
         booted_out(
             call(&tools.launchctl, &["bootout", &target], TIMEOUT),
@@ -306,7 +324,7 @@ pub fn remove(spec: &AppSpec, app: &AppName, tools: &Tools) -> Result<(), String
     }
     std::fs::remove_file(&path)
         .map_err(|e| format!("Can't delete the service file {}: {e}", path.display()))?;
-    if !cfg!(target_os = "macos") {
+    if tools.manager == Manager::Systemd {
         let _ = call(&tools.systemctl, &["--user", "daemon-reload"], TIMEOUT);
     }
     Ok(())
@@ -331,7 +349,7 @@ pub(crate) fn booted_out(
 
 /// Whether `app` has a unit or agent file on this server.
 pub fn installed(spec: &AppSpec, app: &AppName) -> bool {
-    service_file(spec, app).is_ok_and(|path| path.exists())
+    service_file(spec, app, Manager::native()).is_ok_and(|path| path.exists())
 }
 
 /// Unloads `app`'s agent if loaded, then loads the plist at `path`: `bootout`/`bootstrap`, else the older
@@ -359,9 +377,9 @@ fn load(spec: &AppSpec, app: &AppName, path: &Path, tools: &Tools) -> Result<(),
 /// Whether `app`'s service runs, as the service manager says.
 pub fn state(spec: &AppSpec, app: &AppName, tools: &Tools) -> Service {
     let unknown = |detail: String| Service::Unknown { detail };
-    match service_file(spec, app) {
+    match service_file(spec, app, tools.manager) {
         Ok(path) if !path.exists() => Service::NotInstalled,
-        Ok(_) if cfg!(target_os = "macos") => {
+        Ok(_) if tools.manager == Manager::Launchd => {
             let target = format!("gui/{}/{}", uid(), label(spec, app));
             match call(&tools.launchctl, &["print", &target], TIMEOUT) {
                 // `print` fails when the agent isn't loaded.
@@ -436,7 +454,7 @@ pub(crate) fn from_launchctl(print: &str) -> Service {
 /// Linux: whether systemd keeps this user's services running after they log out (`loginctl show-user`). `None` on
 /// macOS or when `loginctl` can't say.
 pub fn lingers(tools: &Tools) -> Option<bool> {
-    if cfg!(target_os = "macos") {
+    if tools.manager == Manager::Launchd {
         return None;
     }
     let ran = call(

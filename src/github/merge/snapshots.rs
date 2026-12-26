@@ -40,6 +40,40 @@ query ForcePushes($owner: String!, $name: String!, $n: Int!) {
   }
 }";
 
+/// Review threads past the first 100 on one pull request.
+pub(super) const THREADS_PAGE: &str = "
+query MergeThreads($owner: String!, $name: String!, $n: Int!, $after: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $n) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { isResolved }
+      }
+    }
+  }
+}";
+
+/// Required checks on a pull request's head commit, paged past the first 100 contexts.
+pub(super) const REQUIRED_CHECKS_PAGE: &str = "
+query MergeRequiredChecks($owner: String!, $name: String!, $n: Int!, $head: GitObjectID!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    object(oid: $head) {
+      ... on Commit {
+        statusCheckRollup {
+          contexts(first: 100, after: $after) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              __typename
+              ... on CheckRun { name isRequired(pullRequestNumber: $n) }
+              ... on StatusContext { context isRequired(pullRequestNumber: $n) }
+            }
+          }
+        }
+      }
+    }
+  }
+}";
+
 /// One request for the pull requests `numbers`, each under the alias `pr<n>`. `isRequired` needs the pull request's
 /// number as an argument, so each is spelled out rather than shared through a fragment.
 pub(super) fn query(numbers: &[u32]) -> String {
@@ -60,9 +94,9 @@ fn fields(n: u32) -> String {
   mergeable mergeStateStatus reviewDecision author {{ __typename login }}
   labels(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{ name }} }}
   reviews(last: 100) {{ pageInfo {{ hasPreviousPage }} nodes {{ author {{ __typename login }} state body submittedAt authorCanPushToRepository commit {{ oid }} }} }}
-  reviewThreads(first: 100) {{ totalCount nodes {{ isResolved }} }}
+  reviewThreads(first: 100) {{ totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ isResolved }} }}
   comments(last: 100) {{ pageInfo {{ hasPreviousPage }} nodes {{ author {{ __typename login }} body createdAt lastEditedAt }} }}
-  commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ pageInfo {{ hasNextPage }} nodes {{
+  commits(last: 1) {{ nodes {{ commit {{ oid statusCheckRollup {{ contexts(first: 100) {{ pageInfo {{ hasNextPage endCursor }} nodes {{
     __typename
     ... on CheckRun {{ databaseId name status conclusion title summary startedAt completedAt isRequired(pullRequestNumber: {n}) checkSuite {{ databaseId app {{ databaseId slug }} }} }}
     ... on StatusContext {{ context state description createdAt isRequired(pullRequestNumber: {n}) creator {{ __typename login }} }}
@@ -134,6 +168,13 @@ pub(super) struct Extras {
     pub required: HashSet<(CheckKind, String)>,
     /// The `Slice merge` check runs on the head, without their text.
     pub app_runs: Vec<AppRun>,
+    /// Cursor for review threads past the first 100, and how many unresolved threads page 1 held.
+    pub threads_after: Option<String>,
+    pub threads_unresolved: usize,
+    /// Cursor for head-commit check contexts past the first 100 (`None` when `!on_head` or no more pages).
+    pub checks_after: Option<String>,
+    /// Whether `commits(last: 1)` in the snapshot reply matched the PR's head.
+    pub checks_on_head: bool,
 }
 
 /// Which lists of one pull request GitHub cut short.
@@ -192,6 +233,7 @@ pub(super) fn extras(data: &Value, n: u32) -> Extras {
             });
         }
     }
+    let threads = &pr["reviewThreads"];
     Extras {
         base_sha: text(pr, "baseRefOid"),
         more: More {
@@ -202,6 +244,44 @@ pub(super) fn extras(data: &Value, n: u32) -> Extras {
         },
         required,
         app_runs,
+        threads_after: next_cursor(threads),
+        threads_unresolved: unresolved_in(threads),
+        checks_after: on_head.then(|| next_cursor(contexts)).flatten(),
+        checks_on_head: on_head,
+    }
+}
+
+/// Cursor to continue a GraphQL connection whose `pageInfo.hasNextPage` is true.
+pub(super) fn next_cursor(connection: &Value) -> Option<String> {
+    (connection["pageInfo"]["hasNextPage"] == true)
+        .then(|| {
+            connection["pageInfo"]["endCursor"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned)
+        })
+        .flatten()
+}
+
+/// Unresolved threads in one GraphQL `reviewThreads` page.
+pub(super) fn unresolved_in(threads: &Value) -> usize {
+    nodes(threads)
+        .iter()
+        .filter(|t| t["isResolved"] != true)
+        .count()
+}
+
+/// Adds every required check context from a GraphQL `statusCheckRollup.contexts` page into `required`.
+pub(super) fn collect_required(contexts: &Value, required: &mut HashSet<(CheckKind, String)>) {
+    for c in nodes(contexts) {
+        let (kind, name) = match c["__typename"].as_str() {
+            Some("CheckRun") => (CheckKind::Run, text(c, "name")),
+            Some("StatusContext") => (CheckKind::Status, text(c, "context")),
+            _ => continue,
+        };
+        if c["isRequired"] == true {
+            required.insert((kind, name.trim().to_owned()));
+        }
     }
 }
 

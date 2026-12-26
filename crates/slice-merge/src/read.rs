@@ -21,7 +21,7 @@
 
 use crate::github::{Auth, Error, Github, Reply, Token};
 use serde_json::Value;
-use slice_core::rules::{RulesFile, SETTINGS_PATH, SettingsFile, Snapshot};
+use slice_core::rules::{Mergeable, ReviewDecision, RulesFile, SETTINGS_PATH, SettingsFile, Snapshot};
 use std::collections::HashMap;
 
 mod graphql;
@@ -64,6 +64,9 @@ pub struct PrRead {
     pub patches: Vec<FilePatch>,
     /// The App's own `Slice merge` check run on the head, left out of `snapshot.checks`.
     pub own_check: Option<OwnCheck>,
+    /// Whether branch protection or a ruleset requires the App's own `Slice merge` check run on this pull request.
+    /// `None` when this read didn't ask the ruleset, or GitHub didn't answer.
+    pub own_check_required: Option<bool>,
     /// The base commit `/pulls/{n}` gave: a new one (the base branch moved on) is worth another merge attempt.
     pub base_sha: String,
     /// The commit the diff starts from (`compare`'s merge base, else the base commit): removed lines are read there.
@@ -98,6 +101,18 @@ pub struct OwnCheck {
     pub text: String,
 }
 
+impl OwnCheck {
+    /// Whether it already passes on GitHub (`success`, `neutral` or `skipped`), so it can't be why GitHub reports
+    /// `mergeable_state == "blocked"`.
+    pub fn passing(&self) -> bool {
+        self.status == "completed"
+            && matches!(
+                self.conclusion.as_deref(),
+                Some("success" | "neutral" | "skipped")
+            )
+    }
+}
+
 /// Reads repositories, remembering each pull request's GraphQL facts and which files are missing between polls.
 #[derive(Default)]
 pub struct Reader {
@@ -105,12 +120,22 @@ pub struct Reader {
     graphql: HashMap<(String, u64), (i64, graphql::Extras)>,
     /// (`owner/name`, path) of each file missing when last read -> the commit it's known to be missing at, if any.
     missing: HashMap<(String, &'static str), Option<String>>,
+    /// This App's ID, to tell a ruleset's check pinned to another App apart. `None`: any pinned one counts.
+    app_id: Option<u64>,
 }
 
 impl Reader {
     /// A reader with nothing remembered.
     pub fn new() -> Reader {
         Reader::default()
+    }
+
+    /// [`Reader::new`] for the App with this ID.
+    pub fn of_app(app_id: u64) -> Reader {
+        Reader {
+            app_id: Some(app_id),
+            ..Reader::default()
+        }
     }
 
     /// Forgets pull request `n`'s GraphQL facts, so its next read asks for them. For after a [`recheck`]: that took
@@ -173,8 +198,10 @@ impl Reader {
             auth,
             repo,
             bot_login,
+            app_id: self.app_id,
             now,
             access: HashMap::new(),
+            branch_requires_own: HashMap::new(),
         };
         let mut prs = Vec::new();
         let mut errors = Vec::new();
@@ -303,8 +330,10 @@ pub fn recheck(
         auth: Auth::Token(token),
         repo,
         bot_login,
+        app_id: None,
         now: crate::now(),
         access: HashMap::new(),
+        branch_requires_own: HashMap::new(),
     };
     let pull = gh.get(read.auth, &format!("/repos/{repo}/pulls/{n}"))?;
     let p = &pull.body;
@@ -326,9 +355,14 @@ struct PrReader<'a> {
     auth: Auth<'a>,
     repo: &'a str,
     bot_login: &'a str,
+    /// See [`Reader::app_id`].
+    app_id: Option<u64>,
     now: i64,
     /// Login -> their role in the repository, looked up once per poll.
     access: HashMap<String, Access>,
+    /// Base branch -> whether a repository ruleset requires `Slice merge`, looked up at most once per poll when a
+    /// blocked pull request has no passing `Slice merge` check run yet. `None`: GitHub didn't answer.
+    branch_requires_own: HashMap<String, Option<bool>>,
 }
 
 /// One login's role in a repository.
@@ -366,6 +400,7 @@ impl PrReader<'_> {
             },
             patches: Vec::new(),
             own_check,
+            own_check_required: None,
             base_sha: String::new(),
             merge_base: String::new(),
         })
@@ -444,11 +479,11 @@ impl PrReader<'_> {
             Some(known) => known,
             None => (
                 self.now,
-                graphql::read(self.gh, self.auth, self.repo, n, &head)?,
+                graphql::read(self.gh, self.auth, self.repo, n, &head, self.bot_login)?,
             ),
         };
         // Before the role lookups: one that keeps failing mustn't cost a GraphQL query per poll.
-        let (_, extras) = &*cache.entry(key).or_insert(current);
+        let extras = cache.entry(key).or_insert(current).1.clone();
 
         let statuses = rest::newest_statuses(&statuses);
         let mut maintainers = HashMap::new();
@@ -457,11 +492,11 @@ impl PrReader<'_> {
         }
         // GraphQL knows the write access of the first 100 reviews only: ask about every other approver.
         let mut writers = HashMap::new();
-        for login in rest::approvers_unknown(&reviews, extras) {
+        for login in rest::approvers_unknown(&reviews, &extras) {
             writers.insert(login.to_string(), self.access(login)?.write);
         }
-        let (mut checks, own_check) = rest::check_runs(&runs, self.bot_login, extras);
-        checks.extend(rest::statuses(&statuses, &head, extras, &maintainers));
+        let (mut checks, own_check) = rest::check_runs(&runs, self.bot_login, &extras);
+        checks.extend(rest::statuses(&statuses, &head, &extras, &maintainers));
         checks.sort_by_key(|c| c.updated_at);
         let (files, too_many_files, moved_from, patches) = match files {
             Files::Listed(l) => (Some(l.changed), false, l.moved_from, l.patches),
@@ -469,10 +504,25 @@ impl PrReader<'_> {
             Files::TooMany => (None, true, vec![], vec![]),
         };
         let p = &pull.body;
+        let base_ref = rest::text(&p["base"]["ref"]).to_string();
+        let mergeable = rest::mergeable(p);
+        let own_check_required = if extras.own_required {
+            Some(true)
+        } else if !own_check.as_ref().is_some_and(OwnCheck::passing)
+            && mergeable == Mergeable::Blocked
+            && !matches!(
+                extras.review_decision,
+                Some(ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested)
+            )
+        {
+            self.branch_requires_own(&base_ref)
+        } else {
+            None
+        };
         let head_since = rest::earliest_suite(&suites).max(extras.pushed_onto(&head));
         let snapshot = Snapshot {
             author: rest::login(&p["user"]).to_string(),
-            base: rest::text(&p["base"]["ref"]).to_string(),
+            base: base_ref,
             head_ref: rest::text(&p["head"]["ref"]).to_string(),
             head_since,
             state: rest::state(p),
@@ -482,9 +532,9 @@ impl PrReader<'_> {
             files,
             too_many_files,
             moved_from,
-            mergeable: rest::mergeable(p),
+            mergeable,
             review_decision: extras.review_decision,
-            reviews: rest::reviews(&reviews, extras, &writers),
+            reviews: rest::reviews(&reviews, &extras, &writers),
             unresolved_threads: extras.unresolved_threads,
             checks,
             comments: rest::comments(&comments),
@@ -498,6 +548,7 @@ impl PrReader<'_> {
             snapshot,
             patches,
             own_check,
+            own_check_required,
             base_sha,
             merge_base,
         })
@@ -547,6 +598,33 @@ impl PrReader<'_> {
         };
         self.access.insert(login.to_string(), access);
         Ok(access)
+    }
+
+    /// Whether a repository ruleset on `branch` requires `Slice merge` from this App or from any (one pinned to another
+    /// App's `integration_id` doesn't count) (`GET /repos/{repo}/rules/branches/{branch}`,
+    /// which needs only `metadata: read`). A 404 is a no; any other error, on any page, is `None`: not known.
+    fn branch_requires_own(&mut self, branch: &str) -> Option<bool> {
+        if branch.is_empty() {
+            return None;
+        }
+        if let Some(&known) = self.branch_requires_own.get(branch) {
+            return known;
+        }
+        let path = format!("/repos/{}/rules/branches/{}?per_page=100", self.repo, encode(branch));
+        let required = match self.gh.get_all(self.auth, &path) {
+            Ok((rules, _)) => Some(rules.iter().any(|rule| {
+                rule["type"] == "required_status_checks"
+                    && rest::list(&rule["parameters"]["required_status_checks"]).any(|check| {
+                        check["context"] == CHECK_NAME
+                            && (check["integration_id"].as_u64())
+                                .is_none_or(|id| self.app_id.is_none_or(|own| own == id))
+                    })
+            })),
+            Err(Error::Status { status: 404, .. }) => Some(false),
+            Err(_) => None,
+        };
+        self.branch_requires_own.insert(branch.to_string(), required);
+        required
     }
 }
 

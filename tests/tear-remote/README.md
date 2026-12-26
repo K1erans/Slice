@@ -22,10 +22,11 @@ The runner builds the fixture `slice-server` and every model, starts the `rp-ssh
 | `rp-install` | The install and run scripts under a temp `HOME` |
 | `rp-conn`, `rp-reply` | The client's connection and reply checks against scripted servers |
 | `rp-choice` | Which Slice server the client starts, and its fallbacks |
+| `rp-setup` | Set up merge App with lost answers, restarts and dead servers: never stuck, never an App Slice doesn't list |
 | `rp-ssh`, `rp-ssh-hosts` | Real `ssh` against a user-mode sshd |
 
 `rp-ssh` needs its sshd first. `tests/tear-remote/rp-ssh-rig.sh` prints an env file to `source`, and its header says how to stop the rig.
 
 Each model reads environment switches such as `RP_SKIP`, `RP_ON`, `RP_FOCUS` and `RP_IGNORE`. The top of each model file lists them. A replay token is valid only with the same switches and the same build of the model.
 
-The symlinks under `src/bin/rp-reply/` and `src/bin/rp-ssh/` point at the real files in `src/remote`, so don't run `rustfmt` on those models.
+The symlinks under `src/bin/rp-reply/`, `src/bin/rp-setup/` and `src/bin/rp-ssh/` point at the real files in `src`, so don't run `rustfmt` on those models.

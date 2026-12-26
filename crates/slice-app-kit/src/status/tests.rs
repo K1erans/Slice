@@ -88,6 +88,7 @@ fn status_never_fails_and_reports_what_it_could_not_read() {
     let state_dir = dir.path().join("state");
     let missing = dir.path().join("none");
     let tools = Tools {
+        manager: crate::service::Manager::native(),
         systemctl: missing.clone(),
         loginctl: missing.clone(),
         launchctl: missing,
@@ -121,6 +122,7 @@ fn a_broken_pause_file_shows_as_paused_and_leaves_the_polls_error_alone() {
     let state_dir = dir.path().join("state");
     let missing = dir.path().join("none");
     let tools = Tools {
+        manager: crate::service::Manager::native(),
         systemctl: missing.clone(),
         loginctl: missing.clone(),
         launchctl: missing,

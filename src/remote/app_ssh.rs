@@ -70,7 +70,7 @@ impl RemoteAppSpec {
                 self.program.manual_text(platform)
             )
         })?;
-        let id = BuildId::of(&binary);
+        let id = BuildId::staging(&binary);
         let upload = command((self.upload)(&id));
         let done = ssh::once(transport, host, &upload, &script::upload(&binary), UPLOAD)?;
         match done.code {

@@ -100,6 +100,52 @@ fn unresolved_threads_are_counted_and_unknown_past_the_first_page() {
     }
 }
 
+#[test]
+fn review_threads_are_paged_past_the_first_hundred() {
+    let fake = FakeGithub::start();
+    serve(&fake, Some(VALID_RULES), &[pr(1)]);
+    fake.route_with("POST", "/graphql", |req| {
+        let body = req.json();
+        let vars = &body["variables"];
+        if let Some(after) = vars["after"].as_str() {
+            let page = match after {
+                "t1" => json!({
+                    "nodes": [{"isResolved": true}, {"isResolved": false}],
+                    "pageInfo": {"hasNextPage": true, "endCursor": "t2"},
+                }),
+                "t2" => json!({
+                    "nodes": [{"isResolved": false}, {"isResolved": false}],
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                }),
+                other => panic!("unexpected cursor {other}"),
+            };
+            return Response::json(
+                200,
+                json!({"data": {"repository": {"pullRequest": {"reviewThreads": page}}}}),
+            );
+        }
+        Response::json(
+            200,
+            json!({"data": {"repository": {
+                "pullRequest": {
+                    "reviewDecision": null,
+                    "reviewThreads": {
+                        "nodes": [{"isResolved": true}],
+                        "pageInfo": {"hasNextPage": true, "endCursor": "t1"},
+                    },
+                    "reviews": {"nodes": []},
+                    "timelineItems": {"nodes": []},
+                },
+                "object": {"statusCheckRollup": null},
+            }}}),
+        )
+    });
+    let read = read_all(&fake);
+    assert!(read.errors.is_empty(), "{:?}", read.errors);
+    assert_eq!(read.prs[0].snapshot.unresolved_threads, Some(3));
+    assert_eq!(fake.requests_to("POST", "/graphql").len(), 3);
+}
+
 fn approval(id: u64, login: &str) -> Value {
     json!({"id": id, "user": {"login": login}, "state": "APPROVED", "commit_id": "h1", "body": "",
         "submitted_at": "2026-12-18T10:00:00Z"})
@@ -181,4 +227,46 @@ fn an_approvers_role_that_cant_be_read_leaves_the_pull_request_out() {
     let read = read_all(&fake);
     assert!(read.prs.is_empty());
     assert_eq!(read.errors.len(), 1, "{:?}", read.errors);
+}
+
+/// Page 1 says more threads, or more check contexts, follow; `page` answers each request for the next one.
+fn paged(threads: bool, page: impl Fn(&str) -> Value + Send + Sync + 'static) -> RepoRead {
+    let fake = FakeGithub::start();
+    serve(&fake, Some(VALID_RULES), &[pr(1)]);
+    fake.route_with("POST", "/graphql", move |req| {
+        if let Some(after) = req.json()["variables"]["after"].as_str() {
+            return Response::json(200, json!({"data": {"repository": page(after)}}));
+        }
+        let list = |more: bool| json!({"nodes": [], "pageInfo": {"hasNextPage": more, "endCursor": "0"}});
+        Response::json(
+            200,
+            json!({"data": {"repository": {
+                "pullRequest": {"reviewDecision": null, "reviewThreads": list(threads),
+                    "reviews": {"nodes": []}, "timelineItems": {"nodes": []}},
+                "object": {"statusCheckRollup": {"contexts": list(!threads)}},
+            }}}),
+        )
+    });
+    read_all(&fake)
+}
+
+#[test]
+fn a_page_github_leaves_out_fails_the_read_instead_of_ending_the_list() {
+    for threads in [true, false] {
+        let read = paged(threads, |_| json!({"pullRequest": null, "object": null}));
+        assert!(read.prs.is_empty(), "threads: {threads}");
+        assert!(read.errors[0].1.contains("left out a page"), "{:?}", read.errors);
+    }
+}
+
+#[test]
+fn more_check_contexts_than_slice_reads_fail_the_read() {
+    let read = paged(false, |after| {
+        let next = (after.parse::<u32>().unwrap() + 1).to_string();
+        json!({"object": {"statusCheckRollup": {"contexts": {
+            "nodes": [], "pageInfo": {"hasNextPage": true, "endCursor": next},
+        }}}})
+    });
+    assert!(read.prs.is_empty());
+    assert!(read.errors[0].1.contains("more check contexts"), "{:?}", read.errors);
 }

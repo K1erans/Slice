@@ -339,14 +339,33 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// At most `max` characters of `text`, ending in `…` when cut.
+/// At most `max` characters of `text`, ending in `…` when cut. Cuts between words when that keeps at least half the
+/// room, so prose isn't cut mid-word while a single huge branch name or path still shows its start.
 fn clip(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
+    if max == 0 {
+        return String::new();
+    }
+    let mut chars = text.char_indices();
+    let Some((cut, next)) = chars.nth(max - 1) else {
+        return text.to_string();
+    };
+    if chars.next().is_none() {
         return text.to_string();
     }
-    let mut out: String = text.chars().take(max - 1).collect();
-    out.push('…');
-    out
+    let prefix = &text[..cut];
+    let body = if next.is_whitespace() || prefix.ends_with(char::is_whitespace) {
+        prefix.trim_end()
+    } else if let Some(space) = prefix.rfind(char::is_whitespace) {
+        let whole = prefix[..space].trim_end();
+        if whole.chars().count() >= max / 2 {
+            whole
+        } else {
+            prefix.trim_end()
+        }
+    } else {
+        prefix.trim_end()
+    };
+    format!("{body}…")
 }
 
 /// Unix seconds as `YYYY-MM-DD HH:MM UTC` (proleptic Gregorian; Howard Hinnant's days-to-civil).

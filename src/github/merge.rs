@@ -211,8 +211,8 @@ impl Repo {
         Ok(self.complete(n, snap, snapshots::extras(&data, n)))
     }
 
-    /// `snap` with every list GraphQL cut short read again over REST.
-    fn complete(&self, n: u32, mut snap: Snapshot, extras: snapshots::Extras) -> PrRead {
+    /// `snap` with every list GraphQL cut short read again over REST or paged GraphQL.
+    fn complete(&self, n: u32, mut snap: Snapshot, mut extras: snapshots::Extras) -> PrRead {
         let mut unread = Vec::new();
         let more = extras.more;
         let mut app_runs = extras.app_runs;
@@ -236,8 +236,23 @@ impl Repo {
                 Err(why) => unread.push(format!("Slice couldn't read every label: {why}")),
             }
         }
+        if let Some(after) = extras.threads_after {
+            match self.more_threads(n, extras.threads_unresolved, after) {
+                Ok(count) => snap.unresolved_threads = count,
+                Err(why) => {
+                    unread.push(format!("Slice couldn't read every review thread: {why}"));
+                }
+            }
+        }
         if more.checks {
-            match self.head_checks(&snap.head, &extras.required) {
+            // `commits(last: 1)` can lag behind the head: then none of the head's required checks are known yet.
+            let required_ok = match (extras.checks_on_head, extras.checks_after) {
+                (true, None) => Ok(()),
+                (_, after) => {
+                    self.more_required_checks(n, &snap.head, after, &mut extras.required)
+                }
+            };
+            match required_ok.and_then(|()| self.head_checks(&snap.head, &extras.required)) {
                 Ok((checks, runs)) => {
                     snap.checks = checks;
                     app_runs = runs;
@@ -256,6 +271,82 @@ impl Repo {
             unread,
             app_runs,
         }
+    }
+
+    /// Pages `reviewThreads` past the first 100, up to [`MOST_ITEMS`].
+    fn more_threads(&self, n: u32, mut unresolved: usize, cursor: String) -> Result<Option<usize>> {
+        self.page_graphql(
+            Some(cursor),
+            MOST_ITEMS / 100 - 1,
+            |after| {
+                let mut vars = self.variables(Some(n));
+                vars["after"] = json!(after);
+                let data = read(snapshots::THREADS_PAGE, vars)?;
+                Ok(data["repository"]["pullRequest"]["reviewThreads"].clone())
+            },
+            |batch| unresolved += snapshots::unresolved_in(batch),
+        )?;
+        Ok(Some(unresolved))
+    }
+
+    /// Pages `statusCheckRollup.contexts` on `head` past the first 100 (or from the start when `after` is `None`),
+    /// inserting every required check into `required`.
+    fn more_required_checks(
+        &self,
+        n: u32,
+        head: &str,
+        after: Option<String>,
+        required: &mut std::collections::HashSet<(rules::CheckKind, String)>,
+    ) -> Result<()> {
+        let max = MOST_ITEMS / 100 - usize::from(after.is_some());
+        self.page_graphql(
+            after,
+            max,
+            |after| {
+                let mut vars = self.variables(Some(n));
+                vars["head"] = json!(head);
+                vars["after"] = after.map_or(Value::Null, |c| json!(c));
+                let data = read(snapshots::REQUIRED_CHECKS_PAGE, vars)?;
+                let commit = &data["repository"]["object"];
+                // A commit without any check has no rollup: nothing is required on it, and there's no next page.
+                if after.is_none() && commit.is_object() && commit["statusCheckRollup"].is_null() {
+                    return Ok(json!({}));
+                }
+                Ok(commit["statusCheckRollup"]["contexts"].clone())
+            },
+            |batch| snapshots::collect_required(batch, required),
+        )
+    }
+
+    /// Walks up to `max_pages` pages of a GraphQL connection, failing if more pages remain past the cap.
+    fn page_graphql(
+        &self,
+        mut after: Option<String>,
+        max_pages: usize,
+        mut fetch: impl FnMut(Option<&str>) -> Result<Value>,
+        mut on_page: impl FnMut(&Value),
+    ) -> Result<()> {
+        let mut more = true;
+        for _ in 0..max_pages {
+            let batch = fetch(after.as_deref())?;
+            // A list that is gone isn't the list's end.
+            if !batch.is_object() {
+                return Err("GitHub left out a page of them".into());
+            }
+            on_page(&batch);
+            more = batch["pageInfo"]["hasNextPage"] == true;
+            if !more {
+                break;
+            }
+            match snapshots::next_cursor(&batch) {
+                Some(next) if after.as_deref() != Some(next.as_str()) => after = Some(next),
+                _ => break,
+            }
+        }
+        if more {
+            return Err("there are more than 3,000 of them".into());
+        }
+        Ok(())
     }
 
     /// Every review of the pull request at REST `pr`, each reviewer's push access asked once.

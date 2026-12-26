@@ -9,9 +9,10 @@ use crate::remote::{Client, Platform};
 use slice_core::merge_app::{EVERY_REPO, Event, Pause, Pauser, Secret, Service};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tempfile::TempDir;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod real;
 
 /// GitHub's one-time code: a credential until the server has used it.
@@ -170,10 +171,10 @@ fn deploy_uploads_the_binary_and_hands_the_code_only_to_install() {
     let binary = printing(&status_line());
     let binaries = [rig.binary(native(), "slice-merge", &binary)];
 
-    let status = deploy(&rig.host, &grant(), &binaries).unwrap();
+    let id = stage(&rig.host, &binaries).unwrap();
+    let status = install(&rig.host, &id, &grant()).unwrap();
 
     assert_eq!(status, status_of(&app()));
-    let id = BuildId::of(binary.as_bytes());
     assert_eq!(
         rig.ssh.commands(),
         [
@@ -184,6 +185,10 @@ fn deploy_uploads_the_binary_and_hands_the_code_only_to_install() {
     );
     assert_eq!(fs::read_to_string(rig.staged(&id)).unwrap(), binary);
     assert_eq!(rig.argv(), ["install"]);
+    // A second stage of the same binary gets a distinct staging folder, so concurrent clients never collide.
+    let id2 = stage(&rig.host, &binaries).unwrap();
+    assert_ne!(id, id2);
+    assert_eq!(fs::read_to_string(rig.staged(&id2)).unwrap(), binary);
     // The code reached install's stdin whole, and nothing else: not ssh's arguments, not a
     // file the fake binary didn't write.
     let stdin = rig.home().join("stdin");
@@ -267,8 +272,11 @@ fn a_cut_off_upload_is_never_installed() {
         deploy(&rig.host, &grant(), &binaries).unwrap_err(),
         "The upload of the merge App to merge-cut-off was cut off, so Slice didn't install it. Try again."
     );
-    let id = BuildId::of(binary.as_bytes());
-    assert!(!rig.staged(&id).exists());
+    let staging = rig.home().join(slice_core::merge_app::STAGING);
+    assert!(
+        files(&staging, Path::new("")).is_empty(),
+        "nothing staged"
+    );
     assert!(rig.argv().is_empty(), "install ran");
     assert_eq!(rig.ssh.commands().len(), 2);
 }
@@ -290,7 +298,10 @@ fn a_host_without_a_binary_for_its_platform_names_the_folder() {
         let folder = format!("merge-app/{}/slice-merge", native().dir());
         assert!(error.contains(&folder), "{error}");
         assert!(
-            error.starts_with("This build of Slice has no merge App for Linux"),
+            error.starts_with(&format!(
+                "This build of Slice has no merge App for {}",
+                native().os.name()
+            )),
             "{error}"
         );
         assert!(error.contains("merge-no-binary"), "{error}");
@@ -338,9 +349,9 @@ fn deploy_picks_the_binary_for_the_probed_platform() {
                 rig.binary(p, &p.dir(), &text)
             })
             .collect();
-        deploy(&rig.host, &grant(), &binaries).unwrap();
+        let id = stage(&rig.host, &binaries).unwrap();
+        install(&rig.host, &id, &grant()).unwrap();
         let wanted = printing(&status_line()) + &format!("# {}\n", wanted.dir());
-        let id = BuildId::of(wanted.as_bytes());
         assert_eq!(
             fs::read_to_string(rig.staged(&id)).unwrap(),
             wanted,
@@ -677,4 +688,40 @@ fn an_app_too_old_to_keep_updating_branches_says_to_upgrade_it_first() {
             .unwrap_err()
             .starts_with("The merge App on merge-old said: usage: slice-merge")
     );
+}
+
+#[test]
+fn an_upload_deletes_uploads_idle_for_two_hours_and_nothing_else() {
+    let rig = Rig::new("merge-sweep", "");
+    let binaries = [rig.binary(native(), "slice-merge", "x")];
+    let old = stage(&rig.host, &binaries).unwrap();
+    let recent = stage(&rig.host, &binaries).unwrap();
+    let busy = stage(&rig.host, &binaries).unwrap();
+    let folder = |id: &BuildId| rig.staged(id).parent().unwrap().to_path_buf();
+    let merge = folder(&old).parent().unwrap().to_path_buf();
+    let other = merge.join("not-an-upload");
+    let upper = merge.join("AB".repeat(32));
+    for dir in [&other, &upper] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(merge.join("slice-merge"), "installed").unwrap();
+    // The busy folder is old, but another upload is being written in it.
+    fs::write(folder(&busy).join(".upload.1"), "half").unwrap();
+    let ago = std::time::SystemTime::now() - Duration::from_secs(3 * 60 * 60);
+    let age = |path: &Path| fs::File::open(path).unwrap().set_modified(ago).unwrap();
+    for id in [&old, &busy] {
+        age(&rig.staged(id));
+        age(&folder(id));
+    }
+    for path in [&other, &upper, &merge.join("slice-merge")] {
+        age(path);
+    }
+
+    let new = stage(&rig.host, &binaries).unwrap();
+
+    assert!(!folder(&old).exists());
+    for kept in [&recent, &busy, &new] {
+        assert!(rig.staged(kept).exists());
+    }
+    assert!(other.exists() && upper.exists() && merge.join("slice-merge").exists());
 }

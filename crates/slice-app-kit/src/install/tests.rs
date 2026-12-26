@@ -152,15 +152,21 @@ fn own_accepts_missing_and_own_paths_and_refuses_symlinks() {
 #[test]
 fn only_build_id_folders_are_cleared_from_staging() {
     let dir = tempfile::tempdir().unwrap();
-    let id = "ab".repeat(32);
+    let own_id = "ab".repeat(32);
+    let fresh_other_id = "12".repeat(32);
     let keep = [
         "AB".repeat(32),
         "ab".repeat(31),
-        format!("{id}0"),
+        format!("{own_id}0"),
         "g".repeat(64),
         "slice-merge".into(),
     ];
-    std::fs::create_dir_all(dir.path().join(&id).join("x")).unwrap();
+    let own_dir = dir.path().join(&own_id);
+    std::fs::create_dir_all(&own_dir).unwrap();
+    std::fs::write(own_dir.join("slice-merge"), "bin").unwrap();
+    let fresh_other = dir.path().join(&fresh_other_id);
+    std::fs::create_dir_all(&fresh_other).unwrap();
+    std::fs::write(fresh_other.join("slice-merge"), "other-bin").unwrap();
     for name in &keep {
         std::fs::create_dir(dir.path().join(name)).unwrap();
     }
@@ -172,8 +178,13 @@ fn only_build_id_folders_are_cleared_from_staging() {
     let id3 = "ef".repeat(32);
     std::os::unix::fs::symlink(outside.path(), dir.path().join(&id3)).unwrap();
 
-    clear_staging(dir.path());
-    assert!(!dir.path().join(&id).exists());
+    // Clears own folder immediately while leaving another client's fresh staging folder alone.
+    clear_staging_with(dir.path(), "slice-merge", Some(&own_dir), STAGING_TTL);
+    assert!(!own_dir.exists(), "own staging folder is cleared");
+    assert!(
+        fresh_other.join("slice-merge").exists(),
+        "concurrent client's fresh staging folder is kept"
+    );
     for name in keep.iter().chain([&id2, &id3]) {
         assert!(
             dir.path().join(name).symlink_metadata().is_ok(),
@@ -181,5 +192,29 @@ fn only_build_id_folders_are_cleared_from_staging() {
         );
     }
     assert!(outside.path().join("precious").exists());
-    clear_staging(&dir.path().join("missing"));
+
+    // Once stale, another client's abandoned staging folder is reclaimed too; non-ids, files and links still stay.
+    clear_staging_with(dir.path(), "slice-merge", None, Duration::ZERO);
+    assert!(!fresh_other.exists(), "stale staging folder is cleared");
+    for name in keep.iter().chain([&id2, &id3]) {
+        assert!(
+            dir.path().join(name).symlink_metadata().is_ok(),
+            "{name} still kept"
+        );
+    }
+    assert!(outside.path().join("precious").exists());
+
+    // An in-flight `.upload.*` temp file inside `own` is never clobbered.
+    let busy_own = dir.path().join("34".repeat(32));
+    std::fs::create_dir_all(&busy_own).unwrap();
+    std::fs::write(busy_own.join("slice-merge"), "bin").unwrap();
+    std::fs::write(busy_own.join(".upload.999"), "partial").unwrap();
+    clear_staging_with(dir.path(), "slice-merge", Some(&busy_own), STAGING_TTL);
+    assert!(!busy_own.join("slice-merge").exists());
+    assert!(
+        busy_own.join(".upload.999").exists(),
+        "in-flight upload temp file is kept"
+    );
+
+    clear_staging(&dir.path().join("missing"), "slice-merge");
 }

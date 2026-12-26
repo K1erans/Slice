@@ -329,3 +329,84 @@ fn runs_with_the_same_time_keep_githubs_order() {
         .collect();
     assert_eq!(suites, vec!["1/30", "1/10", "1/20"]);
 }
+
+#[test]
+fn required_check_contexts_are_paged_past_the_first_hundred() {
+    let mut p = pr(1);
+    p.runs = json!({"total_count": 3, "check_runs": [
+        {"id": 1, "name": "ci / first", "head_sha": "h1", "status": "completed", "conclusion": "success",
+         "output": {"title": "", "summary": ""}, "app": {"slug": "github-actions"}},
+        {"id": 2, "name": "ci / late", "head_sha": "h1", "status": "completed", "conclusion": "failure",
+         "output": {"title": "", "summary": ""}, "app": {"slug": "github-actions"}},
+        {"id": 3, "name": CHECK_NAME, "head_sha": "h1", "status": "in_progress", "conclusion": null,
+         "output": {"title": "", "summary": ""}, "app": {"slug": "slice-merge"}},
+    ]});
+    p.statuses = json!([
+        {"context": "deploy / late", "state": "success", "description": "", "updated_at": "2026-12-19T01:00:00Z"},
+    ]);
+    let fake = FakeGithub::start();
+    serve(&fake, Some(VALID_RULES), &[p]);
+    fake.route_with("POST", "/graphql", |req| {
+        let body = req.json();
+        let vars = &body["variables"];
+        if let Some(after) = vars["after"].as_str() {
+            assert_eq!(after, "c1");
+            return Response::json(
+                200,
+                json!({"data": {"repository": {"object": {"statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": false, "endCursor": null},
+                    "nodes": [
+                        {"__typename": "CheckRun", "name": "ci / late", "isRequired": true,
+                         "checkSuite": {"app": {"slug": "github-actions"}}},
+                        {"__typename": "CheckRun", "name": CHECK_NAME, "isRequired": true,
+                         "checkSuite": {"app": {"slug": "slice-merge"}}},
+                        {"__typename": "StatusContext", "context": "deploy / late", "isRequired": true},
+                    ],
+                }}}}}}),
+            );
+        }
+        Response::json(
+            200,
+            json!({"data": {"repository": {
+                "pullRequest": {
+                    "reviewDecision": null,
+                    "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": false, "endCursor": null}},
+                    "reviews": {"nodes": []},
+                    "timelineItems": {"nodes": []},
+                },
+                "object": {"statusCheckRollup": {"contexts": {
+                    "pageInfo": {"hasNextPage": true, "endCursor": "c1"},
+                    "nodes": [
+                        {"__typename": "CheckRun", "name": "ci / first", "isRequired": true,
+                         "checkSuite": {"app": {"slug": "github-actions"}}},
+                    ],
+                }}},
+            }}}),
+        )
+    });
+    let read = read_all(&fake);
+    assert!(read.errors.is_empty(), "{:?}", read.errors);
+    let pr = &read.prs[0];
+    assert_eq!(pr.own_check_required, Some(true), "required Slice merge on page 2");
+    let required: Vec<(&str, bool)> = pr
+        .snapshot
+        .checks
+        .iter()
+        .map(|c| (c.name.as_str(), c.required))
+        .collect();
+    assert!(required.contains(&("ci / first", true)), "{required:?}");
+    assert!(required.contains(&("ci / late", true)), "{required:?}");
+    assert!(required.contains(&("deploy / late", true)), "{required:?}");
+    assert_eq!(fake.requests_to("POST", "/graphql").len(), 2);
+}
+
+#[test]
+fn another_apps_required_slice_merge_check_isnt_this_apps() {
+    for (slug, want) in [("slice-merge", true), ("someone-else", false)] {
+        let mut p = pr(1);
+        p.rollup = json!({"contexts": {"nodes": [
+            {"__typename": "CheckRun", "name": CHECK_NAME, "isRequired": true, "checkSuite": {"app": {"slug": slug}}},
+        ]}});
+        assert_eq!(read_one(p).own_check_required == Some(true), want, "{slug}");
+    }
+}

@@ -2,7 +2,7 @@
 //! (`SLICE_MERGE_TOOLS`) and a fake GitHub (`SLICE_MERGE_API_URL`). The test plays the browser: it reads the printed
 //! URL, fetches the form page and sends GitHub's redirect.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 use serde_json::{Value, json};
 use slice_app_kit::testing::FakeGithub;
@@ -35,6 +35,20 @@ d=$(dirname "$0")
 case "$1" in
   show-user) if [ -e "$d/lingering" ]; then echo Linger=yes; else echo Linger=no; fi ;;
   enable-linger) : > "$d/lingering" ;;
+esac
+exit 0
+"#;
+
+const LAUNCHCTL: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+echo "launchctl $*" >> "$d/calls"
+case "$1" in
+  print)
+    case "$2" in
+      gui/*/*) printf '\tstate = running\n\tpid = 42\n' ;;
+      gui/*) if [ -e "$d/no-bus" ]; then echo "Failed to connect to bus: No medium found" >&2; exit 1; fi ;;
+    esac
+    ;;
 esac
 exit 0
 "#;
@@ -180,10 +194,14 @@ impl Drop for Setup {
     }
 }
 
-/// Writes the fake `systemctl` and `loginctl` into a new `tools` folder.
+/// Writes the fake `systemctl`, `loginctl` and `launchctl` into a new `tools` folder.
 fn write_tools(tools: &Path) {
     std::fs::create_dir(tools).unwrap();
-    for (name, script) in [("systemctl", SYSTEMCTL), ("loginctl", LOGINCTL)] {
+    for (name, script) in [
+        ("systemctl", SYSTEMCTL),
+        ("loginctl", LOGINCTL),
+        ("launchctl", LAUNCHCTL),
+    ] {
         let path = tools.join(name);
         // Written by a child, not this process: a concurrent test's fork could hold our write handle open
         // and make running the script fail with ETXTBSY.

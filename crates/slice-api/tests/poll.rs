@@ -417,7 +417,7 @@ fn per_api_pause_and_missing_secret_and_partial_install_warnings() {
     let poller = Poller::new(cfg).unwrap();
     let state = poller.poll_once(1_700_000_100).unwrap();
 
-    // Missing PARTNER_TOKEN + uninstalled git_spec repo both produce clear warnings
+    // Missing PARTNER_TOKEN + uninstalled git_spec repo + missing acme/.github all produce clear warnings
     assert!(
         state
             .warnings
@@ -429,6 +429,12 @@ fn per_api_pause_and_missing_secret_and_partial_install_warnings() {
             .warnings
             .iter()
             .any(|w| w.message.contains("acme/uninstalled-specs"))
+    );
+    assert!(
+        state
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("acme/.github"))
     );
     // Paused API and unauthorized private_api were both skipped -> vendor server hit once (by public_api)
     assert_eq!(vendor.seen_auth.lock().unwrap().len(), 1);
@@ -726,5 +732,78 @@ fn new_repo_joining_after_upstream_change_takes_silent_day_zero_baseline() {
         !s2.alerts.contains_key("acme/newcomer"),
         "newcomer received old alerts: {:?}",
         s2.alerts.get("acme/newcomer")
+    );
+}
+
+#[test]
+fn unrelated_ecosystem_sdk_releases_do_not_trigger_breaking_alerts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let gh = FakeGithub::start();
+
+    setup_installation(&gh, &["acme/web"]);
+    let manifest = "\
+version: 1
+apis:
+  - id: stripe
+    sources:
+      - sdk_releases: stripe/stripe-node
+      - sdk_releases: stripe/stripe-python
+      - sdk_releases: stripe/stripe-go
+    auto_issue: false
+";
+    route_file(&gh, "acme/web", ".github/slice-apis.yml", manifest);
+    route_repo_tree(
+        &gh,
+        "acme/web",
+        "sha1",
+        &[("package.json", r#"{"dependencies":{"stripe":"^14.0.0"}}"#)],
+    );
+    gh.route(
+        "GET",
+        "/repos/acme/web/issues?state=all&labels=api-bot&per_page=100",
+        200,
+        json!([]),
+    );
+    for (repo, tag) in [
+        ("stripe/stripe-node", "v14.1.0"),
+        ("stripe/stripe-python", "v10.0.0"),
+        ("stripe/stripe-go", "v79.0.0"),
+    ] {
+        gh.route(
+            "GET",
+            &format!("/repos/{repo}/releases?per_page=20"),
+            200,
+            json!([{"tag_name": tag, "name": tag, "body": "", "html_url": ""}]),
+        );
+    }
+
+    let poller = Poller::new(make_config(&tmp, &gh.url)).unwrap();
+    poller.poll_once(1_700_000_000).unwrap();
+
+    // Python and Go ship higher major versions (v15, v80), while Node stays on v14.2.0!
+    gh.route(
+        "GET",
+        "/repos/stripe/stripe-node/releases?per_page=20",
+        200,
+        json!([{"tag_name": "v14.2.0", "name": "v14.2.0", "body": "", "html_url": ""}]),
+    );
+    gh.route(
+        "GET",
+        "/repos/stripe/stripe-python/releases?per_page=20",
+        200,
+        json!([{"tag_name": "v15.0.0", "name": "v15.0.0", "body": "", "html_url": ""}]),
+    );
+    gh.route(
+        "GET",
+        "/repos/stripe/stripe-go/releases?per_page=20",
+        200,
+        json!([{"tag_name": "v80.0.0", "name": "v80.0.0", "body": "", "html_url": ""}]),
+    );
+
+    let s2 = poller.poll_once(1_700_003_600).unwrap();
+    assert!(
+        !s2.alerts.contains_key("acme/web"),
+        "npm stripe@14 must NOT alert on Python v15 or Go v80: {:?}",
+        s2.alerts.get("acme/web")
     );
 }

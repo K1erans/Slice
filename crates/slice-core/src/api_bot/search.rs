@@ -2,7 +2,7 @@
 //! verification. Works identically on local checkouts, remote hosts, and `slice-api`'s cached default-branch trees.
 
 use crate::api_bot::change::CallSite;
-use crate::api_bot::presets::{PRESETS, presets_for_package};
+use crate::api_bot::presets::{PRESETS, SdkEcosystem, presets_for_package};
 use crate::rules::glob::glob;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -144,8 +144,8 @@ pub fn discover_from_tree(root: &Path) -> Vec<DiscoveredApi> {
     found.into_values().collect()
 }
 
-/// Extracts `package_name -> version` from common manifests & lockfiles at `root`.
-pub fn installed_sdk_versions(root: &Path) -> BTreeMap<String, String> {
+/// Extracts `(ecosystem, package_name) -> version` from common manifests & lockfiles at `root`.
+pub fn installed_sdk_versions_by_ecosystem(root: &Path) -> BTreeMap<(SdkEcosystem, String), String> {
     let mut out = BTreeMap::new();
 
     // package.json
@@ -156,7 +156,7 @@ pub fn installed_sdk_versions(root: &Path) -> BTreeMap<String, String> {
             if let Some(map) = val.get(section).and_then(|v| v.as_object()) {
                 for (name, ver) in map {
                     if let Some(s) = ver.as_str() {
-                        out.insert(name.clone(), s.to_string());
+                        out.insert((SdkEcosystem::Npm, name.clone()), s.to_string());
                     }
                 }
             }
@@ -176,7 +176,7 @@ pub fn installed_sdk_versions(root: &Path) -> BTreeMap<String, String> {
                 let name = k.trim();
                 let val = v.trim();
                 if let Some(ver) = extract_quoted_version(val) {
-                    out.insert(name.to_string(), ver);
+                    out.insert((SdkEcosystem::Cargo, name.to_string()), ver);
                 }
             }
         }
@@ -198,7 +198,8 @@ pub fn installed_sdk_versions(root: &Path) -> BTreeMap<String, String> {
                             && pkg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
                             && !ver.is_empty()
                         {
-                            out.entry(pkg.to_string()).or_insert_with(|| ver.to_string());
+                            out.entry((SdkEcosystem::PyPi, pkg.to_string()))
+                                .or_insert_with(|| ver.to_string());
                         }
                         break;
                     }
@@ -210,11 +211,19 @@ pub fn installed_sdk_versions(root: &Path) -> BTreeMap<String, String> {
     // go.mod
     if let Ok(text) = fs::read_to_string(root.join("go.mod")) {
         for (module, ver) in parse_go_mod(&text) {
-            out.insert(module, ver);
+            out.insert((SdkEcosystem::Go, module), ver);
         }
     }
 
     out
+}
+
+/// Extracts `package_name -> version` from common manifests & lockfiles at `root`.
+pub fn installed_sdk_versions(root: &Path) -> BTreeMap<String, String> {
+    installed_sdk_versions_by_ecosystem(root)
+        .into_iter()
+        .map(|((_, pkg), ver)| (pkg, ver))
+        .collect()
 }
 
 /// Parses `require` entries from a `go.mod` file, supporting both `require (...)` blocks and single-line

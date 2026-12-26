@@ -29,6 +29,7 @@ pub use presets::{
     PRESETS, Preset, SdkEcosystem, find_preset, presets_for_package, sdk_packages_for_repo,
 };
 pub use search::{
-    DiscoveredApi, SearchMatch, discover_from_tree, installed_sdk_versions, parse_go_mod,
-    search_files, search_tree, verify_call_sites,
+    DiscoveredApi, SearchMatch, discover_from_tree, installed_sdk_versions,
+    installed_sdk_versions_by_ecosystem, parse_go_mod, search_files, search_tree,
+    verify_call_sites,
 };

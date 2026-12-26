@@ -348,12 +348,12 @@ impl Poller {
                 .map(|r| r.to_ascii_lowercase())
                 .collect();
 
-            // 1. Read optional <org>/.github registry (warn when multi-repo installation omits <org>/.github)
+            // 1. Read optional <org>/.github registry (warn whenever installation omits <org>/.github)
             let org_dot_github = format!("{}/.github", inst.account);
             let org_registry = if installed_set.contains(&org_dot_github.to_ascii_lowercase()) {
                 read_registry_file(&self.github, &token, &org_dot_github)
             } else {
-                if active_repos.len() > 1 {
+                if !active_repos.is_empty() {
                     state.warnings.push(ServerWarning {
                         repo: EVERY_REPO.into(),
                         api_id: None,

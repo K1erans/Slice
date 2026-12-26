@@ -14,9 +14,121 @@ use slice_core::api_bot::{
 use slice_core::harness::{Harness, Tools};
 use slice_core::job::{JobError, JobRequest, Policy};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const JOB_LIMIT_SECS: u64 = 180;
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Clean read-only copy of a local repository's default branch exported via `git archive` (without mutating the
+/// open checkout or `.git/worktrees`). Falls back to `repo_root` directly when `repo_root` is not a Git repository.
+pub struct DefaultBranchSnapshot {
+    path: PathBuf,
+    temp_dir: Option<PathBuf>,
+}
+
+impl DefaultBranchSnapshot {
+    pub fn open(repo_root: &Path) -> Self {
+        if let Some(temp_dir) = export_default_branch(repo_root) {
+            return Self {
+                path: temp_dir.clone(),
+                temp_dir: Some(temp_dir),
+            };
+        }
+        Self {
+            path: repo_root.to_path_buf(),
+            temp_dir: None,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for DefaultBranchSnapshot {
+    fn drop(&mut self) {
+        if let Some(dir) = self.temp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn export_default_branch(repo_root: &Path) -> Option<PathBuf> {
+    let git_ref = resolve_default_branch_ref(repo_root)?;
+    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "slice-api-bot-default-{}-{seq}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).ok()?;
+
+    let mut archive = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["archive", "--format=tar", &git_ref])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let archive_out = archive.stdout.take()?;
+    let tar_status = Command::new("tar")
+        .arg("-x")
+        .arg("-C")
+        .arg(&dir)
+        .stdin(Stdio::from(archive_out))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok();
+    let archive_status = archive.wait().ok();
+    if tar_status.is_some_and(|s| s.success()) && archive_status.is_some_and(|s| s.success()) {
+        Some(dir)
+    } else {
+        let _ = std::fs::remove_dir_all(&dir);
+        None
+    }
+}
+
+fn resolve_default_branch_ref(repo_root: &Path) -> Option<String> {
+    if let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        let r = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !r.is_empty() {
+            return Some(r);
+        }
+    }
+    for candidate in [
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+        "refs/heads/main",
+        "refs/heads/master",
+        "HEAD",
+    ] {
+        if Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(["rev-parse", "--verify", "--quiet", candidate])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
 
 /// Settings needed to invoke the user's configured coding tool in read-only mode on the repo's host.
 #[derive(Clone)]
@@ -207,11 +319,11 @@ fn parse_and_verify_prose(
     (ok, bad)
 }
 
-/// Maps `change` against the repository's code:
-/// - For deterministic OpenAPI changes on a local checkout, runs [`search_tree`] first. Zero matches returns
-///   [`ImpactVerdict::NotUsedHere`] immediately without spending an AI call!
-/// - When matches exist (or for prose changes), runs a read-only AI job on the repo host and verifies every
-///   returned `file:line` against real files via [`verify_call_sites`].
+/// Maps `change` against a clean default-branch snapshot of the repository's code:
+/// - For deterministic OpenAPI changes on a local checkout, runs [`search_tree`] on the default branch first.
+///   Zero matches returns [`ImpactVerdict::NotUsedHere`] immediately without spending an AI call!
+/// - When matches exist (or for prose changes), runs a read-only AI job against that same clean default-branch
+///   snapshot and verifies every returned `file:line` against it via [`verify_call_sites`].
 pub fn map_impact(
     runner: &AiRunner,
     local_root: Option<&Path>,
@@ -219,8 +331,14 @@ pub fn map_impact(
     change: &ApiChange,
     cancel: &AtomicBool,
 ) -> Result<ImpactReport, String> {
-    map_impact_with(local_root, api, change, |prompt, schema| {
-        run_structured(runner, prompt, schema, cancel)
+    let snapshot = local_root.map(DefaultBranchSnapshot::open);
+    let snap_root = snapshot.as_ref().map(DefaultBranchSnapshot::path);
+    let mut effective_runner = runner.clone();
+    if let (Backend::Local, Some(root)) = (&runner.backend, snap_root) {
+        effective_runner.cwd = root.to_path_buf();
+    }
+    map_impact_with(snap_root, api, change, |prompt, schema| {
+        run_structured(&effective_runner, prompt, schema, cancel)
     })
 }
 
@@ -552,5 +670,42 @@ mod tests {
         assert_eq!(r2.verdict, ImpactVerdict::AffectsBreaking);
         assert_eq!(r2.call_sites.len(), 1);
         assert_eq!(r2.call_sites[0].path, "src/pay.ts");
+    }
+
+    #[test]
+    fn default_branch_snapshot_ignores_feature_branch_deletions_and_dirty_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/pay.ts"), "fetch('/v1/tokens');\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "main"]);
+
+        // Switch to a feature branch that deletes /v1/tokens and adds a dirty uncommitted file!
+        git(&["checkout", "-b", "feature/refactor"]);
+        std::fs::write(root.join("src/pay.ts"), "fetch('/v2/methods');\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "remove tokens on feature branch"]);
+        std::fs::write(root.join("src/dirty.ts"), "fetch('/v1/dirty_only');\n").unwrap();
+
+        let snap = DefaultBranchSnapshot::open(root);
+        let prod_hits = search_tree(snap.path(), &["/v1/tokens".into()], &[]);
+        assert_eq!(prod_hits.len(), 1, "must still find /v1/tokens on main");
+        let dirty_hits = search_tree(snap.path(), &["/v1/dirty_only".into()], &[]);
+        assert!(dirty_hits.is_empty(), "must ignore uncommitted dirty files");
     }
 }

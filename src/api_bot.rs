@@ -8,11 +8,13 @@ pub mod fetch;
 pub mod gh;
 pub mod store;
 
-use crate::api_bot::ai_jobs::AiRunner;
+use crate::api_bot::ai_jobs::{AiRunner, DefaultBranchSnapshot};
 use crate::api_bot::gh::OrgRepoImpact;
 use crate::api_bot::store::{PersistedState, PendingSharePr, Store};
+use crate::local::Location;
+use crate::merge_app::Reading;
 use crate::remote::api_app::{ExportedState, PendingFeedEntry, ServerWarning};
-use crate::state::State;
+use crate::state::{Route, State};
 use slice_core::api_bot::feeds::{
     FeedEntry, check_sdk_major_bumps, dedupe_entries, parse_github_releases, parse_rss_or_atom,
 };
@@ -20,15 +22,15 @@ use slice_core::api_bot::{
     AlertRecord, ApiChange, ApiEntry, ApiRegistry, ApiSource, CallSite, CanonicalSpec, ChangeKind,
     Detection, DiffOutcome, DiscoveredApi, Evidence, ImpactReport, ImpactVerdict, NotifyLevel,
     Origin, RegistryFile, ResolvedApi, ResolvedRegistry, SuspiciousDrop, TriageStatus,
-    diff_openapi, discover_from_tree, installed_sdk_versions, parse_openapi, resolve,
+    diff_openapi, discover_from_tree, installed_sdk_versions_by_ecosystem, parse_openapi, resolve,
     sdk_packages_for_repo, search_tree, to_yaml,
 };
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Current background task running for this repository's API Bot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +65,8 @@ pub struct ApiBot {
     pub last_notice: Option<String>,
     store: Option<Store>,
     persisted: PersistedState,
+    desktop_catchup_done: bool,
+    server_synced: bool,
     manifest_rx: Option<Receiver<Event>>,
     events: Option<Receiver<Event>>,
 }
@@ -200,6 +204,8 @@ impl ApiBot {
             last_notice: None,
             store,
             persisted,
+            desktop_catchup_done: false,
+            server_synced: false,
             manifest_rx: None,
             events: None,
         };
@@ -446,6 +452,8 @@ impl ApiBot {
             last_notice: None,
             store: None,
             persisted: PersistedState::default(),
+            desktop_catchup_done: true,
+            server_synced: true,
             manifest_rx: None,
             events: None,
         }
@@ -474,7 +482,10 @@ impl ApiBot {
                 (RegistryFile::Loaded(merged), Origin::Repo, local_ids)
             }
             (RegistryFile::Loaded(_), _) => (self.repo_registry.clone(), Origin::Repo, HashSet::new()),
-            (_, RegistryFile::Loaded(_)) => (local_file, Origin::Local, HashSet::new()),
+            (_, RegistryFile::Loaded(l)) => {
+                let local_ids = l.apis.iter().map(|e| e.id.clone()).collect();
+                (local_file, Origin::Local, local_ids)
+            }
             (RegistryFile::Broken(e), _) => (RegistryFile::Broken(e.clone()), Origin::Repo, HashSet::new()),
             _ => (RegistryFile::Missing, Origin::Local, HashSet::new()),
         };
@@ -551,6 +562,8 @@ impl ApiBot {
             return;
         }
         self.repo_slug = slug;
+        self.desktop_catchup_done = false;
+        self.server_synced = false;
         self.recompute_resolved();
         self.load_github_manifests();
     }
@@ -680,16 +693,24 @@ impl ApiBot {
             return;
         }
         let apis = self.resolved.apis.clone();
-        // Only allow desktop env-var reads for `auth_env` pairs explicitly authored in the user's local apis.yml.
-        let local_auth_envs: HashSet<(String, String)> = if self.has_local_file {
-            self.local_registry
-                .apis
-                .iter()
-                .filter_map(|e| e.auth_env.as_ref().map(|env| (e.id.clone(), env.clone())))
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        // Bind desktop env-var reads strictly to the exact source URLs authored alongside `auth_env` in the
+        // user's local `apis.yml`, keeping shared org/repo URLs outside local secret approval.
+        let mut local_auth_urls: HashMap<(String, String), HashSet<String>> = HashMap::new();
+        if self.has_local_file {
+            for entry in &self.local_registry.apis {
+                if let Some(env) = &entry.auth_env {
+                    let urls: HashSet<String> = entry
+                        .sources
+                        .iter()
+                        .filter_map(|s| match s {
+                            ApiSource::Openapi(u) | ApiSource::ChangelogRss(u) => Some(u.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    local_auth_urls.insert((entry.id.clone(), env.clone()), urls);
+                }
+            }
+        }
         let mut persisted = self.persisted.clone();
         persisted.alerts = self.alerts.clone();
         persisted.pending_feeds = self.pending_feeds.clone();
@@ -698,7 +719,7 @@ impl ApiBot {
             Event::DesktopChecked(run_desktop_poll(
                 &repo_slug,
                 &apis,
-                &local_auth_envs,
+                &local_auth_urls,
                 local_root.as_deref(),
                 persisted,
             ))
@@ -797,17 +818,18 @@ impl ApiBot {
                                 ManualOutcome::SuspiciousDrop(key, drop, Box::new(new_spec)),
                             ),
                             DiffOutcome::Changes(changes) => {
+                                let snapshot = local_root.as_deref().map(DefaultBranchSnapshot::open);
+                                let snap_root = snapshot.as_ref().map(DefaultBranchSnapshot::path);
                                 persisted.openapi_snapshots.insert(key, new_spec);
                                 let mut added = 0;
                                 for c in changes {
                                     if !matches_notify(api.notify, c.kind) {
                                         continue;
                                     }
-                                    let hits = local_root
-                                        .as_deref()
+                                    let hits = snap_root
                                         .map(|r| search_tree(r, &c.targets, &api.scope))
                                         .unwrap_or_default();
-                                    let verdict = if hits.is_empty() && local_root.is_some() {
+                                    let verdict = if hits.is_empty() && snap_root.is_some() {
                                         ImpactVerdict::NotUsedHere
                                     } else {
                                         verdict_for_kind(c.kind)
@@ -1043,6 +1065,8 @@ impl ApiBot {
                 unix_now(),
                 true,
             ) {
+                let snapshot = local_root.as_deref().map(DefaultBranchSnapshot::open);
+                let snap_root = snapshot.as_ref().map(DefaultBranchSnapshot::path);
                 self.persisted
                     .openapi_snapshots
                     .insert(drop_key.to_string(), new_spec);
@@ -1051,11 +1075,10 @@ impl ApiBot {
                     if !matches_notify(notify, c.kind) {
                         continue;
                     }
-                    let hits = local_root
-                        .as_deref()
+                    let hits = snap_root
                         .map(|r| search_tree(r, &c.targets, scope))
                         .unwrap_or_default();
-                    let verdict = if local_root.is_some() && hits.is_empty() {
+                    let verdict = if snap_root.is_some() && hits.is_empty() {
                         ImpactVerdict::NotUsedHere
                     } else {
                         verdict_for_kind(c.kind)
@@ -1346,17 +1369,61 @@ impl ApiBot {
 }
 
 pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
+    const SERVER_REFRESH_SECS: u64 = 60;
+    let mut changed = s.api_bot.land();
+
     if let Some(slug) = github_repo(s) {
         s.api_bot.sync_repo_slug(slug.clone());
-        // Kick off an initial server export refresh once an API Bot App is known for this owner.
-        if let Some((owner, _)) = slug.split_once('/')
-            && let Some(app) = s.api_apps.for_owner(owner).map(|a| a.app.clone())
-            && !s.api_apps.exports.contains_key(&app)
+        let server_app = slug
+            .split_once('/')
+            .and_then(|(owner, _)| s.api_apps.for_owner(owner).map(|a| a.app.clone()));
+
+        if let Some(app) = server_app {
+            let needs_initial =
+                !s.api_apps.exports.contains_key(&app) || !s.api_apps.status.contains_key(&app);
+            if needs_initial {
+                s.api_apps.refresh(&app);
+            } else if let Some(Reading::Read { value, at, again }) = s.api_apps.exports.get(&app) {
+                if !s.api_bot.server_synced {
+                    let exported = value.clone();
+                    s.api_bot.apply_server_export(&slug, &exported);
+                    s.api_bot.server_synced = true;
+                    changed = true;
+                }
+                if s.route == Route::ApiBot
+                    && !*again
+                    && at.elapsed() >= Duration::from_secs(SERVER_REFRESH_SECS)
+                {
+                    s.api_apps.refresh(&app);
+                }
+            }
+            if !cfg!(test) && s.route == Route::ApiBot {
+                tx.wake_at(now + SERVER_REFRESH_SECS as f64);
+            }
+        } else if !cfg!(test)
+            && s.is_local()
+            && s.api_bot.manifest_rx.is_none()
+            && s.api_bot.busy.is_none()
+            && !s.api_bot.resolved.apis.is_empty()
+            && !s.api_bot.desktop_catchup_done
         {
-            s.api_apps.refresh(&app);
+            s.api_bot.desktop_catchup_done = true;
+            let interval_secs = i64::from(s.api_bot.resolved.poll_interval_hours) * 3600;
+            let due = s
+                .api_bot
+                .last_poll
+                .is_none_or(|last| unix_now().saturating_sub(last) >= interval_secs);
+            if due {
+                let root = match s.local.location() {
+                    Some(Location::Local(p)) => Some(p.clone()),
+                    _ => None,
+                };
+                s.api_bot.start_desktop_check(root);
+                changed = true;
+            }
         }
     }
-    let changed = s.api_bot.land();
+
     if s.api_bot.events.is_some() || s.api_bot.manifest_rx.is_some() {
         tx.wake_at(now + 0.15);
     }
@@ -1381,10 +1448,50 @@ fn verdict_for_kind(kind: ChangeKind) -> ImpactVerdict {
     }
 }
 
+fn authorize_desktop_token(
+    repo_slug: &str,
+    api: &ResolvedApi,
+    url: &str,
+    local_auth_urls: &HashMap<(String, String), HashSet<String>>,
+    warnings: &mut Vec<ServerWarning>,
+) -> Result<Option<String>, ()> {
+    let Some(name) = api.auth_env.as_deref() else {
+        return Ok(None);
+    };
+    let approved_url = local_auth_urls
+        .get(&(api.id.clone(), name.to_string()))
+        .is_some_and(|urls| urls.contains(url));
+    if !approved_url {
+        warnings.push(ServerWarning {
+            repo: repo_slug.to_string(),
+            api_id: Some(api.id.clone()),
+            message: format!(
+                "Desktop polling does not read env var `{name}` for shared or inherited URL `{url}` on `{}`; configure a host-scoped secret on your Slice API Bot server.",
+                api.id
+            ),
+        });
+        return Err(());
+    }
+    match std::env::var(name) {
+        Ok(val) if !val.is_empty() => Ok(Some(val)),
+        _ => {
+            warnings.push(ServerWarning {
+                repo: repo_slug.to_string(),
+                api_id: Some(api.id.clone()),
+                message: format!(
+                    "Missing local env var `{name}` for `{}`; skipping authenticated source.",
+                    api.id
+                ),
+            });
+            Err(())
+        }
+    }
+}
+
 fn run_desktop_poll(
     repo_slug: &str,
     apis: &[ResolvedApi],
-    local_auth_envs: &HashSet<(String, String)>,
+    local_auth_urls: &HashMap<(String, String), HashSet<String>>,
     local_root: Option<&std::path::Path>,
     mut persisted: PersistedState,
 ) -> Result<DesktopPollOut, String> {
@@ -1392,50 +1499,18 @@ fn run_desktop_poll(
     let mut new_alerts = 0usize;
     let mut new_feeds = 0usize;
     let mut warnings = Vec::new();
+    let snapshot = local_root.map(DefaultBranchSnapshot::open);
+    let snap_root = snapshot.as_ref().map(DefaultBranchSnapshot::path);
 
     for api in apis {
-        let mut skip_auth_sources = false;
-        let token = match api.auth_env.as_deref() {
-            None => None,
-            Some(name)
-                if api.origin == Origin::Local
-                    && local_auth_envs.contains(&(api.id.clone(), name.to_string())) =>
-            {
-                match std::env::var(name) {
-                    Ok(val) if !val.is_empty() => Some(val),
-                    _ => {
-                        warnings.push(ServerWarning {
-                            repo: repo_slug.to_string(),
-                            api_id: Some(api.id.clone()),
-                            message: format!(
-                                "Missing local env var `{name}` for `{}`; skipping authenticated sources.",
-                                api.id
-                            ),
-                        });
-                        skip_auth_sources = true;
-                        None
-                    }
-                }
-            }
-            Some(name) => {
-                warnings.push(ServerWarning {
-                    repo: repo_slug.to_string(),
-                    api_id: Some(api.id.clone()),
-                    message: format!(
-                        "Desktop polling does not read env var `{name}` for shared manifest `{}`; configure a host-scoped secret on your Slice API Bot server.",
-                        api.id
-                    ),
-                });
-                skip_auth_sources = true;
-                None
-            }
-        };
         for source in &api.sources {
             match source {
                 ApiSource::Openapi(url) => {
-                    if skip_auth_sources {
+                    let Ok(token) =
+                        authorize_desktop_token(repo_slug, api, url, local_auth_urls, &mut warnings)
+                    else {
                         continue;
-                    }
+                    };
                     let key = format!("openapi:{}:{url}", api.id);
                     let cached = persisted.http_cache.get(&key).cloned();
                     match fetch::fetch_url(url, cached.as_ref(), token.as_deref()) {
@@ -1468,10 +1543,10 @@ fn run_desktop_poll(
                                                     if !matches_notify(api.notify, c.kind) {
                                                         continue;
                                                     }
-                                                    let hits = local_root
+                                                    let hits = snap_root
                                                         .map(|r| search_tree(r, &c.targets, &api.scope))
                                                         .unwrap_or_default();
-                                                    let verdict = if local_root.is_some()
+                                                    let verdict = if snap_root.is_some()
                                                         && hits.is_empty()
                                                     {
                                                         ImpactVerdict::NotUsedHere
@@ -1530,9 +1605,11 @@ fn run_desktop_poll(
                     }
                 }
                 ApiSource::ChangelogRss(url) => {
-                    if skip_auth_sources {
+                    let Ok(token) =
+                        authorize_desktop_token(repo_slug, api, url, local_auth_urls, &mut warnings)
+                    else {
                         continue;
-                    }
+                    };
                     let key = format!("rss:{}:{url}", api.id);
                     let cached = persisted.http_cache.get(&key).cloned();
                     match fetch::fetch_url(url, cached.as_ref(), token.as_deref()) {
@@ -1599,10 +1676,10 @@ fn run_desktop_poll(
                                                 if !matches_notify(api.notify, c.kind) {
                                                     continue;
                                                 }
-                                                let hits = local_root
+                                                let hits = snap_root
                                                     .map(|r| search_tree(r, &c.targets, &api.scope))
                                                     .unwrap_or_default();
-                                                let verdict = if local_root.is_some()
+                                                let verdict = if snap_root.is_some()
                                                     && hits.is_empty()
                                                 {
                                                     ImpactVerdict::NotUsedHere
@@ -1687,42 +1764,82 @@ fn run_desktop_poll(
                                 Vec::new()
                             };
                             if !new_releases.is_empty() {
-                                if let Some(root) = local_root {
-                                    let installed = installed_sdk_versions(root);
+                                if let Some(root) = snap_root {
+                                    let installed = installed_sdk_versions_by_ecosystem(root);
                                     let bindings = sdk_packages_for_repo(sdk_repo);
-                                    let candidate_pkgs: Vec<&str> = if !bindings.is_empty() {
-                                        bindings.iter().map(|(_, pkg)| *pkg).collect()
+                                    if !bindings.is_empty() {
+                                        for &(eco, pkg) in bindings {
+                                            if let Some(ver) =
+                                                installed.get(&(eco, pkg.to_string()))
+                                            {
+                                                for change in check_sdk_major_bumps(
+                                                    &api.id,
+                                                    sdk_repo,
+                                                    pkg,
+                                                    ver,
+                                                    &new_releases,
+                                                    now,
+                                                ) {
+                                                    if !persisted
+                                                        .alerts
+                                                        .iter()
+                                                        .any(|a| a.change.id == change.id)
+                                                    {
+                                                        persisted.alerts.push(AlertRecord {
+                                                            change,
+                                                            impact: ImpactReport {
+                                                                verdict: ImpactVerdict::AffectsBreaking,
+                                                                explanation: "Lockfile pins an older SDK major version.".into(),
+                                                                call_sites: Vec::new(),
+                                                                ai_verified: false,
+                                                            },
+                                                            issue_number: None,
+                                                            issue_url: None,
+                                                            triage: TriageStatus::Open,
+                                                        });
+                                                        new_alerts += 1;
+                                                    }
+                                                }
+                                            }
+                                        }
                                     } else {
-                                        vec![api.id.as_str()]
-                                    };
-                                    for pkg in candidate_pkgs {
-                                        if let Some(ver) = installed.get(pkg) {
-                                            for change in check_sdk_major_bumps(
-                                                &api.id,
-                                                sdk_repo,
-                                                pkg,
-                                                ver,
-                                                &new_releases,
-                                                now,
-                                            ) {
-                                                if !persisted
-                                                    .alerts
-                                                    .iter()
-                                                    .any(|a| a.change.id == change.id)
-                                                {
-                                                    persisted.alerts.push(AlertRecord {
-                                                        change,
-                                                        impact: ImpactReport {
-                                                            verdict: ImpactVerdict::AffectsBreaking,
-                                                            explanation: "Lockfile pins an older SDK major version.".into(),
-                                                            call_sites: Vec::new(),
-                                                            ai_verified: false,
-                                                        },
-                                                        issue_number: None,
-                                                        issue_url: None,
-                                                        triage: TriageStatus::Open,
-                                                    });
-                                                    new_alerts += 1;
+                                        let repo_short = sdk_repo
+                                            .strip_prefix("github:")
+                                            .unwrap_or(sdk_repo)
+                                            .rsplit('/')
+                                            .next()
+                                            .unwrap_or(&api.id);
+                                        for ((_, pkg), ver) in &installed {
+                                            if pkg.eq_ignore_ascii_case(&api.id)
+                                                || pkg.eq_ignore_ascii_case(repo_short)
+                                            {
+                                                for change in check_sdk_major_bumps(
+                                                    &api.id,
+                                                    sdk_repo,
+                                                    pkg,
+                                                    ver,
+                                                    &new_releases,
+                                                    now,
+                                                ) {
+                                                    if !persisted
+                                                        .alerts
+                                                        .iter()
+                                                        .any(|a| a.change.id == change.id)
+                                                    {
+                                                        persisted.alerts.push(AlertRecord {
+                                                            change,
+                                                            impact: ImpactReport {
+                                                                verdict: ImpactVerdict::AffectsBreaking,
+                                                                explanation: "Lockfile pins an older SDK major version.".into(),
+                                                                call_sites: Vec::new(),
+                                                                ai_verified: false,
+                                                            },
+                                                            issue_number: None,
+                                                            issue_url: None,
+                                                            triage: TriageStatus::Open,
+                                                        });
+                                                        new_alerts += 1;
+                                                    }
                                                 }
                                             }
                                         }
@@ -1935,7 +2052,7 @@ mod tests {
         let out = run_desktop_poll(
             "acme/billing",
             &[shared_api],
-            &HashSet::new(),
+            &HashMap::new(),
             None,
             PersistedState::default(),
         )
@@ -1944,9 +2061,71 @@ mod tests {
         assert!(
             out.warnings
                 .iter()
-                .any(|w| w.message.contains("does not read env var `PATH` for shared manifest")),
+                .any(|w| w.message.contains("does not read env var `PATH` for shared or inherited URL")),
             "expected shared-manifest env warning, got {:?}",
             out.warnings
+        );
+
+        // Local override of an org API keeps Origin::Local AND authorizes ONLY the locally authored URL, never
+        // an inherited org URL!
+        let mut bot = ApiBot::open(None, "acme/billing".into());
+        bot.org_registry = RegistryFile::Loaded(ApiRegistry {
+            apis: vec![ApiEntry {
+                id: "partner".into(),
+                name: Some("Partner".into()),
+                preset: None,
+                pin: None,
+                scope: vec![],
+                notify: None,
+                auto_issue: Some(true),
+                disabled: false,
+                repos: vec![],
+                sources: vec![ApiSource::Openapi("https://org-inherited.example/spec.json".into())],
+                auth_env: None,
+            }],
+            ..Default::default()
+        });
+        bot.upsert_local_api(ApiEntry {
+            id: "partner".into(),
+            name: Some("Partner".into()),
+            preset: None,
+            pin: None,
+            scope: vec![],
+            notify: None,
+            auto_issue: Some(true),
+            disabled: false,
+            repos: vec![],
+            sources: vec![ApiSource::Openapi("https://local-approved.example/spec.json".into())],
+            auth_env: Some("PATH".into()),
+        });
+        let resolved_partner = bot.resolved.apis.iter().find(|a| a.id == "partner").unwrap();
+        assert_eq!(resolved_partner.origin, Origin::Local);
+
+        let mut local_auth_urls: HashMap<(String, String), HashSet<String>> = HashMap::new();
+        local_auth_urls.insert(
+            ("partner".into(), "PATH".into()),
+            ["https://local-approved.example/spec.json".to_string()].into_iter().collect(),
+        );
+        let mut w = Vec::new();
+        assert!(
+            authorize_desktop_token(
+                "acme/billing",
+                resolved_partner,
+                "https://local-approved.example/spec.json",
+                &local_auth_urls,
+                &mut w,
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_desktop_token(
+                "acme/billing",
+                resolved_partner,
+                "https://org-inherited.example/spec.json",
+                &local_auth_urls,
+                &mut w,
+            )
+            .is_err()
         );
     }
 

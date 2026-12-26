@@ -415,10 +415,11 @@ impl ApiApps {
                     error,
                     key_saved,
                 } => {
-                    // Remember the GitHub App that was created so the user can upgrade/finish or remove it.
+                    // Remember the GitHub App that was created so the user can finish installing or remove it.
                     self.list.retain(|a| a.app != set_up.app);
                     self.list.push(set_up.clone());
                     let _ = self.save();
+                    self.refresh(&set_up.app);
                     if let Some(s) = &mut self.setup {
                         s.step = Step::Unfinished {
                             set_up,
@@ -488,6 +489,7 @@ impl ApiApps {
             let app = self.upgrading.take().unwrap();
             match handle.join() {
                 Ok(Ok(st)) => {
+                    self.clear_unfinished(&app);
                     self.status.insert(
                         app,
                         Reading::Read {
@@ -512,6 +514,7 @@ impl ApiApps {
             let app = self.removing.take().unwrap();
             match handle.join() {
                 Ok(Ok(())) => {
+                    self.clear_unfinished(&app);
                     if let Some(pos) = self.list.iter().position(|a| a.app == app) {
                         let gone = self.list.remove(pos);
                         let _ = self.save();
@@ -530,6 +533,13 @@ impl ApiApps {
         }
 
         changed
+    }
+
+    fn clear_unfinished(&mut self, app: &AppName) {
+        if matches!(&self.setup, Some(Setup { step: Step::Unfinished { set_up, .. }, .. }) if &set_up.app == app)
+        {
+            self.setup = None;
+        }
     }
 
     pub fn active_work(&self) -> bool {

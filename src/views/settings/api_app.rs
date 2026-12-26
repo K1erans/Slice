@@ -394,9 +394,50 @@ pub fn view(s: &State, k: &Kit) -> El {
                             .build(k),
                     )
             }
-            Step::Failed(err)
-            | Step::Unfinished { error: err, .. }
-            | Step::Unchecked { error: err, .. } => row()
+            Step::Unfinished {
+                set_up,
+                error,
+                key_saved,
+            } => {
+                let finish_app = set_up.app.clone();
+                let remove_app = set_up.app.clone();
+                let mut actions = row().gap(8.0).flex_wrap().center_y();
+                if *key_saved {
+                    actions = actions.child(
+                        Button::new("Finish install")
+                            .control_size(ControlSize::Small)
+                            .disabled(apps.busy())
+                            .on_press(move |s: &mut State| s.api_apps.upgrade(&finish_app))
+                            .build(&crate::theme::primary_kit(k)),
+                    );
+                }
+                actions = actions
+                    .child(
+                        Button::new("Remove")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(apps.busy())
+                            .on_press(move |s: &mut State| {
+                                if let Some(by) = crate::merge_app::viewer(s) {
+                                    s.api_apps.remove(&remove_app, &by);
+                                }
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("Dismiss")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State| s.api_apps.cancel_setup())
+                            .build(k),
+                    );
+                col()
+                    .gap(8.0)
+                    .w_full()
+                    .child(text(error).font(ty::META).color(m.danger).wrap())
+                    .child(actions)
+            }
+            Step::Failed(err) | Step::Unchecked { error: err, .. } => row()
                 .gap(8.0)
                 .center_y()
                 .child(text(err).font(ty::META).color(m.danger).wrap().grow(1.0).min_w(0.0))

@@ -486,7 +486,7 @@ fn detail_body(s: &State, k: &Kit) -> El {
                                 .control_size(ControlSize::Small)
                                 .on_press(move |s: &mut State, tx: &mut Tx| {
                                     if let Some(app) = s.api_apps.for_owner(&owner).map(|a| a.app.clone()) {
-                                        s.api_apps.confirm_drop(&app, &id);
+                                        s.api_apps.confirm_drop(&app, &display_id);
                                     } else {
                                         s.api_bot.held_drops.remove(&id);
                                         s.toast(format!("Cleared held drop for {display_id}."), false, tx);

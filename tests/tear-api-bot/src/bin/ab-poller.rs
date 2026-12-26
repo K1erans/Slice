@@ -10,77 +10,9 @@ use slice_api::config::Config;
 use slice_api::poll::{Poller, confirm_drop, export_view, pause_api, resume_api};
 use slice_app_kit::testing::{FakeGithub, private_file, test_key};
 use slice_core::api_bot::TriageStatus;
-use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use slice_tear_api_bot::VendorServer;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::thread;
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World, serve_tests};
-
-type RouteMap = Arc<Mutex<HashMap<String, (u16, String, String)>>>;
-
-struct VendorServer {
-    base_url: String,
-    routes: RouteMap,
-}
-
-impl VendorServer {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let routes: RouteMap = Arc::new(Mutex::new(HashMap::new()));
-        let routes_bg = routes.clone();
-        thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let mut stream = stream;
-                let mut buf = [0u8; 8192];
-                let Ok(n) = stream.read(&mut buf) else {
-                    continue;
-                };
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/")
-                    .to_string();
-                let inm = req.lines().find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.eq_ignore_ascii_case("if-none-match")
-                        .then(|| v.trim().to_string())
-                });
-                let (status, ct, body) = routes_bg
-                    .lock()
-                    .unwrap()
-                    .get(&path)
-                    .cloned()
-                    .unwrap_or_else(|| (404, "text/plain".into(), "not found".into()));
-                let etag = format!("\"{}\"", body.len());
-                let resp = if status == 200 && inm.as_deref() == Some(etag.as_str()) {
-                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\n\r\n".to_string()
-                } else {
-                    format!(
-                        "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                };
-                let _ = stream.write_all(resp.as_bytes());
-            }
-        });
-        Self {
-            base_url: format!("http://{addr}"),
-            routes,
-        }
-    }
-
-    fn set(&self, path: &str, ct: &str, body: &str) {
-        self.routes
-            .lock()
-            .unwrap()
-            .insert(path.to_string(), (200, ct.to_string(), body.to_string()));
-    }
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op")]

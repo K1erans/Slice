@@ -1,37 +1,18 @@
 //! `slice-api`: the self-hosted API Bot App's command line.
 
-use slice_api::{SPEC, auth, build, config, install, now, poll, secrets, service, setup, status};
+use slice_api::{SPEC, auth, build, config, install, now, poll, secrets, setup};
+use slice_app_kit::cli::{self, Failed};
 use std::io::Read;
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: slice-api [--config <path> | --app <name>] <run | poll-once | check | status [--json] | pause [--api <id> | <owner/name> | --all] [--by <name>] | resume [--api <id> | <owner/name> | --all] [--by <name>] | confirm-drop <api-id> | log [<owner/name>] | secret <set <NAME> | list> | export | upgrade> | slice-api --app <name> uninstall | slice-api install | slice-api apps | slice-api setup [--port <n>] [--owner <login> [--org]]";
 
-const NO_SUCH_APP: u8 = 3;
-
 fn main() -> ExitCode {
-    match run(std::env::args().skip(1).collect()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(Failed::Error(e)) => {
-            eprintln!("slice-api: {e}");
-            ExitCode::FAILURE
-        }
-        Err(Failed::NoSuchApp(app)) => {
-            eprintln!("slice-api: The API Bot App {app} isn't installed on this server.");
-            ExitCode::from(NO_SUCH_APP)
-        }
-    }
-}
-
-enum Failed {
-    Error(String),
-    NoSuchApp(slice_core::merge_app::AppName),
-}
-
-impl From<String> for Failed {
-    fn from(e: String) -> Failed {
-        Failed::Error(e)
-    }
+    cli::finish(
+        &SPEC,
+        "API Bot App",
+        run(std::env::args().skip(1).collect()),
+    )
 }
 
 enum PauseTarget {
@@ -63,41 +44,11 @@ enum Command {
 }
 
 fn run(mut args: Vec<String>) -> Result<(), Failed> {
-    let mut explicit = None;
-    let mut app = None;
-    match args.first().map(String::as_str) {
-        Some("--config") if args.len() >= 2 => {
-            explicit = Some(PathBuf::from(args.remove(1)));
-            args.remove(0);
-        }
-        Some("--app") if args.len() >= 2 => {
-            app = Some(slice_core::merge_app::AppName::parse(&args.remove(1))?);
-            args.remove(0);
-        }
-        Some("--config" | "--app") => return Err(Failed::Error(USAGE.into())),
-        _ => {}
-    }
+    let (explicit, app) = cli::strip_selector(&mut args, USAGE)?;
     let command = parse(&args)?;
     match command {
         Command::Install if explicit.is_none() && app.is_none() => {
-            let status = install::run(
-                &SPEC,
-                std::io::stdin().lock(),
-                parse_meta,
-                env!("CARGO_PKG_VERSION"),
-                build(),
-            )
-            .map_err(|failure| {
-                if let Some(report) = failure.report() {
-                    println!("{report}");
-                }
-                Failed::Error(failure.error)
-            })?;
-            println!(
-                "{}",
-                serde_json::to_string(&status).map_err(|e| e.to_string())?
-            );
-            return Ok(());
+            return cli::run_install(&SPEC, parse_meta, env!("CARGO_PKG_VERSION"), build());
         }
         Command::Setup { port, owner } if explicit.is_none() && app.is_none() => {
             return Ok(setup::run(
@@ -111,40 +62,17 @@ fn run(mut args: Vec<String>) -> Result<(), Failed> {
             )?);
         }
         Command::Apps if explicit.is_none() && app.is_none() => {
-            let apps: Vec<_> = install::listed(&SPEC)
-                .into_iter()
-                .map(|l| {
-                    serde_json::json!({
-                        "app": l.app.as_str(),
-                        "app_id": l.app_id,
-                        "code_fingerprint": l.code_fingerprint,
-                    })
-                })
-                .collect();
-            println!("{}", serde_json::Value::Array(apps));
+            cli::print_apps(&SPEC);
             return Ok(());
         }
         Command::Install | Command::Setup { .. } | Command::Apps => {
             return Err(Failed::Error(USAGE.into()));
         }
-        Command::Uninstall if app.is_none() => return Err(Failed::Error(USAGE.into())),
+        Command::Uninstall => {
+            let app = app.ok_or_else(|| Failed::Error(USAGE.into()))?;
+            return cli::run_uninstall(&SPEC, &app);
+        }
         _ => {}
-    }
-    if let (Command::Uninstall, Some(app)) = (&command, &app) {
-        let dir = config::app_dir(app);
-        if std::fs::symlink_metadata(&dir).is_err() && !service::installed(&SPEC, app) {
-            return Err(Failed::NoSuchApp(app.clone()));
-        }
-        match install::uninstall(&SPEC, app, &service::Tools::system(&SPEC))? {
-            Some(aside) => println!(
-                "Stopped {app} and moved its folder to {}. Delete the App on GitHub too.",
-                aside.display()
-            ),
-            None => println!(
-                "Stopped {app}; its folder was gone already. Delete the App on GitHub too."
-            ),
-        }
-        return Ok(());
     }
     if let Some(app) = app
         .as_ref()
@@ -154,19 +82,13 @@ fn run(mut args: Vec<String>) -> Result<(), Failed> {
     }
     let config = config::load(&config::path(explicit.as_deref(), app.as_ref())?);
     if let Command::Upgrade = command {
-        let status = install::upgrade(
+        return cli::run_upgrade(
             &SPEC,
             app.as_ref(),
             config.map(meta_of),
             env!("CARGO_PKG_VERSION"),
             build(),
-            &service::Tools::system(&SPEC),
-        )?;
-        println!(
-            "{}",
-            serde_json::to_string(&status).map_err(|e| e.to_string())?
         );
-        return Ok(());
     }
     Ok(run_command(command, config?)?)
 }
@@ -203,30 +125,15 @@ fn run_command(command: Command, config: config::Config) -> Result<(), String> {
             );
             Ok(())
         }
-        Command::Status { json } => {
-            let status = status::read_with(
-                &SPEC,
-                config.app_id,
-                &config.state_dir,
-                config.interval_secs,
-                env!("CARGO_PKG_VERSION"),
-                build(),
-                now(),
-                &service::Tools::system(&SPEC),
-            );
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string(&status).map_err(|e| e.to_string())?
-                );
-            } else {
-                println!("{}", status.sentence_for("API Bot App", "this server"));
-                for line in status::pause_lines(&status.pause) {
-                    println!("{line}");
-                }
-            }
-            Ok(())
-        }
+        Command::Status { json } => cli::print_status(
+            &SPEC,
+            "API Bot App",
+            &meta_of(config),
+            env!("CARGO_PKG_VERSION"),
+            build(),
+            now(),
+            json,
+        ),
         Command::Check => {
             print!(
                 "{}",
@@ -350,7 +257,10 @@ fn parse(args: &[String]) -> Result<Command, String> {
         ("uninstall", []) => Ok(Command::Uninstall),
         ("apps", []) => Ok(Command::Apps),
         ("export", []) => Ok(Command::Export),
-        ("setup", rest) => setup_args(rest),
+        ("setup", rest) => {
+            let (port, owner) = cli::parse_setup_args(rest, USAGE)?;
+            Ok(Command::Setup { port, owner })
+        }
         ("secret", [sub, name]) if sub == "set" => Ok(Command::SecretSet(name.clone())),
         ("secret", [sub]) if sub == "list" => Ok(Command::SecretList),
         ("confirm-drop", [id]) if slice_core::api_bot::manifest::valid_api_id(id) => {
@@ -368,35 +278,6 @@ fn parse(args: &[String]) -> Result<Command, String> {
         ("log", [repo]) if valid_repo(repo) => Ok(Command::Log(Some(repo.clone()))),
         _ => Err(USAGE.into()),
     }
-}
-
-fn setup_args(rest: &[String]) -> Result<Command, String> {
-    let (mut port, mut login, mut org) = (None, None, false);
-    let mut args = rest.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--port" if port.is_none() => {
-                port = Some(args.next().and_then(|p| p.parse().ok()).ok_or(USAGE)?);
-            }
-            "--owner" if login.is_none() => login = Some(args.next().ok_or(USAGE)?.clone()),
-            "--org" if !org => org = true,
-            _ => return Err(USAGE.into()),
-        }
-    }
-    let owner = match login {
-        Some(login) => Some(slice_core::merge_app::Owner {
-            login: slice_core::merge_app::Login::parse(&login)?
-                .as_str()
-                .to_string(),
-            org,
-        }),
-        None if org => return Err(USAGE.into()),
-        None => None,
-    };
-    Ok(Command::Setup {
-        port: port.unwrap_or(0),
-        owner,
-    })
 }
 
 fn pause_target_and_by(rest: &[String]) -> Result<(PauseTarget, String), String> {

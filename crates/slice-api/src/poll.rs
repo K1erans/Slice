@@ -35,40 +35,14 @@ use std::time::Duration;
 const STATE_FILE: &str = "state.json";
 const API_PAUSE_FILE: &str = "api-pause.json";
 
-/// One entry in `slice-api`'s JSON-lines log.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LogEntry {
-    pub at: i64,
-    pub repo: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_id: Option<String>,
-    pub kind: String,
-    pub message: String,
-}
+pub use slice_core::api_bot::{
+    ApiLogEntry as LogEntry, ExportView, PendingFeedEntry, ServerWarning,
+};
 
 /// Per-API pause file (`api-pause.json`), complementing `pause.json` (repo & `--all`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiPause {
     pub apis: BTreeMap<String, pause::Pauser>,
-}
-
-/// One pending prose RSS entry fetched 24/7 by `slice-api` and waiting for quote-verified AI review in Slice.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingFeedEntry {
-    pub api_id: String,
-    pub source_url: String,
-    pub entry: FeedEntry,
-    pub fetched_at: i64,
-}
-
-/// One diagnostic warning surfaced in Slice's API Bot status strip (missing `<org>/.github`, unreachable `git_spec`,
-/// missing `auth_env` secret, broken manifest, etc.).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ServerWarning {
-    pub repo: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_id: Option<String>,
-    pub message: String,
 }
 
 /// Persisted state written to `state_dir/state.json` and exported to Slice over SSH via `slice-api export`.
@@ -98,25 +72,6 @@ pub struct ServerState {
     /// Active server warnings (partial App installs, missing secrets, broken manifests).
     pub warnings: Vec<ServerWarning>,
     /// Last poll Unix timestamp.
-    pub last_poll: Option<i64>,
-}
-
-/// Lightweight view of [`ServerState`] printed by `slice-api export` and `slice-api poll-once` over SSH.
-/// Omits raw `openapi_snapshots`, `http_cache`, and `seen_feeds` so stdout stays small even with huge specs.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExportView {
-    pub alerts: BTreeMap<String, Vec<AlertRecord>>,
-    pub pending_feeds: BTreeMap<String, Vec<PendingFeedEntry>>,
-    pub held_drops: BTreeMap<String, SuspiciousDrop>,
-    #[serde(default)]
-    pub allow_drop_once: HashSet<String>,
-    #[serde(default)]
-    pub repo_apis: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    pub installed_repos: Vec<String>,
-    #[serde(default)]
-    pub paused_apis: Vec<String>,
-    pub warnings: Vec<ServerWarning>,
     pub last_poll: Option<i64>,
 }
 

@@ -1009,7 +1009,7 @@ fn adopt(calls: &dyn Calls, app: SetUp) -> Outcome {
 const CANCELLED: &str = "Set up merge App was cancelled.";
 
 /// Marks a read of `key` as running: `Loading`, or the last answer with `again`.
-fn reading<K: std::hash::Hash + Eq, T>(map: &mut HashMap<K, Reading<T>>, key: K) {
+pub(crate) fn reading<K: std::hash::Hash + Eq, T>(map: &mut HashMap<K, Reading<T>>, key: K) {
     let next = match map.remove(&key) {
         Some(Reading::Read { value, at, .. }) => Reading::Read {
             value,
@@ -1022,7 +1022,11 @@ fn reading<K: std::hash::Hash + Eq, T>(map: &mut HashMap<K, Reading<T>>, key: K)
 }
 
 /// A read of `key` finished.
-fn landed<K: std::hash::Hash + Eq, T>(map: &mut HashMap<K, Reading<T>>, key: K, job: Job<T>) {
+pub(crate) fn landed<K: std::hash::Hash + Eq, T>(
+    map: &mut HashMap<K, Reading<T>>,
+    key: K,
+    job: Job<T>,
+) {
     let next = match job.join().unwrap_or_else(|_| Err(STOPPED.into())) {
         Ok(value) => Reading::Read {
             value,
@@ -1035,11 +1039,24 @@ fn landed<K: std::hash::Hash + Eq, T>(map: &mut HashMap<K, Reading<T>>, key: K, 
 }
 
 /// The keys of the jobs that finished.
-fn finished<K: Clone, T>(jobs: &HashMap<K, JoinHandle<T>>) -> Vec<K> {
+pub(crate) fn finished<K: Clone, T>(jobs: &HashMap<K, JoinHandle<T>>) -> Vec<K> {
     jobs.iter()
         .filter(|(_, job)| job.is_finished())
         .map(|(key, _)| key.clone())
         .collect()
+}
+
+/// Drains finished background reading jobs into `readings`, returning the keys that landed.
+pub(crate) fn drain_readings<K: std::hash::Hash + Eq + Clone, T>(
+    jobs: &mut HashMap<K, Job<T>>,
+    readings: &mut HashMap<K, Reading<T>>,
+) -> Vec<K> {
+    let done = finished(jobs);
+    for key in &done {
+        let job = jobs.remove(key).unwrap();
+        landed(readings, key.clone(), job);
+    }
+    done
 }
 
 /// Lands finished background work. Called from `state::poll` every frame; true when something changed.

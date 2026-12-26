@@ -13,8 +13,8 @@ pub mod presets;
 pub mod search;
 
 pub use change::{
-    AlertRecord, ApiChange, CallSite, ChangeKind, Detection, Evidence, ImpactReport, ImpactVerdict,
-    SuspiciousDrop, TriageStatus,
+    AlertRecord, ApiChange, ApiLogEntry, CallSite, ChangeKind, Detection, Evidence, ExportView,
+    ImpactReport, ImpactVerdict, PendingFeedEntry, ServerWarning, SuspiciousDrop, TriageStatus,
 };
 pub use inherit::{
     Origin, RegistryFile, ResolveWarning, ResolvedApi, ResolvedRegistry, content_hash, resolve,

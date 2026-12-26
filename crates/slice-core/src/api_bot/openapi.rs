@@ -298,26 +298,26 @@ pub fn diff_openapi(
         }
     }
 
-    let mut changes = Vec::new();
+    let mut ctx = DiffCtx {
+        api_id,
+        source_label,
+        now,
+        out: Vec::new(),
+    };
 
     // 1. Security scheme changes
     for (name, old_scheme) in &old.security_schemes {
         match new.security_schemes.get(name) {
-            None => changes.push(make_spec_change(
-                api_id,
-                source_label,
+            None => ctx.push(
                 ChangeKind::Breaking,
                 format!("security:{name}:removed"),
                 format!("Auth scheme `{name}` was removed"),
                 vec![name.clone()],
                 None,
                 format!("{name}: {old_scheme}"),
-                "removed".into(),
-                now,
-            )),
-            Some(new_scheme) if new_scheme != old_scheme => changes.push(make_spec_change(
-                api_id,
-                source_label,
+                "removed",
+            ),
+            Some(new_scheme) if new_scheme != old_scheme => ctx.push(
                 ChangeKind::Breaking,
                 format!("security:{name}:changed"),
                 format!("Auth scheme `{name}` changed from {old_scheme} to {new_scheme}"),
@@ -325,8 +325,7 @@ pub fn diff_openapi(
                 None,
                 format!("{name}: {old_scheme}"),
                 format!("{name}: {new_scheme}"),
-                now,
-            )),
+            ),
             _ => {}
         }
     }
@@ -334,18 +333,15 @@ pub fn diff_openapi(
     // 2. Removed or changed operations
     for (op_key, old_op) in &old.operations {
         let Some(new_op) = new.operations.get(op_key) else {
-            changes.push(make_spec_change(
-                api_id,
-                source_label,
+            ctx.push_op(
+                old_op,
+                None,
                 ChangeKind::Breaking,
                 format!("op:{op_key}:removed"),
                 format!("Endpoint `{op_key}` was removed"),
-                op_targets(old_op, None),
-                None,
                 op_key.clone(),
-                "removed".into(),
-                now,
-            ));
+                "removed",
+            );
             continue;
         };
 
@@ -358,9 +354,7 @@ pub fn diff_openapi(
                 .as_deref()
                 .map(|s| format!(" (sunset {s})"))
                 .unwrap_or_default();
-            changes.push(make_spec_change(
-                api_id,
-                source_label,
+            ctx.push(
                 ChangeKind::Deprecation,
                 format!("op:{op_key}:deprecated:{:?}", new_op.sunset),
                 format!("Endpoint `{op_key}` is deprecated{suffix}"),
@@ -368,464 +362,391 @@ pub fn diff_openapi(
                 new_op.sunset.clone(),
                 format!("deprecated={}, sunset={:?}", old_op.deprecated, old_op.sunset),
                 format!("deprecated={}, sunset={:?}", new_op.deprecated, new_op.sunset),
-                now,
-            ));
+            );
         }
 
         // Parameters
         for (p_key, new_p) in &new_op.params {
             match old_op.params.get(p_key) {
-                None if new_p.required => changes.push(make_spec_change(
-                    api_id,
-                    source_label,
+                None if new_p.required => ctx.push_op(
+                    new_op,
+                    Some(&new_p.name),
                     ChangeKind::Breaking,
                     format!("param:{op_key}:{p_key}:req_added"),
-                    format!(
-                        "Required {} parameter `{}` added to `{op_key}`",
-                        new_p.location, new_p.name
-                    ),
-                    op_targets(new_op, Some(&new_p.name)),
-                    None,
-                    "absent".into(),
+                    format!("Required {} parameter `{}` added to `{op_key}`", new_p.location, new_p.name),
+                    "absent",
                     format!("required {} {} ({})", new_p.location, new_p.name, new_p.field_type),
-                    now,
-                )),
-                None => changes.push(make_spec_change(
-                    api_id,
-                    source_label,
+                ),
+                None => ctx.push_op(
+                    new_op,
+                    Some(&new_p.name),
                     ChangeKind::Additive,
                     format!("param:{op_key}:{p_key}:opt_added"),
-                    format!(
-                        "Optional {} parameter `{}` added to `{op_key}`",
-                        new_p.location, new_p.name
-                    ),
-                    op_targets(new_op, Some(&new_p.name)),
-                    None,
-                    "absent".into(),
+                    format!("Optional {} parameter `{}` added to `{op_key}`", new_p.location, new_p.name),
+                    "absent",
                     format!("optional {} {} ({})", new_p.location, new_p.name, new_p.field_type),
-                    now,
-                )),
+                ),
                 Some(old_p) => {
                     if !old_p.required && new_p.required {
-                        changes.push(make_spec_change(
-                            api_id,
-                            source_label,
+                        ctx.push_op(
+                            new_op,
+                            Some(&new_p.name),
                             ChangeKind::Breaking,
                             format!("param:{op_key}:{p_key}:became_req"),
                             format!("Parameter `{}` on `{op_key}` became required", new_p.name),
-                            op_targets(new_op, Some(&new_p.name)),
-                            None,
-                            "required: false".into(),
-                            "required: true".into(),
-                            now,
-                        ));
+                            "required: false",
+                            "required: true",
+                        );
                     }
                     if old_p.field_type != new_p.field_type {
-                        changes.push(make_spec_change(
-                            api_id,
-                            source_label,
+                        ctx.push_op(
+                            new_op,
+                            Some(&new_p.name),
                             ChangeKind::Breaking,
                             format!("param:{op_key}:{p_key}:type"),
                             format!(
                                 "Parameter `{}` on `{op_key}` changed type from `{}` to `{}`",
                                 new_p.name, old_p.field_type, new_p.field_type
                             ),
-                            op_targets(new_op, Some(&new_p.name)),
-                            None,
                             old_p.field_type.clone(),
                             new_p.field_type.clone(),
-                            now,
-                        ));
+                        );
                     }
                     if old_p.enum_values.is_empty() && !new_p.enum_values.is_empty() {
-                        changes.push(make_spec_change(
-                            api_id,
-                            source_label,
+                        ctx.push_op(
+                            new_op,
+                            Some(&new_p.name),
                             ChangeKind::Breaking,
                             format!("param:{op_key}:{p_key}:enum:restricted"),
-                            format!(
-                                "Parameter `{}` on `{op_key}` is now restricted to an enum",
-                                new_p.name
-                            ),
-                            op_targets(new_op, Some(&new_p.name)),
-                            None,
-                            "unrestricted".into(),
+                            format!("Parameter `{}` on `{op_key}` is now restricted to an enum", new_p.name),
+                            "unrestricted",
                             format!("enum {:?}", new_p.enum_values),
-                            now,
-                        ));
+                        );
                     }
                     for removed_val in old_p.enum_values.difference(&new_p.enum_values) {
-                        changes.push(make_spec_change(
-                            api_id,
-                            source_label,
+                        ctx.push_op(
+                            new_op,
+                            Some(removed_val),
                             ChangeKind::Breaking,
                             format!("param:{op_key}:{p_key}:enum:{removed_val}"),
                             format!(
                                 "Enum value `{removed_val}` removed from parameter `{}` on `{op_key}`",
                                 new_p.name
                             ),
-                            op_targets(new_op, Some(removed_val)),
-                            None,
                             format!("enum includes `{removed_val}`"),
-                            "enum value removed".into(),
-                            now,
-                        ));
+                            "enum value removed",
+                        );
                     }
                     if !old_p.deprecated && new_p.deprecated {
-                        changes.push(make_spec_change(
-                            api_id,
-                            source_label,
+                        ctx.push_op(
+                            new_op,
+                            Some(&new_p.name),
                             ChangeKind::Deprecation,
                             format!("param:{op_key}:{p_key}:deprecated"),
                             format!("Parameter `{}` on `{op_key}` is deprecated", new_p.name),
-                            op_targets(new_op, Some(&new_p.name)),
-                            None,
-                            "deprecated: false".into(),
-                            "deprecated: true".into(),
-                            now,
-                        ));
+                            "deprecated: false",
+                            "deprecated: true",
+                        );
                     }
                 }
             }
         }
         for (p_key, old_p) in &old_op.params {
             if !new_op.params.contains_key(p_key) {
-                changes.push(make_spec_change(
-                    api_id,
-                    source_label,
+                ctx.push_op(
+                    new_op,
+                    Some(&old_p.name),
                     ChangeKind::Breaking,
                     format!("param:{op_key}:{p_key}:removed"),
-                    format!(
-                        "{} parameter `{}` removed from `{op_key}`",
-                        old_p.location, old_p.name
-                    ),
-                    op_targets(new_op, Some(&old_p.name)),
-                    None,
+                    format!("{} parameter `{}` removed from `{op_key}`", old_p.location, old_p.name),
                     format!("{} {} ({})", old_p.location, old_p.name, old_p.field_type),
-                    "removed".into(),
-                    now,
-                ));
+                    "removed",
+                );
             }
         }
 
         // Request body media types & fields
         for (media, old_fields) in &old_op.request_bodies {
             let Some(new_fields) = new_op.request_bodies.get(media) else {
-                changes.push(make_spec_change(
-                    api_id,
-                    source_label,
+                ctx.push_op(
+                    new_op,
+                    Some(media),
                     ChangeKind::Breaking,
                     format!("reqbody:{op_key}:{media}:removed"),
                     format!("Request content type `{media}` removed from `{op_key}`"),
-                    op_targets(new_op, Some(media)),
-                    None,
                     media.clone(),
-                    "removed".into(),
-                    now,
-                ));
+                    "removed",
+                );
                 continue;
             };
-            diff_request_fields(api_id, source_label, new_op, media, old_fields, new_fields, now, &mut changes);
+            diff_request_fields(&mut ctx, new_op, media, old_fields, new_fields);
         }
 
         // Response status codes & fields
         for (status, old_fields) in &old_op.responses {
             let Some(new_fields) = new_op.responses.get(status) else {
                 if status.starts_with('2') {
-                    changes.push(make_spec_change(
-                        api_id,
-                        source_label,
+                    ctx.push_op(
+                        new_op,
+                        None,
                         ChangeKind::Breaking,
                         format!("resp:{op_key}:{status}:removed"),
                         format!("Success response `{status}` removed from `{op_key}`"),
-                        op_targets(new_op, None),
-                        None,
                         format!("HTTP {status}"),
-                        "removed".into(),
-                        now,
-                    ));
+                        "removed",
+                    );
                 }
                 continue;
             };
-            diff_response_fields(api_id, source_label, new_op, status, old_fields, new_fields, now, &mut changes);
+            diff_response_fields(&mut ctx, new_op, status, old_fields, new_fields);
         }
 
         // Operation security changed (either new requirement added or accepted auth alternative removed)
         if !new_op.security.is_empty() && new_op.security != old_op.security {
-            changes.push(make_spec_change(
-                api_id,
-                source_label,
+            ctx.push_op(
+                new_op,
+                None,
                 ChangeKind::Breaking,
                 format!("op:{op_key}:security"),
                 format!("Auth requirements changed on `{op_key}`"),
-                op_targets(new_op, None),
-                None,
                 format!("{:?}", old_op.security),
                 format!("{:?}", new_op.security),
-                now,
-            ));
+            );
         }
     }
 
     // 3. New operations (additive)
     for (op_key, new_op) in &new.operations {
         if !old.operations.contains_key(op_key) {
-            changes.push(make_spec_change(
-                api_id,
-                source_label,
+            ctx.push_op(
+                new_op,
+                None,
                 ChangeKind::Additive,
                 format!("op:{op_key}:added"),
                 format!("New endpoint `{op_key}` added"),
-                op_targets(new_op, None),
-                None,
-                "absent".into(),
+                "absent",
                 op_key.clone(),
-                now,
-            ));
+            );
         }
     }
 
-    DiffOutcome::Changes(changes)
+    DiffOutcome::Changes(ctx.out)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct DiffCtx<'a> {
+    api_id: &'a str,
+    source_label: &'a str,
+    now: i64,
+    out: Vec<ApiChange>,
+}
+
+impl DiffCtx<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        kind: ChangeKind,
+        key: String,
+        summary: String,
+        targets: Vec<String>,
+        sunset_date: Option<String>,
+        before: impl Into<String>,
+        after: impl Into<String>,
+    ) {
+        self.out.push(ApiChange {
+            id: ApiChange::make_id(self.api_id, self.source_label, kind, &key),
+            api_id: self.api_id.to_string(),
+            source_label: self.source_label.to_string(),
+            kind,
+            summary,
+            targets,
+            sunset_date,
+            evidence: Evidence::SpecDiff {
+                before: before.into(),
+                after: after.into(),
+            },
+            detection: Detection::Deterministic,
+            detected_at: self.now,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_op(
+        &mut self,
+        op: &Operation,
+        extra: Option<&str>,
+        kind: ChangeKind,
+        key: String,
+        summary: String,
+        before: impl Into<String>,
+        after: impl Into<String>,
+    ) {
+        self.push(kind, key, summary, op_targets(op, extra), None, before, after);
+    }
+}
+
 fn diff_request_fields(
-    api_id: &str,
-    source_label: &str,
+    ctx: &mut DiffCtx<'_>,
     op: &Operation,
     media: &str,
     old_fields: &BTreeMap<String, Field>,
     new_fields: &BTreeMap<String, Field>,
-    now: i64,
-    out: &mut Vec<ApiChange>,
 ) {
     let op_key = format!("{} {}", op.method, op.path);
     for (name, new_f) in new_fields {
         match old_fields.get(name) {
-            None if new_f.required => out.push(make_spec_change(
-                api_id,
-                source_label,
+            None if new_f.required => ctx.push_op(
+                op,
+                Some(name),
                 ChangeKind::Breaking,
                 format!("req:{op_key}:{media}:{name}:req_added"),
                 format!("Required request field `{name}` added to `{op_key}`"),
-                op_targets(op, Some(name)),
-                None,
-                "absent".into(),
+                "absent",
                 format!("required {name}: {}", new_f.field_type),
-                now,
-            )),
-            None => out.push(make_spec_change(
-                api_id,
-                source_label,
+            ),
+            None => ctx.push_op(
+                op,
+                Some(name),
                 ChangeKind::Additive,
                 format!("req:{op_key}:{media}:{name}:opt_added"),
                 format!("Optional request field `{name}` added to `{op_key}`"),
-                op_targets(op, Some(name)),
-                None,
-                "absent".into(),
+                "absent",
                 format!("optional {name}: {}", new_f.field_type),
-                now,
-            )),
+            ),
             Some(old_f) => {
                 if !old_f.required && new_f.required {
-                    out.push(make_spec_change(
-                        api_id,
-                        source_label,
+                    ctx.push_op(
+                        op,
+                        Some(name),
                         ChangeKind::Breaking,
                         format!("req:{op_key}:{media}:{name}:became_req"),
                         format!("Request field `{name}` on `{op_key}` became required"),
-                        op_targets(op, Some(name)),
-                        None,
-                        "required: false".into(),
-                        "required: true".into(),
-                        now,
-                    ));
+                        "required: false",
+                        "required: true",
+                    );
                 }
                 if old_f.field_type != new_f.field_type {
-                    out.push(make_spec_change(
-                        api_id,
-                        source_label,
+                    ctx.push_op(
+                        op,
+                        Some(name),
                         ChangeKind::Breaking,
                         format!("req:{op_key}:{media}:{name}:type"),
                         format!(
                             "Request field `{name}` on `{op_key}` changed type from `{}` to `{}`",
                             old_f.field_type, new_f.field_type
                         ),
-                        op_targets(op, Some(name)),
-                        None,
                         old_f.field_type.clone(),
                         new_f.field_type.clone(),
-                        now,
-                    ));
+                    );
                 }
                 if old_f.enum_values.is_empty() && !new_f.enum_values.is_empty() {
-                    out.push(make_spec_change(
-                        api_id,
-                        source_label,
+                    ctx.push_op(
+                        op,
+                        Some(name),
                         ChangeKind::Breaking,
                         format!("req:{op_key}:{media}:{name}:enum:restricted"),
-                        format!(
-                            "Request field `{name}` on `{op_key}` is now restricted to an enum"
-                        ),
-                        op_targets(op, Some(name)),
-                        None,
-                        "unrestricted".into(),
+                        format!("Request field `{name}` on `{op_key}` is now restricted to an enum"),
+                        "unrestricted",
                         format!("enum {:?}", new_f.enum_values),
-                        now,
-                    ));
+                    );
                 }
                 for removed_val in old_f.enum_values.difference(&new_f.enum_values) {
-                    out.push(make_spec_change(
-                        api_id,
-                        source_label,
+                    ctx.push_op(
+                        op,
+                        Some(removed_val),
                         ChangeKind::Breaking,
                         format!("req:{op_key}:{media}:{name}:enum:{removed_val}"),
-                        format!(
-                            "Enum value `{removed_val}` removed from request field `{name}` on `{op_key}`"
-                        ),
-                        op_targets(op, Some(removed_val)),
-                        None,
+                        format!("Enum value `{removed_val}` removed from request field `{name}` on `{op_key}`"),
                         format!("enum includes `{removed_val}`"),
-                        "enum value removed".into(),
-                        now,
-                    ));
+                        "enum value removed",
+                    );
                 }
                 if !old_f.deprecated && new_f.deprecated {
-                    out.push(make_spec_change(
-                        api_id,
-                        source_label,
+                    ctx.push_op(
+                        op,
+                        Some(name),
                         ChangeKind::Deprecation,
                         format!("req:{op_key}:{media}:{name}:deprecated"),
                         format!("Request field `{name}` on `{op_key}` is deprecated"),
-                        op_targets(op, Some(name)),
-                        None,
-                        "deprecated: false".into(),
-                        "deprecated: true".into(),
-                        now,
-                    ));
+                        "deprecated: false",
+                        "deprecated: true",
+                    );
                 }
             }
         }
     }
     for (name, old_f) in old_fields {
         if !new_fields.contains_key(name) {
-            out.push(make_spec_change(
-                api_id,
-                source_label,
+            ctx.push_op(
+                op,
+                Some(name),
                 ChangeKind::Breaking,
                 format!("req:{op_key}:{media}:{name}:removed"),
                 format!("Request field `{name}` removed from `{op_key}`"),
-                op_targets(op, Some(name)),
-                None,
                 format!("{name}: {}", old_f.field_type),
-                "removed".into(),
-                now,
-            ));
+                "removed",
+            );
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn diff_response_fields(
-    api_id: &str,
-    source_label: &str,
+    ctx: &mut DiffCtx<'_>,
     op: &Operation,
     status: &str,
     old_fields: &BTreeMap<String, Field>,
     new_fields: &BTreeMap<String, Field>,
-    now: i64,
-    out: &mut Vec<ApiChange>,
 ) {
     let op_key = format!("{} {}", op.method, op.path);
     for (name, old_f) in old_fields {
         match new_fields.get(name) {
-            None => out.push(make_spec_change(
-                api_id,
-                source_label,
+            None => ctx.push_op(
+                op,
+                Some(name),
                 ChangeKind::Breaking,
                 format!("resp:{op_key}:{status}:{name}:removed"),
                 format!("Response field `{name}` removed from `{op_key}` ({status})"),
-                op_targets(op, Some(name)),
-                None,
                 format!("{name}: {}", old_f.field_type),
-                "removed".into(),
-                now,
-            )),
+                "removed",
+            ),
             Some(new_f) => {
                 if old_f.field_type != new_f.field_type {
-                    out.push(make_spec_change(
-                        api_id,
-                        source_label,
+                    ctx.push_op(
+                        op,
+                        Some(name),
                         ChangeKind::Breaking,
                         format!("resp:{op_key}:{status}:{name}:type"),
                         format!(
                             "Response field `{name}` on `{op_key}` changed type from `{}` to `{}`",
                             old_f.field_type, new_f.field_type
                         ),
-                        op_targets(op, Some(name)),
-                        None,
                         old_f.field_type.clone(),
                         new_f.field_type.clone(),
-                        now,
-                    ));
+                    );
                 }
                 if !old_f.nullable && new_f.nullable {
-                    out.push(make_spec_change(
-                        api_id,
-                        source_label,
+                    ctx.push_op(
+                        op,
+                        Some(name),
                         ChangeKind::Breaking,
                         format!("resp:{op_key}:{status}:{name}:nullable"),
                         format!("Response field `{name}` on `{op_key}` became nullable"),
-                        op_targets(op, Some(name)),
-                        None,
-                        "nullable: false".into(),
-                        "nullable: true".into(),
-                        now,
-                    ));
+                        "nullable: false",
+                        "nullable: true",
+                    );
                 }
                 if !old_f.deprecated && new_f.deprecated {
-                    out.push(make_spec_change(
-                        api_id,
-                        source_label,
+                    ctx.push_op(
+                        op,
+                        Some(name),
                         ChangeKind::Deprecation,
                         format!("resp:{op_key}:{status}:{name}:deprecated"),
                         format!("Response field `{name}` on `{op_key}` is deprecated"),
-                        op_targets(op, Some(name)),
-                        None,
-                        "deprecated: false".into(),
-                        "deprecated: true".into(),
-                        now,
-                    ));
+                        "deprecated: false",
+                        "deprecated: true",
+                    );
                 }
             }
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn make_spec_change(
-    api_id: &str,
-    source_label: &str,
-    kind: ChangeKind,
-    key: String,
-    summary: String,
-    targets: Vec<String>,
-    sunset_date: Option<String>,
-    before: String,
-    after: String,
-    detected_at: i64,
-) -> ApiChange {
-    ApiChange {
-        id: ApiChange::make_id(api_id, source_label, kind, &key),
-        api_id: api_id.to_string(),
-        source_label: source_label.to_string(),
-        kind,
-        summary,
-        targets,
-        sunset_date,
-        evidence: Evidence::SpecDiff { before, after },
-        detection: Detection::Deterministic,
-        detected_at,
     }
 }
 

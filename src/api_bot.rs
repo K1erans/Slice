@@ -632,19 +632,24 @@ impl ApiBot {
         self.events = Some(rx);
     }
 
-    /// Scans `local_root` deterministically for external API SDKs, lockfiles, and `.env.example` hints.
-    pub fn start_scan(&mut self, local_root: PathBuf) {
+    fn spawn_job(&mut self, busy: Busy, work: impl FnOnce() -> Event + Send + 'static) {
         if self.busy.is_some() {
             return;
         }
-        self.busy = Some(Busy::Scanning);
+        self.busy = Some(busy);
         self.last_error = None;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let found = discover_from_tree(&local_root);
-            let _ = tx.send(Event::Scanned(found));
+            let _ = tx.send(work());
         });
         self.events = Some(rx);
+    }
+
+    /// Scans `local_root` deterministically for external API SDKs, lockfiles, and `.env.example` hints.
+    pub fn start_scan(&mut self, local_root: PathBuf) {
+        self.spawn_job(Busy::Scanning, move || {
+            Event::Scanned(discover_from_tree(&local_root))
+        });
     }
 
     /// Runs a desktop fallback check across all resolved APIs (OpenAPI + RSS + Day-0 baseline).
@@ -652,19 +657,19 @@ impl ApiBot {
         if self.busy.is_some() {
             return;
         }
-        self.busy = Some(Busy::Checking);
-        self.last_error = None;
         let apis = self.resolved.apis.clone();
         let mut persisted = self.persisted.clone();
         persisted.alerts = self.alerts.clone();
         persisted.pending_feeds = self.pending_feeds.clone();
         let repo_slug = self.repo_slug.clone();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let res = run_desktop_poll(&repo_slug, &apis, local_root.as_deref(), persisted);
-            let _ = tx.send(Event::DesktopChecked(res));
+        self.spawn_job(Busy::Checking, move || {
+            Event::DesktopChecked(run_desktop_poll(
+                &repo_slug,
+                &apis,
+                local_root.as_deref(),
+                persisted,
+            ))
         });
-        self.events = Some(rx);
     }
 
     /// Runs quote-verified read-only AI extraction on a pending prose RSS entry.
@@ -680,12 +685,10 @@ impl ApiBot {
         else {
             return;
         };
-        self.busy = Some(Busy::ExtractingProse(pf.api_id.clone()));
-        self.last_error = None;
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        let api_id = pf.api_id.clone();
+        self.spawn_job(Busy::ExtractingProse(api_id), move || {
             let cancel = Arc::new(AtomicBool::new(false));
-            let res = ai_jobs::extract_prose_changes(
+            let result = ai_jobs::extract_prose_changes(
                 &runner,
                 &pf.api_id,
                 "Changelog RSS",
@@ -693,12 +696,8 @@ impl ApiBot {
                 unix_now(),
                 &cancel,
             );
-            let _ = tx.send(Event::ProseExtracted {
-                feed_hash,
-                result: res,
-            });
+            Event::ProseExtracted { feed_hash, result }
         });
-        self.events = Some(rx);
     }
 
     /// Runs hybrid deterministic + read-only AI impact mapping for one alert.
@@ -723,24 +722,18 @@ impl ApiBot {
         else {
             return;
         };
-        self.busy = Some(Busy::MappingImpact(change_id.clone()));
-        self.last_error = None;
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        let busy = Busy::MappingImpact(change_id.clone());
+        self.spawn_job(busy, move || {
             let cancel = Arc::new(AtomicBool::new(false));
-            let res = ai_jobs::map_impact(
+            let result = ai_jobs::map_impact(
                 &runner,
                 local_root.as_deref(),
                 &api,
                 &alert.change,
                 &cancel,
             );
-            let _ = tx.send(Event::ImpactMapped {
-                change_id,
-                result: res,
-            });
+            Event::ImpactMapped { change_id, result }
         });
-        self.events = Some(rx);
     }
 
     /// Drops a manual snapshot (OpenAPI YAML/JSON or plain/Markdown partner release notes) for `api_id`.
@@ -757,11 +750,9 @@ impl ApiBot {
         let Some(api) = self.resolved.apis.iter().find(|a| a.id == api_id).cloned() else {
             return;
         };
-        self.busy = Some(Busy::Checking);
         let mut persisted = self.persisted.clone();
         persisted.alerts = self.alerts.clone();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        self.spawn_job(Busy::Checking, move || {
             let now = unix_now();
             let res = match parse_openapi(&content) {
                 Ok(new_spec) => {
@@ -823,7 +814,6 @@ impl ApiBot {
                     }
                 }
                 Err(_) => {
-                    // Not an OpenAPI spec -> treat as partner release notes / changelog prose!
                     let hash = blake3::hash(content.as_bytes()).to_hex()[..16].to_string();
                     Ok(ManualOutcome::ProseQueued(PendingFeedEntry {
                         api_id,
@@ -844,9 +834,17 @@ impl ApiBot {
                     }))
                 }
             };
-            let _ = tx.send(Event::ManualSnapshot(res));
+            Event::ManualSnapshot(res)
         });
-        self.events = Some(rx);
+    }
+
+    fn api_display_name(&self, api_id: &str) -> String {
+        self.resolved
+            .apis
+            .iter()
+            .find(|a| a.id == api_id)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| api_id.to_string())
     }
 
     /// Files a GitHub Issue on `self.repo_slug` for `change_id`.
@@ -857,24 +855,12 @@ impl ApiBot {
         let Some(alert) = self.alerts.iter().find(|a| a.change.id == change_id).cloned() else {
             return;
         };
-        let api_name = self
-            .resolved
-            .apis
-            .iter()
-            .find(|a| a.id == alert.change.api_id)
-            .map(|a| a.name.clone())
-            .unwrap_or_else(|| alert.change.api_id.clone());
+        let api_name = self.api_display_name(&alert.change.api_id);
         let repo = self.repo_slug.clone();
-        self.busy = Some(Busy::IssueAction);
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let res = gh::create_issue(&repo, &api_name, &alert.change, &alert.impact);
-            let _ = tx.send(Event::IssueCreated {
-                change_id,
-                result: res,
-            });
+        self.spawn_job(Busy::IssueAction, move || Event::IssueCreated {
+            change_id,
+            result: gh::create_issue(&repo, &api_name, &alert.change, &alert.impact),
         });
-        self.events = Some(rx);
     }
 
     /// Posts verified `file:line` call sites onto existing GitHub Issue `#N`.
@@ -888,22 +874,13 @@ impl ApiBot {
         let Some(num) = alert.issue_number else {
             return;
         };
-        let api_name = self
-            .resolved
-            .apis
-            .iter()
-            .find(|a| a.id == alert.change.api_id)
-            .map(|a| a.name.clone())
-            .unwrap_or_else(|| alert.change.api_id.clone());
+        let api_name = self.api_display_name(&alert.change.api_id);
         let repo = self.repo_slug.clone();
-        self.busy = Some(Busy::IssueAction);
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let res =
-                gh::post_call_sites_comment(&repo, num, &api_name, &alert.impact).map(|()| num);
-            let _ = tx.send(Event::IssueCommented(res));
+        self.spawn_job(Busy::IssueAction, move || {
+            Event::IssueCommented(
+                gh::post_call_sites_comment(&repo, num, &api_name, &alert.impact).map(|()| num),
+            )
         });
-        self.events = Some(rx);
     }
 
     /// Dismisses an alert locally, optionally also closing its GitHub Issue `#N`.
@@ -920,22 +897,13 @@ impl ApiBot {
         }
         self.save_persisted();
         if let Some(num) = issue_to_close {
-            if self.busy.is_some() {
-                return;
-            }
             let repo = self.repo_slug.clone();
             let cid = change_id.to_string();
-            self.busy = Some(Busy::IssueAction);
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                let res = gh::close_issue(&repo, num);
-                let _ = tx.send(Event::IssueClosed {
-                    change_id: cid,
-                    issue_number: num,
-                    result: res,
-                });
+            self.spawn_job(Busy::IssueAction, move || Event::IssueClosed {
+                change_id: cid,
+                issue_number: num,
+                result: gh::close_issue(&repo, num),
             });
-            self.events = Some(rx);
         }
     }
 
@@ -947,14 +915,10 @@ impl ApiBot {
         let yaml = to_yaml(&self.merged_share_registry());
         let repo = self.repo_slug.clone();
         let sha = self.repo_manifest_sha.clone();
-        self.busy = Some(Busy::Sharing);
-        self.last_error = None;
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let res = gh::share_manifest(&repo, &yaml, sha.as_deref(), as_pr);
-            let _ = tx.send(Event::Shared { as_pr, result: res });
+        self.spawn_job(Busy::Sharing, move || Event::Shared {
+            as_pr,
+            result: gh::share_manifest(&repo, &yaml, sha.as_deref(), as_pr),
         });
-        self.events = Some(rx);
     }
 
     /// Builds a Markdown migration brief for `change_id`.

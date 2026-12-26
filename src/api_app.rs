@@ -6,7 +6,7 @@
 //! At `State.api_apps` (app-level, preserved across repository switches just like `State.merge_apps`).
 //! Persisted in `<config dir>/api-apps.json`.
 
-use crate::merge_app::{Reading, SetUp, Setup, Step};
+use crate::merge_app::{Reading, SetUp, Setup, Step, drain_readings, reading};
 use crate::remote::Host;
 use crate::remote::api_app::{self, ApiLogEntry, ExportedState};
 use crate::state::State;
@@ -144,21 +144,21 @@ impl ApiApps {
         }
         let Some(host) = self.host(app) else { return };
         if !self.work.status.contains_key(app) {
-            set_loading(&mut self.status, app.clone());
+            reading(&mut self.status, app.clone());
             let (h, a) = (host.clone(), app.clone());
             self.work
                 .status
                 .insert(app.clone(), std::thread::spawn(move || api_app::status(&h, &a)));
         }
         if !self.work.exports.contains_key(app) {
-            set_loading(&mut self.exports, app.clone());
+            reading(&mut self.exports, app.clone());
             let (h, a) = (host.clone(), app.clone());
             self.work
                 .exports
                 .insert(app.clone(), std::thread::spawn(move || api_app::export(&h, &a)));
         }
         if !self.work.secrets.contains_key(app) {
-            set_loading(&mut self.secrets, app.clone());
+            reading(&mut self.secrets, app.clone());
             let (h, a) = (host, app.clone());
             self.work.secrets.insert(
                 app.clone(),
@@ -173,7 +173,7 @@ impl ApiApps {
             return;
         }
         let Some(host) = self.host(app) else { return };
-        set_loading(&mut self.exports, app.clone());
+        reading(&mut self.exports, app.clone());
         let (h, a) = (host, app.clone());
         self.work.exports.insert(
             app.clone(),
@@ -190,7 +190,7 @@ impl ApiApps {
         if self.work.logs.contains_key(&key) {
             return;
         }
-        set_loading(&mut self.logs, key.clone());
+        reading(&mut self.logs, key.clone());
         let parsed = RepoName::parse(repo).ok();
         let a = app.clone();
         self.work.logs.insert(
@@ -413,14 +413,8 @@ impl ApiApps {
         }
 
         // Status / exports / secrets / logs
-        for app in finished_keys(&self.work.status) {
-            let job = self.work.status.remove(&app).unwrap();
-            land_reading(&mut self.status, app, job);
-            changed = true;
-        }
-        for app in finished_keys(&self.work.exports) {
-            let job = self.work.exports.remove(&app).unwrap();
-            land_reading(&mut self.exports, app.clone(), job);
+        changed |= !drain_readings(&mut self.work.status, &mut self.status).is_empty();
+        for app in drain_readings(&mut self.work.exports, &mut self.exports) {
             if let Some(Reading::Read { value: exp, .. }) = self.exports.get(&app) {
                 self.paused_apis.insert(
                     app,
@@ -432,16 +426,8 @@ impl ApiApps {
             }
             changed = true;
         }
-        for app in finished_keys(&self.work.secrets) {
-            let job = self.work.secrets.remove(&app).unwrap();
-            land_reading(&mut self.secrets, app, job);
-            changed = true;
-        }
-        for key in finished_keys(&self.work.logs) {
-            let job = self.work.logs.remove(&key).unwrap();
-            land_reading(&mut self.logs, key, job);
-            changed = true;
-        }
+        changed |= !drain_readings(&mut self.work.secrets, &mut self.secrets).is_empty();
+        changed |= !drain_readings(&mut self.work.logs, &mut self.logs).is_empty();
 
         // Send action
         if self
@@ -546,39 +532,6 @@ pub fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
 
 fn store_path() -> Option<PathBuf> {
     crate::theme::store::config_dir().map(|d| d.join(FILE))
-}
-
-fn set_loading<K: Eq + std::hash::Hash, T>(map: &mut HashMap<K, Reading<T>>, key: K) {
-    match map.get_mut(&key) {
-        Some(Reading::Read { again, .. }) => *again = true,
-        _ => {
-            map.insert(key, Reading::Loading);
-        }
-    }
-}
-
-fn finished_keys<K: Clone, T>(map: &HashMap<K, JoinHandle<T>>) -> Vec<K> {
-    map.iter()
-        .filter(|(_, h)| h.is_finished())
-        .map(|(k, _)| k.clone())
-        .collect()
-}
-
-fn land_reading<K: Eq + std::hash::Hash, T>(
-    map: &mut HashMap<K, Reading<T>>,
-    key: K,
-    job: JoinHandle<Result<T, String>>,
-) {
-    let reading = match job.join() {
-        Ok(Ok(value)) => Reading::Read {
-            value,
-            at: Instant::now(),
-            again: false,
-        },
-        Ok(Err(e)) => Reading::Failed(e),
-        Err(_) => Reading::Failed("The request stopped unexpectedly.".into()),
-    };
-    map.insert(key, reading);
 }
 
 fn run_setup(

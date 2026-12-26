@@ -1,6 +1,8 @@
 //! Shared change, evidence, impact verdict, and triage types produced by every API Bot source adapter.
 
+use crate::api_bot::feeds::FeedEntry;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 
 /// Severity / category of an upstream API change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -138,4 +140,58 @@ pub struct AlertRecord {
     pub issue_url: Option<String>,
     #[serde(default)]
     pub triage: TriageStatus,
+}
+
+/// One entry in `slice-api`'s JSON-lines log.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiLogEntry {
+    pub at: i64,
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_id: Option<String>,
+    pub kind: String,
+    pub message: String,
+}
+
+/// One pending prose RSS entry fetched 24/7 by `slice-api` and waiting for quote-verified AI review in Slice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFeedEntry {
+    pub api_id: String,
+    pub source_url: String,
+    pub entry: FeedEntry,
+    pub fetched_at: i64,
+}
+
+/// One diagnostic warning surfaced in Slice's API Bot status strip (missing `<org>/.github`, unreachable `git_spec`,
+/// missing `auth_env` secret, broken manifest, etc.).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerWarning {
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_id: Option<String>,
+    pub message: String,
+}
+
+/// Lightweight view of `slice-api` state printed by `slice-api export` and read by Slice over SSH.
+/// Omits raw `openapi_snapshots`, `http_cache`, and `seen_feeds` so stdout stays small even with huge specs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportView {
+    #[serde(default)]
+    pub alerts: BTreeMap<String, Vec<AlertRecord>>,
+    #[serde(default)]
+    pub pending_feeds: BTreeMap<String, Vec<PendingFeedEntry>>,
+    #[serde(default)]
+    pub held_drops: BTreeMap<String, SuspiciousDrop>,
+    #[serde(default)]
+    pub allow_drop_once: HashSet<String>,
+    #[serde(default)]
+    pub repo_apis: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub installed_repos: Vec<String>,
+    #[serde(default)]
+    pub paused_apis: Vec<String>,
+    #[serde(default)]
+    pub warnings: Vec<ServerWarning>,
+    #[serde(default)]
+    pub last_poll: Option<i64>,
 }

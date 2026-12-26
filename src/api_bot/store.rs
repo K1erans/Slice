@@ -71,10 +71,6 @@ impl Store {
         Self { dir }
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     pub fn load_local_registry(&self) -> Result<Option<ApiRegistry>, String> {
         let path = self.dir.join("apis.yml");
         match std::fs::read_to_string(&path) {

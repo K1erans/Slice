@@ -4,7 +4,7 @@
 //! commands: `export`, `poll-once`, `pause --api <id>`, `resume --api <id>`, `confirm-drop <id>`,
 //! `secret set <NAME>` (piping the token on stdin only), and `secret list`.
 
-use super::merge_app::{InstallFailed, OnServer};
+use super::merge_app::InstallFailed;
 use super::script::{
     self, Api, CUT_OFF, IN_THE_WAY, MISSING, NOT_WRITTEN, Script, UNSAFE, command,
 };
@@ -162,19 +162,6 @@ pub fn install(
                 unsure: !matches!(code, Some(c) if c == 1 || script::refused(c)),
             })
         }
-    }
-}
-
-pub fn apps(host: &Host, id: &BuildId) -> Result<Vec<OnServer>> {
-    let done = run(host, &command(Script::ApiApps(id)), &[])?;
-    match done.code {
-        Some(0) => (done.stdout.lines().rev())
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .and_then(|line| serde_json::from_str(line).ok())
-            .ok_or_else(|| unreadable(host)),
-        Some(MISSING) => Ok(Vec::new()),
-        code => Err(failure(host, code, &done.stderr)),
     }
 }
 

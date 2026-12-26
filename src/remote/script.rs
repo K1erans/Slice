@@ -115,8 +115,6 @@ pub enum Script<'a> {
     ApiUpgrade(&'a BuildId, &'a AppName),
     /// Runs the installed `slice-api` for one App.
     Api(&'a AppName, Api<'a>),
-    /// Runs `slice-api apps` (staged build when present, else installed).
-    ApiApps(&'a BuildId),
 }
 
 /// What [`Script::Api`] asks the installed `slice-api`. Every value is a checked name.
@@ -352,14 +350,6 @@ pub fn command(script: Script) -> String {
                 + &format!("./slice-api --app {} upgrade", app.as_str())
         }
         Script::Api(app, what) => home(NO_HOME) + SAFE + API + &api_command(app, what),
-        Script::ApiApps(id) => {
-            let staged = API_STAGED.replace("@ID@", id.as_str());
-            format!(
-                "{}{SAFE}if [ -e \"$HOME/.local/share/slice/api/{}/slice-api\" ]; then {staged}./slice-api apps; else {API}./slice-api apps; fi",
-                home(NO_HOME),
-                id.as_str()
-            )
-        }
     };
     assert!(
         !text.contains(['\'', '\\']),

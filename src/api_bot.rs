@@ -70,6 +70,7 @@ enum Event {
         org: RegistryFile,
         repo: RegistryFile,
         sha: Option<String>,
+        closed_issues: Vec<u64>,
     },
     Scanned(Vec<DiscoveredApi>),
     DesktopChecked(Result<DesktopPollOut, String>),
@@ -488,10 +489,10 @@ impl ApiBot {
             self.local_registry.apis.push(entry);
         }
         self.has_local_file = true;
-        if let Some(st) = &self.store {
-            if let Err(e) = st.save_local_registry(&self.local_registry) {
-                self.last_error = Some(e);
-            }
+        if let Some(st) = &self.store
+            && let Err(e) = st.save_local_registry(&self.local_registry)
+        {
+            self.last_error = Some(e);
         }
         self.recompute_resolved();
     }
@@ -510,7 +511,8 @@ impl ApiBot {
         self.recompute_resolved();
     }
 
-    /// Fetches `<org>/.github` and `<repo>` `.github/slice-apis.yml` manifests on a worker thread.
+    /// Fetches `<org>/.github` and `<repo>` `.github/slice-apis.yml` manifests and syncs closed `api-bot` issues
+    /// on a worker thread.
     pub fn load_github_manifests(&mut self) {
         if cfg!(test) || self.events.is_some() {
             return;
@@ -526,10 +528,17 @@ impl ApiBot {
                 None => RegistryFile::Missing,
             };
             let (repo_reg, sha) = gh::read_registry_from_github(&repo);
+            let closed_issues = gh::list_api_bot_issues(&repo)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|i| i.state == "closed")
+                .map(|i| i.number)
+                .collect();
             let _ = tx.send(Event::ManifestsLoaded {
                 org,
                 repo: repo_reg,
                 sha,
+                closed_issues,
             });
         });
         self.events = Some(rx);
@@ -902,7 +911,12 @@ impl ApiBot {
         self.events = None;
         self.busy = None;
         match event {
-            Event::ManifestsLoaded { org, repo, sha } => {
+            Event::ManifestsLoaded {
+                org,
+                repo,
+                sha,
+                closed_issues,
+            } => {
                 self.org_registry = org;
                 self.repo_registry = repo;
                 self.repo_manifest_sha = sha;
@@ -911,6 +925,13 @@ impl ApiBot {
                     && self.pending_share_pr.is_some()
                 {
                     self.pending_share_pr = None;
+                }
+                for alert in &mut self.alerts {
+                    if let Some(num) = alert.issue_number
+                        && closed_issues.contains(&num)
+                    {
+                        alert.triage = TriageStatus::Resolved { issue: num };
+                    }
                 }
                 self.recompute_resolved();
                 self.save_persisted();

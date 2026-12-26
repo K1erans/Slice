@@ -109,7 +109,10 @@ badge. People can find planned controls and see what works today.
 **More tools** includes AutoWiki and API Bot. AutoWiki also stands under
 Collaboration while the open repository's GitHub inbox is connected. Each repository has its own
 AutoWiki pages and drafts, saved on this device. They come back when Slice
-reopens. API Bot remains a placeholder. **Auto-merge** shows the live merge queue while a
+reopens. **API Bot** (`Route::ApiBot`, see [API Bot spec](API_BOT.md)) is a three-pane view
+(**Alerts | APIs | Org**) for tracking external API breaking changes, deprecations, verified call
+sites, and org-wide blast radius, paired with **Settings → API Bot App** for the optional 24/7
+self-hosted `slice-api` server App. **Auto-merge** shows the live merge queue while a
 GitHub inbox is connected. With a local repository open it previews rules
 against sample pull requests, and updating the preview never merges a PR.
 **Demo PR** switches to the demo workspace to open a sample review.

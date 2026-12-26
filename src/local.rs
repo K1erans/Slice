@@ -367,6 +367,7 @@ fn activate(s: &mut State, location: Location, tx: &mut Tx) {
             .map(|config| crate::api_bot::store::Store::new(config, &location)),
         repo_slug,
     );
+    fresh.api_bot.load_github_manifests();
     views::autowiki::drafts::resume(&mut fresh);
     let mut save_error = None;
     if let Some(dir) = crate::theme::store::config_dir() {

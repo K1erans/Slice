@@ -55,6 +55,7 @@ pub enum SettingsTab {
     GuidedReview,
     Connectors,
     MergeApp,
+    ApiApp,
     Appearance,
     Shortcuts,
     #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -508,6 +509,7 @@ pub struct State {
     pub stashes_ui: views::stashes::StashesUi,
     pub tags_ui: views::tags::TagsUi,
     pub autowiki_ui: views::autowiki::AutoWikiUi,
+    pub api_bot_ui: views::api_bot::ApiBotUi,
     pub conflicts_ui: views::conflicts::ConflictsUi,
     pub settings_ui: views::settings::SettingsUi,
     pub add_repo_ui: views::add_repo::AddRepoUi,
@@ -573,6 +575,7 @@ impl State {
             stashes_ui: Default::default(),
             tags_ui: Default::default(),
             autowiki_ui: Default::default(),
+            api_bot_ui: Default::default(),
             conflicts_ui: Default::default(),
             settings_ui: Default::default(),
             add_repo_ui: Default::default(),

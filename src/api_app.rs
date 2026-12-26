@@ -48,13 +48,16 @@ pub struct ApiApps {
     work: Work,
 }
 
+type LogJobs = HashMap<(AppName, String), JoinHandle<Result<Vec<ApiLogEntry>, String>>>;
+type SendJob = (AppName, JoinHandle<Result<Option<String>, String>>);
+
 #[derive(Default)]
 struct Work {
     status: HashMap<AppName, JoinHandle<Result<Status, String>>>,
     exports: HashMap<AppName, JoinHandle<Result<ExportedState, String>>>,
     secrets: HashMap<AppName, JoinHandle<Result<Vec<String>, String>>>,
-    logs: HashMap<(AppName, String), JoinHandle<Result<Vec<ApiLogEntry>, String>>>,
-    send: Option<(AppName, JoinHandle<Result<Option<String>, String>>)>,
+    logs: LogJobs,
+    send: Option<SendJob>,
     upgrade: Option<JoinHandle<Result<Status, String>>>,
     remove: Option<JoinHandle<Result<(), String>>>,
     setup: Option<(Receiver<SetupEvent>, Arc<AtomicBool>)>,
@@ -549,7 +552,8 @@ fn set_loading<K: Eq + std::hash::Hash, T>(map: &mut HashMap<K, Reading<T>>, key
 
 fn finished_keys<K: Clone, T>(map: &HashMap<K, JoinHandle<T>>) -> Vec<K> {
     map.iter()
-        .filter_map(|(k, h)| h.is_finished().then(|| k.clone()))
+        .filter(|(_, h)| h.is_finished())
+        .map(|(k, _)| k.clone())
         .collect()
 }
 

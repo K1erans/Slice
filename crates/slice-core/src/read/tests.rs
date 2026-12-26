@@ -262,9 +262,12 @@ fn a_file_is_hashed_whole_whatever_part_of_it_is_previewed() {
         }
         expected.update(blake3::hash(&content).as_bytes());
         for budget in [0, 1, 100, 64 * 1024 - 1, 64 * 1024, patches::TOTAL_BYTES] {
-            let mut stamp = blake3::Hasher::new();
-            let preview = changes::digest_file(&repo.root, "file", &mut stamp, budget).unwrap();
-            assert_eq!(stamp.finalize(), expected.finalize(), "{size} {budget}");
+            let mut stamps = Stamps::new();
+            let preview = changes::digest_file(&repo.root, "file", &mut stamps, budget).unwrap();
+            let want = expected.finalize().to_hex().to_string();
+            let (full, local) = stamps.finish();
+            assert_eq!(full, want, "{size} {budget}");
+            assert_eq!(local, want, "{size} {budget}");
             // One byte over the limit tells a cut preview from a whole one.
             let end = size.min(patches::FILE_BYTES.min(budget) + 1);
             let shown = (budget != 0).then_some(&content[..end]);

@@ -139,7 +139,11 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .key("settings/git/clone-dir");
 
     let has_remote = s.local.target.as_ref().is_some_and(|t| t.remote.is_some());
-    let auto_fetch_help = s.local.auto_fetch.settings_helper(st.auto_fetch, has_remote);
+    let running = s.local.auto_fetch.running_for(s.local.location());
+    let auto_fetch_help = s
+        .local
+        .auto_fetch
+        .settings_helper(st.auto_fetch, has_remote, running);
 
     let repos = group(
         "settings/git/repositories",

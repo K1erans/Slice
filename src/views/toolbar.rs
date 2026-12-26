@@ -324,7 +324,8 @@ fn fetch_status(s: &State, k: &Kit) -> Option<El> {
         return None;
     }
     let remote = s.local.target.as_ref()?.remote.as_deref()?;
-    let (label, failed) = s.local.auto_fetch.toolbar_status(s.settings.auto_fetch)?;
+    let running = s.local.auto_fetch.running_for(s.local.location());
+    let (label, failed) = s.local.auto_fetch.toolbar_status(s.settings.auto_fetch, running)?;
     let narrow = s.toolbar_ui.width > 0.0
         && s.toolbar_ui.width < if shows_diff(s) { 860.0 } else { 700.0 };
     if !failed && narrow {
@@ -335,7 +336,7 @@ fn fetch_status(s: &State, k: &Kit) -> Option<El> {
     let tip = s
         .local
         .auto_fetch
-        .tooltip(remote, s.settings.auto_fetch, can_retry)
+        .tooltip(remote, s.settings.auto_fetch, running, can_retry)
         .unwrap_or_default();
     if failed {
         let mut pill = row()
@@ -523,6 +524,7 @@ fn scene_local_target(s: &mut State) {
         remote: Some("origin".into()),
         upstream: Some(s.branch().name.clone()),
         stamp: String::new(),
+        local_stamp: String::new(),
         detached: false,
     });
 }

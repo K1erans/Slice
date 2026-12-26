@@ -239,6 +239,49 @@ fn fetch_tolerates_external_worktree_edits_but_rejects_remote_change() {
 }
 
 #[test]
+fn local_stamp_survives_remote_fetch_but_changes_on_binary_edit() {
+    let host = Repo::new();
+    host.git(&["init", "--bare", "-b", "main", "origin.git"]);
+    let url = host.root.join("origin.git");
+
+    let peer = Repo::new();
+    peer.git(&["remote", "add", "origin", url.to_str().unwrap()]);
+    fs::write(peer.root.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+    peer.git(&["add", "blob.bin"]);
+    peer.git(&["commit", "-m", "initial"]);
+    peer.git(&["push", "-u", "origin", "main"]);
+
+    let local_root = crate::worktree::Open::Clone {
+        url: url.display().to_string(),
+        dest: host.root.join("local"),
+    }
+    .prepare()
+    .unwrap();
+    let local = Repo { root: local_root };
+    let before = read::target(&local.root).unwrap();
+
+    // Advance origin and fetch: full stamp changes, local_stamp stays identical.
+    fs::write(peer.root.join("other.txt"), "v2\n").unwrap();
+    peer.git(&["add", "other.txt"]);
+    peer.git(&["commit", "-m", "remote commit"]);
+    peer.git(&["push", "origin", "main"]);
+    crate::worktree::apply(&before, &Action::Fetch).unwrap();
+    let after_fetch = read::target(&local.root).unwrap();
+    assert_ne!(before.stamp, after_fetch.stamp);
+    assert!(before.same_local_state(&after_fetch));
+
+    // Modify binary file: local_stamp must change.
+    fs::write(local.root.join("blob.bin"), [0u8, 1, 2, 99]).unwrap();
+    let after_edit1 = read::target(&local.root).unwrap();
+    assert!(!after_fetch.same_local_state(&after_edit1));
+
+    // Modify binary file again (same "Binary files differ" preview): local_stamp must change again.
+    fs::write(local.root.join("blob.bin"), [0u8, 1, 2, 200]).unwrap();
+    let after_edit2 = read::target(&local.root).unwrap();
+    assert!(!after_edit1.same_local_state(&after_edit2));
+}
+
+#[test]
 fn a_hand_resolved_file_with_an_underlined_heading_can_be_marked_resolved() {
     let r = Repo::new();
     commit(&r, "Title\n=======\n\nbase\n");

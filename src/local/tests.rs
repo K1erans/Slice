@@ -1021,3 +1021,75 @@ fn background_fetch_preserves_ui_on_external_edits_and_supports_click_retry_and_
         rt.state.local.error
     );
 }
+
+#[test]
+fn background_fetch_rejects_discard_after_external_binary_edit_and_syncs_refresh_and_repo_switch() {
+    let (_host, peer, local) = repo_with_remote();
+    // Commit a binary file so worktree changes produce identical "Binary files differ" previews.
+    fs::write(peer.root.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+    peer.git(&["add", "blob.bin"]);
+    peer.git(&["commit", "-m", "add binary"]);
+    peer.git(&["push", "origin", "main"]);
+    local.git(&["pull", "--ff-only"]);
+    // Make an initial local binary edit that the user reviews in Slice.
+    fs::write(local.root.join("blob.bin"), [0u8, 1, 2, 99]).unwrap();
+
+    let mut rt = open_local(&local);
+    rt.state.settings.auto_fetch = true;
+    auto_fetch::toggled(&mut rt.state);
+    wait_auto_fetch(&mut rt);
+
+    // 1. Another program modifies the binary file again (same preview text!) right before a
+    // background fetch that advances remote refs. Confirming Discard must still refuse.
+    fs::write(peer.root.join("notes.txt"), "remote v2\n").unwrap();
+    peer.git(&["commit", "-am", "remote v2"]);
+    peer.git(&["push", "origin", "main"]);
+    fs::write(local.root.join("blob.bin"), [0u8, 1, 2, 200]).unwrap();
+
+    rt.frame(auto_fetch::INTERVAL_SECS + 1.0);
+    wait_auto_fetch(&mut rt);
+    assert_eq!(rt.state.branch().behind, 1);
+    rt.update(|s, tx| dispatch(s, Action::Discard("blob.bin".into()), tx));
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .local
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("changed outside Slice")),
+        "binary edit must not bypass discard guard: {:?}",
+        rt.state.local.error
+    );
+    assert_eq!(
+        fs::read(local.root.join("blob.bin")).unwrap(),
+        vec![0u8, 1, 2, 200],
+        "newer binary bytes must not be discarded"
+    );
+
+    // 2. Manual Refresh started while a background fetch is in flight waits for the fetch
+    // so it reads the updated behind count and fresh Target.stamp.
+    fs::write(peer.root.join("notes.txt"), "remote v3\n").unwrap();
+    peer.git(&["commit", "-am", "remote v3"]);
+    peer.git(&["push", "origin", "main"]);
+    rt.frame(auto_fetch::INTERVAL_SECS + 1.0);
+    assert!(rt.state.local.auto_fetch.running());
+    rt.update(|s, tx| refresh(s, tx));
+    settle(&mut rt);
+    assert_eq!(rt.state.local.error, None);
+    assert_eq!(rt.state.branch().behind, 2, "refresh waited for in-flight fetch");
+
+    // 3. Switching away to demo and back while a fetch is running keeps tracking the worker
+    // instead of dropping it, and reopening waits for it cleanly.
+    fs::write(peer.root.join("notes.txt"), "remote v4\n").unwrap();
+    peer.git(&["commit", "-am", "remote v4"]);
+    peer.git(&["push", "origin", "main"]);
+    let repo_index = rt.state.active_repo;
+    rt.frame(auto_fetch::INTERVAL_SECS + 1.0);
+    assert!(rt.state.local.auto_fetch.running());
+    select(&mut rt.state, 0, &mut Tx::default());
+    assert!(!rt.state.is_local());
+    select(&mut rt.state, repo_index, &mut Tx::default());
+    settle(&mut rt);
+    assert_eq!(rt.state.local.error, None);
+    assert_eq!(rt.state.branch().behind, 3, "reopen waited for tracked in-flight fetch");
+}

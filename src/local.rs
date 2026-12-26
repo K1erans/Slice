@@ -77,8 +77,8 @@ struct Drafts {
 }
 
 enum Reply {
-    Open(Result<(Location, Snapshot)>),
-    Refresh(Result<Snapshot>, Option<(Action, Result<()>)>),
+    Open(Result<(Location, Snapshot)>, bool),
+    Refresh(Result<Snapshot>, Option<(Action, Result<()>)>, bool),
     Patch(String, Result<Vec<FileDiff>>),
 }
 
@@ -212,8 +212,25 @@ fn ready(s: &mut State, tx: &mut Tx) -> bool {
 }
 
 pub fn open(s: &mut State, source: Open, tx: &mut Tx) {
-    let known = matches!(&source, Open::Existing(path) if s.local.knows(&Location::Local(path.clone())));
-    start_open(s, tx, move || load(Location::Local(source.prepare()?), known));
+    let existing = match &source {
+        Open::Existing(path) => Some(Location::Local(path.clone())),
+        _ => None,
+    };
+    let known = existing.as_ref().is_some_and(|loc| s.local.knows(loc));
+    let prev_bg_fetch = existing
+        .as_ref()
+        .and_then(|loc| s.local.auto_fetch.take_in_flight(loc));
+    start_open(s, tx, move || {
+        let fetched = prev_bg_fetch
+            .and_then(|prev| prev.join().ok())
+            .is_some_and(|r| matches!(r, auto_fetch::BgReply::Ok(_)));
+        (
+            source
+                .prepare()
+                .and_then(|root| load(Location::Local(root), known)),
+            fetched,
+        )
+    });
 }
 
 /// Opens `source` on `host`. Clone and Create run there (the host validates the URL, refuses an
@@ -223,21 +240,36 @@ pub fn open_remote(s: &mut State, host: Host, source: Open, tx: &mut Tx) {
         let on_host = Location::Remote { host, path: PathBuf::new() };
         return start_open(s, tx, move || {
             let backend = on_host.backend();
-            backend.connect()?;
-            load(on_host.at(backend.prepare(source)?), false)
+            let result = backend
+                .connect()
+                .and_then(|()| load(on_host.at(backend.prepare(source)?), false));
+            (result, false)
         });
     };
     let location = Location::Remote { host, path };
     let known = s.local.knows(&location);
-    start_open(s, tx, move || load(location, known));
+    let prev_bg_fetch = s.local.auto_fetch.take_in_flight(&location);
+    start_open(s, tx, move || {
+        let fetched = prev_bg_fetch
+            .and_then(|prev| prev.join().ok())
+            .is_some_and(|r| matches!(r, auto_fetch::BgReply::Ok(_)));
+        (load(location, known), fetched)
+    });
 }
 
-fn start_open(s: &mut State, tx: &mut Tx, job: impl FnOnce() -> Result<(Location, Snapshot)> + Send + 'static) {
+fn start_open(
+    s: &mut State,
+    tx: &mut Tx,
+    job: impl FnOnce() -> (Result<(Location, Snapshot)>, bool) + Send + 'static,
+) {
     if !ready(s, tx) {
         return;
     }
     s.local.opening = true;
-    s.local.start("Opening repository…", tx, move || Reply::Open(job()));
+    s.local.start("Opening repository…", tx, move || {
+        let (result, fetched) = job();
+        Reply::Open(result, fetched)
+    });
 }
 
 /// Read the repository at `location`, which becomes its toplevel. A remembered location
@@ -258,7 +290,13 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
         return;
     }
     if let Some(location) = s.local.paths.get(&i).cloned() {
-        start_open(s, tx, move || load(location, true));
+        let prev_bg_fetch = s.local.auto_fetch.take_in_flight(&location);
+        start_open(s, tx, move || {
+            let fetched = prev_bg_fetch
+                .and_then(|prev| prev.join().ok())
+                .is_some_and(|r| matches!(r, auto_fetch::BgReply::Ok(_)));
+            (load(location, true), fetched)
+        });
     } else {
         let unsafe_draft = save_draft(s);
         if let Some(demo) = s.local.demo.take() {
@@ -493,20 +531,10 @@ fn replace(s: &mut State, snap: Snapshot) {
     }
 }
 
-fn entries_match(a: &[Entry], b: &[Entry]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(a, b)| {
-            a.path == b.path
-                && a.status == b.status
-                && a.conflict == b.conflict
-                && a.staged.as_ref().map(|d| &d.unified) == b.staged.as_ref().map(|d| &d.unified)
-                && a.unstaged.as_ref().map(|d| &d.unified) == b.unstaged.as_ref().map(|d| &d.unified)
-        })
-}
-
 /// Applies a background fetch's snapshot without disturbing open dialogs, menus, expanded
-/// diffs, or unsaved form text. Only updates `local.target` when HEAD, branch and working-tree
-/// entries are unchanged, so Slice's external-edit guard stays intact if files changed outside.
+/// diffs, or unsaved form text. Only updates `local.target` when the cryptographic digest of
+/// all non-fetch state (`local_stamp`) is unchanged, so Slice's external-edit guard stays
+/// intact even for binary files and oversized patches.
 pub(super) fn replace_quiet(s: &mut State, snap: Snapshot) {
     let same_head = s.local.target.as_ref().is_some_and(|t| {
         t.head == snap.target.head
@@ -517,7 +545,11 @@ pub(super) fn replace_quiet(s: &mut State, snap: Snapshot) {
     if !same_head {
         return;
     }
-    let same_entries = entries_match(&s.local.entries, &snap.changes);
+    let same_local = s
+        .local
+        .target
+        .as_ref()
+        .is_some_and(|t| t.same_local_state(&snap.target));
     let selected = if let Route::Branch(i) = s.route {
         s.branches.get(i).map(|b| b.name.clone())
     } else {
@@ -529,7 +561,7 @@ pub(super) fn replace_quiet(s: &mut State, snap: Snapshot) {
             .find(|c| &c.sha == sha && !c.files.is_empty())
             .map(|c| (sha.clone(), c.files.clone()))
     });
-    if same_entries {
+    if same_local {
         s.local.target = Some(snap.target);
         s.stashes = snap.stashes;
     }
@@ -567,9 +599,17 @@ pub fn refresh(s: &mut State, tx: &mut Tx) {
     }
     if let Some(location) = s.local.location.clone() {
         crate::accounts::recheck_host(s, tx);
+        let prev_bg_fetch = s.local.auto_fetch.take_in_flight(&location);
         s.local.start("Refreshing…", tx, move || {
+            let fetched = prev_bg_fetch
+                .and_then(|prev| prev.join().ok())
+                .is_some_and(|r| matches!(r, auto_fetch::BgReply::Ok(_)));
             let backend = location.backend();
-            Reply::Refresh(backend.connect().and_then(|()| reload(&backend, location.path())), None)
+            Reply::Refresh(
+                backend.connect().and_then(|()| reload(&backend, location.path())),
+                None,
+                fetched,
+            )
         });
     }
 }
@@ -599,8 +639,7 @@ pub fn dispatch(s: &mut State, action: Action, tx: &mut Tx) {
     };
     // Wait for any in-flight background fetch before running a foreground Git action so
     // the two never race on `.git` locks or invalidate `Target.stamp` underneath the user.
-    let prev_bg_fetch = s.local.auto_fetch.take_in_flight();
-    let expected_entries = prev_bg_fetch.as_ref().map(|_| s.local.entries.clone());
+    let prev_bg_fetch = s.local.auto_fetch.take_in_flight(&location);
     let expected_merge = s.merge.is_some();
     let allow_ref_advance = match &action {
         Action::Push | Action::Publish => false,
@@ -609,26 +648,22 @@ pub fn dispatch(s: &mut State, action: Action, tx: &mut Tx) {
     };
     s.local.start(label, tx, move || {
         let mut target = t;
+        let mut fetched = false;
         if let Some(prev) = prev_bg_fetch
             && let Ok(auto_fetch::BgReply::Ok(bg_snap)) = prev.join()
-            && allow_ref_advance
-            && bg_snap.target.root == target.root
-            && bg_snap.target.head == target.head
-            && bg_snap.target.branch == target.branch
-            && bg_snap.target.detached == target.detached
-            && bg_snap.target.remote == target.remote
-            && bg_snap.target.upstream == target.upstream
-            && bg_snap.merge.is_some() == expected_merge
-            && expected_entries
-                .as_deref()
-                .is_some_and(|old| entries_match(old, &bg_snap.changes))
         {
-            // Only remote-tracking refs moved during the background fetch; adopt its fresh stamp.
-            target = bg_snap.target;
+            fetched = true;
+            if allow_ref_advance
+                && bg_snap.target.same_local_state(&target)
+                && bg_snap.merge.is_some() == expected_merge
+            {
+                // Only remote-tracking refs or tags moved during the background fetch; adopt its fresh stamp.
+                target = bg_snap.target;
+            }
         }
         let backend = location.backend();
         let result = backend.apply(&target, &action);
-        Reply::Refresh(reload(&backend, location.path()), Some((action, result)))
+        Reply::Refresh(reload(&backend, location.path()), Some((action, result)), fetched)
     });
 }
 
@@ -763,12 +798,15 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.local.opening = false;
         let mut errors = Vec::new();
         match reply {
-            Ok(Reply::Open(Ok((location, snapshot)))) => {
+            Ok(Reply::Open(Ok((location, snapshot)), fetched)) => {
                 activate(s, location, tx);
                 replace(s, snapshot);
+                if fetched {
+                    auto_fetch::record_manual_ok(s, now);
+                }
             }
-            Ok(Reply::Open(Err(err))) => errors.push(err),
-            Ok(Reply::Refresh(mut snapshot, op)) => {
+            Ok(Reply::Open(Err(err), _)) => errors.push(err),
+            Ok(Reply::Refresh(mut snapshot, op, fetched)) => {
                 if matches!(op, Some((Action::Resolve(_), Ok(()))))
                     && let Ok(new) = &mut snapshot
                     && let (Some(old), Some(merge)) = (&s.merge, &mut new.merge)
@@ -781,7 +819,7 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 {
                     errors.push("Your Git configuration overrides the saved identity. Check the effective author in Settings → Git.".to_owned());
                 }
-                let is_fetch_op = matches!(op, Some((Action::Fetch | Action::Pull, _)));
+                let is_fetch_op = fetched || matches!(op, Some((Action::Fetch | Action::Pull, _)));
                 let is_fetch_only = matches!(op, Some((Action::Fetch, _)));
                 if let Some((op, result)) = op {
                     match result {

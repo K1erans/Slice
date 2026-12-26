@@ -324,6 +324,7 @@ fn everything_the_lines_draw_from_updates_them() {
                 remote: None,
                 upstream: None,
                 stamp: String::new(),
+                local_stamp: String::new(),
                 detached: false,
             })
         })

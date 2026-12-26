@@ -2,6 +2,7 @@
 //! [`INTERVAL_SECS`] without blocking the UI or manual Git actions, shows the last result,
 //! and retries with capped backoff when offline.
 
+use std::collections::HashMap;
 use std::thread::JoinHandle;
 
 use rune::Tx;
@@ -39,11 +40,12 @@ pub struct AutoFetch {
     now: f64,
     /// Whole minutes shown by the last rendered age, so we repaint only when the minute turns.
     shown_mins: Option<u64>,
-    job: Option<BgJob>,
+    /// Unfinished background fetches keyed by repository location. Survives repository switches
+    /// so returning to a repository never duplicates or races an earlier slow fetch.
+    inflight: HashMap<Location, BgJob>,
 }
 
 struct BgJob {
-    location: Location,
     runs: u64,
     handle: JoinHandle<BgReply>,
 }
@@ -54,34 +56,49 @@ pub(super) enum BgReply {
 }
 
 impl AutoFetch {
-    /// Clears fetch state when switching repositories or returning to the demo.
+    /// Clears the displayed fetch status when switching repositories or returning to the demo,
+    /// while keeping unfinished workers tracked per location until they finish.
     pub fn reset(&mut self) {
         self.last = LastFetch::Never;
         self.failures = 0;
         self.next_due = None;
         self.shown_mins = None;
-        self.job = None;
     }
 
-    /// True while a background fetch thread is in flight (never counts as `Workspace::busy`).
+    /// True while a background fetch for `location` is in flight.
+    pub fn running_for(&self, location: Option<&Location>) -> bool {
+        location.is_some_and(|loc| self.inflight.contains_key(loc))
+    }
+
+    /// True while any background fetch thread is in flight (never counts as `Workspace::busy`).
     #[cfg(test)]
     pub fn running(&self) -> bool {
-        self.job.is_some()
+        !self.inflight.is_empty()
     }
 
-    /// Takes any in-flight background fetch handle so a foreground Git action can wait for it
-    /// on its own worker thread before touching `.git` locks or checking `Target.stamp`.
-    pub(super) fn take_in_flight(&mut self) -> Option<JoinHandle<BgReply>> {
-        self.job.take().map(|j| j.handle)
+    /// Takes any in-flight background fetch handle for `location` so a foreground Git action,
+    /// Refresh or reopen can wait for it on its own worker thread before touching `.git` locks
+    /// or reading a fresh snapshot.
+    pub(super) fn take_in_flight(&mut self, location: &Location) -> Option<JoinHandle<BgReply>> {
+        if let Some(job) = self.inflight.remove(location) {
+            return Some(job.handle);
+        }
+        if let Location::Local(path) = location
+            && let Ok(canon) = path.canonicalize()
+            && let Some(job) = self.inflight.remove(&Location::Local(canon))
+        {
+            return Some(job.handle);
+        }
+        None
     }
 
     /// Short toolbar label and whether it represents a failure.
-    pub fn toolbar_status(&self, auto_fetch: bool) -> Option<(String, bool)> {
+    pub fn toolbar_status(&self, auto_fetch: bool, running: bool) -> Option<(String, bool)> {
         match &self.last {
             LastFetch::Never => None,
             LastFetch::Ok { at, .. } => Some((format!("Fetched {}", ago(self.now - *at)), false)),
             LastFetch::Failed { retry_at, .. } => {
-                let label = if auto_fetch && (retry_at.is_some() || self.job.is_some()) {
+                let label = if auto_fetch && (retry_at.is_some() || running) {
                     "Fetch failed · retrying"
                 } else {
                     "Fetch failed"
@@ -92,27 +109,39 @@ impl AutoFetch {
     }
 
     /// Detailed tooltip for the toolbar status.
-    pub fn tooltip(&self, remote: &str, auto_fetch: bool, can_retry: bool) -> Option<String> {
+    pub fn tooltip(
+        &self,
+        remote: &str,
+        auto_fetch: bool,
+        running: bool,
+        can_retry: bool,
+    ) -> Option<String> {
         match &self.last {
             LastFetch::Never => None,
             LastFetch::Ok { at, summary } => {
                 let mut text = format!("Fetched {remote} {} · {summary}", ago(self.now - *at));
                 if auto_fetch {
-                    if self.job.is_some() {
+                    if running {
                         text.push_str(". Fetching now…");
                     } else if let Some(due) = self.next_due {
                         let remaining = due - self.now;
                         if remaining > 0.0 {
-                            text.push_str(&format!(". Next automatic fetch {}.", in_duration(remaining)));
+                            text.push_str(&format!(
+                                ". Next automatic fetch {}.",
+                                in_duration(remaining)
+                            ));
                         }
                     }
                 }
                 Some(text)
             }
             LastFetch::Failed { at, error, retry_at } => {
-                let mut text = format!("Last fetch from {remote} failed {}: {error}", ago(self.now - *at));
+                let mut text = format!(
+                    "Last fetch from {remote} failed {}: {error}",
+                    ago(self.now - *at)
+                );
                 if auto_fetch {
-                    if self.job.is_some() {
+                    if running {
                         text.push_str(". Retrying now…");
                     } else if let Some(due) = retry_at {
                         let remaining = *due - self.now;
@@ -140,7 +169,7 @@ impl AutoFetch {
     }
 
     /// Helper sentence for Settings → Git → Fetch automatically.
-    pub fn settings_helper(&self, auto_fetch: bool, has_remote: bool) -> String {
+    pub fn settings_helper(&self, auto_fetch: bool, has_remote: bool, running: bool) -> String {
         let base = "Fetch from the remote in the background every 5 minutes. Retries automatically when offline.";
         if !has_remote {
             return base.into();
@@ -151,7 +180,7 @@ impl AutoFetch {
                 format!("{base} Last fetched {} ({summary}).", ago(self.now - *at))
             }
             LastFetch::Failed { at, retry_at, .. } => {
-                if auto_fetch && self.job.is_some() {
+                if auto_fetch && running {
                     format!("{base} Last fetch failed {}; retrying now…", ago(self.now - *at))
                 } else if auto_fetch && let Some(due) = retry_at {
                     let remaining = *due - self.now;
@@ -176,7 +205,7 @@ impl AutoFetch {
         self.now = now;
         self.last = last;
         self.next_due = None;
-        self.job = None;
+        self.inflight.clear();
     }
 }
 
@@ -233,29 +262,45 @@ fn blocked_by_app_mode(s: &State) -> bool {
         || s.github.busy()
 }
 
-/// Poll background fetch: pick up completed fetches, update age labels on minute boundaries,
+/// Poll background fetch: reap completed fetches, update age labels on minute boundaries,
 /// and start due fetches when enabled, visible and idle.
 pub(super) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = tick_age(&mut s.local.auto_fetch, now, tx);
 
-    if let Some(job) = &s.local.auto_fetch.job {
-        if !job.handle.is_finished() {
-            tx.wake_at(now + 0.05);
-            return changed;
-        }
-        let job = s.local.auto_fetch.job.take().unwrap();
+    let finished: Vec<Location> = s
+        .local
+        .auto_fetch
+        .inflight
+        .iter()
+        .filter(|(_, job)| job.handle.is_finished())
+        .map(|(loc, _)| loc.clone())
+        .collect();
+    if !s.local.auto_fetch.inflight.is_empty() && finished.len() < s.local.auto_fetch.inflight.len()
+    {
+        tx.wake_at(now + 0.05);
+    }
+
+    let mut completed_current = false;
+    for loc in finished {
+        let Some(job) = s.local.auto_fetch.inflight.remove(&loc) else {
+            continue;
+        };
         let reply = job
             .handle
             .join()
             .unwrap_or_else(|_| BgReply::Err("Background fetch stopped.".into()));
-        let stale = job.runs != s.local.runs
-            || s.local.location.as_ref() != Some(&job.location)
-            || blocked_by_app_mode(s);
+        if s.local.location.as_ref() != Some(&loc) {
+            continue;
+        }
+        completed_current = true;
+        let stale = job.runs != s.local.runs || blocked_by_app_mode(s);
         if stale {
             if s.settings.auto_fetch {
                 let af = &mut s.local.auto_fetch;
                 let due = match &af.last {
-                    LastFetch::Failed { retry_at: Some(t), .. } => (*t).max(now + retry_delay(af.failures.max(1))),
+                    LastFetch::Failed { retry_at: Some(t), .. } => {
+                        (*t).max(now + retry_delay(af.failures.max(1)))
+                    }
                     _ => now + INTERVAL_SECS,
                 };
                 if af.next_due.is_none() {
@@ -265,7 +310,7 @@ pub(super) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     tx.wake_at(next);
                 }
             }
-            return changed;
+            continue;
         }
         match reply {
             BgReply::Ok(snapshot) => {
@@ -300,6 +345,8 @@ pub(super) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
         }
+    }
+    if completed_current {
         return changed;
     }
 
@@ -309,7 +356,7 @@ pub(super) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let (Some(target), Some(location)) = (s.local.target.clone(), s.local.location.clone()) else {
         return changed;
     };
-    if target.remote.is_none() {
+    if target.remote.is_none() || s.local.auto_fetch.inflight.contains_key(&location) {
         return changed;
     }
 
@@ -343,11 +390,7 @@ pub(super) fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
     });
     s.local.auto_fetch.next_due = None;
-    s.local.auto_fetch.job = Some(BgJob {
-        location,
-        runs,
-        handle,
-    });
+    s.local.auto_fetch.inflight.insert(location, BgJob { runs, handle });
     tx.wake_at(now + 0.05);
     changed
 }

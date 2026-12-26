@@ -191,7 +191,7 @@ impl JevServer {
         let worker = Worker {
             shared: shared.clone(),
             github,
-            agent: github::agent(TIMEOUT),
+            agent: github::agent(crate::SPEC.program, TIMEOUT),
             key,
             url: format!("{}/v1/systemone", config.jev_url.trim_end_matches('/')),
             cache_path,

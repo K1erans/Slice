@@ -1,11 +1,13 @@
-//! The App's service on this server: a `systemd --user` unit on Linux (`slice-merge-<app>.service` in
+//! An App's service on this server: a `systemd --user` unit on Linux (`<unit_prefix><app>.service` in
 //! `$XDG_CONFIG_HOME/systemd/user`, else `~/.config/systemd/user`), a launchd agent on macOS
-//! (`dev.slice.merge.<app>` in `~/Library/LaunchAgents`). Both run `$HOME/.local/share/slice/merge/slice-merge
-//! --config <app_dir>/config.json run` and restart it when it exits.
+//! (`<launchd_prefix><app>` in `~/Library/LaunchAgents`). Both run `$HOME/<bin> --config <app_dir>/config.json run`
+//! and restart it when it exits.
 //!
 //! The service manager is reached through [`Tools`]: the real `systemctl`, `loginctl` and `launchctl` in
 //! production, scripts in a temp folder in tests. Tests must never reach the real user manager.
 
+use crate::AppSpec;
+use crate::fs::{create_dir, home, replace, uid};
 use slice_core::merge_app::{AppName, Service};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -52,12 +54,12 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// `systemctl`, `loginctl` and `launchctl` from `PATH`, or from `$SLICE_MERGE_TOOLS` (a folder) when it is set,
-    /// which is how Slice's tests reach a fake service manager over SSH. `$SLICE_MERGE_WATCH_SECS` shortens
-    /// [`WATCH`] for tests.
-    pub fn system() -> Tools {
+    /// `systemctl`, `loginctl` and `launchctl` from `PATH`, or from `$<spec.tools_env>` (a folder) when it is set,
+    /// which is how Slice's tests reach a fake service manager over SSH. `$<spec.watch_env>` shortens [`WATCH`] for
+    /// tests.
+    pub fn system(spec: &AppSpec) -> Tools {
         // Set but not a folder still wins over PATH: a test with a wrong path must fail, not reach the real manager.
-        let dir = std::env::var_os("SLICE_MERGE_TOOLS")
+        let dir = std::env::var_os(spec.tools_env)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
         let tool = |name: &str| match &dir {
@@ -69,7 +71,7 @@ impl Tools {
             systemctl: tool("systemctl"),
             loginctl: tool("loginctl"),
             launchctl: tool("launchctl"),
-            watch: std::env::var("SLICE_MERGE_WATCH_SECS")
+            watch: std::env::var(spec.watch_env)
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
                 .map_or(WATCH, Duration::from_secs),
@@ -79,9 +81,9 @@ impl Tools {
 
 /// What `app`'s service runs, with every path absolute.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Job {
+pub struct Job {
     pub app: AppName,
-    /// [`slice_core::merge_app::BIN`] under `$HOME`.
+    /// `<spec.bin>` under `$HOME`.
     pub bin: PathBuf,
     /// `<app_dir>/config.json`.
     pub config: PathBuf,
@@ -90,13 +92,13 @@ pub(crate) struct Job {
 }
 
 impl Job {
-    /// `app`'s job on this server, its state folder read from its config.
-    fn of(app: &AppName) -> Result<Job, String> {
-        let config = crate::config::app_dir(app).join("config.json");
+    /// `app`'s job on this server, with its `state_dir`.
+    pub fn of(spec: &AppSpec, app: &AppName, state_dir: PathBuf) -> Result<Job, String> {
+        let config = crate::paths::app_dir(spec, app).join("config.json");
         Ok(Job {
             app: app.clone(),
-            bin: home()?.join(slice_core::merge_app::BIN),
-            state_dir: crate::config::load(&config)?.state_dir,
+            bin: home()?.join(spec.bin),
+            state_dir,
             config,
         })
     }
@@ -115,20 +117,9 @@ impl Job {
     }
 }
 
-/// `$HOME`, which must be an absolute path.
-pub(crate) fn home() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    if !home.is_absolute() {
-        return Err("HOME must be set to an absolute path.".into());
-    }
-    Ok(home)
-}
-
 /// Ok when `path` is absolute UTF-8 with no control character, quote or backslash, so a unit file and a plist can
 /// both hold it without guessing at escapes.
-pub(crate) fn holdable(path: &Path) -> Result<&str, String> {
+pub fn holdable(path: &Path) -> Result<&str, String> {
     let text = path.to_str().filter(|t| t.starts_with('/'));
     match text {
         Some(t) if !t.chars().any(|c| c.is_control() || "\"'\\".contains(c)) => Ok(t),
@@ -140,31 +131,31 @@ pub(crate) fn holdable(path: &Path) -> Result<&str, String> {
 }
 
 /// The unit's file name.
-fn unit_name(app: &AppName) -> String {
-    format!("slice-merge-{app}.service")
+fn unit_name(spec: &AppSpec, app: &AppName) -> String {
+    format!("{}{app}.service", spec.unit_prefix)
 }
 
 /// The launchd label.
-fn label(app: &AppName) -> String {
-    format!("dev.slice.merge.{app}")
+fn label(spec: &AppSpec, app: &AppName) -> String {
+    format!("{}{app}", spec.launchd_prefix)
 }
 
 /// Where `app`'s unit or agent lives for `manager`.
-fn service_file(app: &AppName, manager: Manager) -> Result<PathBuf, String> {
+fn service_file(spec: &AppSpec, app: &AppName, manager: Manager) -> Result<PathBuf, String> {
     if manager == Manager::Launchd {
         return Ok(home()?
             .join("Library/LaunchAgents")
-            .join(format!("{}.plist", label(app))));
+            .join(format!("{}.plist", label(spec, app))));
     }
     let dir = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
         None => home()?.join(".config"),
     };
-    Ok(dir.join("systemd/user").join(unit_name(app)))
+    Ok(dir.join("systemd/user").join(unit_name(spec, app)))
 }
 
 /// The systemd unit for `job`. Paths are quoted, with `%` and `$` doubled so systemd takes them literally.
-pub(crate) fn unit(job: &Job) -> Result<String, String> {
+pub fn unit(spec: &AppSpec, job: &Job) -> Result<String, String> {
     let [bin, config, _] = job.paths()?;
     let quote = |p: &Path| {
         format!(
@@ -173,15 +164,16 @@ pub(crate) fn unit(job: &Job) -> Result<String, String> {
         )
     };
     Ok(format!(
-        "[Unit]\nDescription=Slice merge App {app}\n\n[Service]\nExecStart={} --config {} run\nRestart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription={desc} {app}\n\n[Service]\nExecStart={} --config {} run\nRestart=always\nRestartSec=10\n\n[Install]\nWantedBy=default.target\n",
         quote(bin),
         quote(config),
+        desc = spec.unit_description,
         app = job.app,
     ))
 }
 
 /// The launchd agent for `job`.
-pub(crate) fn plist(job: &Job) -> Result<String, String> {
+pub fn plist(spec: &AppSpec, job: &Job) -> Result<String, String> {
     let [bin, config, state_dir] = job.paths()?;
     let xml = |p: &Path| {
         p.to_string_lossy()
@@ -215,28 +207,28 @@ pub(crate) fn plist(job: &Job) -> Result<String, String> {
 </dict>
 </plist>
 "#,
-        label = label(&job.app),
+        label = label(spec, &job.app),
         bin = xml(bin),
         config = xml(config),
     ))
 }
 
 /// Writes `app`'s unit or agent, then enables and (re)starts it.
-pub fn start(app: &AppName, tools: &Tools) -> Result<(), String> {
-    let job = Job::of(app)?;
-    let path = service_file(app, tools.manager)?;
+pub fn start(spec: &AppSpec, app: &AppName, state_dir: PathBuf, tools: &Tools) -> Result<(), String> {
+    let job = Job::of(spec, app, state_dir)?;
+    let path = service_file(spec, app, tools.manager)?;
     let text = match tools.manager {
-        Manager::Launchd => plist(&job)?,
-        Manager::Systemd => unit(&job)?,
+        Manager::Launchd => plist(spec, &job)?,
+        Manager::Systemd => unit(spec, &job)?,
     };
     let dir = path.parent().expect("a service file has a folder");
-    crate::state::create_dir(dir)
-        .and_then(|()| crate::state::replace(&path, text.as_bytes()))
+    create_dir(dir)
+        .and_then(|()| replace(&path, text.as_bytes()))
         .map_err(|e| format!("Can't write the service file {}: {e}", path.display()))?;
     if tools.manager == Manager::Launchd {
-        return load(app, &path, tools);
+        return load(spec, app, &path, tools);
     }
-    let unit = unit_name(app);
+    let unit = unit_name(spec, app);
     for args in [
         &["--user", "daemon-reload"][..],
         &["--user", "enable", &unit],
@@ -250,17 +242,17 @@ pub fn start(app: &AppName, tools: &Tools) -> Result<(), String> {
 
 /// Restarts `app`'s service if it is installed, starting it when it was stopped: the App an install or upgrade was
 /// asked for.
-pub fn restart(app: &AppName, tools: &Tools) -> Result<(), String> {
-    let path = service_file(app, tools.manager)?;
+pub fn restart(spec: &AppSpec, app: &AppName, tools: &Tools) -> Result<(), String> {
+    let path = service_file(spec, app, tools.manager)?;
     if !path.exists() {
         return Ok(());
     }
     if tools.manager == Manager::Launchd {
-        return load(app, &path, tools);
+        return load(spec, app, &path, tools);
     }
     call(
         &tools.systemctl,
-        &["--user", "restart", &unit_name(app)],
+        &["--user", "restart", &unit_name(spec, app)],
         TIMEOUT,
     )?
     .ok()
@@ -268,22 +260,22 @@ pub fn restart(app: &AppName, tools: &Tools) -> Result<(), String> {
 
 /// Restarts `app`'s service only if it is running, so a new binary reaches it and a stopped App stays stopped:
 /// `systemctl --user try-restart`, or on macOS a reload only when `launchctl print` shows the agent running.
-pub fn try_restart(app: &AppName, tools: &Tools) -> Result<(), String> {
-    let path = service_file(app, tools.manager)?;
+pub fn try_restart(spec: &AppSpec, app: &AppName, tools: &Tools) -> Result<(), String> {
+    let path = service_file(spec, app, tools.manager)?;
     if !path.exists() {
         return Ok(());
     }
     if tools.manager == Manager::Launchd {
-        let target = format!("gui/{}/{}", uid(), label(app));
+        let target = format!("gui/{}/{}", uid(), label(spec, app));
         let ran = call(&tools.launchctl, &["print", &target], TIMEOUT)?;
         if ran.success && from_launchctl(&ran.stdout) == Service::Running {
-            return load(app, &path, tools);
+            return load(spec, app, &path, tools);
         }
         return Ok(());
     }
     call(
         &tools.systemctl,
-        &["--user", "try-restart", &unit_name(app)],
+        &["--user", "try-restart", &unit_name(spec, app)],
         TIMEOUT,
     )?
     .ok()
@@ -291,7 +283,7 @@ pub fn try_restart(app: &AppName, tools: &Tools) -> Result<(), String> {
 
 /// Whether the service manager answers this user (`systemctl --user show-environment`, which needs the user's
 /// manager and bus; `launchctl print gui/<uid>` on macOS). Install asks before GitHub's code is spent.
-pub fn answers(tools: &Tools) -> Result<(), String> {
+pub fn answers(spec: &AppSpec, tools: &Tools) -> Result<(), String> {
     let ran = match tools.manager {
         Manager::Launchd => call(
             &tools.launchctl,
@@ -302,7 +294,8 @@ pub fn answers(tools: &Tools) -> Result<(), String> {
     };
     ran.and_then(Ran::ok).map_err(|e| {
         format!(
-            "This server's service manager doesn't answer, so the merge App couldn't run as a service: {}",
+            "This server's service manager doesn't answer, so the {} couldn't run as a service: {}",
+            spec.label,
             e.trim_end_matches('.')
         ) + "."
     })
@@ -310,13 +303,13 @@ pub fn answers(tools: &Tools) -> Result<(), String> {
 
 /// Stops and disables `app`'s service and deletes its unit or agent file. Not installed: nothing to do. When the
 /// service won't stop, the file stays and that is the error.
-pub fn remove(app: &AppName, tools: &Tools) -> Result<(), String> {
-    let path = service_file(app, tools.manager)?;
+pub fn remove(spec: &AppSpec, app: &AppName, tools: &Tools) -> Result<(), String> {
+    let path = service_file(spec, app, tools.manager)?;
     if !path.exists() {
         return Ok(());
     }
     if tools.manager == Manager::Launchd {
-        let target = format!("gui/{}/{}", uid(), label(app));
+        let target = format!("gui/{}/{}", uid(), label(spec, app));
         booted_out(
             call(&tools.launchctl, &["bootout", &target], TIMEOUT),
             || call(&tools.launchctl, &["print", &target], TIMEOUT),
@@ -324,7 +317,7 @@ pub fn remove(app: &AppName, tools: &Tools) -> Result<(), String> {
     } else {
         call(
             &tools.systemctl,
-            &["--user", "disable", "--now", &unit_name(app)],
+            &["--user", "disable", "--now", &unit_name(spec, app)],
             TIMEOUT,
         )?
         .ok()?;
@@ -355,19 +348,19 @@ pub(crate) fn booted_out(
 }
 
 /// Whether `app` has a unit or agent file on this server.
-pub fn installed(app: &AppName) -> bool {
-    service_file(app, Manager::native()).is_ok_and(|path| path.exists())
+pub fn installed(spec: &AppSpec, app: &AppName) -> bool {
+    service_file(spec, app, Manager::native()).is_ok_and(|path| path.exists())
 }
 
 /// Unloads `app`'s agent if loaded, then loads the plist at `path`: `bootout`/`bootstrap`, else the older
 /// `unload`/`load -w`.
-fn load(app: &AppName, path: &Path, tools: &Tools) -> Result<(), String> {
+fn load(spec: &AppSpec, app: &AppName, path: &Path, tools: &Tools) -> Result<(), String> {
     let domain = format!("gui/{}", uid());
     let plist = path.to_string_lossy();
     // Not loaded yet is fine.
     let _ = call(
         &tools.launchctl,
-        &["bootout", &format!("{domain}/{}", label(app))],
+        &["bootout", &format!("{domain}/{}", label(spec, app))],
         TIMEOUT,
     );
     let bootstrap =
@@ -382,12 +375,12 @@ fn load(app: &AppName, path: &Path, tools: &Tools) -> Result<(), String> {
 }
 
 /// Whether `app`'s service runs, as the service manager says.
-pub fn state(app: &AppName, tools: &Tools) -> Service {
+pub fn state(spec: &AppSpec, app: &AppName, tools: &Tools) -> Service {
     let unknown = |detail: String| Service::Unknown { detail };
-    match service_file(app, tools.manager) {
+    match service_file(spec, app, tools.manager) {
         Ok(path) if !path.exists() => Service::NotInstalled,
         Ok(_) if tools.manager == Manager::Launchd => {
-            let target = format!("gui/{}/{}", uid(), label(app));
+            let target = format!("gui/{}/{}", uid(), label(spec, app));
             match call(&tools.launchctl, &["print", &target], TIMEOUT) {
                 // `print` fails when the agent isn't loaded.
                 Ok(ran) if !ran.success => Service::Stopped,
@@ -399,7 +392,7 @@ pub fn state(app: &AppName, tools: &Tools) -> Service {
             let args = [
                 "--user",
                 "show",
-                &unit_name(app),
+                &unit_name(spec, app),
                 "-p",
                 "ActiveState,Result",
             ];
@@ -483,16 +476,6 @@ pub fn enable_linger(tools: &Tools) -> Option<bool> {
         }
         on => on,
     }
-}
-
-unsafe extern "C" {
-    /// POSIX `getuid`, which cannot fail.
-    safe fn getuid() -> u32;
-}
-
-/// This process's user ID.
-pub(crate) fn uid() -> u32 {
-    getuid()
 }
 
 /// A finished tool command.

@@ -1,11 +1,8 @@
 //! `slice-merge check` as a process, against the fake GitHub: it lists what the App can see, and a bad key fails
 //! with a message that holds no key text.
 
-#[path = "../src/testing/fake_github.rs"]
-mod fake_github;
-
-use fake_github::{FakeGithub, Response};
 use serde_json::json;
+use slice_app_kit::testing::{FakeGithub, Response};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};

@@ -1,10 +1,9 @@
-//! AM-21: the App's identity. Its private key signs a short-lived JWT; the JWT buys one installation access token
-//! per installation, kept until shortly before it expires. `slice-merge check` prints what the App can see.
+//! AM-21: a GitHub App's identity. Its private key signs a short-lived JWT; the JWT buys one installation access
+//! token per installation, kept until shortly before it expires. `check` prints what the App can see.
 //!
 //! The key is read once and held only as `ring`'s parsed key pair. Neither the key, the JWT nor a token ever reaches
 //! a log line, an error or `Debug` output.
 
-use crate::config::Config;
 use crate::github::{Auth, Error, Github, Token, status_error, unix_time};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -37,9 +36,9 @@ impl std::fmt::Debug for AppKey {
 }
 
 impl AppKey {
-    /// Reads the PEM key at `path` after checking that only its owner can read it ([`crate::config::read_private`]).
+    /// Reads the PEM key at `path` after checking that only its owner can read it ([`crate::fs::read_private`]).
     pub fn load(path: &Path) -> Result<AppKey, String> {
-        let pem = crate::config::read_private(path)?;
+        let pem = crate::fs::read_private(path)?;
         AppKey::from_pem(&pem).map_err(|e| format!("{} ({})", e, path.display()))
     }
 
@@ -118,7 +117,7 @@ type ParseKey = fn(&[u8]) -> Result<RsaKeyPair, ring::error::KeyRejected>;
 
 fn encrypted() -> String {
     format!(
-        "The App's key is encrypted with a passphrase; slice-merge needs it unencrypted. {GET_A_KEY}"
+        "The App's key is encrypted with a passphrase; the App needs it unencrypted. {GET_A_KEY}"
     )
 }
 
@@ -149,7 +148,7 @@ pub fn jwt(app_id: u64, key: &AppKey, now: i64) -> Result<String, String> {
 /// The App as GitHub knows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppInfo {
-    /// The App's slug (`slice-merge-kk`).
+    /// The App's slug (for example `slice-merge-kk`).
     pub slug: String,
     /// The login its check runs and merges show: `<slug>[bot]`.
     pub bot_login: String,
@@ -291,12 +290,22 @@ fn text(value: &Value, what: &str) -> Result<String, Error> {
         .ok_or_else(|| Error::Decode(format!("{what} is missing")))
 }
 
-/// `slice-merge check`: the App's slug, then each installation with its repositories. Err with a message a person can
-/// act on (bad key file, GitHub refused the JWT, can't reach GitHub).
-pub fn check(config: &Config, now: i64) -> Result<String, String> {
-    let key = AppKey::load(&config.key_path)?;
-    let apps = Apps::new(config.app_id, key, Arc::new(Github::new(&config.api_url)));
-    let explain = |e: Error| explain(config, e);
+/// `check`: the App's slug, then each installation with its repositories. Err with a message a person can act on
+/// (bad key file, GitHub refused the JWT, can't reach GitHub).
+pub fn check(
+    app_id: u64,
+    key_path: &Path,
+    api_url: &str,
+    user_agent: &str,
+    now: i64,
+) -> Result<String, String> {
+    let key = AppKey::load(key_path)?;
+    let apps = Apps::new(
+        app_id,
+        key,
+        Arc::new(Github::with_user_agent(api_url, user_agent)),
+    );
+    let explain = |e: Error| explain(app_id, api_url, e);
     let info = apps.info(now).map_err(explain)?;
     let installations = apps.installations(now).map_err(explain)?;
     let mut out = format!("App: {}\n", info.slug);
@@ -322,16 +331,14 @@ pub fn check(config: &Config, now: i64) -> Result<String, String> {
 }
 
 /// What a person should do about `e`. [`Error`]'s text never holds a secret.
-fn explain(config: &Config, e: Error) -> String {
+fn explain(app_id: u64, api_url: &str, e: Error) -> String {
     match e {
         Error::Status { status: 401, .. } => format!(
-            "GitHub refused the App's sign-in ({e}). Check that app_id {} is the App this key belongs to, that the \
+            "GitHub refused the App's sign-in ({e}). Check that app_id {app_id} is the App this key belongs to, that the \
              key hasn't been deleted from the App's settings, and that this machine's clock is right.",
-            config.app_id
         ),
         Error::Network(_) => format!(
-            "{e}. Check this machine's network and the config's api_url ({}).",
-            config.api_url
+            "{e}. Check this machine's network and the config's api_url ({api_url}).",
         ),
         other => other.to_string(),
     }

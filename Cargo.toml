@@ -6,7 +6,7 @@ description = "A git desktop client"
 license = "MIT"
 
 [workspace]
-members = ["crates/slice-core", "crates/slice-server", "crates/slice-merge"]
+members = ["crates/slice-core", "crates/slice-app-kit", "crates/slice-server", "crates/slice-merge"]
 default-members = [".", "crates/slice-core"]
 
 [dependencies]

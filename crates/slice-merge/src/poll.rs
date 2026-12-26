@@ -171,7 +171,10 @@ impl Poller {
     /// Loads the key, asks GitHub who the App is, and starts the Jev worker and the webhook listener when configured.
     pub fn new(config: Config) -> Result<Poller, String> {
         let key = AppKey::load(&config.key_path)?;
-        let github = Arc::new(Github::new(&config.api_url));
+        let github = Arc::new(Github::with_user_agent(
+            &config.api_url,
+            crate::SPEC.program,
+        ));
         let apps = Apps::new(config.app_id, key, github.clone());
         let info = apps.info(crate::now()).map_err(|e| {
             format!(

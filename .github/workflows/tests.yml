@@ -67,10 +67,10 @@ jobs:
         id: trim
         if: >-
           github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
-          && contains(steps.affected.outputs.packages, '-p slice-core -p slice-merge -p slice-server -p slice')
+          && contains(steps.affected.outputs.packages, '-p slice-core -p slice-app-kit -p slice-merge -p slice-server -p slice')
         run: |
           for dir in target target/remote-tests; do
-            cargo clean --locked --target-dir "$dir" -p slice -p slice-core -p slice-merge -p slice-server
+            cargo clean --locked --target-dir "$dir" -p slice -p slice-core -p slice-app-kit -p slice-merge -p slice-server
           done
           echo "done=true" >> "$GITHUB_OUTPUT"
       - name: Save locked dependencies

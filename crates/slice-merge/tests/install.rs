@@ -5,11 +5,8 @@
 
 #![cfg(unix)]
 
-#[path = "../src/testing/fake_github.rs"]
-mod fake_github;
-
-use fake_github::FakeGithub;
 use serde_json::{Value, json};
+use slice_app_kit::testing::FakeGithub;
 use slice_core::fingerprint::code_fingerprint;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;

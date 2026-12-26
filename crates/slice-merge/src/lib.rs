@@ -20,18 +20,14 @@
 //! compiler (`x86_64-linux-musl-gcc`); on a machine without one, point them at the system compiler with
 //! `CC_x86_64_unknown_linux_musl=gcc`. `cargo zigbuild` brings its own, for both musl targets.
 
+pub use slice_app_kit::{auth, github, install, service, setup, status};
+
 pub mod act;
-pub mod auth;
 pub mod config;
-pub mod github;
-pub mod install;
 pub mod jev;
 pub mod poll;
 pub mod read;
-pub mod service;
-pub mod setup;
 pub mod state;
-pub mod status;
 pub mod webhook;
 
 #[cfg(test)]
@@ -46,10 +42,34 @@ pub enum Wake {
     All,
 }
 
+/// `slice-merge`'s server App identity and layout, shared with [`slice_app_kit`].
+pub const SPEC: slice_app_kit::AppSpec = slice_app_kit::AppSpec {
+    program: "slice-merge",
+    label: "merge App",
+    bin: slice_core::merge_app::BIN,
+    staging: slice_core::merge_app::STAGING,
+    prev_bin: "slice-merge.prev",
+    dir_name: "slice-merge",
+    config_env: "SLICE_MERGE_CONFIG",
+    api_url_env: "SLICE_MERGE_API_URL",
+    tools_env: "SLICE_MERGE_TOOLS",
+    watch_env: "SLICE_MERGE_WATCH_SECS",
+    unit_prefix: "slice-merge-",
+    unit_description: "Slice merge App",
+    launchd_prefix: "dev.slice.merge.",
+    default_app: "slice-merge",
+    setup_again: "Start Set up merge App again.",
+};
+
+/// The release build this program came from (`SLICE_BUILD_NUMBER` and `SLICE_BUILD_SHA` when it was compiled).
+pub fn build() -> Option<slice_core::merge_app::Build> {
+    slice_core::merge_app::Build::from_env(
+        option_env!("SLICE_BUILD_NUMBER"),
+        option_env!("SLICE_BUILD_SHA"),
+    )
+}
+
 /// The time now, in Unix seconds.
 pub fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    slice_app_kit::now()
 }

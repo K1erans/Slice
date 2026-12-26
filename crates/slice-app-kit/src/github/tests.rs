@@ -99,6 +99,16 @@ fn credentials_never_go_outside_the_base() {
 }
 
 #[test]
+fn with_user_agent_sends_the_requested_header() {
+    let fake = FakeGithub::start();
+    fake.route("GET", "/app", 200, json!({"slug": "x"}));
+    let gh = Github::with_user_agent(&fake.url, "slice-merge");
+    gh.get(Auth::None, "/app").unwrap();
+    let reqs = fake.requests_to("GET", "/app");
+    assert_eq!(reqs[0].header("user-agent"), Some("slice-merge"));
+}
+
+#[test]
 fn send_returns_every_status_and_graphql_surfaces_errors() {
     let fake = FakeGithub::start();
     fake.route(

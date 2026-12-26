@@ -1,6 +1,24 @@
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 
+const SPEC: AppSpec = AppSpec {
+    program: "slice-merge",
+    label: "merge App",
+    bin: slice_core::merge_app::BIN,
+    staging: slice_core::merge_app::STAGING,
+    prev_bin: "slice-merge.prev",
+    dir_name: "slice-merge",
+    config_env: "SLICE_MERGE_CONFIG",
+    api_url_env: "SLICE_MERGE_API_URL",
+    tools_env: "SLICE_MERGE_TOOLS",
+    watch_env: "SLICE_MERGE_WATCH_SECS",
+    unit_prefix: "slice-merge-",
+    unit_description: "Slice merge App",
+    launchd_prefix: "dev.slice.merge.",
+    default_app: "slice-merge",
+    setup_again: "Start Set up merge App again.",
+};
+
 const KEY: &str = "-----BEGIN RSA PRIVATE KEY-----\nSECRETBYTES\n-----END RSA PRIVATE KEY-----\n";
 
 const CODE: &str = "SECRETCODE123";
@@ -72,18 +90,18 @@ fn the_binary_is_copied_0700_only_when_its_bytes_differ() {
     let exe = dir.path().join("exe");
     std::fs::write(&exe, "build 2").unwrap();
     let bin = dir.path().join("a/b/slice-merge");
-    assert_eq!(copy_binary(&exe, &bin), Ok(true));
+    assert_eq!(copy_binary(&SPEC, &exe, &bin), Ok(true));
     assert_eq!(std::fs::read(&bin).unwrap(), b"build 2");
     assert_eq!(
         std::fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
         0o700
     );
-    assert_eq!(copy_binary(&exe, &bin), Ok(false));
+    assert_eq!(copy_binary(&SPEC, &exe, &bin), Ok(false));
     std::fs::write(&exe, "build 3").unwrap();
-    assert_eq!(copy_binary(&exe, &bin), Ok(true));
+    assert_eq!(copy_binary(&SPEC, &exe, &bin), Ok(true));
     assert_eq!(std::fs::read(&bin).unwrap(), b"build 3");
     assert_eq!(
-        std::fs::read(prev_path(&bin)).unwrap(),
+        std::fs::read(prev_path(&SPEC, &bin)).unwrap(),
         b"build 2",
         "the build it replaced is kept"
     );
@@ -94,10 +112,10 @@ fn the_binary_is_copied_0700_only_when_its_bytes_differ() {
     );
     // The next build replaces the kept one.
     std::fs::write(&exe, "build 4").unwrap();
-    assert_eq!(copy_binary(&exe, &bin), Ok(true));
-    assert_eq!(std::fs::read(prev_path(&bin)).unwrap(), b"build 3");
+    assert_eq!(copy_binary(&SPEC, &exe, &bin), Ok(true));
+    assert_eq!(std::fs::read(prev_path(&SPEC, &bin)).unwrap(), b"build 3");
     // Running from the installed copy: nothing to do.
-    assert_eq!(copy_binary(&bin, &bin), Ok(false));
+    assert_eq!(copy_binary(&SPEC, &bin, &bin), Ok(false));
 }
 
 #[test]
@@ -110,7 +128,7 @@ fn a_symlinked_binary_is_refused_and_its_target_untouched() {
     let bin = dir.path().join("slice-merge");
     std::os::unix::fs::symlink(&target, &bin).unwrap();
     assert!(
-        copy_binary(&exe, &bin)
+        copy_binary(&SPEC, &exe, &bin)
             .unwrap_err()
             .contains("symbolic link")
     );
@@ -161,7 +179,7 @@ fn only_build_id_folders_are_cleared_from_staging() {
     std::os::unix::fs::symlink(outside.path(), dir.path().join(&id3)).unwrap();
 
     // Clears own folder immediately while leaving another client's fresh staging folder alone.
-    clear_staging_with(dir.path(), Some(&own_dir), STAGING_TTL);
+    clear_staging_with(dir.path(), "slice-merge", Some(&own_dir), STAGING_TTL);
     assert!(!own_dir.exists(), "own staging folder is cleared");
     assert!(
         fresh_other.join("slice-merge").exists(),
@@ -176,7 +194,7 @@ fn only_build_id_folders_are_cleared_from_staging() {
     assert!(outside.path().join("precious").exists());
 
     // Once stale, another client's abandoned staging folder is reclaimed too; non-ids, files and links still stay.
-    clear_staging_with(dir.path(), None, Duration::ZERO);
+    clear_staging_with(dir.path(), "slice-merge", None, Duration::ZERO);
     assert!(!fresh_other.exists(), "stale staging folder is cleared");
     for name in keep.iter().chain([&id2, &id3]) {
         assert!(
@@ -191,12 +209,12 @@ fn only_build_id_folders_are_cleared_from_staging() {
     std::fs::create_dir_all(&busy_own).unwrap();
     std::fs::write(busy_own.join("slice-merge"), "bin").unwrap();
     std::fs::write(busy_own.join(".upload.999"), "partial").unwrap();
-    clear_staging_with(dir.path(), Some(&busy_own), STAGING_TTL);
+    clear_staging_with(dir.path(), "slice-merge", Some(&busy_own), STAGING_TTL);
     assert!(!busy_own.join("slice-merge").exists());
     assert!(
         busy_own.join(".upload.999").exists(),
         "in-flight upload temp file is kept"
     );
 
-    clear_staging(&dir.path().join("missing"));
+    clear_staging(&dir.path().join("missing"), "slice-merge");
 }

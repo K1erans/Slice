@@ -484,15 +484,19 @@ fn detail_body(s: &State, k: &Kit) -> El {
                         .child(
                             Button::new("Confirm intentional drop")
                                 .control_size(ControlSize::Small)
+                                .disabled(s.api_bot.busy.is_some())
                                 .on_press(move |s: &mut State, tx: &mut Tx| {
                                     if let Some(app) = s.api_apps.for_owner(&owner).map(|a| a.app.clone()) {
                                         // Pass the 16-hex source-specific drop_key_id so confirming Partner A never
                                         // disarms Partner B's circuit breaker.
                                         s.api_apps.confirm_drop(&app, &id);
                                     } else {
-                                        let root = s.local.target.as_ref().map(|t| t.root.clone());
+                                        let root = match s.local.location() {
+                                            Some(Location::Local(p)) => Some(p.clone()),
+                                            _ => None,
+                                        };
                                         s.api_bot.confirm_desktop_drop(&id, root);
-                                        s.toast(format!("Confirmed drop for {display_id}."), false, tx);
+                                        s.toast(format!("Confirming drop for {display_id}…"), false, tx);
                                     }
                                 })
                                 .build(k),

@@ -20,25 +20,31 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const JOB_LIMIT_SECS: u64 = 180;
 static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Clean read-only copy of a local repository's default branch exported via `git archive` (without mutating the
-/// open checkout or `.git/worktrees`). Falls back to `repo_root` directly when `repo_root` is not a Git repository.
+/// Clean read-only copy of a local repository's default branch checked out into an exclusively owned `0700`
+/// temporary directory using a temporary `GIT_INDEX_FILE` (`git read-tree` + `git checkout-index -a`), so it:
+/// - never mutates the open checkout, `.git/index`, or `.git/worktrees`
+/// - includes every tracked file regardless of `.gitattributes` `export-ignore` rules
+/// - never falls back silently to an unmerged feature branch if exporting a Git repo fails.
+///
+/// For non-Git directories (e.g. unit-test fixtures), returns the directory directly.
 pub struct DefaultBranchSnapshot {
     path: PathBuf,
     temp_dir: Option<PathBuf>,
 }
 
 impl DefaultBranchSnapshot {
-    pub fn open(repo_root: &Path) -> Self {
-        if let Some(temp_dir) = export_default_branch(repo_root) {
-            return Self {
-                path: temp_dir.clone(),
-                temp_dir: Some(temp_dir),
-            };
+    pub fn open(repo_root: &Path) -> Option<Self> {
+        if !is_git_repo(repo_root) {
+            return Some(Self {
+                path: repo_root.to_path_buf(),
+                temp_dir: None,
+            });
         }
-        Self {
-            path: repo_root.to_path_buf(),
-            temp_dir: None,
-        }
+        let (temp_dir, tree_dir) = export_default_branch(repo_root)?;
+        Some(Self {
+            path: tree_dir,
+            temp_dir: Some(temp_dir),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -54,40 +60,101 @@ impl Drop for DefaultBranchSnapshot {
     }
 }
 
-fn export_default_branch(repo_root: &Path) -> Option<PathBuf> {
-    let git_ref = resolve_default_branch_ref(repo_root)?;
-    let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "slice-api-bot-default-{}-{seq}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).ok()?;
-
-    let mut archive = Command::new("git")
+fn is_git_repo(repo_root: &Path) -> bool {
+    Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["archive", "--format=tar", &git_ref])
+        .args(["rev-parse", "--git-dir"])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let archive_out = archive.stdout.take()?;
-    let tar_status = Command::new("tar")
-        .arg("-x")
-        .arg("-C")
-        .arg(&dir)
-        .stdin(Stdio::from(archive_out))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .ok();
-    let archive_status = archive.wait().ok();
-    if tar_status.is_some_and(|s| s.success()) && archive_status.is_some_and(|s| s.success()) {
-        Some(dir)
+        .is_ok_and(|s| s.success())
+}
+
+fn create_private_temp_dir() -> Option<PathBuf> {
+    let base = std::env::temp_dir();
+    for _ in 0..16 {
+        let mut h = blake3::Hasher::new();
+        h.update(&std::process::id().to_le_bytes());
+        h.update(&SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        if let Ok(d) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            h.update(&d.as_nanos().to_le_bytes());
+        }
+        let rs = std::collections::hash_map::RandomState::new();
+        h.update(&std::hash::BuildHasher::hash_one(&rs, 0u64).to_le_bytes());
+        h.update(&std::hash::BuildHasher::hash_one(&rs, 1u64).to_le_bytes());
+        let dir = base.join(format!("slice-api-bot-{}", &h.finalize().to_hex()[..24]));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Some(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn export_default_branch(repo_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let git_ref = resolve_default_branch_ref(repo_root)?;
+    let temp_dir = create_private_temp_dir()?;
+    let tree_dir = temp_dir.join("tree");
+    let index_file = temp_dir.join("index");
+
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    if builder.create(&tree_dir).is_err() {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        return None;
+    }
+
+    let read_ok = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .env("GIT_INDEX_FILE", &index_file)
+        .args(["read-tree", &git_ref])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !read_ok {
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        return None;
+    }
+
+    let mut prefix = tree_dir.as_os_str().to_os_string();
+    prefix.push(std::path::MAIN_SEPARATOR_STR);
+    let mut prefix_arg = std::ffi::OsString::from("--prefix=");
+    prefix_arg.push(prefix);
+
+    let checkout_ok = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .env("GIT_INDEX_FILE", &index_file)
+        .arg("checkout-index")
+        .arg("-a")
+        .arg(prefix_arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let _ = std::fs::remove_file(&index_file);
+
+    if checkout_ok {
+        Some((temp_dir, tree_dir))
     } else {
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&temp_dir);
         None
     }
 }
@@ -331,7 +398,7 @@ pub fn map_impact(
     change: &ApiChange,
     cancel: &AtomicBool,
 ) -> Result<ImpactReport, String> {
-    let snapshot = local_root.map(DefaultBranchSnapshot::open);
+    let snapshot = local_root.and_then(DefaultBranchSnapshot::open);
     let snap_root = snapshot.as_ref().map(DefaultBranchSnapshot::path);
     let mut effective_runner = runner.clone();
     if let (Backend::Local, Some(root)) = (&runner.backend, snap_root) {
@@ -691,6 +758,8 @@ mod tests {
         };
         git(&["init", "-b", "main"]);
         std::fs::create_dir_all(root.join("src")).unwrap();
+        // Mark src/pay.ts `export-ignore` to prove tracked files are STILL included!
+        std::fs::write(root.join(".gitattributes"), "src/pay.ts export-ignore\n").unwrap();
         std::fs::write(root.join("src/pay.ts"), "fetch('/v1/tokens');\n").unwrap();
         git(&["add", "."]);
         git(&["commit", "-m", "main"]);
@@ -702,9 +771,19 @@ mod tests {
         git(&["commit", "-m", "remove tokens on feature branch"]);
         std::fs::write(root.join("src/dirty.ts"), "fetch('/v1/dirty_only');\n").unwrap();
 
-        let snap = DefaultBranchSnapshot::open(root);
+        let snap = DefaultBranchSnapshot::open(root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent_mode = std::fs::metadata(snap.path().parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(parent_mode, 0o700, "snapshot temp dir must be 0700");
+        }
         let prod_hits = search_tree(snap.path(), &["/v1/tokens".into()], &[]);
-        assert_eq!(prod_hits.len(), 1, "must still find /v1/tokens on main");
+        assert_eq!(prod_hits.len(), 1, "must still find export-ignored /v1/tokens on main");
         let dirty_hits = search_tree(snap.path(), &["/v1/dirty_only".into()], &[]);
         assert!(dirty_hits.is_empty(), "must ignore uncommitted dirty files");
     }

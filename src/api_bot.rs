@@ -104,6 +104,12 @@ enum Event {
         shared_entries: Vec<ApiEntry>,
         result: Result<Option<PendingSharePr>, String>,
     },
+    DesktopDropConfirmed {
+        drop_key: String,
+        api_id: String,
+        new_spec: CanonicalSpec,
+        alerts: Vec<AlertRecord>,
+    },
     ManualSnapshot(Result<ManualOutcome, String>),
 }
 
@@ -818,7 +824,7 @@ impl ApiBot {
                                 ManualOutcome::SuspiciousDrop(key, drop, Box::new(new_spec)),
                             ),
                             DiffOutcome::Changes(changes) => {
-                                let snapshot = local_root.as_deref().map(DefaultBranchSnapshot::open);
+                                let snapshot = local_root.as_deref().and_then(DefaultBranchSnapshot::open);
                                 let snap_root = snapshot.as_ref().map(DefaultBranchSnapshot::path);
                                 persisted.openapi_snapshots.insert(key, new_spec);
                                 let mut added = 0;
@@ -1034,9 +1040,12 @@ impl ApiBot {
         }
     }
 
-    /// Confirms a held >50% OpenAPI drop in desktop-only mode: immediately processes the held snapshot (when
-    /// present) with `force_confirm = true`, records resulting alerts, and arms a one-time bypass for the source.
+    /// Confirms a held >50% OpenAPI drop in desktop-only mode on a background worker thread so snapshotting
+    /// and diffing a large repository never freezes the UI window.
     pub fn confirm_desktop_drop(&mut self, drop_key: &str, local_root: Option<PathBuf>) {
+        if self.busy.is_some() {
+            return;
+        }
         let Some(drop) = self.held_drops.remove(drop_key) else {
             return;
         };
@@ -1056,45 +1065,40 @@ impl ApiBot {
                 .as_ref()
                 .map(|a| a.notify)
                 .unwrap_or(NotifyLevel::BreakingAndDeprecations);
-            let scope = api.as_ref().map(|a| a.scope.as_slice()).unwrap_or(&[]);
-            if let DiffOutcome::Changes(changes) = diff_openapi(
-                &drop.api_id,
-                "OpenAPI",
-                &old_spec,
-                &new_spec,
-                unix_now(),
-                true,
-            ) {
-                let snapshot = local_root.as_deref().map(DefaultBranchSnapshot::open);
-                let snap_root = snapshot.as_ref().map(DefaultBranchSnapshot::path);
-                self.persisted
-                    .openapi_snapshots
-                    .insert(drop_key.to_string(), new_spec);
-                let mut added = 0;
-                for c in changes {
-                    if !matches_notify(notify, c.kind) {
-                        continue;
-                    }
-                    let hits = snap_root
-                        .map(|r| search_tree(r, &c.targets, scope))
-                        .unwrap_or_default();
-                    let verdict = if snap_root.is_some() && hits.is_empty() {
-                        ImpactVerdict::NotUsedHere
-                    } else {
-                        verdict_for_kind(c.kind)
-                    };
-                    let sites = hits
-                        .into_iter()
-                        .take(10)
-                        .map(|h| CallSite {
-                            path: h.path,
-                            start_line: h.line,
-                            end_line: h.line,
-                            excerpt: h.text,
-                        })
-                        .collect();
-                    if !self.alerts.iter().any(|a| a.change.id == c.id) {
-                        self.alerts.push(AlertRecord {
+            let scope = api.map(|a| a.scope).unwrap_or_default();
+            let key = drop_key.to_string();
+            let api_id = drop.api_id;
+            self.save_persisted();
+            self.spawn_job(Busy::Checking, move || {
+                let mut alerts = Vec::new();
+                if let DiffOutcome::Changes(changes) =
+                    diff_openapi(&api_id, "OpenAPI", &old_spec, &new_spec, unix_now(), true)
+                {
+                    let snapshot = local_root.as_deref().and_then(DefaultBranchSnapshot::open);
+                    let snap_root = snapshot.as_ref().map(DefaultBranchSnapshot::path);
+                    for c in changes {
+                        if !matches_notify(notify, c.kind) {
+                            continue;
+                        }
+                        let hits = snap_root
+                            .map(|r| search_tree(r, &c.targets, &scope))
+                            .unwrap_or_default();
+                        let verdict = if snap_root.is_some() && hits.is_empty() {
+                            ImpactVerdict::NotUsedHere
+                        } else {
+                            verdict_for_kind(c.kind)
+                        };
+                        let sites = hits
+                            .into_iter()
+                            .take(10)
+                            .map(|h| CallSite {
+                                path: h.path,
+                                start_line: h.line,
+                                end_line: h.line,
+                                excerpt: h.text,
+                            })
+                            .collect();
+                        alerts.push(AlertRecord {
                             change: c,
                             impact: ImpactReport {
                                 verdict,
@@ -1106,22 +1110,23 @@ impl ApiBot {
                             issue_url: None,
                             triage: TriageStatus::Open,
                         });
-                        added += 1;
                     }
                 }
-                self.last_notice = Some(format!(
-                    "Confirmed spec drop for {}; recorded {added} change(s).",
-                    drop.api_id
-                ));
-            }
+                Event::DesktopDropConfirmed {
+                    drop_key: key,
+                    api_id,
+                    new_spec,
+                    alerts,
+                }
+            });
         } else {
             self.persisted.allow_drop_once.insert(drop_key.to_string());
             self.last_notice = Some(format!(
                 "Confirmed spec drop for {}; next check will accept it.",
                 drop.api_id
             ));
+            self.save_persisted();
         }
-        self.save_persisted();
     }
 
     pub fn land(&mut self) -> bool {
@@ -1334,6 +1339,25 @@ impl ApiBot {
                 }
                 Err(e) => self.last_error = Some(e),
             },
+            Event::DesktopDropConfirmed {
+                drop_key,
+                api_id,
+                new_spec,
+                alerts,
+            } => {
+                self.persisted.openapi_snapshots.insert(drop_key, new_spec);
+                let mut added = 0;
+                for alert in alerts {
+                    if !self.alerts.iter().any(|a| a.change.id == alert.change.id) {
+                        self.alerts.push(alert);
+                        added += 1;
+                    }
+                }
+                self.last_notice = Some(format!(
+                    "Confirmed spec drop for {api_id}; recorded {added} change(s)."
+                ));
+                self.save_persisted();
+            }
             Event::ManualSnapshot(Ok(outcome)) => match outcome {
                 ManualOutcome::OpenapiBaseline { api_id, persisted } => {
                     self.persisted.openapi_snapshots = persisted.openapi_snapshots;
@@ -1499,7 +1523,7 @@ fn run_desktop_poll(
     let mut new_alerts = 0usize;
     let mut new_feeds = 0usize;
     let mut warnings = Vec::new();
-    let snapshot = local_root.map(DefaultBranchSnapshot::open);
+    let snapshot = local_root.and_then(DefaultBranchSnapshot::open);
     let snap_root = snapshot.as_ref().map(DefaultBranchSnapshot::path);
 
     for api in apis {

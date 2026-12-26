@@ -1092,4 +1092,24 @@ fn background_fetch_rejects_discard_after_external_binary_edit_and_syncs_refresh
     settle(&mut rt);
     assert_eq!(rt.state.local.error, None);
     assert_eq!(rt.state.branch().behind, 3, "reopen waited for tracked in-flight fetch");
+
+    // 4. Moving an existing local tag outside Slice must NOT be adopted by background fetch.
+    local.git(&["tag", "v1"]);
+    rt.update(|s, tx| refresh(s, tx));
+    settle(&mut rt);
+    let second = local.git(&["rev-parse", "HEAD~1"]);
+    local.git(&["tag", "-f", "v1", second.trim()]);
+    rt.frame(auto_fetch::INTERVAL_SECS + 1.0);
+    wait_auto_fetch(&mut rt);
+    rt.update(|s, tx| dispatch(s, Action::DeleteTag("v1".into()), tx));
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .local
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("changed outside Slice")),
+        "external tag move must stay rejected: {:?}",
+        rt.state.local.error
+    );
 }

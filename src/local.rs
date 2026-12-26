@@ -225,6 +225,9 @@ pub fn open(s: &mut State, source: Open, tx: &mut Tx) {
         _ => None,
     };
     let known = existing.as_ref().is_some_and(|loc| s.local.knows(loc));
+    if !ready(s, tx) {
+        return;
+    }
     let prev_bg_fetch = existing
         .as_ref()
         .and_then(|loc| s.local.auto_fetch.take_in_flight(loc));
@@ -254,6 +257,9 @@ pub fn open_remote(s: &mut State, host: Host, source: Open, tx: &mut Tx) {
     };
     let location = Location::Remote { host, path };
     let known = s.local.knows(&location);
+    if !ready(s, tx) {
+        return;
+    }
     let prev_bg_fetch = s.local.auto_fetch.take_in_flight(&location);
     start_open(s, tx, move || {
         let fetched = join_bg_fetch(prev_bg_fetch);
@@ -454,8 +460,13 @@ fn replace(s: &mut State, snap: Snapshot) {
     } else {
         None
     };
+    let prev_remote = s.local.target.as_ref().and_then(|t| t.remote.clone());
     s.local.confirmation = None;
+    let next_remote = snap.target.remote.clone();
     s.local.target = Some(snap.target);
+    if prev_remote != next_remote {
+        s.local.auto_fetch.reset();
+    }
     s.branches = snap.branches;
     s.current_branch = snap.current;
     s.commits = snap.commits;
@@ -533,10 +544,23 @@ fn replace(s: &mut State, snap: Snapshot) {
     }
 }
 
+/// `git fetch --no-prune-tags` only adds new tags and never moves, edits or deletes existing
+/// local tags. Reject background target adoption if any prior local tag changed outside Slice.
+fn tags_only_added(old: &[Tag], new: &[Tag]) -> bool {
+    old.iter().all(|prev| {
+        new.iter().any(|cur| {
+            cur.name == prev.name
+                && cur.sha == prev.sha
+                && cur.message == prev.message
+                && cur.tagger == prev.tagger
+        })
+    })
+}
+
 /// Applies a background fetch's snapshot without disturbing open dialogs, menus, expanded
 /// diffs, or unsaved form text. Only updates `local.target` when the cryptographic digest of
-/// all non-fetch state (`local_stamp`) is unchanged, so Slice's external-edit guard stays
-/// intact even for binary files and oversized patches.
+/// all non-fetch state (`local_stamp`) is unchanged and no existing local tag changed, so
+/// Slice's external-edit guard stays intact even for binary files, oversized patches and tags.
 pub(super) fn replace_quiet(s: &mut State, snap: Snapshot) {
     let same_head = s.local.target.as_ref().is_some_and(|t| {
         t.head == snap.target.head
@@ -551,7 +575,8 @@ pub(super) fn replace_quiet(s: &mut State, snap: Snapshot) {
         .local
         .target
         .as_ref()
-        .is_some_and(|t| t.same_local_state(&snap.target));
+        .is_some_and(|t| t.same_local_state(&snap.target))
+        && tags_only_added(&s.tags, &snap.tags);
     let selected = if let Route::Branch(i) = s.route {
         s.branches.get(i).map(|b| b.name.clone())
     } else {
@@ -566,6 +591,7 @@ pub(super) fn replace_quiet(s: &mut State, snap: Snapshot) {
     if same_local {
         s.local.target = Some(snap.target);
         s.stashes = snap.stashes;
+        s.tags = snap.tags;
     }
     s.branches = snap.branches;
     s.current_branch = snap.current;
@@ -576,7 +602,6 @@ pub(super) fn replace_quiet(s: &mut State, snap: Snapshot) {
         c.files = files;
     }
     fill_stats(s);
-    s.tags = snap.tags;
     if matches!(s.route, Route::Branch(_)) {
         let i = selected
             .and_then(|name| s.branches.iter().position(|b| b.name == name))
@@ -640,6 +665,7 @@ pub fn dispatch(s: &mut State, action: Action, tx: &mut Tx) {
     // Wait for any in-flight background fetch before running a foreground Git action so
     // the two never race on `.git` locks or invalidate `Target.stamp` underneath the user.
     let prev_bg_fetch = s.local.auto_fetch.take_in_flight(&location);
+    let expected_tags = prev_bg_fetch.as_ref().map(|_| s.tags.clone());
     let expected_merge = s.merge.is_some();
     let allow_ref_advance = match &action {
         Action::Push | Action::Publish => false,
@@ -653,8 +679,11 @@ pub fn dispatch(s: &mut State, action: Action, tx: &mut Tx) {
                 if allow_ref_advance
                     && bg_snap.target.same_local_state(&target)
                     && bg_snap.merge.is_some() == expected_merge
+                    && expected_tags
+                        .as_deref()
+                        .is_some_and(|old| tags_only_added(old, &bg_snap.tags))
                 {
-                    // Only remote-tracking refs or tags moved during the background fetch; adopt its fresh stamp.
+                    // Only remote-tracking refs or new tags moved during the background fetch; adopt its fresh stamp.
                     target = bg_snap.target;
                 }
                 Ok(())

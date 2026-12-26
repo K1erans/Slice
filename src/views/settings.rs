@@ -124,10 +124,9 @@ pub fn sync_edits(s: &mut State) {
     if ui.git_email.text != st.git_email {
         ui.git_email = TextEdit::new(&st.git_email);
     }
-    if ui.clone_dir.text != st.clone_dir {
+    if !ui.clone_dir_dirty && ui.clone_dir.text != st.clone_dir {
         ui.clone_dir = TextEdit::new(&st.clone_dir);
     }
-    ui.clone_dir_dirty = false;
     if ui.instructions.text != st.guide.instructions {
         ui.instructions = TextEdit::new(&st.guide.instructions);
     }

@@ -496,6 +496,8 @@ fn setting_up_again_keeps_the_old_app_listed_until_stop_and_remove_takes_it_off_
         "the old App still runs"
     );
 
+    // Installing boots the old agent out too: only what removal calls counts.
+    let before = server.calls().len();
     apps.remove(&kk(), &Login::parse("kk").unwrap());
     settle(&mut apps, |a| a.removing.is_none());
     assert_eq!(apps.remove_error, None);
@@ -504,10 +506,13 @@ fn setting_up_again_keeps_the_old_app_listed_until_stop_and_remove_takes_it_off_
         std::slice::from_ref(&kk2)
     );
     assert_eq!(apps.removed.as_ref().map(|a| a.app.clone()), Some(kk()));
-    let calls = server.calls();
+    let calls = server.calls()[before..].to_string();
     if cfg!(target_os = "macos") {
         assert!(
-            calls.contains("launchctl bootout ") && calls.contains("/dev.slice.merge.slice-merge-kk"),
+            calls.lines().any(|c| {
+                c.starts_with("launchctl bootout gui/")
+                    && c.ends_with("/dev.slice.merge.slice-merge-kk")
+            }),
             "{calls}"
         );
     } else {
@@ -901,12 +906,22 @@ fn upgrade_installs_another_build_in_place_and_keeps_the_app_s_key_config_and_st
         platform: native(),
         source: Source::File(path),
     }];
-    let reload = if cfg!(target_os = "macos") {
+    let service = if cfg!(target_os = "macos") {
         "dev.slice.merge.slice-merge-kk.plist"
     } else {
         "systemctl --user restart slice-merge-slice-merge-kk.service"
     };
-    let restarts = server.calls().matches(reload).count();
+    // Loading the agent again, not `unload`ing it, is a restart on macOS.
+    let reloads = |server: &Host2| {
+        let restart = |line: &&str| {
+            line.contains(service)
+                && (service.starts_with("systemctl")
+                    || line.starts_with("launchctl bootstrap ")
+                    || line.starts_with("launchctl load -w "))
+        };
+        server.calls().lines().filter(restart).count()
+    };
+    let restarts = reloads(&server);
 
     let status = upgrade(&server.host, &kk(), &newer).unwrap();
     assert_eq!(status.app, kk());
@@ -919,7 +934,7 @@ fn upgrade_installs_another_build_in_place_and_keeps_the_app_s_key_config_and_st
     let bin = server.home().join(slice_core::merge_app::BIN);
     assert_eq!(fs::read(&bin).unwrap(), bytes);
     assert_eq!(mode(&bin), 0o700);
-    assert!(server.calls().matches(reload).count() > restarts);
+    assert!(reloads(&server) > restarts);
     assert_eq!(
         server.github.requests().len(),
         exchanged,
@@ -945,9 +960,9 @@ fn upgrade_installs_another_build_in_place_and_keeps_the_app_s_key_config_and_st
     );
 
     // The same build again restarts only the App asked for; Slice's Upgrade lands and reads the status again.
-    let before = server.calls().matches(reload).count();
+    let before = reloads(&server);
     upgrade(&server.host, &kk(), &newer).unwrap();
-    assert!(server.calls().matches(reload).count() > before);
+    assert!(reloads(&server) > before);
     apps.upgrade(&kk());
     settle(&mut apps, |a| {
         a.upgrading.is_none() && read_status(a).is_some()

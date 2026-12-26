@@ -3296,3 +3296,41 @@ fn a_missing_review_still_shows_blocked_when_slice_merge_is_required_too() {
     assert_ne!(posted[0].json()["conclusion"], "success", "{}", posted[0].json());
     assert!(f.merges(1).is_empty());
 }
+
+#[test]
+fn a_ruleset_that_requires_slice_merge_counts_after_the_app_posted_its_check() {
+    let mut f = required_by_ruleset(AUTO_DOCS);
+    // An earlier poll waited on something else and posted the run; GitHub's GraphQL doesn't call it required.
+    let mut p = pr(1).with_state("blocked");
+    p.runs = json!({"total_count": 1, "check_runs": [{
+        "id": 70, "name": "Slice merge", "head_sha": "h1", "status": "in_progress", "conclusion": null,
+        "output": {"title": "Waiting: ci is still running", "summary": ""}, "app": {"slug": "slice-merge"},
+    }]});
+    serve(&f.fake, Some(AUTO_DOCS), &[p]);
+    f.fake
+        .route("PATCH", "/repos/o/r/check-runs/70", 200, json!({"id": 70}));
+    f.poll();
+    let posted = f.fake.requests_to("PATCH", "/repos/o/r/check-runs/70");
+    assert_eq!(posted[0].json()["conclusion"], "success", "{}", posted[0].json());
+    assert!(f.poller.woken.contains(REPO));
+}
+
+#[test]
+fn a_ruleset_check_pinned_to_another_app_isnt_this_apps() {
+    // The test config's App is 1.
+    for (pinned, ready) in [(json!(1), true), (json!(null), true), (json!(2), false)] {
+        let mut f = fixture(Some(AUTO_DOCS), &[pr(1).with_state("blocked")]);
+        f.fake.route(
+            "GET",
+            "/repos/o/r/rules/branches/main",
+            200,
+            json!([{
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "Slice merge", "integration_id": pinned}]}
+            }]),
+        );
+        f.poll();
+        let title = f.checks()[0].0.clone();
+        assert_eq!(title.starts_with("Ready"), ready, "{pinned}: {title}");
+    }
+}

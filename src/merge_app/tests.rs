@@ -2264,3 +2264,81 @@ fn an_install_that_answers_leaves_no_record() {
         assert!(!dir.path().join(UNSURE_FILE).exists(), "{:?}", apps.setup);
     }
 }
+
+#[test]
+fn an_install_slice_cant_record_doesnt_start_and_keeps_the_code() {
+    let dir = tempfile::tempdir().unwrap();
+    // A file where the config folder should be: nothing can be written in it.
+    let blocked = dir.path().join("file");
+    std::fs::write(&blocked, "").unwrap();
+    let fake = install(Fake {
+        dir: blocked,
+        ..Fake::new(&dir)
+    });
+    let mut apps = MergeApps::default();
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(
+        matches!(step(&apps), Some(Step::Failed(e)) if e.starts_with("Slice couldn't save its record")),
+        "{:?}",
+        apps.setup
+    );
+    assert!(!fake.calls().iter().any(|c| c.starts_with("deploy")), "{:?}", fake.calls());
+    assert!(apps.keeps_code("acme"));
+
+    // Once the folder can be written, Try again installs the App GitHub already made.
+    let again = install(Fake::new(&dir));
+    apps.start_setup("acme".into(), host("devbox"));
+    settle(&mut apps, finished);
+    assert!(matches!(step(&apps), Some(Step::Done { .. })), "{:?}", apps.setup);
+    assert_eq!(
+        again.calls(),
+        ["stage devbox", &format!("deploy devbox acme {CODE}")]
+    );
+}
+
+#[test]
+fn an_app_slice_couldnt_list_is_found_again_after_a_restart() {
+    for unfinished in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        // The list can't be replaced: a folder stands in its place.
+        std::fs::create_dir(dir.path().join(FILE)).unwrap();
+        install(Fake {
+            deploy_error: unfinished.then(|| InstallFailed {
+                unsure: false,
+                code_spent: true,
+                app: Some((app(), 77)),
+                key_saved: true,
+                ..lost()
+            }),
+            ..Fake::new(&dir)
+        });
+        let mut apps = MergeApps::default();
+        apps.start_setup("acme".into(), host("devbox"));
+        settle(&mut apps, finished);
+        assert!(
+            matches!(step(&apps), Some(Step::Failed(e)) if e.contains("couldn't remember it")),
+            "{:?}",
+            apps.setup
+        );
+        // Another owner's failed setup rewrites the records, and keeps acme's.
+        install(Fake {
+            stage_error: Some("Slice lost the connection to devbox.".into()),
+            ..Fake::new(&dir)
+        });
+        apps.start_setup("beta".into(), host("devbox"));
+        settle(&mut apps, finished);
+
+        std::fs::remove_dir(dir.path().join(FILE)).unwrap();
+        let mut apps = MergeApps::load_from(dir.path());
+        let found = install(Fake {
+            apps: Mutex::new(vec![Ok(vec![made_by_the_code("slice-merge-acme", 77)])]),
+            ..Fake::new(&dir)
+        });
+        apps.start_setup("acme".into(), host("devbox"));
+        settle(&mut apps, finished);
+        assert!(matches!(step(&apps), Some(Step::Done { .. })), "{:?}", apps.setup);
+        assert!(!found.calls().iter().any(|c| c.starts_with("create")), "{:?}", found.calls());
+        assert_eq!(stored(&dir).len(), 1);
+    }
+}

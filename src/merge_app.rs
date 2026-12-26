@@ -759,7 +759,8 @@ impl MergeApps {
                 Ok(progress) => progress,
                 Err(TryRecvError::Empty) => return changed,
                 Err(TryRecvError::Disconnected) => {
-                    Progress::Done(Outcome::Failed(STOPPED.into(), None))
+                    let kept = recorded(&work.owner);
+                    Progress::Done(Outcome::Failed(STOPPED.into(), kept))
                 }
             };
             changed = true;
@@ -808,7 +809,6 @@ impl MergeApps {
                     // Remembered even when the setup was dismissed meanwhile: the App exists. Without its key it can
                     // never run, so it doesn't replace the App that serves the owner now.
                     self.work.setup = None;
-                    self.save_unsure();
                     let step = match self.remember(set_up.clone(), key_saved) {
                         Ok(()) => {
                             // Its row needs a status for Finish install (or Remove) once the step closes.
@@ -829,7 +829,6 @@ impl MergeApps {
                     // Remembered even when the setup was dismissed meanwhile: the App runs on the server.
                     let (set_up, status) = *done;
                     self.work.setup = None;
-                    self.save_unsure();
                     self.status.insert(
                         set_up.app.clone(),
                         Reading::Read {
@@ -855,9 +854,11 @@ impl MergeApps {
 
     /// Adds `set_up` to the list and saves it. The same App set up again takes its old entry's place. With
     /// `replaces`, another App still serving the same owner stays listed as replaced by it ([`SetUp::replaced_by`]):
-    /// it keeps running on its server until it is removed there.
+    /// it keeps running on its server until it is removed there. The install's record goes only once the list is
+    /// saved: until then it's all a restarted Slice has to find the App by.
     fn remember(&mut self, set_up: SetUp, replaces: bool) -> Result<(), String> {
         let host = set_up.host.as_str().to_string();
+        let owner = set_up.owner.clone();
         self.list.retain(|a| a.app != set_up.app);
         for old in &mut self.list {
             if replaces
@@ -868,9 +869,16 @@ impl MergeApps {
             }
         }
         self.list.push(set_up);
-        self.save().map_err(|why| {
-            format!("The merge App runs on {host}, but Slice couldn't remember it: {why}.")
-        })
+        if let Err(why) = self.save() {
+            if let Some(kept) = recorded(&owner) {
+                self.work.kept.insert(owner_key(&owner), kept);
+            }
+            return Err(format!(
+                "The merge App runs on {host}, but Slice couldn't remember it: {why}."
+            ));
+        }
+        self.save_unsure();
+        Ok(())
     }
 
     /// Writes the list to `merge-apps.json`, first moving an unreadable one aside. The error is a clause.
@@ -897,8 +905,18 @@ impl MergeApps {
             return;
         };
         let unsure = (self.work.kept.values()).filter_map(|k| k.unsure.clone());
-        write_unsure(&dir, unsure.collect());
+        let _ = write_unsure(&dir, unsure.collect());
     }
+}
+
+/// `owner`'s install in `merge-app-unsure.json`, to check before their next setup.
+fn recorded(owner: &str) -> Option<Kept> {
+    let dir = calls::get()?.dir()?;
+    let unsure = (read_unsure(&dir).into_iter()).find(|u| owner_key(&u.owner) == owner_key(owner));
+    unsure.map(|unsure| Kept {
+        code: None,
+        unsure: Some(unsure),
+    })
 }
 
 /// The unsure checks in `dir`'s `merge-app-unsure.json`; none when it's missing or unreadable.
@@ -909,27 +927,25 @@ fn read_unsure(dir: &Path) -> Vec<Unsure> {
         .unwrap_or_default()
 }
 
-/// Makes `unsure` the whole of `dir`'s `merge-app-unsure.json`; none removes the file. Best effort.
-fn write_unsure(dir: &Path, mut unsure: Vec<Unsure>) {
+/// Makes `unsure` the whole of `dir`'s `merge-app-unsure.json`; none removes the file.
+fn write_unsure(dir: &Path, mut unsure: Vec<Unsure>) -> std::io::Result<()> {
     let path = dir.join(UNSURE_FILE);
     if unsure.is_empty() {
-        let _ = std::fs::remove_file(path);
-        return;
+        return std::fs::remove_file(path);
     }
     unsure.sort_by(|a, b| a.owner.cmp(&b.owner));
-    if let Ok(json) = serde_json::to_vec_pretty(&unsure) {
-        let _ = crate::private_file::write(&path, &json);
-    }
+    crate::private_file::write(&path, &serde_json::to_vec_pretty(&unsure)?)
 }
 
 /// Adds the install about to start to `dir`'s `merge-app-unsure.json`, in place of its owner's earlier one, so Slice
 /// closing before the answer doesn't lose the App it makes. The setup's own thread writes it, before the server gets
 /// the code; nothing else writes the file while a setup runs.
-fn record_install(dir: &Path, install: &Unsure) {
+fn record_install(dir: Option<&Path>, install: &Unsure) -> Result<(), String> {
+    let dir = dir.ok_or("there's no config folder")?;
     let mut unsure = read_unsure(dir);
     unsure.retain(|u| owner_key(&u.owner) != owner_key(&install.owner));
     unsure.push(install.clone());
-    write_unsure(dir, unsure);
+    write_unsure(dir, unsure).map_err(|e| e.to_string())
 }
 
 /// Where an unreadable `merge-apps.json` is kept, in the same folder.
@@ -1043,15 +1059,22 @@ fn set_up(
     if cancel.load(Ordering::SeqCst) {
         return failed(CANCELLED.into());
     }
-    let _ = tx.send(Progress::Deploying);
     let unsure = Unsure {
         owner: grant.owner.clone(),
         host: host.clone(),
         fingerprint: slice_core::fingerprint::code_fingerprint(grant.code.expose()),
     };
-    if let Some(dir) = calls.dir() {
-        record_install(&dir, &unsure);
+    if let Err(why) = record_install(calls.dir().as_deref(), &unsure) {
+        // Without the record, or the list it stands in for, Slice could lose the App: GitHub's code isn't used yet.
+        return Outcome::Failed(
+            format!("Slice couldn't save its record of this install in its config folder, so it didn't start it: {why}."),
+            Some(Kept {
+                code: Some((grant, expires)),
+                unsure: None,
+            }),
+        );
     }
+    let _ = tx.send(Progress::Deploying);
     match calls.install(host, &staged, &grant) {
         Ok(status) => Outcome::Installed(Box::new((
             SetUp {

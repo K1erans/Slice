@@ -211,7 +211,7 @@ impl Poller {
             github,
             apps,
             bot_login: info.bot_login,
-            reader: Reader::new(),
+            reader: Reader::of_app(config.app_id),
             jev,
             wake,
             _sender: sender,
@@ -475,14 +475,11 @@ impl Poller {
                 .see(repo, pr.number, &pr.snapshot.head, crate::now());
             pr.snapshot.head_since = pr.snapshot.head_since.max(Some(seen));
             let base_key = (repo.to_string(), pr.snapshot.base.clone());
-            if pr.own_check.is_some() {
-                if pr.own_check_required {
-                    self.own_required.insert(base_key.clone());
-                } else {
-                    self.own_required.remove(&base_key);
-                }
-            } else if pr.own_check_required {
+            // Only a run that doesn't pass yet proves the branch stopped requiring it: rulesets aren't read otherwise.
+            if pr.own_check_required {
                 self.own_required.insert(base_key.clone());
+            } else if pr.own_check.as_ref().is_some_and(|c| !c.passing()) {
+                self.own_required.remove(&base_key);
             }
             let own_required =
                 pr.own_check_required || (pr.own_check.is_none() && self.own_required.contains(&base_key));
@@ -723,7 +720,7 @@ impl Judging<'_> {
         // posts a passing conclusion: judge without that self-block first so a Ready or Waiting PR doesn't show
         // "Blocked: GitHub's branch protection isn't satisfied" for a poll, then confirm GitHub's real mergeability.
         let own_blocks = self.own_required
-            && !own_passing(self.own_check.as_ref())
+            && !self.own_check.as_ref().is_some_and(OwnCheck::passing)
             && snap.mergeable == Mergeable::Blocked
             && !matches!(
                 snap.review_decision,
@@ -1112,18 +1109,6 @@ fn record(
         );
         *last = Some(message);
     }
-}
-
-/// Whether the App's own `Slice merge` check run already has a passing conclusion on GitHub (`success`, `neutral` or
-/// `skipped`), so it cannot be why GitHub reports `mergeable_state == "blocked"`.
-fn own_passing(own: Option<&OwnCheck>) -> bool {
-    own.is_some_and(|c| {
-        c.status == "completed"
-            && matches!(
-                c.conclusion.as_deref(),
-                Some("success" | "neutral" | "skipped")
-            )
-    })
 }
 
 /// Why `decision`, judged right before the merge, doesn't merge under `rule` any more: the line that makes `rule` not

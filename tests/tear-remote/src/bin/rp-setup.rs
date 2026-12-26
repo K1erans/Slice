@@ -1,7 +1,7 @@
 //! The real merge App setup (`src/merge_app.rs`, unchanged) against scripted servers and a scripted GitHub.
 //!
 //! Setups for two owners on two servers lose their answer before or after the server installed the App, or fail with
-//! the code unspent. Slice restarts, or closes while the server installs. Servers go away and come back. After any of
+//! the code unspent, or Slice can't write its config folder, before or after the install. Slice restarts, or closes while the server installs. Servers go away and come back. After any of
 //! that, setting up on a server that answers has to work, at worst through Set up anyway, and must leave no App of
 //! this Slice on a server without listing it, except one Set up anyway was told about. GitHub's code never reaches
 //! the disk.
@@ -105,6 +105,9 @@ enum How {
     LostAfter,
     LostBefore,
     Unspent,
+    /// Slice's config folder can't be written: all along, or from the moment the server installed.
+    NoDisk,
+    NoDiskAfter,
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 enum Act {
@@ -210,6 +213,9 @@ impl Calls for Rig {
                     code_fingerprint: Some(slice_core::fingerprint::code_fingerprint(&code)),
                 },
             ));
+        if how == How::NoDiskAfter {
+            writable(&self.dir, false);
+        }
         if how == How::LostAfter {
             *self.how.lock().unwrap() = How::Fine;
             self.blips.lock().unwrap().push(h.as_str().into());
@@ -272,6 +278,11 @@ impl Calls for Rig {
     fn dir(&self) -> Option<PathBuf> {
         Some(self.dir.clone())
     }
+}
+fn writable(dir: &std::path::Path, yes: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if yes { 0o700 } else { 0o500 };
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 struct App {
     rig: Arc<Rig>,
@@ -360,7 +371,10 @@ impl Host for Slice {
         calls::install(a.rig.clone());
         match act {
             Act::Trouble { owner, host, how } => {
-                let _ = a.run(owner, host, how)?;
+                writable(&a.rig.dir, how != How::NoDisk);
+                let ran = a.run(owner, host, how);
+                writable(&a.rig.dir, true);
+                let _ = ran?;
             }
             Act::SetUp { owner, host } => {
                 if ctx.bug.as_deref() == Some("forget-unsure") {
@@ -472,7 +486,13 @@ impl Test for T {
             for owner in 0..2 {
                 c.push(Choice::exact(Act::SetUp { owner, host }));
                 c.push(Choice::exact(Act::Quit { owner, host }));
-                for how in [How::LostAfter, How::LostBefore, How::Unspent] {
+                for how in [
+                    How::LostAfter,
+                    How::LostBefore,
+                    How::Unspent,
+                    How::NoDisk,
+                    How::NoDiskAfter,
+                ] {
                     c.push(Choice::exact(Act::Trouble { owner, host, how }));
                 }
             }

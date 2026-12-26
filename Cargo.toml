@@ -6,7 +6,7 @@ description = "A git desktop client"
 license = "MIT"
 
 [workspace]
-members = ["crates/slice-core", "crates/slice-app-kit", "crates/slice-server", "crates/slice-merge"]
+members = ["crates/slice-core", "crates/slice-app-kit", "crates/slice-server", "crates/slice-merge", "crates/slice-api"]
 default-members = [".", "crates/slice-core"]
 
 [dependencies]
@@ -26,6 +26,9 @@ embedded-server = []
 # macos-aarch64) into `slice`, so Settings can set it up and upgrade it on a server. Only the Mac
 # release build turns it on; without it Slice looks for slice-merge on disk.
 embedded-merge-app = []
+# Builds the API Bot App from target/api-app/<platform>/slice-api (linux-x86_64, linux-aarch64,
+# macos-aarch64) into `slice`, so Settings can set it up and upgrade it on a server.
+embedded-api-app = []
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tempfile = "3"

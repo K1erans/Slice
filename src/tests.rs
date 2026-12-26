@@ -214,9 +214,43 @@ fn api_bot_opens_in_every_layout_at_minimum_size() {
         rt.click("sidebar/api-bot");
         run(&mut rt, 0.1);
         assert_eq!(rt.state.route, Route::ApiBot);
-        assert!(rt.find("api-bot/empty").is_some());
+        assert!(rt.find("api-bot/list-pane").is_some());
+        assert!(rt.find("api-bot/detail").is_some());
         rt.click("sidebar/changes");
         assert_eq!(rt.state.route, Route::Changes);
+    }
+}
+
+#[test]
+fn api_bot_tabs_and_settings_render_and_fit_at_minimum_size() {
+    let mut rt = app();
+    rt.set_viewport((960.0, 600.0), 1.0);
+    let scenes: [(&str, fn(&mut crate::state::State)); 7] = [
+        ("api-bot", crate::views::api_bot::scene),
+        ("api-bot-apis", crate::views::api_bot::scene_apis),
+        ("api-bot-org", crate::views::api_bot::scene_org),
+        ("api-bot-prose", crate::views::api_bot::scene_prose),
+        ("api-bot-empty", crate::views::api_bot::scene_empty),
+        ("api-bot-editor", crate::views::api_bot::scene_editor),
+        ("settings-api-app", crate::views::settings::api_app::scene),
+    ];
+    for (name, scene) in scenes {
+        for layout in crate::state::Layout::ALL {
+            rt.update(|s, _| {
+                s.settings.layout = layout;
+                scene(s);
+            });
+            run(&mut rt, 0.1);
+            for el in rt.elements() {
+                let right = el.rect[0] + el.rect[2];
+                assert!(
+                    right <= 961.0,
+                    "scene `{name}` in layout `{}` overflowed right edge: {:?} right={right}",
+                    layout.id(),
+                    el.key,
+                );
+            }
+        }
     }
 }
 

@@ -55,6 +55,7 @@ pub enum SettingsTab {
     GuidedReview,
     Connectors,
     MergeApp,
+    ApiApp,
     Appearance,
     Shortcuts,
     #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -490,6 +491,10 @@ pub struct State {
     pub merge: Option<MergeInProgress>,
     /// The merge Apps this Slice set up, their status, logs and Set up merge App.
     pub merge_apps: crate::merge_app::MergeApps,
+    /// The API Bot Apps (`slice-api`) this Slice set up, preserved across repository switches.
+    pub api_apps: crate::api_app::ApiApps,
+    /// The open repository's API Bot state (Route::ApiBot).
+    pub api_bot: crate::api_bot::ApiBot,
     pub settings: Settings,
     /// The reviewer's connectors, their send log, and a send in progress.
     pub connectors: crate::connectors::Connectors,
@@ -508,6 +513,7 @@ pub struct State {
     pub stashes_ui: views::stashes::StashesUi,
     pub tags_ui: views::tags::TagsUi,
     pub autowiki_ui: views::autowiki::AutoWikiUi,
+    pub api_bot_ui: views::api_bot::ApiBotUi,
     pub conflicts_ui: views::conflicts::ConflictsUi,
     pub settings_ui: views::settings::SettingsUi,
     pub add_repo_ui: views::add_repo::AddRepoUi,
@@ -547,6 +553,8 @@ impl State {
             autowiki: crate::autowiki::Wiki::in_memory(crate::mock_autowiki::pages(crate::autowiki::now())),
             merge: None,
             merge_apps: crate::merge_app::MergeApps::load(),
+            api_apps: crate::api_app::ApiApps::load(),
+            api_bot: crate::api_bot::ApiBot::demo(),
             settings: {
                 // Themes and user preferences are real settings from disk.
                 let mut st = crate::mock::settings();
@@ -572,6 +580,7 @@ impl State {
             stashes_ui: Default::default(),
             tags_ui: Default::default(),
             autowiki_ui: Default::default(),
+            api_bot_ui: Default::default(),
             conflicts_ui: Default::default(),
             settings_ui: Default::default(),
             add_repo_ui: Default::default(),
@@ -750,6 +759,8 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= views::add_repo::poll(s, now, tx);
     changed |= views::settings::poll(s, now, tx);
     changed |= crate::merge_app::poll(s, now, tx);
+    changed |= crate::api_app::poll(s, now, tx);
+    changed |= crate::api_bot::poll(s, now, tx);
     if let Some((op, due)) = s.op.clone() {
         if now >= due {
             s.op = None;

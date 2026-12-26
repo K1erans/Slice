@@ -417,9 +417,9 @@ impl Github {
     }
 }
 
-/// An HTTP agent with Slice's TLS setup: rustls on ring, webpki roots, no redirects, HTTP errors as replies,
-/// `user_agent` as its `User-Agent`, and `timeout` for each whole request.
-pub fn agent(user_agent: &str, timeout: Duration) -> ureq::Agent {
+/// HTTP agent configuration with Slice's TLS setup: rustls on ring, webpki roots, no redirects, HTTP errors as
+/// replies, `user_agent` as its `User-Agent`, and `timeout` for each whole request.
+pub fn agent_config(user_agent: &str, timeout: Duration) -> ureq::config::Config {
     // ring, not aws-lc: it builds for static musl without cmake, and it is the crate the JWT and webhook
     // signatures already use. rustls deprecates its ring provider only for lacking post-quantum key exchange.
     #[allow(deprecated)]
@@ -436,7 +436,12 @@ pub fn agent(user_agent: &str, timeout: Duration) -> ureq::Agent {
                 .build(),
         )
         .build()
-        .into()
+}
+
+/// An HTTP agent with Slice's TLS setup: rustls on ring, webpki roots, no redirects, HTTP errors as replies,
+/// `user_agent` as its `User-Agent`, and `timeout` for each whole request.
+pub fn agent(user_agent: &str, timeout: Duration) -> ureq::Agent {
+    agent_config(user_agent, timeout).into()
 }
 
 /// GitHub's timestamps (`2026-12-19T02:15:11Z`, RFC 3339 with an optional fraction and offset) in Unix seconds.

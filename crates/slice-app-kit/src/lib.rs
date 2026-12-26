@@ -12,6 +12,7 @@
 //! - `testing` (feature `testing`): local fake GitHub server and throwaway RSA key for tests.
 
 pub mod auth;
+pub mod cli;
 pub mod fs;
 pub mod github;
 pub mod install;

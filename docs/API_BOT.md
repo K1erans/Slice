@@ -1,6 +1,6 @@
 # API Bot spec
 
-**Status: draft — ready for review.**
+**Status: v1 implemented** (`slice-core::api_bot`, `crates/slice-app-kit`, `crates/slice-api`, desktop `src/api_bot/`, `src/views/api_bot/`, and **Settings → API Bot App**).
 
 API Bot is **Dependabot for external APIs**. A team registers the external and internal APIs a repository (or organization) depends on. A small self-hosted App polls those APIs around the clock for breaking changes, deprecations, sunset dates, and SDK shifts; Slice maps each detected change to the exact lines of your code that use it, shows the blast radius across your organization, and lets you triage alerts, file GitHub issues, or hand a migration brief to a coding tool.
 

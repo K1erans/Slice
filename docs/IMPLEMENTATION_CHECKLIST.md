@@ -57,7 +57,7 @@ The [existing queue and rule editor](../src/views/pull_requests/auto_merge.rs) a
 ## 4. Repository tools and settings
 
 - [ ] Persist AutoWiki pages, revisions and drafts per repository. Verify edit, search, restore and restart without mixing repositories.
-- [ ] Define API Bot’s first job, inputs and permissions before replacing the [placeholder](../src/views/api_bot.rs).
+- [x] Define and ship API Bot v1 ([spec](API_BOT.md), [plan](API_BOT_PLAN.md)): `.github/slice-apis.yml` + org registry inheritance, `crates/slice-api` least-privilege 24/7 server App on `crates/slice-app-kit`, quote-verified AI prose extraction, hybrid `file:line` impact mapping, and the three-pane [API Bot view](../src/views/api_bot.rs) + **Settings → API Bot App**.
 - [ ] Save the clone folder, default branch, diff font size, whitespace preference and guided-review settings across restarts.
 - [ ] Wire review settings to the selected provider. Honour model, effort, standing instructions, test placement and generated-file folding where supported.
 - [ ] Implement opt-in background fetch with a visible last result and offline retry. Keep manual fetch available.

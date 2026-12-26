@@ -1,6 +1,8 @@
 //! Remote repositories: a repository on another machine, reached over the user's own `ssh`.
 //! Each host gets one long-lived ssh process running the host's Slice server
 //! (`slice_core::protocol`), which Slice installs there itself.
+pub mod api_app;
+mod app_ssh;
 mod connection;
 mod conversation;
 pub mod merge_app;

@@ -8,6 +8,7 @@
 //! `settings/theme.rs`.
 
 mod account;
+pub(crate) mod api_app;
 mod connectors;
 mod git;
 mod guide;
@@ -56,6 +57,8 @@ pub struct SettingsUi {
     pub connectors: connectors::ConnectorsUi,
     /// Merge App: the Set up form's owner and server fields.
     pub merge_app: merge_app::MergeAppUi,
+    /// API Bot App: the Set up and server secrets fields.
+    pub api_app: api_app::ApiAppUi,
     /// The theme colour selected for the picker (a `theme::ROLES` key), and its colour.
     pub color: Option<(&'static str, rune_kit::Hsv)>,
     /// The colour group tab shown (index into `theme::RoleGroup::ALL`).
@@ -70,6 +73,7 @@ const TABS: &[(SettingsTab, &str, &Icon)] = &[
     (SettingsTab::GuidedReview, "Guided review", &icons::SPARKLES),
     (SettingsTab::Connectors, "Connectors", &icons::SEND),
     (SettingsTab::MergeApp, "Merge App", &icons::GIT_MERGE),
+    (SettingsTab::ApiApp, "API Bot App", &icons::BOT),
     (SettingsTab::Appearance, "Appearance", &icons::PALETTE),
     (SettingsTab::Shortcuts, "Shortcuts", &icons::KEYBOARD),
     #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -83,6 +87,7 @@ fn tab_slug(t: SettingsTab) -> &'static str {
         SettingsTab::GuidedReview => "guide",
         SettingsTab::Connectors => "connectors",
         SettingsTab::MergeApp => "merge-app",
+        SettingsTab::ApiApp => "api-app",
         SettingsTab::Appearance => "appearance",
         SettingsTab::Shortcuts => "shortcuts",
         #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -100,6 +105,9 @@ pub fn open(s: &mut State, tab: SettingsTab) {
         s.settings_ui.back = Some(s.route.clone());
     }
     sync_edits(s);
+    if tab == SettingsTab::ApiApp {
+        api_app::prefill(s);
+    }
     s.route = Route::Settings(tab);
 }
 
@@ -107,6 +115,9 @@ fn switch_tab(s: &mut State, tab: SettingsTab) {
     flush(s);
     s.settings_ui.open_select = None;
     sync_edits(s);
+    if tab == SettingsTab::ApiApp {
+        api_app::prefill(s);
+    }
     s.route = Route::Settings(tab);
 }
 
@@ -174,6 +185,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         SettingsTab::GuidedReview => guide::view(s, k, layer),
         SettingsTab::Connectors => connectors::view(s, k),
         SettingsTab::MergeApp => merge_app::view(s, k, layer),
+        SettingsTab::ApiApp => api_app::view(s, k),
         SettingsTab::Appearance => appearance(s, k),
         SettingsTab::Shortcuts => shortcuts(s,k),
         #[cfg(any(target_os = "macos", all(test, unix)))]

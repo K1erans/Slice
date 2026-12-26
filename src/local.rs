@@ -324,10 +324,12 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             let repos = std::mem::take(&mut s.repos);
             let accounts = std::mem::take(&mut s.accounts);
             let merge_apps = std::mem::take(&mut s.merge_apps);
+            let api_apps = std::mem::take(&mut s.api_apps);
             let connectors = take_connectors(s);
             *s = *demo;
             s.accounts = accounts;
             s.merge_apps = merge_apps;
+            s.api_apps = api_apps;
             s.connectors = connectors;
             s.settings = settings;
             s.repos = repos;
@@ -391,8 +393,9 @@ fn activate(s: &mut State, location: Location, tx: &mut Tx) {
     let mut local = std::mem::take(&mut s.local);
     let mut fresh = State::new();
     fresh.accounts = std::mem::take(&mut s.accounts);
-    // The merge Apps belong to this Slice, not the repository: a setup, upgrade or removal in progress carries on.
+    // The merge Apps & API Bot Apps belong to this Slice, not the repository.
     fresh.merge_apps = std::mem::take(&mut s.merge_apps);
+    fresh.api_apps = std::mem::take(&mut s.api_apps);
     fresh.connectors = take_connectors(s);
     fresh.settings = s.settings.clone();
     fresh.diff_mode = s.diff_mode;
@@ -415,6 +418,15 @@ fn activate(s: &mut State, location: Location, tx: &mut Tx) {
     } else {
         fresh.autowiki = Wiki::open(local.config.as_deref().map(|config| Store::new(config, &location)));
     }
+    let repo_slug = crate::api_bot::github_repo(&fresh).unwrap_or_default();
+    fresh.api_bot = crate::api_bot::ApiBot::open(
+        local
+            .config
+            .as_deref()
+            .map(|config| crate::api_bot::store::Store::new(config, &location)),
+        repo_slug,
+    );
+    fresh.api_bot.load_github_manifests();
     views::autowiki::drafts::resume(&mut fresh);
     let mut save_error = None;
     if let Some(dir) = crate::theme::store::config_dir() {

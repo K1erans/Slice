@@ -6,6 +6,7 @@
 //! view — keeping 69-file / 23,000-line commits and PRs at ~1,000 mounted nodes (< 10 ms/frame).
 
 use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use rune::{Cursor, El, GrowthSpec, Tx, col, el, row, spacer, text};
@@ -117,9 +118,13 @@ pub fn stream(
     let mut file_data = Vec::with_capacity(files.len());
     let mut items = Vec::with_capacity(files.len() * 8);
     let mut file_ids = Vec::with_capacity(files.len());
+    let mut revealed_hasher = std::collections::hash_map::DefaultHasher::new();
 
     for (fi, f) in files.into_iter().enumerate() {
         let parsed = model::parsed(f.diff);
+        let rev = revealed(s, parsed.id);
+        parsed.id.hash(&mut revealed_hasher);
+        rev.hash(&mut revealed_hasher);
         file_ids.push((parsed.id, f.open, f.comments.is_some()));
         let empty_text = if let Some(note) = f.empty_note {
             note
@@ -158,7 +163,7 @@ pub fn stream(
                     fi,
                     &f.body_key,
                     &parsed,
-                    revealed(s, parsed.id),
+                    rev,
                     mode,
                     lh,
                     composer_anchor,
@@ -195,7 +200,7 @@ pub fn stream(
         crate::theme::generation(),
         super::display_key(),
         s.is_local(),
-        s.diff_ui.revealed.len(),
+        revealed_hasher.finish(),
         s.diff_ui.drag.as_ref().map(|d| (d.scope.clone(), d.side == Side::Additions, d.range())),
         version_extra,
     );

@@ -389,3 +389,211 @@ fn big_diff_responds_under_400ms() {
         stash.close_settle_total_ms,
     );
 }
+
+fn synthetic_500_commits(big_sha: &str, big_files: &[FileDiff]) -> Vec<Commit> {
+    let big_stats: Vec<crate::state::FileStat> = big_files
+        .iter()
+        .map(|f| crate::state::FileStat {
+            path: f.path.clone(),
+            additions: f.additions(),
+            deletions: f.deletions(),
+        })
+        .collect();
+    let mut commits = Vec::with_capacity(500);
+    for i in 0..500 {
+        let sha = if i == 0 {
+            big_sha.to_owned()
+        } else {
+            format!("{:040x}", i + 0x1000)
+        };
+        let pr_suffix = if i % 3 == 0 { format!(" (#{})", 100 + i) } else { String::new() };
+        let tags = if i % 40 == 0 { vec![format!("build-{}", 260 - i / 40)] } else { Vec::new() };
+        let stats = if i == 0 {
+            big_stats.clone()
+        } else {
+            (0..(i % 12 + 1))
+                .map(|j| crate::state::FileStat {
+                    path: format!("crates/slice-core/src/module_{}/{}.rs", i % 15, j),
+                    additions: (i * 7 + j * 13) % 120 + 1,
+                    deletions: (i * 3 + j * 5) % 45,
+                })
+                .collect()
+        };
+        commits.push(Commit {
+            sha,
+            summary: format!("Improve subsystem {} and reconcile diff stream state{pr_suffix}", i),
+            description: format!("Detailed commit body line for commit {i} touching multiple modules.\n\nSecond paragraph."),
+            author: if i % 2 == 0 { "Kieran Kearney".into() } else { "Alex Rivera".into() },
+            author_initials: if i % 2 == 0 { "KK".into() } else { "AR".into() },
+            age: format!("{} hours ago", i + 1),
+            unpushed: i < 2,
+            tags,
+            files: if i == 0 { big_files.to_vec() } else { Vec::new() },
+            stats: Some(stats),
+        });
+    }
+    commits
+}
+
+#[test]
+fn history_500_commits_responds_fast() {
+    crate::views::diff::model::clear_cache_with_reason("bench_hist500_start");
+    let (sha, mut files) = load_big_patch();
+    // Scale up to 184 files (matching large real-world merge commits like ce96802).
+    while files.len() < 184 {
+        let idx = files.len();
+        files.push(FileDiff::new(
+            &format!("crates/slice-core/src/extra/file_{idx:03}.rs"),
+            "@@ -1,3 +1,5 @@\n fn a() {}\n+fn b() {}\n+fn c() {}\n fn d() {}\n",
+        ));
+    }
+    let commits = synthetic_500_commits(&sha, &files);
+
+    let mut rt = App::new(crate::spec()).headless_runtime((1440.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.state.commits = commits;
+    rt.state.route = Route::Changes;
+    settle_timed(&mut rt, 5);
+
+    // 1. Navigate to History (500 commits initial mount).
+    rt.update(|s, tx| {
+        tx.instant();
+        s.route = Route::History;
+    });
+    let (_, mount_ms) = time_frame(&mut rt, 1.0 / 60.0);
+    let list_elements = rt.elements().len();
+
+    // 2. Scroll the 500-commit list (20 frames).
+    let mut scroll_times = Vec::with_capacity(20);
+    for _ in 0..20 {
+        rt.wheel(720.0, 480.0, -360.0);
+        let (_, ms) = time_frame(&mut rt, 1.0 / 60.0);
+        scroll_times.push(ms);
+    }
+    scroll_times.sort_by(|a, b| a.total_cmp(b));
+    let scroll_p50 = scroll_times[scroll_times.len() / 2];
+    let scroll_max = *scroll_times.last().unwrap_or(&0.0);
+
+    // 3. Open the 184-file commit, then scroll a few frames so Rune's 2-commit stale Parley
+    //    text grace window elapses (matching reading a commit before pressing Back/Esc).
+    let open_sha = sha.clone();
+    rt.update(move |s, tx| {
+        tx.instant();
+        s.history_ui.selected = Some(open_sha.clone());
+        s.history_ui.open = Some(open_sha);
+    });
+    let (_, open_ms_1) = time_frame(&mut rt, 1.0 / 60.0);
+    let (_, open_ms_2) = time_frame(&mut rt, 1.0 / 60.0);
+    let detail_elements = rt.elements().len();
+    for _ in 0..5 {
+        rt.wheel(800.0, 480.0, -360.0);
+        time_frame(&mut rt, 1.0 / 60.0);
+    }
+
+    // 4. Close back to the 500-commit History list.
+    rt.click("history/back");
+    let (close_frames, close_first_ms, close_max_ms, close_total_ms) = settle_timed(&mut rt, 20);
+    let list_elements_after_close = rt.elements().len();
+
+    eprintln!("\n=== Benchmark: History 500 commits + 184-file detail ===");
+    eprintln!("  list initial mount       : {:>7.1} ms  (mounted elements: {})", mount_ms, list_elements);
+    eprintln!("  list scroll (20 frames)  : p50 {:>6.1} ms | max {:>7.1} ms", scroll_p50, scroll_max);
+    eprintln!("  open 184-file commit     : {:>7.1} ms  (mounted elements: {})", open_ms_1 + open_ms_2, detail_elements);
+    eprintln!(
+        "  close -> 500-commit list : first {:>6.1} ms | max {:>6.1} ms | settle {:>6.1} ms ({} frames, elements: {})",
+        close_first_ms, close_max_ms, close_total_ms, close_frames, list_elements_after_close
+    );
+
+    assert!(list_elements < 1_500, "History list not virtualized: {} elements", list_elements);
+    assert!(detail_elements < 1_500, "History detail (184 files) not virtualized: {} elements", detail_elements);
+    assert!(list_elements_after_close < 1_500, "History list after close not virtualized: {} elements", list_elements_after_close);
+    assert!(mount_ms < 100.0, "History 500-commit initial mount exceeded budget: {:.1}ms", mount_ms);
+    assert!(close_first_ms < 100.0, "History close -> 500-commit list exceeded budget: {:.1}ms", close_first_ms);
+}
+
+#[test]
+fn large_branch_list_and_pr_file_list_are_virtualized() {
+    // 1. 250 branches in Branches view.
+    let mut rt = bench_runtime();
+    let branches: Vec<crate::state::Branch> = (0..250)
+        .map(|i| crate::state::Branch {
+            name: if i == 0 {
+                "main".into()
+            } else {
+                format!("feat/subsystem-{:03}/branch-work", i)
+            },
+            ahead: i % 4,
+            behind: i % 3,
+            published: i % 2 == 0,
+            last_commit_summary: format!("Commit on branch {i}"),
+            last_commit_age: format!("{} hours ago", i + 1),
+            author: "Kieran Kearney".into(),
+            pull_request: None,
+        })
+        .collect();
+    rt.update(move |s, tx| {
+        tx.instant();
+        s.branches = branches;
+        s.current_branch = 0;
+        s.route = Route::Branch(0);
+    });
+    let (_, branch_mount_ms) = time_frame(&mut rt, 1.0 / 60.0);
+    let branch_rows_mounted = rt
+        .elements()
+        .iter()
+        .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("branch/row/")))
+        .count();
+    let branch_total_elements = rt.elements().len();
+
+    // Verify End key reaches branch #249 across the virtualized list.
+    rt.update(|_, tx| tx.focus("branch/row/0", false));
+    time_frame(&mut rt, 1.0 / 60.0);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::End,
+        mods: rune::Mods::default(),
+    });
+    settle_timed(&mut rt, 8);
+    assert_eq!(rt.state.route, Route::Branch(249), "End key reaches last branch");
+
+    // 2. 184 files in Pull Requests -> Files sidebar.
+    let (_, mut files) = load_big_patch();
+    while files.len() < 184 {
+        let idx = files.len();
+        files.push(FileDiff::new(
+            &format!("crates/slice-core/src/dir_{:02}/file_{idx:03}.rs", idx / 10),
+            "@@ -1,2 +1,3 @@\n fn a() {}\n+fn b() {}\n fn c() {}\n",
+        ));
+    }
+    let pr_num = rt.state.pull_requests[0].number;
+    rt.update(move |s, tx| {
+        tx.instant();
+        s.pull_requests[0].files = files;
+        s.selected_pr = Some(pr_num);
+        s.route = Route::PullRequests(PrFilter::All);
+        s.prs_ui.tab = PrTab::Files;
+    });
+    let (_, pr_open_1) = time_frame(&mut rt, 1.0 / 60.0);
+    let (_, pr_open_2) = time_frame(&mut rt, 1.0 / 60.0);
+    let pr_path_rows = rt
+        .elements()
+        .iter()
+        .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("prs/path/")))
+        .count();
+    let pr_total_elements = rt.elements().len();
+
+    eprintln!("\n=== Benchmark: Virtualized sidebars (250 branches / 184-file PR) ===");
+    eprintln!(
+        "  Branches (250)           : {:>7.1} ms  (mounted rows: {}, total elements: {})",
+        branch_mount_ms, branch_rows_mounted, branch_total_elements
+    );
+    eprintln!(
+        "  PR Files (184 files)     : {:>7.1} ms  (mounted file rows: {}, total elements: {})",
+        pr_open_1 + pr_open_2,
+        pr_path_rows,
+        pr_total_elements
+    );
+
+    assert!(branch_rows_mounted < 80, "Branches list not virtualized: {} rows", branch_rows_mounted);
+    assert!(pr_path_rows < 80, "PR file list not virtualized: {} rows", pr_path_rows);
+    assert!(branch_mount_ms < 100.0, "250-branch mount exceeded budget: {:.1}ms", branch_mount_ms);
+}

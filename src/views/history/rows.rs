@@ -4,15 +4,18 @@
 
 use std::hash::Hash;
 
-use rune::{El, col, row, text};
+use rune::{El, KeyEvent, col, row, text};
 use rune_kit::Kit;
 
-use super::{open, row_key};
+use super::{on_row_key, open, row_key};
 use crate::icons;
 use crate::state::*;
 use crate::theme::{colors, size, ty};
 use crate::ui;
 use crate::views::diff;
+
+/// Fixed height of one History commit row (used by `El::virtual_rows`).
+pub const ROW_H: f32 = 52.0;
 
 /// Column widths, so counts and SHAs line up down the list (also while counts load).
 const STATS_W: f32 = 112.0;
@@ -69,11 +72,12 @@ pub fn view(s: &State, c: &Commit, selected: bool, k: &Kit) -> El {
     };
 
     let sha = c.sha.clone();
+    let key_sha = c.sha.clone();
     let e = row()
         .key(row_key(&c.sha))
         .label(c.summary.clone())
         .w_full()
-        .h(52.0)
+        .h(ROW_H)
         .px(10.0)
         .gap(12.0)
         .center_y()
@@ -82,10 +86,13 @@ pub fn view(s: &State, c: &Commit, selected: bool, k: &Kit) -> El {
         .child(row().w(STATS_W).justify_end().children(stats))
         .child(row().w(FILES_W).justify_end().children(count))
         .child(row().w(SHA_W).justify_end().child(text(c.short_sha().to_owned()).font(ty::META_MONO).color(m.fg_faint)));
-    ui::pages_list_option(e, k, selected).press_on_return().on_press(move |s: &mut State, tx: &mut rune::Tx| {
-        tx.instant();
-        open(s, sha.clone());
-    })
+    ui::pages_list_option(e, k, selected)
+        .press_on_return()
+        .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut rune::Tx| on_row_key(s, &key_sha, ev, tx))
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            tx.instant();
+            open(s, sha.clone());
+        })
 }
 
 /// A small outlined label with an icon: a PR number or a tag.

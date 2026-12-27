@@ -1212,10 +1212,10 @@ fn files_inner(s: &State, p: &PullRequest, k: &Kit) -> El {
             .child(text(message).font(ty::H2).color(colors().fg_muted));
     }
 
-    // Large PRs (> 400 diff lines across shown files) render as ONE flat virtualized stream
+    // Large PRs (> 400 diff lines or > 8 shown files) render as ONE flat virtualized stream
     // so offscreen files mount zero nodes and never stall open, scroll, or tab switches.
     let total_lines: usize = shown.iter().map(|(_, f)| f.unified.lines().count()).sum();
-    if total_lines > 400 {
+    if total_lines > 400 || shown.len() > 8 {
         let number = p.number;
         let stream_files = shown
             .into_iter()

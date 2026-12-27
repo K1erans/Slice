@@ -126,22 +126,26 @@ fn redraws(rt: &mut Runtime<State>, what: &str, change: impl FnOnce(&mut State))
 fn a_search_keystroke_and_a_selection_move_keep_the_other_rows() {
     let mut rt = list(40);
     let before = versions(&rt);
-    assert_eq!(before.len(), 40);
+    assert!(
+        before.len() >= 10 && before.len() < 40,
+        "list is virtualized (mounted {} of 40 rows)",
+        before.len()
+    );
 
     rt.click("history/search");
     type_text(&mut rt, "commit");
     assert_eq!(rt.state.history_ui.search.text, "commit");
-    assert_eq!(
-        versions(&rt),
-        before,
-        "every row still matches, so none is built again"
+    let after_type = versions(&rt);
+    assert!(
+        before.iter().all(|(k, v)| after_type.get(k) == Some(v)),
+        "every mounted row still matches, so none is built again"
     );
 
     press(&mut rt, Key::Down);
     let after = versions(&rt);
     let mut changed: Vec<_> = before
         .keys()
-        .filter(|k| before[*k] != after[*k])
+        .filter(|k| after.get(*k) != Some(&before[*k]))
         .cloned()
         .collect();
     changed.sort();
@@ -280,11 +284,19 @@ fn kept_rows_open_their_own_commit_after_the_list_shifts() {
 #[test]
 fn the_keyboard_reaches_every_row_of_a_long_list() {
     let mut rt = list(500);
+    assert!(
+        versions(&rt).len() < 80,
+        "500-commit list should be virtualized (mounted {})",
+        versions(&rt).len()
+    );
     let (first, last) = (key_of(&rt, 0), key_of(&rt, 499));
     let focus = |rt: &mut Runtime<State>, key: &str| {
         let key = key.to_owned();
-        rt.update(|_, tx| tx.focus(key, false));
-        run(rt, 0.1);
+        rt.update(|_, tx| {
+            tx.scroll_into_view(key.clone());
+            tx.focus_when_shown(key, false);
+        });
+        run(rt, 0.15);
     };
     focus(&mut rt, &first);
     assert_eq!(focused(&rt).as_ref(), Some(&first));
@@ -319,4 +331,33 @@ fn the_keyboard_reaches_every_row_of_a_long_list() {
         .find(|e| e.key.as_ref() == Some(&deep))
         .unwrap();
     assert!(row.visible[3] > 0.0, "and it is in view");
+}
+
+#[test]
+fn keyboard_nav_works_when_stored_open_commit_is_filtered_out() {
+    let mut rt = list(120);
+    // Store an open commit that does not match the active filter: History shows the list,
+    // so End must still reach the last matching commit instead of being blocked by `open.is_some()`.
+    rt.update(|s, _| {
+        s.commits[0].summary = "Hidden revert entry".into();
+        s.history_ui.open = Some(s.commits[0].sha.clone());
+        s.history_ui.search = rune::TextEdit::new("Commit");
+    });
+    run(&mut rt, 0.2);
+
+    let first_match = key_of(&rt, 1);
+    let last_match = key_of(&rt, 119);
+    rt.update(|_, tx| {
+        tx.scroll_into_view(first_match.clone());
+        tx.focus_when_shown(first_match.clone(), false);
+    });
+    run(&mut rt, 0.15);
+    assert_eq!(focused(&rt).as_ref(), Some(&first_match));
+
+    press(&mut rt, Key::End);
+    assert_eq!(
+        focused(&rt).as_ref(),
+        Some(&last_match),
+        "End reaches the last matching row even while a filtered-out SHA stays in history_ui.open"
+    );
 }

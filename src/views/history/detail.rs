@@ -2,9 +2,10 @@
 //! changed files beside their diffs, and the revert confirmation dialog. The title, Back and
 //! newer / older sit in the toolbar (`history::toolbar_lead`).
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{El, GrowthSpec, Key, KeyEvent, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, CopyButton, Kit};
 
 use super::{ask_revert, revert, undo};
@@ -121,8 +122,19 @@ pub fn view(s: &State, c: &Commit, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(body)
 }
 
-/// "N changed files  +a −d" over one row per file; a row scrolls to its diff.
+/// "N changed files  +a −d" over one virtualized row per file; a row scrolls to its diff.
 fn files_pane(c: &Commit, k: &Kit) -> El {
+    struct FileRow {
+        id: String,
+        key: String,
+        path: String,
+        name: String,
+        dir: String,
+        adds: usize,
+        dels: usize,
+    }
+
+    const FILE_ROW_H: f32 = 54.0;
     let m = colors();
     let n = c.files.len();
     let adds: usize = c.files.iter().map(FileDiff::additions).sum();
@@ -131,21 +143,98 @@ fn files_pane(c: &Commit, k: &Kit) -> El {
         .child(ui::eyebrow(&format!("{n} changed {}", if n == 1 { "file" } else { "files" })))
         .child(spacer())
         .child(diff::stats(adds, dels));
-    let rows = c.files.iter().map(|f| {
-        let (dir, name) = f.path.rsplit_once('/').unwrap_or(("Repository root", f.path.as_str()));
-        let id = section_id(c, f);
-        let names = col()
-            .grow(1.0)
-            .min_w(0.0)
-            .child(text(name.to_owned()).font(ty::LABEL_MEDIUM).color(m.fg).truncate())
-            .child(text(dir.to_owned()).font(ty::META).color(m.fg_muted).truncate_head());
-        ui::list_row(format!("history/files/{id}"), f.path.clone(), false, k)
-            .child(row().w_full().gap(8.0).center_y().child(names).child(diff::stats(f.additions(), f.deletions())))
-            .on_press(move |s: &mut State, tx: &mut Tx| {
-                s.history_ui.collapsed.remove(&id);
-                tx.scroll_into_view(format!("history/file/{id}"));
+    let items: Rc<Vec<FileRow>> = Rc::new(
+        c.files
+            .iter()
+            .map(|f| {
+                let (dir, name) = f.path.rsplit_once('/').unwrap_or(("Repository root", f.path.as_str()));
+                let id = section_id(c, f);
+                let key = format!("history/files/{id}");
+                FileRow {
+                    id,
+                    key,
+                    path: f.path.clone(),
+                    name: name.to_owned(),
+                    dir: dir.to_owned(),
+                    adds: f.additions(),
+                    dels: f.deletions(),
+                }
             })
-    });
+            .collect(),
+    );
+    let key_items = Rc::clone(&items);
+    let build_items = Rc::clone(&items);
+    let nav_items = Rc::clone(&items);
+    let kit = k.clone();
+    let version = (c.sha.clone(), n, crate::theme::generation());
+    let body = ui::pages_listbox("history/file-list", "Changed files")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(8.0)
+        .py(8.0)
+        .scroll(ScrollSpec::default())
+        .child(
+            col()
+                .key("history/file-list/rows")
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    n,
+                    FILE_ROW_H,
+                    move |_s: &State, i: usize| Cow::Owned(key_items[i].key.clone()),
+                    move |_s: &State, i: usize| {
+                        let m = colors();
+                        let item = &build_items[i];
+                        let id = item.id.clone();
+                        let nav = Rc::clone(&nav_items);
+                        let names = col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(text(item.name.clone()).font(ty::LABEL_MEDIUM).color(m.fg).truncate())
+                            .child(text(item.dir.clone()).font(ty::META).color(m.fg_muted).truncate_head());
+                        ui::list_row(item.key.clone(), item.path.clone(), false, &kit)
+                            .h(FILE_ROW_H)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap(8.0)
+                                    .center_y()
+                                    .child(names)
+                                    .child(diff::stats(item.adds, item.dels)),
+                            )
+                            .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+                                if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || nav.is_empty() {
+                                    return false;
+                                }
+                                let next = match ev.key {
+                                    Key::Home => 0,
+                                    Key::End => nav.len() - 1,
+                                    Key::Up => (i + nav.len() - 1) % nav.len(),
+                                    Key::Down => (i + 1) % nav.len(),
+                                    Key::PageUp => i.saturating_sub(10),
+                                    Key::PageDown => (i + 10).min(nav.len() - 1),
+                                    _ => return false,
+                                };
+                                let next_item = &nav[next];
+                                s.history_ui.collapsed.remove(&next_item.id);
+                                tx.scroll_into_view(format!("history/file/{}", next_item.id));
+                                tx.scroll_into_view(next_item.key.clone());
+                                tx.focus_when_shown(next_item.key.clone(), true);
+                                true
+                            })
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
+                                s.history_ui.collapsed.remove(&id);
+                                tx.scroll_into_view(format!("history/file/{id}"));
+                            })
+                    },
+                )
+                .virtual_row_heights(|_s: &State, _i: usize| Some(FILE_ROW_H))
+                .virtual_rows_version(version)
+                .virtual_overscan(0.75, 0.35),
+        );
     col()
         .key("history/files")
         .w(FILES_W)
@@ -154,7 +243,7 @@ fn files_pane(c: &Commit, k: &Kit) -> El {
         .fill(m.pane)
         .border_sides([0.0, 1.0, 0.0, 0.0], m.border)
         .child(head)
-        .child(ui::list_body("history/file-list", "Changed files").children(rows))
+        .child(body)
 }
 
 fn section_id(c: &Commit, f: &FileDiff) -> String {

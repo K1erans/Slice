@@ -9,11 +9,11 @@ if ! command -v tear >/dev/null; then
     exit 3
 fi
 
-models=(perf-diff-nav perf-diff-stream perf-profiler)
+models=(perf-diff-nav perf-diff-stream perf-profiler perf-virtual-lists)
 case "${1:-all}" in
     all) ;;
-    perf-diff-nav|perf-diff-stream|perf-profiler) models=("$1") ;;
-    *) echo "Usage: $0 [all|perf-diff-nav|perf-diff-stream|perf-profiler] [Tear options...]" >&2; exit 3 ;;
+    perf-diff-nav|perf-diff-stream|perf-profiler|perf-virtual-lists) models=("$1") ;;
+    *) echo "Usage: $0 [all|perf-diff-nav|perf-diff-stream|perf-profiler|perf-virtual-lists] [Tear options...]" >&2; exit 3 ;;
 esac
 if (( $# )); then shift; fi
 if (( $# == 0 )); then set -- --seed 1 --runs 12; fi

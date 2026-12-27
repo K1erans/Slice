@@ -305,7 +305,7 @@ pub fn show_branches(s: &mut State, tx: &mut Tx) {
     s.navigate(Route::Branch(s.current_branch));
     let key = format!("branch/row/{}", s.current_branch);
     tx.scroll_into_view(key.clone());
-    tx.focus(key, true);
+    tx.focus_when_shown(key, true);
 }
 
 pub fn start_new_branch(s: &mut State, tx: &mut Tx) {

@@ -705,6 +705,13 @@ fn updates(k: &Kit) -> El {
         .on_toggle(|_: &mut State| crate::updates::toggle())
         .build(k)
         .key("updates/auto");
+    let logs = Button::new("Open folder")
+        .variant(ButtonVariant::Neutral)
+        .on_press(|s: &mut State, tx: &mut rune::Tx| if crate::crash::open_folder().is_err() {
+            s.toast("Slice couldn’t open the crash logs folder.", true, tx);
+        })
+        .build(k)
+        .key("updates/logs/open");
     col()
         .w_full()
         .gap(28.0)
@@ -713,6 +720,10 @@ fn updates(k: &Kit) -> El {
             setting_row("updates/version", &info.version, None, Some(&info.message), check),
             setting_row("updates/preference", "Automatic updates", None,
                 Some("Check on launch and every hour. Verified updates install when you quit Slice."), auto),
+        ]))
+        .child(group("updates/crashes", "Troubleshooting", vec![
+            setting_row("updates/logs", "Crash logs", None,
+                Some("Slice saves a log here when something in it crashes. Logs stay on this computer."), logs),
         ]))
 }
 

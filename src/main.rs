@@ -12,6 +12,7 @@ mod automations;
 mod autowiki;
 mod app;
 mod connectors;
+mod crash;
 mod github;
 mod local;
 mod merge_app;
@@ -119,6 +120,7 @@ fn main() {
         // SAFETY: the first thing `main` does, before any other thread exists.
         unsafe { std::env::set_var("PATH", path) };
     }
+    crash::install();
     // Slice's server mode: Slice on another computer runs `slice --slice-server-stdio` over
     // ssh to use this one as a repository host. No GUI starts.
     if std::env::args_os().skip(1).eq(["--slice-server-stdio"]) {

@@ -120,20 +120,26 @@ impl Slice {
         (0..REPOS).find(|&i| self.root(i) == root)
     }
 
+    /// Whether a launch must open a repository, whichever of `may_be` was saved last.
+    fn reopens(&self, may_be: &[Option<usize>]) -> bool {
+        self.onboarded && may_be.iter().all(|r| r.is_some_and(|r| self.opens(r)))
+    }
+
+    /// Watches the first `frames` of a launch that is about to be quit.
+    fn watch_frames(&self, frames: usize) -> Result<(), Failure> {
+        let reopens = self.reopens(&[self.last]);
+        self.run(move |rt| (0..frames).try_for_each(|frame| launch_frame(rt, frame, reopens)))
+    }
+
     /// Watches every frame of a launch, then checks where it landed.
     fn watch(&mut self, may_be: &[Option<usize>]) -> Result<(), Failure> {
         let onboarded = self.onboarded;
-        let reopens = onboarded && may_be.iter().all(|r| r.is_some_and(|r| self.opens(r)));
+        let reopens = self.reopens(may_be);
         self.run(move |rt| {
             let start = Instant::now();
             for frame in 0.. {
-                rt.frame(0.02);
-                let (welcome, blank) = (rt.find("welcome").is_some(), rt.find("launch").is_some());
-                let launching = rt.state.local.launching().is_some();
-                ensure("no-onboarding-while-launching", !(launching && welcome), format!("frame {frame}"))?;
-                ensure("reopening-never-shows-onboarding", !(reopens && welcome), format!("frame {frame}"))?;
-                ensure("something-shows", welcome || blank || rt.state.is_local(), format!("frame {frame}"))?;
-                if !launching && !busy(rt) { break; }
+                launch_frame(rt, frame, reopens)?;
+                if rt.state.local.launching().is_none() && !busy(rt) { break; }
                 ensure("settles", start.elapsed() < Duration::from_secs(20), "the launch never ends")?;
                 thread::sleep(Duration::from_millis(1));
             }
@@ -190,6 +196,16 @@ impl Drop for Slice {
         self.ui = None;
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Draws one frame of a launch and checks what it shows.
+fn launch_frame(rt: &mut Runtime<State>, frame: usize, reopens: bool) -> Result<(), Failure> {
+    rt.frame(0.02);
+    let (welcome, blank) = (rt.find("welcome").is_some(), rt.find("launch").is_some());
+    let launching = rt.state.local.launching().is_some();
+    ensure("no-onboarding-while-launching", !(launching && welcome), format!("frame {frame}"))?;
+    ensure("reopening-never-shows-onboarding", !(reopens && welcome), format!("frame {frame}"))?;
+    ensure("something-shows", welcome || blank || rt.state.is_local(), format!("frame {frame}"))
 }
 
 fn busy(rt: &Runtime<State>) -> bool {
@@ -285,7 +301,7 @@ impl Host for Launch {
             }
             Step::QuitDuringLaunch { frames } => {
                 app.start();
-                app.frames(frames);
+                app.watch_frames(frames)?;
                 app.start();
                 app.watch(&[app.last])?;
             }

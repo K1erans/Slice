@@ -6,9 +6,12 @@
 mod detail;
 mod rows;
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
-use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, row, text};
+use rune::{El, GrowthSpec, Key, KeyEvent, ScrollSpec, TextEdit, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, IconButton, IconButtonVariant, Kit, TextInput};
 
 use crate::icons;
@@ -153,7 +156,7 @@ fn close(s: &mut State, tx: &mut Tx) {
         // Drop the open commit's subtree immediately instead of keeping it alive for exit frames.
         tx.instant();
         tx.scroll_into_view(row_key(&sha));
-        tx.focus(row_key(&sha), false);
+        tx.focus_when_shown(row_key(&sha), false);
     }
 }
 
@@ -184,6 +187,34 @@ fn move_selection(s: &mut State, delta: isize, tx: &mut Tx) {
     let sha = s.commits[vis[next]].sha.clone();
     tx.scroll_into_view(row_key(&sha));
     s.history_ui.selected = Some(sha);
+}
+
+/// Keyboard navigation across the full virtualized History list when a commit row has focus.
+/// Rune's built-in `focus_group` only sees mounted rows; handling navigation here reaches
+/// offscreen commits (including `Home`, `End`, and wrap-around `Up`/`Down`) and scrolls them
+/// into view before focusing.
+pub(super) fn on_row_key(s: &mut State, sha: &str, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || s.history_ui.open.is_some() {
+        return false;
+    }
+    let vis = visible(s);
+    if vis.is_empty() {
+        return false;
+    }
+    let pos = vis.iter().position(|&i| s.commits[i].sha == sha).unwrap_or(0);
+    let next = match ev.key {
+        Key::Home => 0,
+        Key::End => vis.len() - 1,
+        Key::Up => (pos + vis.len() - 1) % vis.len(),
+        Key::Down => (pos + 1) % vis.len(),
+        Key::PageUp => pos.saturating_sub(10),
+        Key::PageDown => (pos + 10).min(vis.len() - 1),
+        _ => return false,
+    };
+    let target = row_key(&s.commits[vis[next]].sha);
+    tx.scroll_into_view(target.clone());
+    tx.focus_when_shown(target, true);
+    true
 }
 
 /// Up/Down in the search field move the highlight; Return opens it.
@@ -271,7 +302,19 @@ fn list(s: &State, vis: &[usize], k: &Kit) -> El {
         return no_results(s, k);
     }
     let sel = selected_index(s, vis);
+    let mut keys_hasher = std::collections::hash_map::DefaultHasher::new();
+    vis.len().hash(&mut keys_hasher);
+    for &i in vis {
+        s.commits[i].sha.hash(&mut keys_hasher);
+    }
+    let keys_version = keys_hasher.finish();
+    let vis_rc = Rc::new(vis.to_vec());
+    let key_vis = Rc::clone(&vis_rc);
+    let build_vis = Rc::clone(&vis_rc);
+    let kit = k.clone();
+
     // Arrow keys move focus between rows; Return or a click opens one.
+    // Virtualized so returning to a 500-commit list only mounts/shapes visible rows (+ overscan).
     col()
         .key(LIST_KEY)
         .role("listbox")
@@ -282,13 +325,34 @@ fn list(s: &State, vis: &[usize], k: &Kit) -> El {
         .min_h(0.0)
         .px(8.0)
         .py(6.0)
-        .gap(2.0)
         .scroll(ScrollSpec::default())
-        .children(vis.iter().map(|&i| {
-            let (c, selected) = (&s.commits[i], Some(i) == sel);
-            // Kept between frames, so typing in the search field doesn't build every row again.
-            rune::memo(row_key(&c.sha), rows::version(s, c, selected), || rows::view(s, c, selected, k))
-        }))
+        .child(
+            col()
+                .key("history/list/rows")
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    vis.len(),
+                    rows::ROW_H,
+                    move |s: &State, idx: usize| {
+                        let ci = key_vis[idx];
+                        Cow::Owned(row_key(&s.commits[ci].sha))
+                    },
+                    move |s: &State, idx: usize| {
+                        let ci = build_vis[idx];
+                        let (c, selected) = (&s.commits[ci], Some(ci) == sel);
+                        // Kept between frames, so typing in the search field doesn't build every row again.
+                        rune::memo(row_key(&c.sha), rows::version(s, c, selected), || {
+                            rows::view(s, c, selected, &kit)
+                        })
+                    },
+                )
+                .virtual_row_heights(|_s: &State, _idx: usize| Some(rows::ROW_H))
+                .virtual_rows_version(keys_version)
+                .virtual_overscan(0.75, 0.35),
+        )
 }
 
 /// Empty search result state in the list.

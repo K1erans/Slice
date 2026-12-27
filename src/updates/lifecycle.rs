@@ -4,7 +4,7 @@ use super::{Build, feed, install};
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{ChildStdin, Command, Stdio},
     sync::OnceLock,
@@ -15,17 +15,25 @@ const FAILED: &str = "The updater stopped. Check the installation and try again.
 const STORAGE: &str = "Slice needs write access to your Applications folder.";
 static RUNNING: OnceLock<File> = OnceLock::new();
 
-fn installed_app(home: &Path, executable: &Path) -> Option<PathBuf> {
-    let installed = home.join("Applications").join(super::APP_NAME);
-    if installed.join("Contents/MacOS/slice") != executable {
-        return None;
-    }
-    (executable.canonicalize().ok()? == executable).then_some(installed)
+/// The Slice.app `executable` runs from, if it is in one of the `applications` folders
+/// and belongs to `owner`. The update locks are per account, so when accounts share a copy in
+/// /Applications only the one that installed it may replace it.
+fn installed_app(applications: &[PathBuf], executable: &Path, owner: u32) -> Option<PathBuf> {
+    let installed = applications
+        .iter()
+        .map(|dir| dir.join(super::APP_NAME))
+        .find(|app| app.join("Contents/MacOS/slice") == executable)?;
+    let owned = fs::symlink_metadata(&installed).ok()?.uid() == owner;
+    (owned && executable.canonicalize().ok()? == executable).then_some(installed)
 }
 
 pub(super) fn paths() -> Option<(PathBuf, PathBuf)> {
     let home = std::env::home_dir()?.canonicalize().ok()?;
-    let installed = installed_app(&home, &std::env::current_exe().ok()?)?;
+    let installed = installed_app(
+        &["/Applications".into(), home.join("Applications")],
+        &std::env::current_exe().ok()?,
+        fs::metadata(&home).ok()?.uid(),
+    )?;
     let dir = home
         .join("Library/Application Support")
         .join(super::BUNDLE_ID)
@@ -158,13 +166,13 @@ pub(super) fn helper(current: &Build, installed: &Path, dir: &Path) {
         }
         let guard = lock(dir, "checking", false)?;
         let workspace = workspace(installed.parent().ok_or(STORAGE)?)?;
-        let archive = workspace.path().join("artifact.zip");
+        let archive = workspace.path().join("Slice.zip");
         let Some(next) = feed::download(current, &archive)? else {
             return Ok(None);
         };
         let stage = workspace.path().join("stage");
         fs::create_dir(&stage).map_err(|_| STORAGE)?;
-        let app = install::stage(&archive, &stage, &next)?;
+        let app = install::stage(&archive, &stage, &next, Some(install::DEVELOPER_ID))?;
         Ok::<_, String>(Some((guard, workspace, app, next)))
     };
     let result = prepare();
@@ -210,7 +218,10 @@ mod tests {
     fn only_exact_canonical_install_locations_enable_updates() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().canonicalize().unwrap();
+        let owner = fs::metadata(&home).unwrap().uid();
+        let folders = [home.join("System"), home.join("Applications")];
         for (path, accepted) in [
+            ("System/Slice.app", true),
             ("Applications/Slice.app", true),
             ("Applications/Other.app", false),
             ("Applications/Slice 2.app", false),
@@ -221,10 +232,11 @@ mod tests {
             let exe = app.join("Contents/MacOS/slice");
             fs::create_dir_all(exe.parent().unwrap()).unwrap();
             fs::write(&exe, []).unwrap();
-            assert_eq!(installed_app(&home, &exe), accepted.then_some(app));
+            assert_eq!(installed_app(&folders, &exe, owner), accepted.then_some(app));
+            assert!(installed_app(&folders, &exe, owner + 1).is_none(), "another account's copy");
             fs::remove_file(&exe).unwrap();
             std::os::unix::fs::symlink("/bin/sh", &exe).unwrap();
-            assert!(installed_app(&home, &exe).is_none());
+            assert!(installed_app(&folders, &exe, owner).is_none());
         }
     }
 

@@ -821,8 +821,9 @@ mod tests {
         // `.invalid` never resolves, so a real transport fails fast too.
         type_remote(&mut rt, "slice-test.invalid", "/srv/app/");
         rt.click("add-repo/submit");
+        // As for the clone above: the click's own frame may already have collected the failure.
         assert!(
-            rt.state.local.busy() || rt.state.local.opening,
+            rt.state.local.busy() || rt.state.local.opening || rt.state.local.error.is_some(),
             "the open started"
         );
         rt.frame(0.0);

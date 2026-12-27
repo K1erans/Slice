@@ -1,5 +1,6 @@
-//! Only authenticated Actions metadata selects an update. Never download a URL
-//! supplied in a response or use the repository currently open in Slice.
+//! The repository's latest GitHub release selects an update. The repository is public, so no
+//! sign-in is needed. Never download a URL supplied in a response or use the repository
+//! currently open in Slice.
 use super::Build;
 use serde::Deserialize;
 use std::io::{self, Read, Seek, Write};
@@ -8,168 +9,112 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 // Address the repository by its ID, never by owner/name: a rename (mila → Slice)
-// changes the name GitHub reports, and builds that compared it could no longer
-// update. Never use the repository currently open in Slice.
-const REPO_ID: u64 = 1494298391;
-const WORKFLOW: &str = "macos.yml";
-const ARTIFACT: &str = "Slice-macOS-arm64";
+// must not stop installed copies updating.
+const API: &str = "https://api.github.com/repositories/1494298391/releases";
+/// The release workflow tags build 241 as `build-241`.
+const TAG: &str = "build-";
+const ASSET: &str = "Slice.zip";
 const INVALID: &str = "GitHub returned incomplete or unexpected build information.";
-const ACCESS: &str =
-    "Cannot reach Slice builds. Check your connection and run gh auth login for GitHub.com.";
+const ACCESS: &str = "Cannot reach Slice builds on GitHub. Check your connection and try again later.";
 const STORAGE: &str = "Could not save the update. Check available disk space.";
 const METADATA_LIMIT: u64 = 256 * 1024;
 const ARCHIVE_LIMIT: u64 = 256 * 1024 * 1024;
 
 #[derive(Deserialize)]
-struct Repository {
-    id: u64,
-}
-
-impl Repository {
-    fn expected(&self) -> bool {
-        self.id == REPO_ID
-    }
-}
-
-#[derive(Deserialize)]
-struct Runs {
-    workflow_runs: Vec<Run>,
+struct Release {
+    tag_name: String,
+    target_commitish: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<Asset>,
 }
 
 #[derive(Deserialize)]
-struct Run {
-    id: u64,
-    run_number: u64,
-    path: String,
-    event: String,
-    status: String,
-    conclusion: String,
-    head_branch: String,
-    head_sha: String,
-    repository: Repository,
-    head_repository: Repository,
-}
-
-fn eligible(current: &Build, raw: &[u8]) -> Result<Option<Run>, String> {
-    let runs: Runs = serde_json::from_slice(raw).map_err(|_| INVALID)?;
-    let [run]: [Run; 1] = runs.workflow_runs.try_into().map_err(|_| INVALID)?;
-    if run.id == 0
-        || run.run_number == 0
-        || !run.repository.expected()
-        || !run.head_repository.expected()
-        || run.path != format!(".github/workflows/{WORKFLOW}")
-        || run.event != "push"
-        || run.status != "completed"
-        || run.conclusion != "success"
-        || run.head_branch != "main"
-        || run.head_sha.len() != 40
-        || !run.head_sha.bytes().all(|b| b.is_ascii_hexdigit())
-        || run.head_sha.bytes().all(|b| b == b'0')
-        || (run.run_number == current.number && run.head_sha != current.sha)
-    {
-        return Err(INVALID.into());
-    }
-    Ok((run.run_number > current.number).then_some(run))
-}
-
-#[derive(Deserialize)]
-struct Artifacts {
-    total_count: u64,
-    artifacts: Vec<Artifact>,
-}
-
-#[derive(Deserialize)]
-struct Artifact {
+struct Asset {
     id: u64,
     name: String,
-    size_in_bytes: u64,
-    expired: bool,
-    digest: String,
-    workflow_run: Source,
+    state: String,
+    size: u64,
+    digest: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct Source {
+struct Archive {
     id: u64,
-    repository_id: u64,
-    head_repository_id: u64,
-    head_branch: String,
-    head_sha: String,
+    size: u64,
+    digest: String,
 }
 
-fn artifact(run: &Run, raw: &[u8]) -> Result<Artifact, String> {
-    let list: Artifacts = serde_json::from_slice(raw).map_err(|_| INVALID)?;
-    let [file]: [Artifact; 1] = list.artifacts.try_into().map_err(|_| INVALID)?;
-    let source = &file.workflow_run;
-    if list.total_count != 1
-        || file.id == 0
-        || file.name != ARTIFACT
-        || !(1..=ARCHIVE_LIMIT).contains(&file.size_in_bytes)
-        || file.expired
-        || !file
-            .digest
-            .strip_prefix("sha256:")
-            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        || source.id != run.id
-        || source.repository_id != REPO_ID
-        || source.head_repository_id != REPO_ID
-        || source.head_branch != run.head_branch
-        || source.head_sha != run.head_sha
+fn eligible(current: &Build, raw: &[u8]) -> Result<Option<(Build, Archive)>, String> {
+    let release: Release = serde_json::from_slice(raw).map_err(|_| INVALID)?;
+    let number = release
+        .tag_name
+        .strip_prefix(TAG)
+        .filter(|n| n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0'))
+        .and_then(|n| n.parse::<u64>().ok())
+        .ok_or(INVALID)?;
+    let sha = release.target_commitish;
+    if release.draft
+        || release.prerelease
+        || sha.len() != 40
+        || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+        || sha.bytes().all(|b| b == b'0')
+        || (number == current.number && sha != current.sha)
     {
         return Err(INVALID.into());
     }
-    Ok(file)
+    if number <= current.number {
+        return Ok(None);
+    }
+    let mut files = release.assets.into_iter().filter(|a| a.name == ASSET);
+    let (Some(file), None) = (files.next(), files.next()) else {
+        return Err(INVALID.into());
+    };
+    let digest = file.digest.ok_or(INVALID)?;
+    if file.id == 0
+        || file.state != "uploaded"
+        || !(1..=ARCHIVE_LIMIT).contains(&file.size)
+        || !digest
+            .strip_prefix("sha256:")
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(INVALID.into());
+    }
+    Ok(Some((Build { number, sha }, Archive { id: file.id, size: file.size, digest })))
 }
 
 pub(super) fn download(current: &Build, output: &Path) -> Result<Option<Build>, String> {
-    let gh = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"]
-        .into_iter()
-        .map(Path::new)
-        .find(|path| path.is_file())
-        .ok_or("Install GitHub CLI and run gh auth login to check for updates.")?;
-    fetch(gh, current, output)
+    fetch(Path::new("/usr/bin/curl"), current, output)
 }
 
-fn fetch(gh: &Path, current: &Build, output: &Path) -> Result<Option<Build>, String> {
-    let metadata = |suffix: &str| {
-        request(
-            gh,
-            &format!("repositories/{REPO_ID}/actions/{suffix}"),
-            Vec::new(),
-            METADATA_LIMIT,
-            Duration::from_secs(25),
-        )
-    };
-    let runs = metadata(&format!(
-        "workflows/{WORKFLOW}/runs?branch=main&event=push&status=success&per_page=1"
-    ))?;
-    let Some(run) = eligible(current, &runs)? else {
+fn fetch(curl: &Path, current: &Build, output: &Path) -> Result<Option<Build>, String> {
+    let latest = request(
+        curl,
+        "latest",
+        "application/vnd.github+json",
+        Vec::new(),
+        METADATA_LIMIT,
+        Duration::from_secs(25),
+    )?;
+    let Some((next, file)) = eligible(current, &latest)? else {
         return Ok(None);
     };
-    let files = metadata(&format!(
-        "runs/{}/artifacts?name={ARTIFACT}&per_page=2",
-        run.id
-    ))?;
-    let file = artifact(&run, &files)?;
     let tmp =
         tempfile::NamedTempFile::new_in(output.parent().ok_or(STORAGE)?).map_err(|_| STORAGE)?;
     let mut verified = request(
-        gh,
-        &format!("repositories/{REPO_ID}/actions/artifacts/{}/zip", file.id),
+        curl,
+        &format!("assets/{}", file.id),
+        "application/octet-stream",
         tmp,
-        file.size_in_bytes,
+        file.size,
         Duration::from_secs(180),
     )?;
-    if verified.as_file().metadata().map_err(|_| STORAGE)?.len() != file.size_in_bytes
+    if verified.as_file().metadata().map_err(|_| STORAGE)?.len() != file.size
         || digest(verified.as_file_mut())? != file.digest
     {
         return Err("Update verification failed. Your installed app is unchanged.".into());
     }
     verified.persist_noclobber(output).map_err(|_| STORAGE)?;
-    Ok(Some(Build {
-        number: run.run_number,
-        sha: run.head_sha,
-    }))
+    Ok(Some(next))
 }
 
 fn digest(file: &mut std::fs::File) -> Result<String, String> {
@@ -198,23 +143,23 @@ fn digest(file: &mut std::fs::File) -> Result<String, String> {
     Ok(format!("sha256:{hash}"))
 }
 
-/// gh owns authentication and redirects. Keep its normal macOS login but no
-/// inherited endpoint, token, git checkout, pager or debugging overrides.
+/// An anonymous HTTPS read of [`API`], with no inherited proxy or curl settings.
 fn request<W: Write + Send + 'static>(
-    gh: &Path,
+    curl: &Path,
     endpoint: &str,
+    accept: &str,
     sink: W,
     limit: u64,
     timeout: Duration,
 ) -> Result<W, String> {
-    let mut child = Command::new(gh)
+    let mut child = Command::new(curl)
         .env_clear()
-        .env("HOME", std::env::var_os("HOME").ok_or(ACCESS)?)
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_NO_UPDATE_NOTIFIER", "1")
         .current_dir("/")
-        .args(["api", "--hostname", "github.com", endpoint])
+        // `--disable` first: a ~/.curlrc must not change the request.
+        .args(["--disable", "--silent", "--fail", "--location"])
+        .args(["--proto", "=https", "--proto-redir", "=https"])
+        .args(["--user-agent", "Slice", "--header", &format!("Accept: {accept}")])
+        .arg(format!("{API}/{endpoint}"))
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())

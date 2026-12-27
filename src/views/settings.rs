@@ -708,7 +708,7 @@ fn updates(k: &Kit) -> El {
     col()
         .w_full()
         .gap(28.0)
-        .child(page_title("Updates", "Get private Mac builds using your GitHub CLI sign-in."))
+        .child(page_title("Updates", "Slice keeps itself up to date from its GitHub releases."))
         .child(group("updates/build", "Slice for Mac", vec![
             setting_row("updates/version", &info.version, None, Some(&info.message), check),
             setting_row("updates/preference", "Automatic updates", None,

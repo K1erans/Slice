@@ -149,8 +149,8 @@ jobs:
           --config 'profile.release.package.slice.opt-level=0'
           --config 'profile.release.package.slice-core.opt-level=0'
           updates::
+      # Copies from before the release job update from this artifact, so it keeps its name and contents.
       - name: Upload Slice
-        id: artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Slice-macOS-arm64
@@ -158,9 +158,44 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           overwrite: true
-      - name: Install instructions
+
+  # Signs what `build` made. Only `main` may use the release environment and its secrets, and
+  # this job compiles and runs no project code while it holds them.
+  release:
+    name: Sign, notarize and publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download the build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: Slice-macOS-arm64
+          path: target/release-package
+      - name: Sign and notarize
         env:
-          ARTIFACT: ${{ steps.artifact.outputs.artifact-url }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: bash scripts/macos/release.sh target/release-package
+      # The updater reads the build number from the tag and the commit from the target
+      # (src/updates/feed.rs).
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: build-${{ github.run_number }}
         run: |
-          echo "[Download Slice for Apple Silicon]($ARTIFACT)" >> "$GITHUB_STEP_SUMMARY"
-          echo 'Extract the artifact and Slice.zip, then move Slice.app to ~/Applications once. See [setup](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/docs/MACOS.md).' >> "$GITHUB_STEP_SUMMARY"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "Slice build $GITHUB_RUN_NUMBER" \
+            --notes "Open Slice.dmg and drag Slice to Applications. Needs an Apple Silicon Mac with macOS 14 or later. Slice.zip is for the updater." \
+            target/release-package/release/Slice.dmg target/release-package/release/Slice.zip
+          echo "[Download Slice](${{ github.server_url }}/${{ github.repository }}/releases/tag/$TAG)" >> "$GITHUB_STEP_SUMMARY"

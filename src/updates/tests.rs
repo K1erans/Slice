@@ -73,7 +73,7 @@ fn signed_package_updates_a_disposable_installation_and_rotates_backup() {
     fs::create_dir(&applications).unwrap();
     let app = applications.join(APP_NAME);
     let backup = app.with_file_name(BACKUP_NAME);
-    let archive = package.join("artifact.zip");
+    let archive = package.join("Slice.zip");
     let previous = Build {
         number: current.number - 1,
         sha: "d".repeat(40),
@@ -134,7 +134,7 @@ fn signed_package_updates_a_disposable_installation_and_rotates_backup() {
             run(Command::new("/usr/bin/ditto").arg(&app).arg(&backup));
         }
         let stage = tempfile::tempdir_in(root.path()).unwrap();
-        let staged = install::stage(&archive, stage.path(), &current).unwrap();
+        let staged = install::stage(&archive, stage.path(), &current, None).unwrap();
         assert!(install::apply(&app, &staged, &current, &current).is_err());
         assert_eq!(build(&app), previous.number);
         install::apply(&app, &staged, &previous, &current).unwrap();
@@ -146,8 +146,12 @@ fn signed_package_updates_a_disposable_installation_and_rotates_backup() {
                 .arg(path));
         }
     };
+    // This package is ad-hoc signed. A real update must carry Slice's Developer ID.
+    let unsigned = tempfile::tempdir_in(root.path()).unwrap();
+    let refused = install::stage(&archive, unsigned.path(), &current, Some(install::DEVELOPER_ID));
+    assert_eq!(refused.unwrap_err(), "Slice failed the macOS signature check.");
     let corrupt = tempfile::tempdir_in(root.path()).unwrap();
-    let staged = install::stage(&archive, corrupt.path(), &current).unwrap();
+    let staged = install::stage(&archive, corrupt.path(), &current, None).unwrap();
     fs::write(
         corrupt
             .path()

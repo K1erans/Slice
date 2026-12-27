@@ -442,7 +442,7 @@ pub(super) fn history(s: &State, p: &PullRequest, t: &Tools, k: &Kit) -> El {
                 body = body.child(if l.number == n {
                     super::super::file_diff(s, n, j, f, k)
                 } else {
-                    crate::views::diff::file_diff(s, &format!("prs/stack/{i}/{j}"), f, s.diff_mode, k)
+                    crate::views::diff::file_diff_virtual(s, &format!("prs/stack/{i}/{j}"), f, s.diff_mode, k)
                 });
             }
         }

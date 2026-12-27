@@ -365,6 +365,9 @@ pub(crate) fn tabs(s: &State, p: &PullRequest, active: PrTab, compact: bool, too
             if tab == PrTab::Guided && guide {
                 return open_guide(s, n, tx);
             }
+            if s.prs_ui.tab == PrTab::Files || tab == PrTab::Files {
+                tx.instant();
+            }
             if s.route == Route::Review {
                 leave_guide(s);
             }

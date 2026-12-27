@@ -148,15 +148,23 @@ fn destination(s: &State, route: Route, icons_only: bool, tabs: bool) -> El {
             item = item.children(ui::count_chip(count));
         }
     }
-    item.on_press(move |s: &mut State, tx: &mut Tx| match route {
-        Route::Branch(_) => crate::views::branch::show_branches(s, tx),
-        Route::PullRequests(f) => pull_requests::filter(s, f, tx),
-        Route::AutoMerge => pull_requests::auto_merge::queue::show(s),
-        Route::Automations => pull_requests::automations::show(s),
-        Route::Review => crate::views::review::choose_source(s),
-        // The open History entry goes back from a commit to the list.
-        Route::History if s.route == Route::History => s.history_ui.open = None,
-        _ => s.navigate(route.clone()),
+    item.on_press(move |s: &mut State, tx: &mut Tx| {
+        if matches!(
+            s.route,
+            Route::History | Route::Stashes | Route::PullRequests(_) | Route::Changes | Route::Review
+        ) {
+            tx.instant();
+        }
+        match route {
+            Route::Branch(_) => crate::views::branch::show_branches(s, tx),
+            Route::PullRequests(f) => pull_requests::filter(s, f, tx),
+            Route::AutoMerge => pull_requests::auto_merge::queue::show(s),
+            Route::Automations => pull_requests::automations::show(s),
+            Route::Review => crate::views::review::choose_source(s),
+            // The open History entry goes back from a commit to the list.
+            Route::History if s.route == Route::History => s.history_ui.open = None,
+            _ => s.navigate(route.clone()),
+        }
     })
 }
 

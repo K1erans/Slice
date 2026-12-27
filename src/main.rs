@@ -28,6 +28,7 @@ mod mock_guide;
 mod mock_autowiki;
 mod prefs;
 mod private_file;
+mod profiler;
 mod remote;
 mod slots;
 mod state;
@@ -70,6 +71,11 @@ fn startup_spec() -> AppSpec<State> {
             state.accounts = accounts::Accounts::restore();
             if state.accounts.step == accounts::Step::Repository {
                 state.local.queue_last_repo();
+            }
+            if std::env::args_os().any(|a| a == "--profiler")
+                || std::env::var_os("SLICE_PROFILER").is_some_and(|v| !v.is_empty() && v != "0")
+            {
+                views::profiler::open(&mut state);
             }
             state
         },
@@ -138,17 +144,34 @@ fn main() {
     #[cfg(any(target_os = "macos", all(test, unix)))]
     if updates::start() { return; }
     rune::set_app_id(APP_ID);
+    profiler::init_ui_thread();
     let scene = cfg!(debug_assertions) && std::env::args_os().any(|arg| arg == "--scene");
-    if !scene { slice_core::wiki::copy::sweep_in_background(); }
-    rune::App::new(if scene { spec() } else { startup_spec() }).chrome(chrome()).on_quit(|s, _| {
-        // The guide's memory first: a pull request's lives in its inbox record, which the inbox flush writes.
-        views::settings::flush(s);
-        views::review::job::remember::flush(s);
-        views::pull_requests::flush(s);
-        views::autowiki::drafts::flush(s);
-        autowiki::first::quit(s);
-        autowiki::update::quit(s);
-    }).run();
+    if scene {
+        profiler::set_recording(false);
+    } else {
+        slice_core::wiki::copy::sweep_in_background();
+    }
+    rune::App::new(if scene { spec() } else { startup_spec() })
+        .chrome(chrome())
+        .on_frame_observation_when(profiler::frame_gate(), profiler::on_observation)
+        .on_quit(|s, _| {
+            if let Some(path) = std::env::var_os("SLICE_TRACE_OUT")
+                && !path.is_empty()
+            {
+                let json = profiler::export_chrome_trace_json();
+                if let Err(e) = std::fs::write(&path, json) {
+                    eprintln!("Could not write trace to {}: {e}", std::path::Path::new(&path).display());
+                }
+            }
+            // The guide's memory first: a pull request's lives in its inbox record, which the inbox flush writes.
+            views::settings::flush(s);
+            views::review::job::remember::flush(s);
+            views::pull_requests::flush(s);
+            views::autowiki::drafts::flush(s);
+            autowiki::first::quit(s);
+            autowiki::update::quit(s);
+        })
+        .run();
 }
 
 #[cfg(test)]

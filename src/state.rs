@@ -514,6 +514,8 @@ pub struct State {
     pub add_repo_ui: views::add_repo::AddRepoUi,
     /// Expanded unchanged lines and gutter drags, for every diff (`views/diff.rs`).
     pub diff_ui: views::diff::DiffUi,
+    /// In-app debugger & profiler drawer (`views/profiler.rs`).
+    pub profiler_ui: views::profiler::ProfilerUi,
 }
 
 impl State {
@@ -538,6 +540,13 @@ impl State {
             DiffMode::Split => DiffMode::Unified,
         };
         self.set_diff_mode(next);
+    }
+
+    /// Construct `State` on the heap so callers like `local::activate` don't hold a second
+    /// full `State` on the stack alongside `State::new()`'s frame in unoptimized debug builds.
+    #[inline(never)]
+    pub fn new_boxed() -> Box<Self> {
+        Box::new(Self::new())
     }
 
     pub fn new() -> Self {
@@ -598,6 +607,7 @@ impl State {
             settings_ui: Default::default(),
             add_repo_ui: Default::default(),
             diff_ui: Default::default(),
+            profiler_ui: Default::default(),
         };
         crate::prefs::apply(&mut state);
         state
@@ -710,6 +720,13 @@ impl State {
     }
 
     pub fn navigate(&mut self, route: Route) {
+        if self.route != route {
+            crate::profiler::event(
+                crate::profiler::FlowCategory::Nav,
+                "navigate",
+                format!("{:?} -> {:?}", self.route, route),
+            );
+        }
         views::settings::flush(self);
         self.route = route;
     }
@@ -753,29 +770,37 @@ impl State {
 
 /// `AppSpec::poll`: expire toasts and complete due mock ops.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = crate::local::poll(s, now, tx);
+    macro_rules! step {
+        ($name:literal, $expr:expr) => {{
+            let t0 = crate::profiler::poll_start();
+            let c = $expr;
+            crate::profiler::poll_finish($name, t0, c);
+            c
+        }};
+    }
+    let mut changed = step!("local", crate::local::poll(s, now, tx));
     #[cfg(any(target_os = "macos", all(test, unix)))]
-    { changed |= crate::updates::poll(now, tx); }
+    { changed |= step!("updates", crate::updates::poll(now, tx)); }
     let before = s.toasts.len();
     s.toasts.retain(|t| t.until > now);
     changed |= s.toasts.len() != before;
-    changed |= views::pull_requests::poll(s, now, tx);
-    changed |= crate::automations::engine::poll(s, now, tx);
-    changed |= views::pull_requests::automations::poll(s, now, tx);
-    changed |= views::review::poll(s, now, tx);
-    changed |= views::tags::poll(s, now, tx);
-    changed |= views::autowiki::drafts::poll(s, now, tx);
-    changed |= crate::autowiki::first::poll(s, now, tx);
-    changed |= crate::autowiki::update::poll(s, now, tx);
-    changed |= views::autowiki::poll(s, now, tx);
-    changed |= views::review::dialogs::poll(s, now, tx);
-    changed |= views::review::deep_read::poll(s, now, tx);
-    changed |= crate::accounts::poll(s, now, tx);
-    changed |= views::add_repo::poll(s, now, tx);
-    changed |= views::settings::poll(s, now, tx);
-    changed |= crate::merge_app::poll(s, now, tx);
-    changed |= crate::api_app::poll(s, now, tx);
-    changed |= crate::api_bot::poll(s, now, tx);
+    changed |= step!("pull_requests", views::pull_requests::poll(s, now, tx));
+    changed |= step!("automations", crate::automations::engine::poll(s, now, tx));
+    changed |= step!("automations_ui", views::pull_requests::automations::poll(s, now, tx));
+    changed |= step!("review", views::review::poll(s, now, tx));
+    changed |= step!("tags", views::tags::poll(s, now, tx));
+    changed |= step!("autowiki_drafts", views::autowiki::drafts::poll(s, now, tx));
+    changed |= step!("autowiki_first", crate::autowiki::first::poll(s, now, tx));
+    changed |= step!("autowiki_update", crate::autowiki::update::poll(s, now, tx));
+    changed |= step!("autowiki_ui", views::autowiki::poll(s, now, tx));
+    changed |= step!("review_dialogs", views::review::dialogs::poll(s, now, tx));
+    changed |= step!("review_deep_read", views::review::deep_read::poll(s, now, tx));
+    changed |= step!("accounts", crate::accounts::poll(s, now, tx));
+    changed |= step!("add_repo", views::add_repo::poll(s, now, tx));
+    changed |= step!("settings", views::settings::poll(s, now, tx));
+    changed |= step!("merge_app", crate::merge_app::poll(s, now, tx));
+    changed |= step!("api_app", crate::api_app::poll(s, now, tx));
+    changed |= step!("api_bot", crate::api_bot::poll(s, now, tx));
     if let Some((op, due)) = s.op.clone() {
         if now >= due {
             s.op = None;

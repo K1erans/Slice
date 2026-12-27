@@ -240,6 +240,11 @@ pub fn select(s: &mut State, number: u32) {
         s.prs_ui.focus_file = None;
         s.prs_ui.file_search.clear();
         s.prs_ui.hide_viewed = false;
+        crate::profiler::event(
+            crate::profiler::FlowCategory::Action,
+            "prs::select",
+            format!("demo PR #{number}"),
+        );
     }
     s.selected_pr = Some(number);
     if let Some(p) = pr_mut(s, number) {
@@ -761,6 +766,9 @@ fn pr_row(s: &State, p: &PullRequest, selected: bool, k: &Kit) -> El {
     ui::pages_list_option(e, k, selected)
         .press_on_return()
         .on_press(move |s: &mut State, tx: &mut Tx| {
+            if s.prs_ui.tab == PrTab::Files {
+                tx.instant();
+            }
             if live {
                 workspace::select(s, Some(number), tx)
             } else {
@@ -1176,18 +1184,76 @@ fn entry(key: &str, initials: &str, author: &str, age: &str, location: Option<St
 // ----- Files changed
 
 fn files(s: &State, p: &PullRequest, k: &Kit) -> El {
+    crate::profiler::view_span("prs::files", || files_inner(s, p, k))
+}
+
+fn files_inner(s: &State, p: &PullRequest, k: &Kit) -> El {
+    let shown: Vec<(usize, &FileDiff)> = p
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(i, f)| {
+            file_list::matches(&s.prs_ui, p.number, f)
+                && s.prs_ui.focus_file.is_none_or(|selected| selected == *i)
+        })
+        .collect();
+    if shown.is_empty() {
+        let message = if s.prs_ui.count(p.number) == p.files.len() && s.prs_ui.hide_viewed {
+            "All files reviewed"
+        } else {
+            "No matching files"
+        };
+        return col()
+            .key(format!("prs/{}/files", p.number))
+            .w_full()
+            .gap(16.0)
+            .px(size::DETAIL_PX)
+            .py(20.0)
+            .child(text(message).font(ty::H2).color(colors().fg_muted));
+    }
+
+    // Large PRs (> 400 diff lines across shown files) render as ONE flat virtualized stream
+    // so offscreen files mount zero nodes and never stall open, scroll, or tab switches.
+    let total_lines: usize = shown.iter().map(|(_, f)| f.unified.lines().count()).sum();
+    if total_lines > 400 {
+        let number = p.number;
+        let stream_files = shown
+            .into_iter()
+            .map(|(i, f)| {
+                let key = format!("prs/{number}/file/{i}");
+                super::diff::stream::StreamFile {
+                    card_key: format!("{key}/card"),
+                    body_key: format!("{key}/body"),
+                    diff: f,
+                    open: true,
+                    on_toggle: None,
+                    comments: stream_comments(s, number, f, k),
+                    empty_note: f
+                        .unified
+                        .is_empty()
+                        .then(|| format!("{} · GitHub did not provide a patch for this file.", f.path)),
+                }
+            })
+            .collect();
+        return super::diff::stream::stream(
+            s,
+            &format!("prs/{}/files", p.number),
+            stream_files,
+            s.diff_mode,
+            size::DETAIL_PX,
+            20.0,
+            20.0,
+            stream_version_extra(s, p.number),
+        );
+    }
+
     let mut c = col()
         .key(format!("prs/{}/files", p.number))
         .w_full()
         .gap(16.0)
         .px(size::DETAIL_PX)
         .py(20.0);
-    let mut any = false;
-    for (i, f) in p.files.iter().enumerate() {
-        if !file_list::matches(&s.prs_ui, p.number, f) || s.prs_ui.focus_file.is_some_and(|selected| selected != i) {
-            continue;
-        }
-        any = true;
+    for (i, f) in shown {
         if f.unified.is_empty() {
             c = c.child(
                 text(format!("{} · GitHub did not provide a patch for this file.", f.path))
@@ -1199,15 +1265,60 @@ fn files(s: &State, p: &PullRequest, k: &Kit) -> El {
             c = c.child(file_diff(s, p.number, i, f, k));
         }
     }
-    if !any {
-        let message = if s.prs_ui.count(p.number) == p.files.len() && s.prs_ui.hide_viewed {
-            "All files reviewed"
-        } else {
-            "No matching files"
-        };
-        c = c.child(text(message).font(ty::H2).color(colors().fg_muted));
-    }
     c
+}
+
+/// Line-comment configuration for one file inside a virtualized PR diff stream
+/// (shared between Files changed and the PR stack's own layer).
+pub(super) fn stream_comments(s: &State, number: u32, f: &FileDiff, k: &Kit) -> Option<super::diff::Comments> {
+    use std::rc::Rc;
+    let can_comment = progress::pr(s, number).is_none_or(|pr| writable(s, pr));
+    can_comment.then(|| {
+        let path = f.path.clone();
+        let scope = format!("prs/{number}/{path}");
+        let draft = s
+            .prs_ui
+            .line_draft
+            .as_ref()
+            .filter(|d| d.number == number && d.file == f.path)
+            .cloned();
+        let composer_kit = k.clone();
+        let (open_path, pick_path) = (path.clone(), path);
+        super::diff::Comments {
+            scope,
+            open: Rc::new(move |s: &State| {
+                s.prs_ui
+                    .line_draft
+                    .as_ref()
+                    .filter(|d| d.number == number && d.file == open_path)
+                    .map(|d| (d.side, d.start, d.end))
+            }),
+            commit: Rc::new(move |s: &mut State, c, tx: &mut Tx| pick_lines(s, number, &pick_path, c, tx)),
+            composer: draft.map(|d| -> Rc<dyn Fn(&State) -> El> {
+                Rc::new(move |s: &State| line_composer(s, &d, &composer_kit))
+            }),
+        }
+    })
+}
+
+/// Everything a PR diff stream's line composer and comment handlers draw from, so toggling
+/// Suggest edit, editing suggestion text, or editing comment text always updates the virtual row.
+pub(super) fn stream_version_extra(s: &State, number: u32) -> impl std::hash::Hash + '_ {
+    let can_comment = progress::pr(s, number).is_none_or(|pr| writable(s, pr));
+    let can_batch = progress::pr(s, number).is_some_and(|pr| can_review(s, pr));
+    let draft = s.prs_ui.line_draft.as_ref().filter(|d| d.number == number).map(|d| {
+        (d.number, d.file.as_str(), d.side == crate::guide::Side::Additions, d.start, d.end)
+    });
+    let has_draft = draft.is_some();
+    (
+        number,
+        can_comment,
+        can_batch,
+        s.github.live.is_some(),
+        draft,
+        has_draft.then_some(s.prs_ui.line_text.text.as_str()),
+        has_draft.then_some(s.prs_ui.suggestion.as_ref().map(|e| e.text.as_str())),
+    )
 }
 
 /// One file of the PR, via the shared renderer, framed as a card. Its line numbers
@@ -1222,6 +1333,8 @@ fn file_diff(s: &State, number: u32, i: usize, f: &FileDiff, k: &Kit) -> El {
     // Lines being dragged over in this file.
     let drag = s.diff_ui.drag.as_ref().filter(|d| d.scope == scope).map(|d| (d.side == crate::guide::Side::Additions, d.range()));
     let (open_path, pick_path) = (path.clone(), path.clone());
+    let composer_draft = draft.cloned();
+    let composer_kit = k.clone();
     let comments = super::diff::Comments {
         scope,
         open: Rc::new(move |s: &State| {
@@ -1232,7 +1345,9 @@ fn file_diff(s: &State, number: u32, i: usize, f: &FileDiff, k: &Kit) -> El {
                 .map(|d| (d.side, d.start, d.end))
         }),
         commit: Rc::new(move |s: &mut State, c, tx: &mut Tx| pick_lines(s, number, &pick_path, c, tx)),
-        composer: draft.map(|d| line_composer(s, d, k)),
+        composer: composer_draft.map(|d| -> Rc<dyn Fn(&State) -> El> {
+            Rc::new(move |s: &State| line_composer(s, &d, &composer_kit))
+        }),
     };
     let comments = progress::pr(s, number).is_none_or(|p| writable(s, p)).then_some(comments);
     let key = format!("prs/{number}/file/{i}");
@@ -1243,7 +1358,9 @@ fn file_diff(s: &State, number: u32, i: usize, f: &FileDiff, k: &Kit) -> El {
         // Kept, so typing a line comment doesn't build every other file again. The version
         // must hold everything the lines show and every value their handlers capture.
         let version = (super::diff::hunks_version(s, f, s.diff_mode), comments.is_some(), drag);
-        rune::memo::region_with(body.clone(), version, || super::diff::hunks_with(s, &body, f, s.diff_mode, comments, k))
+        rune::memo::region_with(body.clone(), version, || {
+            crate::profiler::in_diff_memo(|| super::diff::hunks_with(s, &body, f, s.diff_mode, comments, k))
+        })
     };
     col()
         .key(format!("{key}/card"))

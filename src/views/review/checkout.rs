@@ -497,7 +497,7 @@ pub(super) fn view(s: &State, k: &Kit) -> El {
             .w_full()
             .min_h(0.0)
             .scroll(ScrollSpec::default())
-            .child(diff::file_diff(s, &format!("review/file/{i}"), &current.file, s.diff_mode, k)),
+            .child(diff::file_diff_virtual(s, &format!("review/file/{i}"), &current.file, s.diff_mode, k)),
     );
     page.child(row().grow(1.0).min_h(0.0).w_full().child(files).child(detail))
 }

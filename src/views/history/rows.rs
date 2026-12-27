@@ -34,6 +34,7 @@ fn totals(c: &Commit) -> Option<(usize, usize, usize)> {
 }
 
 pub fn view(s: &State, c: &Commit, selected: bool, k: &Kit) -> El {
+    crate::profiler::record_history_row_built();
     let m = colors();
     let mut summary = row()
         .w_full()
@@ -81,7 +82,10 @@ pub fn view(s: &State, c: &Commit, selected: bool, k: &Kit) -> El {
         .child(row().w(STATS_W).justify_end().children(stats))
         .child(row().w(FILES_W).justify_end().children(count))
         .child(row().w(SHA_W).justify_end().child(text(c.short_sha().to_owned()).font(ty::META_MONO).color(m.fg_faint)));
-    ui::pages_list_option(e, k, selected).press_on_return().on_press(move |s: &mut State| open(s, sha.clone()))
+    ui::pages_list_option(e, k, selected).press_on_return().on_press(move |s: &mut State, tx: &mut rune::Tx| {
+        tx.instant();
+        open(s, sha.clone());
+    })
 }
 
 /// A small outlined label with an icon: a PR number or a tag.

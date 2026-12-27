@@ -315,7 +315,7 @@ fn changes(s: &State, page: &Page, i: usize, k: &Kit) -> El {
     let key = format!("autowiki/diff/{}/{}", page.id, r.id);
     let drawn = match s.diff_mode {
         // Side by side, each side is too narrow for a paragraph either way.
-        DiffMode::Split => diff::file_diff(s, &key, &f, s.diff_mode, k),
+        DiffMode::Split => diff::file_diff_virtual(s, &key, &f, s.diff_mode, k),
         // Inside the card's own border, which its fill would cover.
         DiffMode::Unified => col().w_full().min_w(0.0).padding(1.0).child(diff::file_header(&key, &f, k)).child(change::view(&format!("{key}/body"), &f).corners([0.0, 0.0, size::RADIUS_LG - 1.0, size::RADIUS_LG - 1.0])),
     };

@@ -375,9 +375,55 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("automations-merge-share-save", views::pull_requests::automations::scene_merge_share_save),
     ("automations-merge-sharing", views::pull_requests::automations::scene_merge_sharing),
     ("automations-merge-sharing-editor", views::pull_requests::automations::scene_merge_sharing_editor),
+    // --- profiler drawer (views/profiler.rs) ---
+    ("profiler", views::profiler::scene),
+    ("profiler-flow", views::profiler::scene_flow),
+    ("profiler-diffs", views::profiler::scene_diffs),
 ];
 
+fn route_label(s: &State) -> String {
+    if let Some(live) = &s.github.live {
+        if pr_guide_shown(s) {
+            return "PR Guide (live)".into();
+        }
+        return match live.selected {
+            Some(n) => format!("PR #{n} · {:?}", s.prs_ui.tab),
+            None => format!("PR Inbox ({:?})", live.filter),
+        };
+    }
+    match &s.route {
+        Route::History => match &s.history_ui.open {
+            Some(sha) => format!("History · {}", &sha[..7.min(sha.len())]),
+            None => "History · list".into(),
+        },
+        Route::PullRequests(f) => match s.selected_pr {
+            Some(n) => format!("PR #{n} · {:?}", s.prs_ui.tab),
+            None => format!("PRs ({f:?})"),
+        },
+        other => format!("{other:?}"),
+    }
+}
+
+fn with_profiler(s: &State, window_w: f32, k: &rune_kit::Kit, shell: El) -> El {
+    if !s.profiler_ui.open {
+        return shell;
+    }
+    row()
+        .key("shell-with-profiler")
+        .w_full()
+        .h_full()
+        .fill(theme::colors().bg)
+        .child(shell.grow(1.0).min_w(0.0).w(0.0))
+        .child(views::profiler::view(s, window_w, k))
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let diff_mode = match s.diff_mode {
+        DiffMode::Unified => "Unified",
+        DiffMode::Split => "Split",
+    };
+    let _view_guard = crate::profiler::begin_view(route_label(s), diff_mode);
+    let win_w = cx.window_size().0;
     // Settings → Appearance: the theme every colour below reads this frame.
     theme::apply(&s.settings.theme().palette);
     // Settings → Appearance: diff font size and whitespace, for every diff this frame.
@@ -391,23 +437,26 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // The connected inbox has its own account, checkout and sync actions.
     if let Some(live) = &s.github.live {
         // A connected PR's guide takes the inbox's place until Back returns to the PR.
-        let page = if pr_guide_shown(s) {
-            views::review::view(s, &k, &mut layer)
-        } else if s.route == Route::Automations {
-            views::pull_requests::automations::view(s, &k, &mut layer)
-        } else if s.route == Route::AutoMerge {
-            views::pull_requests::auto_merge::live::view(s, &k, &mut layer)
-        } else if views::pull_requests::shows_wiki(s) {
-            views::pull_requests::wiki(s, &k, &mut layer)
-        } else if matches!(s.route, Route::Settings(_)) {
-            // Settings opens over the inbox too (Ctrl+, and the queue's Set up merge App); Done returns to it.
-            views::settings::view(s, &k, &mut layer)
-        } else {
-            views::pull_requests::view(s, live.filter, &k, &mut layer)
-        };
+        let page = crate::profiler::view_span("page", || {
+            if pr_guide_shown(s) {
+                views::review::view(s, &k, &mut layer)
+            } else if s.route == Route::Automations {
+                views::pull_requests::automations::view(s, &k, &mut layer)
+            } else if s.route == Route::AutoMerge {
+                views::pull_requests::auto_merge::live::view(s, &k, &mut layer)
+            } else if views::pull_requests::shows_wiki(s) {
+                views::pull_requests::wiki(s, &k, &mut layer)
+            } else if matches!(s.route, Route::Settings(_)) {
+                // Settings opens over the inbox too (Ctrl+, and the queue's Set up merge App); Done returns to it.
+                views::settings::view(s, &k, &mut layer)
+            } else {
+                views::pull_requests::view(s, live.filter, &k, &mut layer)
+            }
+        });
         views::pull_requests::controls::dialogs(s, &k, &mut layer);
         layer.push(views::overlays::toasts(s, &k));
-        return rune_kit::root(col().key("shell").w_full().h_full().fill(m.bg).child(page), layer);
+        let root = with_profiler(s, win_w, &k, col().key("shell").w_full().h_full().fill(m.bg).child(page));
+        return rune_kit::root(root, layer);
     }
 
     // Welcome takes the whole window.
@@ -415,11 +464,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let page = views::welcome::view(s, &k, &mut layer);
         views::add_repo::overlays(s, &k, &mut layer);
         layer.push(views::overlays::toasts(s, &k));
-        return rune_kit::root(row().key("shell").w_full().h_full().fill(m.bg).child(page), layer);
+        let root = with_profiler(s, win_w, &k, row().key("shell").w_full().h_full().fill(m.bg).child(page));
+        return rune_kit::root(root, layer);
     }
 
     // Pages with their own header (no toolbar) vs. pages under the toolbar.
-    let (section, own_header) = match s.route {
+    let (section, own_header) = crate::profiler::view_span("page", || match s.route {
         Route::Changes => (views::changes::view(s, &k, &mut layer), false),
         Route::History => (views::history::view(s, &k, &mut layer), false),
         Route::Branch(i) => (views::branch::view(s, i, &k, &mut layer), false),
@@ -434,11 +484,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Route::Review => (views::review::view(s, &k, &mut layer), true),
         Route::Settings(_) => (views::settings::view(s, &k, &mut layer), true),
         Route::Welcome => unreachable!(),
-    };
+    });
 
     let mut main = col().key("main").grow(1.0).min_w(0.0).h_full().min_h(0.0);
     if !own_header {
-        main = main.child(views::toolbar::view(s, &k, &mut layer));
+        main = main.child(crate::profiler::view_span("toolbar", || {
+            views::toolbar::view(s, &k, &mut layer)
+        }));
     }
     // `min_w(0)` on the page lets it shrink to the window. Without it a page is at least as
     // wide as its widest content, so a long diff line pushes the right edge off-screen.
@@ -447,15 +499,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let tabs = s.settings.layout == Layout::Tabs;
     let mut shell = if tabs { col() } else { row() }.key("shell").w_full().h_full().fill(m.bg);
     if views::sidebar::visible(s) {
-        shell = shell.child(views::sidebar::view(s, cx.window_size(), &k, &mut layer));
+        shell = shell.child(crate::profiler::view_span("sidebar", || {
+            views::sidebar::view(s, cx.window_size(), &k, &mut layer)
+        }));
     }
     shell = shell.child(if tabs { main.h(0.0) } else { main.w(0.0) });
 
-    views::add_repo::overlays(s, &k, &mut layer);
-    crate::local::overlays(s,&k,&mut layer);
-    views::pull_requests::controls::dialogs(s, &k, &mut layer);
-    layer.push(views::overlays::toasts(s, &k));
-    rune_kit::root(shell, layer)
+    crate::profiler::view_span("overlays", || {
+        views::add_repo::overlays(s, &k, &mut layer);
+        crate::local::overlays(s, &k, &mut layer);
+        views::pull_requests::controls::dialogs(s, &k, &mut layer);
+        layer.push(views::overlays::toasts(s, &k));
+    });
+    rune_kit::root(with_profiler(s, win_w, &k, shell), layer)
 }
 
 /// The guide page of a connected pull request is showing: it draws and takes keys in the
@@ -474,6 +530,11 @@ fn chord(spec: &str) -> Chord {
 /// Areas expose the handlers; this only routes keys to them.
 pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let is = |spec: &str| chord(spec).matches(ev);
+    // Profiler drawer toggles from any screen (including Welcome, History, and the live inbox).
+    if is("mod+shift+i") || is("f12") {
+        views::profiler::toggle(s);
+        return true;
+    }
     if s.route == Route::Welcome {
         if is("mod+q") {
             crate::accounts::cancel(s, tx);
@@ -599,6 +660,7 @@ pub mod keys {
     pub const DIFF_MODE: &str = "Ctrl ⇧ D";
     pub const REVIEW: &str = "Ctrl R";
     pub const SETTINGS: &str = "Ctrl ,";
+    pub const PROFILER: &str = "Ctrl ⇧ I";
     // AutoWiki page keys (`views::autowiki::on_key`).
     pub const AUTOWIKI_EDIT: &str = "E";
     pub const AUTOWIKI_HISTORY: &str = "H";

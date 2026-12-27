@@ -48,7 +48,25 @@ impl FileSyntax {
 
 /// The file's syntax colours, computed once per parsed diff.
 pub fn of(p: &Parsed) -> Option<&FileSyntax> {
-    p.syntax.get_or_init(|| build(p)).as_ref()
+    if let Some(cached) = p.syntax.get() {
+        if let Some(lang) = lang_for(&p.path) {
+            crate::profiler::record_syntax_highlight(&p.path, lang, true, 0.0, 0);
+        }
+        return cached.as_ref();
+    }
+    let start = crate::profiler::is_recording().then(std::time::Instant::now);
+    let out = p.syntax.get_or_init(|| build(p)).as_ref();
+    if let Some(start) = start {
+        if let Some(lang) = lang_for(&p.path) {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let lines = p
+                .head
+                .as_ref()
+                .map_or_else(|| p.hunks.iter().map(|h| h.lines.len()).sum(), Vec::len);
+            crate::profiler::record_syntax_highlight(&p.path, lang, false, ms, lines);
+        }
+    }
+    out
 }
 
 fn build(p: &Parsed) -> Option<FileSyntax> {

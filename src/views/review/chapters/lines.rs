@@ -8,9 +8,10 @@
 //! annotations the shared one can't take. Long lines wrap (as the web's
 //! DiffRenderer does), so nothing is cut off at the card edge.
 
+use std::borrow::Cow;
 use std::rc::Rc;
 
-use rune::{Color, El, TextEdit, Tx, col, el, row, spacer, text};
+use rune::{Color, El, GrowthSpec, TextEdit, Tx, col, el, row, spacer, text};
 use rune_kit::diff::{LineKind, SplitRow};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
 
@@ -347,12 +348,20 @@ fn kept_body(s: &State, fi: usize, f: &FileDiff, k: &Kit) -> El {
 fn body(s: &State, fi: usize, f: &FileDiff, k: &Kit) -> El {
     let m = colors();
     let p = model::parsed(f);
-    let mut out = col().key(format!("review/file/{fi}/body")).w_full().min_w(0.0).fill(m.bg);
     if p.hunks.is_empty() {
-        return out.child(
-            row().w_full().h(40.0).px(16.0).items_center().child(text("No textual changes").font(ty::LABEL).color(m.fg_muted)),
-        );
+        return col()
+            .key(format!("review/file/{fi}/body"))
+            .w_full()
+            .min_w(0.0)
+            .fill(m.bg)
+            .child(
+                row().w_full().h(40.0).px(16.0).items_center().child(text("No textual changes").font(ty::LABEL).color(m.fg_muted)),
+            );
     }
+    if f.unified.lines().count() > 400 {
+        return virtual_body(s, fi, f, p, k);
+    }
+    let mut out = col().key(format!("review/file/{fi}/body")).w_full().min_w(0.0).fill(m.bg);
     let syn = syntax::of(&p);
     let mut placed: Vec<Anchor> = Vec::new();
     let mode = diff_mode(s);
@@ -426,6 +435,182 @@ fn body(s: &State, fi: usize, f: &FileDiff, k: &Kit) -> El {
         }
     }
     out
+}
+
+/// Virtualized variant of [`body`] for large chapter files (> 400 lines), so huge files in
+/// Guided Review mount only visible chunks and run syntax highlighting lazily.
+fn virtual_body(s: &State, fi: usize, f: &FileDiff, p: Rc<model::Parsed>, k: &Kit) -> El {
+    enum VChunk {
+        Header { hunk: usize, first: bool },
+        Sep { gap: usize, hidden: u32, up: bool, down: bool, hunk: Option<usize>, first: bool },
+        Ctx { gap: usize, lines: Vec<u32> },
+        Unified { hunk: usize, start: usize, end: usize },
+        Split { hunk: usize, rows: Vec<SplitRow>, start_row: usize },
+    }
+    const CHUNK: usize = 20;
+    let m = colors();
+    let mode = diff_mode(s);
+    let rev = diff::revealed(s, p.id);
+    let mut chunks: Vec<(String, VChunk)> = Vec::new();
+    let mut ctx_gap: Option<usize> = None;
+    let mut ctx_lines: Vec<u32> = Vec::new();
+    let flush_ctx = |chunks: &mut Vec<(String, VChunk)>, ctx_gap: &mut Option<usize>, ctx_lines: &mut Vec<u32>| {
+        if let Some(gap) = ctx_gap.take()
+            && !ctx_lines.is_empty()
+        {
+            let lines = std::mem::take(ctx_lines);
+            chunks.push((format!("review/f{fi}/x{gap}_{}", lines[0]), VChunk::Ctx { gap, lines }));
+        }
+    };
+    for (si, seg) in model::segments(&p, rev).into_iter().enumerate() {
+        let first = si == 0;
+        match seg {
+            Seg::Header(h) => {
+                flush_ctx(&mut chunks, &mut ctx_gap, &mut ctx_lines);
+                chunks.push((format!("review/f{fi}/h{h}"), VChunk::Header { hunk: h, first }));
+            }
+            Seg::Sep { gap, hidden, up, down, hunk } => {
+                flush_ctx(&mut chunks, &mut ctx_gap, &mut ctx_lines);
+                chunks.push((format!("review/f{fi}/gap{gap}"), VChunk::Sep { gap, hidden, up, down, hunk, first }));
+            }
+            Seg::Ctx(l) => {
+                let new_num = l.new.unwrap_or(0);
+                let gap = p.gaps.iter().position(|g| new_num >= g.new && new_num < g.new + g.len).unwrap_or(0);
+                if ctx_gap.is_some_and(|g| g != gap) || ctx_lines.len() >= CHUNK {
+                    flush_ctx(&mut chunks, &mut ctx_gap, &mut ctx_lines);
+                }
+                ctx_gap = Some(gap);
+                ctx_lines.push(new_num);
+            }
+            Seg::Hunk(hi) => {
+                flush_ctx(&mut chunks, &mut ctx_gap, &mut ctx_lines);
+                let h = &p.hunks[hi];
+                match mode {
+                    DiffMode::Unified => {
+                        let mut start = 0;
+                        while start < h.lines.len() {
+                            let end = (start + CHUNK).min(h.lines.len());
+                            chunks.push((format!("review/f{fi}/h{hi}/u{start}"), VChunk::Unified { hunk: hi, start, end }));
+                            start = end;
+                        }
+                    }
+                    DiffMode::Split => {
+                        let all: Vec<SplitRow> = h.split_rows().collect();
+                        let mut start = 0;
+                        while start < all.len() {
+                            let end = (start + CHUNK).min(all.len());
+                            chunks.push((
+                                format!("review/f{fi}/h{hi}/s{start}"),
+                                VChunk::Split { hunk: hi, rows: all[start..end].to_vec(), start_row: start },
+                            ));
+                            start = end;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    flush_ctx(&mut chunks, &mut ctx_gap, &mut ctx_lines);
+
+    let count = chunks.len();
+    let chunks_rc = Rc::new(chunks);
+    let key_chunks = Rc::clone(&chunks_rc);
+    let build_chunks = Rc::clone(&chunks_rc);
+    let file_owned = f.clone();
+    let kit_owned = k.clone();
+    let hover = s.review_ui.chapters.hover.as_ref().filter(|h| h.0 == f.path).map(|h| (side_tag(h.1), h.2));
+    let drag = s.diff_ui.drag.as_ref().filter(|d| d.scope == scope(&f.path)).map(|d| (side_tag(d.side), d.anchor, d.head));
+    let draft_v = s
+        .review_ui
+        .chapters
+        .draft
+        .as_ref()
+        .filter(|d| d.file == f.path)
+        .map(|d| (side_tag(d.side), d.start, d.end, d.editing));
+    let version = (
+        diff::hunks_version(s, f, mode),
+        hover,
+        drag,
+        draft_v,
+        s.review_ui.chapters.draft_text.text.len(),
+    );
+
+    col()
+        .key(format!("review/file/{fi}/body"))
+        .w_full()
+        .min_w(0.0)
+        .fill(m.bg)
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            count,
+            LINE_H * 10.0,
+            move |_s: &State, i: usize| Cow::Owned(key_chunks[i].0.clone()),
+            move |s: &State, i: usize| {
+                let gutter_w = match mode {
+                    DiffMode::Unified => NUM_W * 2.0 + SIGN_W,
+                    DiffMode::Split => NUM_W + SIGN_W,
+                };
+                let (ckey, kind) = &build_chunks[i];
+                let mut placed = Vec::new();
+                match kind {
+                    VChunk::Header { hunk, first } => hunk_header(&p.hunks[*hunk].header(), *first),
+                    VChunk::Sep { gap, hidden, up, down, hunk, first } => {
+                        let header = hunk.map(|h| p.hunks[h].header());
+                        diff::expander(ckey, &p, *gap, *hidden, (*up, *down), header, LINE_H + 6.0, header_fill(), *first, gutter_w)
+                    }
+                    VChunk::Ctx { gap, lines } => {
+                        let syn = syntax::of(&p);
+                        let fc = FileCx { s, fi, f: &file_owned, syn };
+                        let mut box_el = col().w_full().min_w(0.0);
+                        for &new_num in lines {
+                            if let Some(l) = p.gap_line(*gap, new_num) {
+                                let at = format!("x{new_num}");
+                                box_el = match mode {
+                                    DiffMode::Unified => fc.unified(box_el, &at, &l, &mut placed, &kit_owned),
+                                    DiffMode::Split => fc.split(box_el, &at, Some(&l), Some(&l), &mut placed, &kit_owned),
+                                };
+                            }
+                        }
+                        box_el
+                    }
+                    VChunk::Unified { hunk, start, end } => {
+                        let syn = syntax::of(&p);
+                        let fc = FileCx { s, fi, f: &file_owned, syn };
+                        let h = &p.hunks[*hunk];
+                        let mut box_el = col().w_full().min_w(0.0);
+                        for li in *start..*end {
+                            box_el = fc.unified(box_el, &format!("{hunk}/{li}"), &LineView::from(&h.lines[li]), &mut placed, &kit_owned);
+                        }
+                        box_el
+                    }
+                    VChunk::Split { hunk, rows, start_row } => {
+                        let syn = syntax::of(&p);
+                        let fc = FileCx { s, fi, f: &file_owned, syn };
+                        let h = &p.hunks[*hunk];
+                        let mut box_el = col().w_full().min_w(0.0);
+                        for (off, &sr) in rows.iter().enumerate() {
+                            let ri = *start_row + off;
+                            let (old, new) = match sr {
+                                SplitRow::Pair { del, add } => (Some(&h.lines[del]), Some(&h.lines[add])),
+                                SplitRow::Line(idx) => {
+                                    let l = &h.lines[idx];
+                                    match l.kind {
+                                        LineKind::Context => (Some(l), Some(l)),
+                                        LineKind::Removed => (Some(l), None),
+                                        LineKind::Added => (None, Some(l)),
+                                    }
+                                }
+                            };
+                            let (old, new) = (old.map(LineView::from), new.map(LineView::from));
+                            box_el = fc.split(box_el, &format!("{hunk}/{ri}"), old.as_ref(), new.as_ref(), &mut placed, &kit_owned);
+                        }
+                        box_el
+                    }
+                }
+            },
+        )
+        .virtual_rows_version(version)
+        .virtual_overscan(0.75, 0.35)
 }
 
 /// Drawing one file's rows.

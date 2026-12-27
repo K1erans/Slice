@@ -6,6 +6,7 @@ pub mod conflicts;
 pub mod diff;
 pub mod history;
 pub mod overlays;
+pub mod profiler;
 pub mod pull_requests;
 pub mod review;
 pub mod settings;

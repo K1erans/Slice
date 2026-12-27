@@ -40,10 +40,28 @@ impl Backend {
 
     /// Runs `request` on the repository's machine: in process, or in its host's Slice server.
     fn call(&self, request: Request) -> Result<Response> {
-        match self {
+        let start = crate::profiler::is_recording().then(std::time::Instant::now);
+        let req_meta = start.map(|_| backend_request_meta(self, &request));
+        let result = match self {
             Self::Local => Ok(protocol::answer(request)),
             Self::Remote(c) => c.request(request),
+        };
+        if let (Some(start), Some((name, req_detail))) = (start, req_meta) {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let resp_detail = match &result {
+                Ok(resp) => backend_response_meta(resp),
+                Err(e) => format!("err: {e}"),
+            };
+            let detail = if resp_detail.is_empty() {
+                req_detail
+            } else if req_detail.is_empty() {
+                resp_detail
+            } else {
+                format!("{req_detail} -> {resp_detail}")
+            };
+            crate::profiler::event_timed(crate::profiler::FlowCategory::Backend, name, detail, ms);
         }
+        result
     }
 
     pub fn snapshot(&self, path: &Path) -> Result<Snapshot> {
@@ -467,6 +485,67 @@ fn worked_on_host<T>(
 /// A reply to another request: `answer` never gives one, and `Client::request` ends the
 /// connection to a host that does.
 const UNEXPECTED: &str = "Slice got an answer to a different request.";
+
+fn backend_request_meta(backend: &Backend, req: &Request) -> (String, String) {
+    let prefix = match backend {
+        Backend::Local => "local",
+        Backend::Remote(_) => "remote",
+    };
+    match req {
+        Request::Snapshot { path } => (format!("{prefix}::Snapshot"), path.display().to_string()),
+        Request::Apply { action, .. } => (format!("{prefix}::Apply"), format!("{action:?}")),
+        Request::Patch { sha, .. } => (
+            format!("{prefix}::Patch"),
+            sha[..7.min(sha.len())].to_owned(),
+        ),
+        Request::BranchPatch { base, .. } => (format!("{prefix}::BranchPatch"), format!("base={base}")),
+        Request::WorktreePatch { .. } => (format!("{prefix}::WorktreePatch"), String::new()),
+        Request::Stats { shas, .. } => (
+            format!("{prefix}::Stats"),
+            format!("{} commits", shas.len()),
+        ),
+        Request::Commits { base, .. } => (format!("{prefix}::Commits"), format!("base={base}")),
+        Request::Checkout { path } => (format!("{prefix}::Checkout"), path.display().to_string()),
+        Request::Push { .. } => (format!("{prefix}::Push"), String::new()),
+        Request::Dirty { .. } => (format!("{prefix}::Dirty"), String::new()),
+        Request::CheckOutPr { .. } => (format!("{prefix}::CheckOutPr"), String::new()),
+        Request::Prepare { .. } => (format!("{prefix}::Prepare"), String::new()),
+        Request::Harness { harness } => (format!("{prefix}::Harness"), format!("{harness:?}")),
+        Request::Context { paths, .. } => (format!("{prefix}::Context"), format!("{} paths", paths.len())),
+        Request::Session { .. } => (format!("{prefix}::Session"), String::new()),
+        Request::WikiCopy { .. } => (format!("{prefix}::WikiCopy"), String::new()),
+        Request::WikiRemove { .. } => (format!("{prefix}::WikiRemove"), String::new()),
+        Request::WikiLines { .. } => (format!("{prefix}::WikiLines"), String::new()),
+        _ => (format!("{prefix}::Request"), String::new()),
+    }
+}
+
+fn backend_response_meta(resp: &Response) -> String {
+    match resp {
+        Response::Snapshot(Ok(snap)) => {
+            format!("{} commits, {} changes, {} branches", snap.commits.len(), snap.changes.len(), snap.branches.len())
+        }
+        Response::Patch(Ok(files))
+        | Response::BranchPatch(Ok(files))
+        | Response::WorktreePatch(Ok(files)) => {
+            let (n, bytes, lines) = crate::profiler::files_summary(files);
+            format!("{n} files · {} · {lines} lines", crate::profiler::fmt_bytes(bytes))
+        }
+        Response::Stats(Ok(map)) => {
+            let total_files: usize = map.values().map(Vec::len).sum();
+            format!("{} commits ({total_files} file stats)", map.len())
+        }
+        Response::Commits(Ok(commits)) => format!("{} commits", commits.len()),
+        Response::Snapshot(Err(e))
+        | Response::Patch(Err(e))
+        | Response::BranchPatch(Err(e))
+        | Response::WorktreePatch(Err(e))
+        | Response::Stats(Err(e))
+        | Response::Commits(Err(e))
+        | Response::Apply(Err(e)) => format!("err: {e}"),
+        _ => String::new(),
+    }
+}
 
 /// Where a repository lives: its identity in the sidebar, drafts and caches.
 /// The path is the checkout's toplevel on the machine that holds it. In

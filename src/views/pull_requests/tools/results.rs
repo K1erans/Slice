@@ -489,7 +489,7 @@ pub(super) fn semantic(s: &State, p: &Panel, changes: &[ai::Change], old: bool, 
                         })),
                 )
                 .children(patch.filter(|_| expanded).map(|f| {
-                    crate::views::diff::file_diff(s, &format!("tools/patch/{i}"), f, s.diff_mode, k)
+                    crate::views::diff::file_diff_virtual(s, &format!("tools/patch/{i}"), f, s.diff_mode, k)
                 })),
         );
     }

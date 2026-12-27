@@ -19,7 +19,11 @@
 
 pub mod model;
 pub mod select;
+pub mod stream;
 pub mod syntax;
+mod virtual_hunks;
+
+pub use virtual_hunks::hunks_virtual_with;
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -53,6 +57,10 @@ pub fn set_display(font_size: u32, show_whitespace: bool) {
 /// Whether Settings → Appearance shows whitespace in diffs.
 pub fn show_whitespace() -> bool {
     DISPLAY.with(|d| d.get().1)
+}
+
+pub(super) fn display_key() -> (u32, bool) {
+    DISPLAY.with(|d| d.get())
 }
 
 /// Mono at the diff font size (12/22 by default: line height ≈ size × 1.8).
@@ -129,7 +137,7 @@ pub struct Comments {
     pub scope: String,
     pub open: OpenFn,
     pub commit: CommitFn,
-    pub composer: Option<El>,
+    pub composer: Option<std::rc::Rc<dyn Fn(&State) -> El>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -139,6 +147,21 @@ pub struct Comments {
 /// `key` must be unique on screen; children are keyed under it.
 pub fn file_diff(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, k: &Kit) -> El {
     file_diff_with(s, key, diff, mode, None, k)
+}
+
+/// Virtualized [`file_diff`] for callers inside a vertical `.scroll(..)` viewport.
+pub fn file_diff_virtual(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, k: &Kit) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .child(file_header(&format!("{key}/header"), diff, k))
+        .child(hunks_virtual(s, &format!("{key}/body"), diff, mode, k))
+}
+
+/// Virtualized [`hunks`] for callers inside a vertical `.scroll(..)` viewport.
+pub fn hunks_virtual(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, k: &Kit) -> El {
+    hunks_virtual_with(s, key, diff, mode, None, k)
 }
 
 /// [`file_diff`] with line comments.
@@ -188,6 +211,7 @@ pub fn stat_bar(adds: usize, dels: usize) -> El {
 }
 
 /// Just the hunks of [`file_diff`], without the header.
+#[allow(dead_code)]
 pub fn hunks(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, k: &Kit) -> El {
     hunks_with(s, key, diff, mode, None, k)
 }
@@ -205,10 +229,16 @@ pub fn hunks_version(s: &State, diff: &FileDiff, mode: DiffMode) -> impl Hash {
 /// side, is its own horizontal viewport); code is selectable. The first header has
 /// no top rule, so it never doubles the line above it.
 pub fn hunks_with(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, comments: Option<Comments>, _k: &Kit) -> El {
+    let start = crate::profiler::is_recording().then(std::time::Instant::now);
     let m = colors();
     let p = model::parsed(diff);
     let mut body = col().key(key).w_full().min_w(0.0).fill(m.bg);
     if p.hunks.is_empty() {
+        if let Some(start) = start {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let mode_str = match mode { DiffMode::Unified => "Unified", DiffMode::Split => "Split" };
+            crate::profiler::record_diff_hunks(&diff.path, mode_str, 0, 0, ms, crate::profiler::is_in_diff_memo());
+        }
         return body.child(
             row()
                 .w_full()
@@ -225,6 +255,7 @@ pub fn hunks_with(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, comment
         DiffMode::Unified => NUM_W * 2.0 + SIGN_W,
         DiffMode::Split => NUM_W + SIGN_W,
     };
+    let mut rendered_lines = 0usize;
     for (si, seg) in model::segments(&p, revealed(s, p.id)).into_iter().enumerate() {
         let first = si == 0;
         match seg {
@@ -238,6 +269,7 @@ pub fn hunks_with(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, comment
                 body = body.child(expander(&format!("{key}/gap{gap}"), &p, gap, hidden, (up, down), header, line_h() + 6.0, m.pane, first, gutter_w));
             }
             Seg::Ctx(l) => {
+                rendered_lines += 1;
                 let k = format!("{key}/x{}", l.new.unwrap_or(0));
                 body = cx.line(body, &k, &l, syn);
             }
@@ -246,12 +278,14 @@ pub fn hunks_with(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, comment
                 let hunk = &p.hunks[h];
                 match mode {
                     DiffMode::Unified => {
+                        rendered_lines += hunk.lines.len();
                         for (li, l) in hunk.lines.iter().enumerate() {
                             body = cx.line(body, &format!("{hk}/l{li}"), &LineView::from(l), syn);
                         }
                     }
                     DiffMode::Split => {
                         for (ri, r) in hunk.split_rows().enumerate() {
+                            rendered_lines += 1;
                             let (old, new) = match r {
                                 SplitRow::Pair { del, add } => (Some(&hunk.lines[del]), Some(&hunk.lines[add])),
                                 SplitRow::Line(i) => {
@@ -271,7 +305,13 @@ pub fn hunks_with(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, comment
             }
         }
     }
-    cx.flush(body)
+    let out = cx.flush(body);
+    if let Some(start) = start {
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        let mode_str = match mode { DiffMode::Unified => "Unified", DiffMode::Split => "Split" };
+        crate::profiler::record_diff_hunks(&diff.path, mode_str, rendered_lines, p.hunks.len(), ms, crate::profiler::is_in_diff_memo());
+    }
+    out
 }
 
 /// Rows not yet placed in a horizontal viewport.
@@ -351,7 +391,8 @@ impl Cx<'_> {
         if !anchors.iter().flatten().any(|a| *a == (side, end)) {
             return body;
         }
-        let Some(composer) = self.comments.as_mut().and_then(|c| c.composer.take()) else { return body };
+        let Some(build) = self.comments.as_mut().and_then(|c| c.composer.take()) else { return body };
+        let composer = build(self.s);
         let body = self.flush(body);
         body.child(composer)
     }

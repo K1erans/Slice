@@ -63,12 +63,25 @@ enum Load<T> {
 
 /// Runs `read` on a worker thread; [`poll`] collects the answer.
 fn spawn<T: Send + 'static>(
+    label: &'static str,
+    detail: String,
     read: impl FnOnce() -> history::Result<T> + Send + 'static,
     tx: &mut Tx,
 ) -> Load<T> {
     let (send, answer) = mpsc::channel();
+    crate::profiler::event(crate::profiler::FlowCategory::Worker, label, format!("spawn: {detail}"));
     std::thread::spawn(move || {
-        let _ = send.send(read());
+        let start = crate::profiler::is_recording().then(std::time::Instant::now);
+        let res = read();
+        if let Some(start) = start {
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            let status = match &res {
+                Ok(_) => detail,
+                Err(e) => format!("{detail} err: {e}"),
+            };
+            crate::profiler::event_timed(crate::profiler::FlowCategory::Backend, label, status, ms);
+        }
+        let _ = send.send(res);
     });
     tx.wake_at(tx.clock() + 0.05);
     Load::Loading(answer)
@@ -169,7 +182,7 @@ pub(crate) fn ensure(s: &mut State, target: &ReviewTarget, tx: &mut Tx) {
         let commits = match &source {
             Ok(source) => {
                 let source = source.clone();
-                spawn(move || history::commits(&source), tx)
+                spawn("pr_history::commits", format!("{key:?}"), move || history::commits(&source), tx)
             }
             Err(reason) => Load::Failed(reason.clone()),
         };
@@ -206,7 +219,12 @@ fn read_layer(page: &mut Page, number: u32, again: bool, tx: &mut Tx) {
     let (repo, layer) = (repo.clone(), layer.clone());
     page.layer_files.insert(
         number,
-        spawn(move || history::layer_files(&repo, &layer), tx),
+        spawn(
+            "pr_history::layer_files",
+            format!("PR #{number}"),
+            move || history::layer_files(&repo, &layer),
+            tx,
+        ),
     );
 }
 
@@ -222,16 +240,17 @@ fn read_files(page: &mut Page, again: bool, tx: &mut Tx) {
         return;
     }
     let (source, sha) = (source.clone(), commit.sha.clone());
+    let short = sha[..7.min(sha.len())].to_owned();
     page.files.insert(
         commit.sha.clone(),
-        spawn(move || history::files(&source, &sha), tx),
+        spawn("pr_history::commit_files", format!("sha={short}"), move || history::files(&source, &sha), tx),
     );
 }
 
 fn read_commits(page: &mut Page, tx: &mut Tx) {
     let Ok(source) = &page.source else { return };
     let source = source.clone();
-    page.commits = spawn(move || history::commits(&source), tx);
+    page.commits = spawn("pr_history::commits", format!("{:?}", page.key), move || history::commits(&source), tx);
     page.commit = 0;
     page.files.clear();
 }
@@ -242,6 +261,12 @@ fn current(s: &mut State) -> Option<&mut Page> {
 
 fn open_commit(s: &mut State, i: usize, tx: &mut Tx) {
     let Some(page) = current(s) else { return };
+    crate::profiler::event(
+        crate::profiler::FlowCategory::Action,
+        "pr_history::open_commit",
+        format!("index={i}"),
+    );
+    tx.instant();
     page.commit = i;
     read_files(page, false, tx);
 }
@@ -300,13 +325,42 @@ fn diffs(
         Load::Loading(_) => vec![hint("Loading files…")],
         Load::Failed(error) => vec![failed(error, key, retry, k)],
         Load::Ready(files) if files.is_empty() => vec![hint("No file changes.")],
-        Load::Ready(files) => files
-            .iter()
-            .enumerate()
-            .map(|(j, f)| {
-                crate::views::diff::file_diff(s, &format!("{key}/{j}"), f, s.diff_mode, k)
-            })
-            .collect(),
+        Load::Ready(files) => {
+            let total_lines: usize = files.iter().map(|f| f.unified.lines().count()).sum();
+            if total_lines > 400 {
+                let stream_files = files
+                    .iter()
+                    .enumerate()
+                    .map(|(j, f)| crate::views::diff::stream::StreamFile {
+                        card_key: format!("{key}/{j}"),
+                        body_key: format!("{key}/{j}/body"),
+                        diff: f,
+                        open: true,
+                        on_toggle: None,
+                        comments: None,
+                        empty_note: None,
+                    })
+                    .collect();
+                vec![crate::views::diff::stream::stream(
+                    s,
+                    &format!("{key}/stream"),
+                    stream_files,
+                    s.diff_mode,
+                    0.0,
+                    0.0,
+                    0.0,
+                    key,
+                )]
+            } else {
+                files
+                    .iter()
+                    .enumerate()
+                    .map(|(j, f)| {
+                        crate::views::diff::file_diff(s, &format!("{key}/{j}"), f, s.diff_mode, k)
+                    })
+                    .collect()
+            }
+        }
     }
 }
 
@@ -483,7 +537,8 @@ fn layers_view(s: &State, target: &ReviewTarget, page: &Page, mut body: El, k: &
             .child(
                 Button::new("All layers")
                     .disabled(page.layer.is_none())
-                    .on_press(|s: &mut State| {
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        tx.instant();
                         if let Some(page) = current(s) {
                             page.layer = None;
                         }
@@ -518,7 +573,8 @@ fn layers_view(s: &State, target: &ReviewTarget, page: &Page, mut body: El, k: &
         body = body.child(
             ui::pages_list_option(item, k, page.layer == Some(i))
                 .press_on_return()
-                .on_press(move |s: &mut State| {
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    tx.instant();
                     if let Some(page) = current(s) {
                         page.layer = Some(i);
                     }
@@ -550,8 +606,36 @@ fn layers_view(s: &State, target: &ReviewTarget, page: &Page, mut body: El, k: &
                 .live
                 .as_ref()
                 .and_then(|live| live.prs.iter().find(|p| p.number == n));
-            for (j, f) in own.map_or(&[][..], |p| &p.files).iter().enumerate() {
-                body = body.child(super::super::file_diff(s, n, j, f, k));
+            let own_files = own.map_or(&[][..], |p| &p.files);
+            let total_lines: usize = own_files.iter().map(|f| f.unified.lines().count()).sum();
+            if total_lines > 400 {
+                let stream_files = own_files
+                    .iter()
+                    .enumerate()
+                    .map(|(j, f)| crate::views::diff::stream::StreamFile {
+                        card_key: format!("prs/{n}/file/{j}/card"),
+                        body_key: format!("prs/{n}/file/{j}/body"),
+                        diff: f,
+                        open: true,
+                        on_toggle: None,
+                        comments: None,
+                        empty_note: None,
+                    })
+                    .collect();
+                body = body.child(crate::views::diff::stream::stream(
+                    s,
+                    &format!("prs/history/layer/{n}/own-stream"),
+                    stream_files,
+                    s.diff_mode,
+                    0.0,
+                    0.0,
+                    0.0,
+                    n,
+                ));
+            } else {
+                for (j, f) in own_files.iter().enumerate() {
+                    body = body.child(super::super::file_diff(s, n, j, f, k));
+                }
             }
             continue;
         }

@@ -146,10 +146,50 @@ thread_local! {
     static CACHE: RefCell<(u64, HashMap<u64, Rc<Parsed>>)> = RefCell::new((0, HashMap::new()));
 }
 
+/// Summary of the thread-local parsed diff cache (for the profiler inspector).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CacheInfo {
+    pub entries: usize,
+    pub total_hunks: usize,
+    pub syntax_built: usize,
+}
+
+pub fn cache_info() -> CacheInfo {
+    CACHE.with(|c| {
+        let map = &c.borrow().1;
+        let mut total_hunks = 0;
+        let mut syntax_built = 0;
+        for p in map.values() {
+            total_hunks += p.hunks.len();
+            if p.syntax.get().is_some() {
+                syntax_built += 1;
+            }
+        }
+        CacheInfo { entries: map.len(), total_hunks, syntax_built }
+    })
+}
+
+/// Whether `diff` is currently in the parsed cache (and whether its syntax has been built).
+pub fn cache_probe(diff: &FileDiff) -> (bool, bool) {
+    let id = file_id(diff);
+    CACHE.with(|c| {
+        c.borrow()
+            .1
+            .get(&id)
+            .map_or((false, false), |p| (true, p.syntax.get().is_some()))
+    })
+}
+
 /// A new checkout, snapshot or history selection invalidates the previous
 /// patch set. Retaining parsed syntax for every visited commit is unbounded.
-pub fn clear_cache() {
-    CACHE.with(|c| c.borrow_mut().1.clear());
+pub fn clear_cache_with_reason(reason: &str) {
+    let evicted = CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let n = c.1.len();
+        c.1.clear();
+        n
+    });
+    crate::profiler::record_cache_clear(reason, evicted);
 }
 
 /// The id [`parsed`] gives `diff`.
@@ -167,17 +207,28 @@ pub fn parsed(diff: &FileDiff) -> Rc<Parsed> {
         let mut c = c.borrow_mut();
         // A new theme: drop the syntax colours made for the old one.
         if c.0 != generation {
+            let evicted = c.1.len();
             *c = (generation, HashMap::new());
+            if evicted > 0 {
+                crate::profiler::record_cache_clear("theme generation changed", evicted);
+            }
         }
         c.1.get(&id).cloned()
     });
     if let Some(p) = hit {
+        crate::profiler::record_diff_parse(&diff.path, true, 0.0, p.hunks.len(), 0, diff.unified.len());
         return p;
     }
+    let start = crate::profiler::is_recording().then(std::time::Instant::now);
     let hunks = parse_hunks(&diff.path, &diff.unified);
     let head: Option<Vec<String>> = diff.head.as_deref().map(|h| split_lines(h));
     let gaps = head.as_ref().map(|h| gaps(&hunks, h.len() as u32)).unwrap_or_default();
     let base = head.as_ref().map(|h| base_lines(&hunks, &gaps, h));
+    if let Some(start) = start {
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        let line_count: usize = hunks.iter().map(|h| h.lines.len()).sum();
+        crate::profiler::record_diff_parse(&diff.path, false, ms, hunks.len(), line_count, diff.unified.len());
+    }
     let p = Rc::new(Parsed { id, path: diff.path.clone(), hunks, head, base, gaps, syntax: OnceCell::new() });
     CACHE.with(|c| c.borrow_mut().1.insert(id, p.clone()));
     p

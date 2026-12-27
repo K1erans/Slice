@@ -29,6 +29,8 @@ mod rest;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use rest::decode_base64;
+
 /// How long a pull request's GraphQL facts are kept while its REST reads stay unchanged.
 const GRAPHQL_EVERY: i64 = 600;
 
@@ -111,6 +113,20 @@ impl OwnCheck {
                 Some("success" | "neutral" | "skipped")
             )
     }
+}
+
+/// Whether GitHub's `Blocked` mergeable state could be caused only by the App's own `Slice merge` check not passing yet.
+pub(crate) fn maybe_own_blocked(
+    own_check: Option<&OwnCheck>,
+    mergeable: Mergeable,
+    review_decision: Option<ReviewDecision>,
+) -> bool {
+    !own_check.is_some_and(OwnCheck::passing)
+        && mergeable == Mergeable::Blocked
+        && !matches!(
+            review_decision,
+            Some(ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested)
+        )
 }
 
 /// Reads repositories, remembering each pull request's GraphQL facts and which files are missing between polls.
@@ -241,7 +257,7 @@ impl Reader {
     ) -> Result<Option<Value>, Error> {
         // `Err` holds the message of a 404.
         let read = |at: &str| {
-            let url = format!("/repos/{repo}/contents/{path}?ref={}", encode(at));
+            let url = format!("/repos/{repo}/contents/{path}?ref={}", encode(at, false));
             match gh.get(auth, &url) {
                 Ok(reply) => Ok(Ok(reply.body)),
                 Err(Error::Status {
@@ -301,7 +317,7 @@ impl Tip {
     fn read(gh: &Github, auth: Auth, repo: &str, branch: &str) -> Tip {
         match gh.get(
             auth,
-            &format!("/repos/{repo}/git/ref/heads/{}", encode(branch)),
+            &format!("/repos/{repo}/git/ref/heads/{}", encode(branch, false)),
         ) {
             Ok(reply) => match rest::text(&reply.body["object"]["sha"]) {
                 "" => Tip::Unusable,
@@ -447,7 +463,11 @@ impl PrReader<'_> {
         // From the base sha, not the branch: no name to encode, and the reply never changes, so it stays a 304.
         let compare = self.gh.get(
             self.auth,
-            &format!("{base}/compare/{}...{}", encode(base_sha), encode(&head)),
+            &format!(
+                "{base}/compare/{}...{}",
+                encode(base_sha, false),
+                encode(&head, false)
+            ),
         )?;
         let mut fresh = pull.fresh || compare.fresh;
         let merge_base = match rest::text(&compare.body["merge_base_commit"]["sha"]).trim() {
@@ -508,13 +528,7 @@ impl PrReader<'_> {
         let mergeable = rest::mergeable(p);
         let own_check_required = if extras.own_required {
             Some(true)
-        } else if !own_check.as_ref().is_some_and(OwnCheck::passing)
-            && mergeable == Mergeable::Blocked
-            && !matches!(
-                extras.review_decision,
-                Some(ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested)
-            )
-        {
+        } else if maybe_own_blocked(own_check.as_ref(), mergeable, extras.review_decision) {
             self.branch_requires_own(&base_ref)
         } else {
             None
@@ -581,7 +595,7 @@ impl PrReader<'_> {
         let path = format!(
             "/repos/{}/collaborators/{}/permission",
             self.repo,
-            encode(login)
+            encode(login, false)
         );
         let access = match self.gh.get(self.auth, &path) {
             Ok(reply) => {
@@ -610,7 +624,11 @@ impl PrReader<'_> {
         if let Some(&known) = self.branch_requires_own.get(branch) {
             return known;
         }
-        let path = format!("/repos/{}/rules/branches/{}?per_page=100", self.repo, encode(branch));
+        let path = format!(
+            "/repos/{}/rules/branches/{}?per_page=100",
+            self.repo,
+            encode(branch, false)
+        );
         let required = match self.gh.get_all(self.auth, &path) {
             Ok((rules, _)) => Some(rules.iter().any(|rule| {
                 rule["type"] == "required_status_checks"
@@ -638,14 +656,15 @@ enum Files {
     TooMany,
 }
 
-/// `text` percent-encoded for a URL path segment or query value: everything but RFC 3986's unreserved characters.
-fn encode(text: &str) -> String {
-    text.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
+/// `text` percent-encoded for a URL path segment or query value (preserving `/` when `keep_slashes`).
+pub(crate) fn encode(text: &str, keep_slashes: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) || (keep_slashes && b == b'/') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }

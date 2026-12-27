@@ -49,6 +49,20 @@ fn file_text(body: &Value, name: &str) -> Result<String, ParseError> {
     })
 }
 
+/// Decodes base64 `content` from a GitHub `/contents/` reply. `None` when the encoding isn't
+/// base64 or the payload isn't valid base64.
+pub(crate) fn decode_base64(body: &Value) -> Option<Vec<u8>> {
+    if body["encoding"] != "base64" {
+        return None;
+    }
+    let encoded: Vec<u8> = body["content"]
+        .as_str()?
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    base64::engine::general_purpose::STANDARD.decode(encoded).ok()
+}
+
 fn contents_text(body: &Value, name: &str) -> Result<String, String> {
     if body.is_array() {
         return Err(format!("{name} is a folder, not a file"));
@@ -62,18 +76,12 @@ fn contents_text(body: &Value, name: &str) -> Result<String, String> {
             name.to_lowercase()
         ));
     }
-    let encoded: Vec<u8> = text(&body["content"])
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|_| {
-            format!(
-                "GitHub sent {} in a form that couldn't be decoded",
-                name.to_lowercase()
-            )
-        })?;
+    let bytes = decode_base64(body).ok_or_else(|| {
+        format!(
+            "GitHub sent {} in a form that couldn't be decoded",
+            name.to_lowercase()
+        )
+    })?;
     if bytes.len() > MAX_RULES_BYTES {
         return Err(format!("{name} is over 1 MiB"));
     }

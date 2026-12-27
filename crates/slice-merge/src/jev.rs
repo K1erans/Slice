@@ -25,11 +25,10 @@
 use crate::Wake;
 use crate::config::Config;
 use crate::github::{self, Auth, Github, Token};
-use crate::read::FilePatch;
-use base64::Engine;
+use crate::read::{self, FilePatch};
 use serde_json::Value;
 use slice_core::rules::jev::{
-    Chunk, FileDiff, Judged, cache_key, judged_files, read_chunks, request,
+    Chunk, FileDiff, Judged, cache_key, judged_files, parse_score, read_chunks, request, valid_key,
 };
 use slice_core::rules::{ChunkScore, JevResult, JevState, ReviewSettings};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -479,9 +478,14 @@ impl Worker {
     /// The text of `path` at commit `at`; `None` when GitHub has no text for it there.
     fn text(&self, work: &Work, path: &str, at: &str) -> Result<Option<String>, String> {
         let repo = &work.id.0;
-        let url = format!("/repos/{repo}/contents/{}?ref={}", encode(path), encode(at));
+        let url = format!(
+            "/repos/{repo}/contents/{}?ref={}",
+            read::encode(path, true),
+            read::encode(at, false)
+        );
         match self.github.get(Auth::Token(&work.token), &url) {
-            Ok(reply) => Ok(file_text(&reply.body)),
+            Ok(reply) => Ok(read::decode_base64(&reply.body)
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())),
             Err(github::Error::Status { status: 404, .. }) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
@@ -521,7 +525,7 @@ impl Worker {
                     .limit(MAX_REPLY)
                     .read_to_string()
                     .map_err(|e| Failure::Again(format!("Jev's reply broke off: {e}")))?;
-                answer(&text).ok_or_else(|| Failure::Other("Jev's reply held no score".into()))
+                parse_score(&text).ok_or_else(|| Failure::Other("Jev's reply held no score".into()))
             }
             401 | 403 => Err(Failure::Refused),
             s @ 500.. => Err(Failure::Again(format!("Jev answered HTTP {s}"))),
@@ -598,11 +602,7 @@ enum Failure {
 fn read_key(path: &Path) -> Result<String, String> {
     let text = crate::config::read_private(path)?;
     let key = text.trim();
-    let valid = !key.is_empty()
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\');
-    if !valid {
+    if !valid_key(key) {
         return Err(format!(
             "{} doesn't hold a Typesafe API key",
             path.display()
@@ -611,44 +611,6 @@ fn read_key(path: &Path) -> Result<String, String> {
     Ok(key.to_string())
 }
 
-/// A contents API reply's file text: base64 `content`. `None` for anything else (a directory, a file too large for
-/// the API).
-fn file_text(body: &Value) -> Option<String> {
-    if body["encoding"] != "base64" {
-        return None;
-    }
-    let content: String = body["content"]
-        .as_str()?
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(content)
-        .ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-/// `path` percent-encoded for a URL, `/` kept.
-fn encode(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for b in path.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Jev's score from its reply: `answers.q0.noul`, in 0..=1.
-fn answer(reply: &str) -> Option<f64> {
-    let v: Value = serde_json::from_str(reply).ok()?;
-    v["answers"]["q0"]["noul"]
-        .as_f64()
-        .filter(|p| (0.0..=1.0).contains(p))
 }

@@ -394,3 +394,14 @@ impl ConfirmDialog {
         d.footer(footer).build(k, layer);
     }
 }
+
+/// Opens `url` in the system browser, showing an error toast if the OS launcher fails.
+pub fn open_url(s: &mut crate::state::State, url: &str, tx: &mut rune::Tx) {
+    if tx.open_url(url).is_err() {
+        s.toast(
+            "Slice couldn’t open the link. Copy it into your browser.",
+            true,
+            tx,
+        );
+    }
+}

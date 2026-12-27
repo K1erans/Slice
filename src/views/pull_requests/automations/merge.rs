@@ -104,14 +104,87 @@ pub(super) fn trusted(s: &State) -> Vec<String> {
     }
 }
 
-/// The default branch the shared file lives on.
-fn branch(s: &State) -> String {
-    let read = crate::merge_queue::queue(s).and_then(|q| q.read.as_ref());
+/// The default branch a shared repository file lives on, preferring `read`'s recorded branch.
+pub(super) fn branch_of(s: &State, read: Option<&github::RulesRead>) -> String {
     match (read, &s.github.live) {
         (Some(r), _) if !r.branch.is_empty() => r.branch.clone(),
         (_, Some(live)) => live.repo.base.clone(),
         _ => "main".into(),
     }
+}
+
+/// The default branch the shared rules file lives on.
+fn branch(s: &State) -> String {
+    branch_of(s, crate::merge_queue::queue(s).and_then(|q| q.read.as_ref()))
+}
+
+/// A link to a shared repository file on GitHub, at `line` when given.
+pub(super) fn repo_file_url(
+    s: &State,
+    path: &str,
+    read: Option<&github::RulesRead>,
+    line: Option<usize>,
+) -> Option<String> {
+    let live = s.github.live.as_ref()?;
+    let at = line.map_or_else(String::new, |l| format!("#L{l}"));
+    Some(format!(
+        "https://github.com/{}/blob/{}/{path}{at}",
+        live.repo.name,
+        branch_of(s, read)
+    ))
+}
+
+/// Danger callout for an unreadable shared YAML file, with an "Open the file on GitHub" action.
+pub(super) fn broken_callout(
+    key_prefix: &str,
+    path: &str,
+    url: Option<String>,
+    description: String,
+    k: &Kit,
+) -> El {
+    let open = Button::new("Open the file on GitHub")
+        .icon(&icons::EXTERNAL_LINK)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            if let Some(url) = &url {
+                crate::ui::open_url(s, url, tx);
+            }
+        })
+        .build(k)
+        .key(format!("{key_prefix}/broken/open"));
+    Callout::danger()
+        .title(format!("Slice can’t read {path}"))
+        .description(description)
+        .action(open)
+        .build(k)
+        .key(format!("{key_prefix}/broken"))
+}
+
+/// Neutral callout announcing a pull request opened by saving a shared file.
+pub(super) fn opened_callout(
+    key_prefix: &str,
+    number: u32,
+    url: String,
+    description: &str,
+    on_close: impl Fn(&mut State) + 'static,
+    k: &Kit,
+) -> El {
+    let open = Button::new(format!("Open #{number}"))
+        .icon(&icons::EXTERNAL_LINK)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut State, tx: &mut Tx| crate::ui::open_url(s, &url, tx))
+        .build(k)
+        .key(format!("{key_prefix}/opened/open"));
+    Callout::neutral()
+        .icon(&icons::GIT_PULL_REQUEST)
+        .title(format!("Your change is in pull request #{number}"))
+        .description(description)
+        .action(open)
+        .on_close(on_close)
+        .build(k)
+        .key(format!("{key_prefix}/opened"))
 }
 
 /// The merge methods the repository allows, in the editor's order.
@@ -509,23 +582,12 @@ pub(super) fn floor() -> El {
 
 /// A link to the rules file on GitHub, at `line` when given.
 fn file_url(s: &State, line: Option<usize>) -> Option<String> {
-    let live = s.github.live.as_ref()?;
-    let at = line.map_or_else(String::new, |l| format!("#L{l}"));
-    Some(format!(
-        "https://github.com/{}/blob/{}/{RULES_PATH}{at}",
-        live.repo.name,
-        branch(s)
-    ))
-}
-
-fn open_link(s: &mut State, url: &str, tx: &mut Tx) {
-    if tx.open_url(url).is_err() {
-        s.toast(
-            "Slice couldn’t open the link. Copy it into your browser.",
-            true,
-            tx,
-        );
-    }
+    repo_file_url(
+        s,
+        RULES_PATH,
+        crate::merge_queue::queue(s).and_then(|q| q.read.as_ref()),
+        line,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -670,32 +732,17 @@ fn loading_row(s: &State) -> El {
 fn notices(s: &State, k: &Kit) -> Vec<El> {
     let mut out = Vec::new();
     match shared(s) {
-        Shared::Broken(e) => {
-            let url = file_url(s, Some(e.line));
-            let open = Button::new("Open the file on GitHub")
-                .icon(&icons::EXTERNAL_LINK)
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    if let Some(url) = &url {
-                        open_link(s, url, tx);
-                    }
-                })
-                .build(k)
-                .key("automations/merge/broken/open");
-            out.push(
-                Callout::danger()
-                    .title(format!("Slice can’t read {RULES_PATH}"))
-                    .description(format!(
-                        "Line {}: {}. Every pull request is blocked until the file is fixed on GitHub, and Slice \
-                         can’t change shared rules until then.",
-                        e.line, e.message
-                    ))
-                    .action(open)
-                    .build(k)
-                    .key("automations/merge/broken"),
-            );
-        }
+        Shared::Broken(e) => out.push(broken_callout(
+            "automations/merge",
+            RULES_PATH,
+            file_url(s, Some(e.line)),
+            format!(
+                "Line {}: {}. Every pull request is blocked until the file is fixed on GitHub, and Slice \
+                 can’t change shared rules until then.",
+                e.line, e.message
+            ),
+            k,
+        )),
         Shared::Unread(e) => out.push(
             Callout::warning()
                 .title("Slice couldn’t read the shared rules")
@@ -706,24 +753,14 @@ fn notices(s: &State, k: &Kit) -> Vec<El> {
         _ => {}
     }
     if let Some((n, url)) = &ui(s).merge.opened {
-        let url = url.clone();
-        let open = Button::new(format!("Open #{n}"))
-            .icon(&icons::EXTERNAL_LINK)
-            .variant(ButtonVariant::Neutral)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut State, tx: &mut Tx| open_link(s, &url, tx))
-            .build(k)
-            .key("automations/merge/opened/open");
-        out.push(
-            Callout::neutral()
-                .icon(&icons::GIT_PULL_REQUEST)
-                .title(format!("Your change is in pull request #{n}"))
-                .description("The shared rules change once it merges.")
-                .action(open)
-                .on_close(|s: &mut State| ui_mut(s).merge.opened = None)
-                .build(k)
-                .key("automations/merge/opened"),
-        );
+        out.push(opened_callout(
+            "automations/merge",
+            *n,
+            url.clone(),
+            "The shared rules change once it merges.",
+            |s: &mut State| ui_mut(s).merge.opened = None,
+            k,
+        ));
     }
     out
 }

@@ -106,7 +106,7 @@ fn serve(mut stream: TcpStream, reply: Reply, seen: &Mutex<Vec<Seen>>) {
         key_in_proc: key_in_any_process(),
     });
     let (status, text) = match reply {
-        Reply::Answer(p) => (200, serde_json::json!({"model": MODEL, "answers": {"q0": {"type": "noul", "noul": p(&code)}}}).to_string()),
+        Reply::Answer(p) => (200, serde_json::json!({"model": slice_core::rules::jev::MODEL, "answers": {"q0": {"type": "noul", "noul": p(&code)}}}).to_string()),
         Reply::Status(s, t) => (s, t.to_string()),
         Reply::Raw(t) => (200, t.to_string()),
         Reply::Padded(n) => {

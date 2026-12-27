@@ -37,8 +37,8 @@ use crate::status::{self, PollRecord};
 use crate::webhook::{self, Listener};
 use slice_core::rules::app_report::AppReport;
 use slice_core::rules::{
-    Applies, Condition, Decision, Id, JevResult, JevState, Mergeable, Mode, ReviewDecision,
-    RuleRef, RulesFile, SettingsFile, Snapshot, Verdict, decide, evaluate,
+    Decision, Id, JevResult, JevState, Mergeable, Mode, RuleRef, RulesFile, SettingsFile, Snapshot,
+    Verdict, app_jev_statements, decide,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -454,16 +454,13 @@ impl Poller {
         }
         let pause = state::read_pause(&self.config.state_dir).map(|p| p.for_repo(repo).cloned());
         // Forget only pull requests that left the open list: one that couldn't be read this pass keeps its memory.
-        self.prs.retain(|(r, n), _| {
-            r != repo
-                || read.prs.iter().any(|p| p.number == *n)
-                || read.errors.iter().any(|(e, _)| e == n)
-        });
-        self.heads.retain(|r, n| {
+        let keep = |r: &str, n: u64| {
             r != repo
                 || read.prs.iter().any(|p| p.number == n)
                 || read.errors.iter().any(|(e, _)| *e == n)
-        });
+        };
+        self.prs.retain(|(r, n), _| keep(r, *n));
+        self.heads.retain(keep);
         let files = (&read.rules, &read.settings);
         let mut merged = false;
         let mut recheck = false;
@@ -614,31 +611,11 @@ impl Poller {
         snap: &Snapshot,
         (patches, base): (&[FilePatch], &str),
     ) -> Vec<JevResult> {
-        let RulesFile::Rules(rules) = rules else {
-            return vec![];
-        };
-        let settings = settings.in_force();
-        let mut statements: Vec<String> = vec![];
-        for rule in &rules.rules {
-            if !matches!(
-                evaluate(rule, snap, &rules.trusted, settings),
-                Applies::Yes(_)
-            ) {
-                continue;
-            }
-            for condition in &rule.conditions {
-                if let Condition::Jev(list) = condition {
-                    for s in list {
-                        if !statements.contains(&s.statement) {
-                            statements.push(s.statement.clone());
-                        }
-                    }
-                }
-            }
-        }
+        let statements = app_jev_statements(rules, settings, snap);
         if statements.is_empty() {
             return vec![];
         }
+        let settings = settings.in_force();
         if snap.fork || snap.files.is_none() {
             let state = match snap.too_many_files {
                 _ if snap.fork => JevState::Unavailable(JEV_FORK.into()),
@@ -728,12 +705,7 @@ impl Judging<'_> {
         // posts a passing conclusion: judge without that self-block first so a Ready or Waiting PR doesn't show
         // "Blocked: GitHub's branch protection isn't satisfied" for a poll, then confirm GitHub's real mergeability.
         let own_blocks = self.own_required
-            && !self.own_check.as_ref().is_some_and(OwnCheck::passing)
-            && snap.mergeable == Mergeable::Blocked
-            && !matches!(
-                snap.review_decision,
-                Some(ReviewDecision::ReviewRequired | ReviewDecision::ChangesRequested)
-            );
+            && read::maybe_own_blocked(self.own_check.as_ref(), snap.mergeable, snap.review_decision);
         let decision = if own_blocks {
             let mut clean = snap.clone();
             clean.mergeable = Mergeable::Clean;

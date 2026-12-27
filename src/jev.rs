@@ -17,10 +17,8 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 pub const BASE: &str = "https://api.typesafe.ai";
-use slice_core::rules::jev::MODEL;
+use slice_core::rules::jev::{MAX_CODE, parse_score, request, valid_key};
 const TIMEOUT: Duration = Duration::from_secs(20);
-/// The most code sent for one side of a grade (Jev's chunks are functions, ~10-300 lines).
-const MAX_CODE: usize = 24_000;
 const KEY_FILE: &str = "jev-key";
 /// Jev's reply is a few hundred bytes; past this it is not Jev, and Slice stops reading.
 const MAX_REPLY: usize = 1 << 20;
@@ -178,12 +176,7 @@ fn asked(
     limit: Duration,
 ) -> Result<f64, Failure> {
     let code: String = code.chars().take(MAX_CODE).collect();
-    let body = serde_json::json!({
-        "model": MODEL,
-        "state": {"path": "", "code": code},
-        "questions": {"q0": {"type": "noul", "instructions": format!("The `code` {statement}")}},
-    })
-    .to_string();
+    let body = request(statement, &code).to_string();
     match post(key, &body, base, limit) {
         Err(Failure::Transient(_)) => post(key, &body, base, limit),
         first => first,
@@ -240,9 +233,8 @@ fn post(key: &str, body: &str, base: &str, limit: Duration) -> Result<f64, Failu
         return Err(Failure::Final("Jev's reply was too large to read.".into()));
     }
     match status.trim().parse::<u16>().unwrap_or(0) {
-        200..=299 => {
-            answer(reply).ok_or_else(|| Failure::Final("Slice could not read Jev's reply.".into()))
-        }
+        200..=299 => parse_score(reply)
+            .ok_or_else(|| Failure::Final("Slice could not read Jev's reply.".into())),
         401 | 403 => Err(Failure::Refused),
         s @ 500.. => Err(Failure::Transient(format!(
             "Jev answered HTTP {s}. Try again later."
@@ -258,24 +250,9 @@ fn timed_out(limit: Duration) -> Failure {
     ))
 }
 
-fn answer(reply: &str) -> Option<f64> {
-    let v: serde_json::Value = serde_json::from_str(reply).ok()?;
-    v["answers"]["q0"]["noul"]
-        .as_f64()
-        .filter(|p| (0.0..=1.0).contains(p))
-}
-
 /// A double-quoted curl config value: only `\` and `"` need escaping (the JSON body has no raw newlines).
 fn quote(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-/// Printable ASCII with no space, quote or backslash: all a Typesafe key holds, and safe in every place it goes.
-fn valid_key(key: &str) -> bool {
-    !key.is_empty()
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
 }
 
 /// Runs `cmd` with `input` on stdin, killing it after `limit`. Reads at most a reply and its

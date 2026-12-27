@@ -8,7 +8,7 @@ use rune::{El, Tx, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 use slice_core::rules::MergeRule;
 
-use super::{Scope, Settings, Shared, open_link, rule_of, save, shared, shared_rules};
+use super::{Scope, Settings, Shared, rule_of, save, shared, shared_rules};
 use crate::automations::store::same_name;
 use crate::automations::{engine, store};
 use crate::github::{RULES_PATH, Saved};
@@ -173,7 +173,7 @@ pub(super) fn scope_control(s: &State, status: Status, scope: El, k: &Kit) -> (E
                 .icon(&icons::EXTERNAL_LINK)
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
-                .on_press(move |s: &mut State, tx: &mut Tx| open_link(s, &url, tx))
+                .on_press(move |s: &mut State, tx: &mut Tx| crate::ui::open_url(s, &url, tx))
                 .build(k),
             format!(
                 "Sharing in pull request #{pr}. Slice removes this personal copy once the pull request merges."
@@ -213,7 +213,7 @@ pub(super) fn mark_line(s: &State, key: &str, name: &str, k: &Kit) -> Option<El>
                     .icon(&icons::EXTERNAL_LINK)
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut State, tx: &mut Tx| open_link(s, &url, tx))
+                    .on_press(move |s: &mut State, tx: &mut Tx| crate::ui::open_url(s, &url, tx))
                     .build(k)
                     .key(format!("{key}/sharing/open")),
             ),

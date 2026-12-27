@@ -680,13 +680,13 @@ fn start_jev(
             continue;
         };
         // Only statements of rules that are one of the viewer's steps on this pull request, and not the App's.
-        let app = app_statements(shared.0, shared.1, &e.snap);
+        let app = rules::app_jev_statements(shared.0, shared.1, &e.snap);
         let mut wanted: Vec<String> = Vec::new();
         for rule in personal
             .iter()
             .filter(|r| e.decision.steps.iter().any(|step| step.rule == r.name))
         {
-            for s in jev_conditions(rule) {
+            for s in rules::rule_jev_statements(rule) {
                 if !app.contains(&s.statement) && !wanted.contains(&s.statement) {
                     wanted.push(s.statement.clone());
                 }
@@ -988,7 +988,7 @@ fn jev_rules(personal: &[MergeRule]) -> Vec<(String, Vec<rules::JevStatement>)> 
         .iter()
         .filter_map(|rule| {
             let mut list: Vec<rules::JevStatement> = Vec::new();
-            for s in jev_conditions(rule) {
+            for s in rules::rule_jev_statements(rule) {
                 if !list.iter().any(|known| known.statement == s.statement) {
                     list.push(s.clone());
                 }
@@ -998,45 +998,12 @@ fn jev_rules(personal: &[MergeRule]) -> Vec<(String, Vec<rules::JevStatement>)> 
         .collect()
 }
 
-/// Every Jev statement `rule` asks about, in order.
-fn jev_conditions(rule: &MergeRule) -> impl Iterator<Item = &rules::JevStatement> {
-    rule.conditions
-        .iter()
-        .flat_map(|condition| match condition {
-            rules::Condition::Jev(list) => list.as_slice(),
-            _ => &[],
-        })
-}
-
-/// The Jev statements the merge App reports on `snap`: those of each rule in `file` that applies to it under the
-/// `shared` review settings file, as the App picks them (`jev_results` in `crates/slice-merge/src/poll.rs`).
-fn app_statements(file: &RulesFile, shared: &SettingsFile, snap: &Snapshot) -> Vec<String> {
-    let RulesFile::Rules(rules) = file else {
-        return vec![];
-    };
-    let mut out: Vec<String> = Vec::new();
-    for rule in &rules.rules {
-        if !matches!(
-            rules::evaluate(rule, snap, &rules.trusted, shared.in_force()),
-            rules::Applies::Yes(_)
-        ) {
-            continue;
-        }
-        for s in jev_conditions(rule) {
-            if !out.contains(&s.statement) {
-                out.push(s.statement.clone());
-            }
-        }
-    }
-    out
-}
-
 impl MergeQueue {
     /// Whether the merge App, not Slice, scores Jev `statement` on `e`: a shared rule that applies to it names the
-    /// statement ([`app_statements`]).
+    /// statement ([`rules::app_jev_statements`]).
     pub fn app_scores(&self, e: &Entry, statement: &str) -> bool {
         self.file.as_ref().is_some_and(|file| {
-            app_statements(file, &shared_file(self.settings.as_ref()), &e.snap)
+            rules::app_jev_statements(file, &shared_file(self.settings.as_ref()), &e.snap)
                 .iter()
                 .any(|s| s == statement)
         })
@@ -1054,19 +1021,19 @@ impl MergeQueue {
 /// A Jev statement, and whether the merge App reports it (`false`: Slice scores it).
 type Statement = (String, bool);
 
-/// Each Jev statement on `snap`, once: those the merge App reports ([`app_statements`]), then those only the
-/// `personal` rules name.
+/// Each Jev statement on `snap`, once: those the merge App reports ([`rules::app_jev_statements`]),
+/// then those only the `personal` rules name.
 fn statements(
     file: &RulesFile,
     shared: &SettingsFile,
     personal: &[MergeRule],
     snap: &Snapshot,
 ) -> Vec<Statement> {
-    let mut out: Vec<Statement> = app_statements(file, shared, snap)
+    let mut out: Vec<Statement> = rules::app_jev_statements(file, shared, snap)
         .into_iter()
         .map(|s| (s, true))
         .collect();
-    for s in personal.iter().flat_map(jev_conditions) {
+    for s in personal.iter().flat_map(rules::rule_jev_statements) {
         if !out.iter().any(|(known, _)| *known == s.statement) {
             out.push((s.statement.clone(), false));
         }

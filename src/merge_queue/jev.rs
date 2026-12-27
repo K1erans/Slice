@@ -16,9 +16,9 @@
 //! A refused key is shown on every step until a queue read or a Re-run finds another key.
 
 use crate::github::{FilePatch, Repo};
-use slice_core::rules::jev::{Chunk, FileDiff, Judged, MODEL, cache_key, read_chunks};
+use slice_core::rules::jev::{Chunk, FileDiff, Judged, MODEL, ScoreCache, cache_key, read_chunks};
 use slice_core::rules::{ChunkScore, JevState};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -27,8 +27,6 @@ use std::thread::JoinHandle;
 #[cfg(test)]
 mod tests;
 
-/// The most scores kept on this device; past it the oldest go.
-const MAX_SCORES: usize = 20_000;
 /// The cache's file name in Slice's config folder.
 const SCORES_FILE: &str = "jev-scores.json";
 /// What a personal Jev statement says while no Jev key is connected.
@@ -428,11 +426,10 @@ pub(super) fn diff(p: &FilePatch) -> FileDiff<'_> {
     }
 }
 
-/// Scores by [`cache_key`], oldest first, at most [`MAX_SCORES`].
+/// Scores by [`cache_key`], oldest first, at most [`slice_core::rules::jev::MAX_CACHE_ENTRIES`].
 #[derive(Default)]
 pub(super) struct Scores {
-    scores: HashMap<String, f64>,
-    order: VecDeque<String>,
+    inner: ScoreCache,
     /// Bought scores the file doesn't have yet, oldest first.
     unsaved: Vec<(String, f64)>,
 }
@@ -456,27 +453,18 @@ impl Scores {
             return Ok(out);
         };
         for (key, score) in entries {
-            if (0.0..=1.0).contains(&score) {
-                out.insert(key, score);
-            }
+            out.insert(key, score);
         }
         Ok(out)
     }
 
     pub(super) fn get(&self, key: &str) -> Option<f64> {
-        self.scores.get(key).copied()
+        self.inner.get(key)
     }
 
-    /// Keeps `score` under `key`, replacing an older one; the oldest go past [`MAX_SCORES`].
+    /// Keeps `score` under `key`, replacing an older one; the oldest go past [`slice_core::rules::jev::MAX_CACHE_ENTRIES`].
     pub(super) fn insert(&mut self, key: String, score: f64) {
-        if self.scores.insert(key.clone(), score).is_none() {
-            self.order.push_back(key);
-        }
-        while self.order.len() > MAX_SCORES {
-            if let Some(old) = self.order.pop_front() {
-                self.scores.remove(&old);
-            }
-        }
+        self.inner.insert(key, score);
     }
 
     /// Keeps a score just bought, for the next [`save_bought`] too.
@@ -487,11 +475,7 @@ impl Scores {
 
     /// Writes the scores to `path`, oldest first, as a private file (mode 0600) replaced whole.
     pub(super) fn save(&self, path: &Path) -> std::io::Result<()> {
-        let entries: Vec<(&String, f64)> = self
-            .order
-            .iter()
-            .filter_map(|k| self.scores.get(k).map(|s| (k, *s)))
-            .collect();
+        let entries: Vec<(&String, f64)> = self.inner.iter().collect();
         let text = serde_json::to_vec(&entries).map_err(std::io::Error::other)?;
         crate::private_file::write(path, &text)
     }

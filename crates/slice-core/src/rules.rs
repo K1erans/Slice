@@ -88,8 +88,8 @@ pub use condition::{
     Authors, BotScore, Bound, Check, Condition, Ctx, Id, JevStatement, Mode, Score, check,
 };
 pub use decide::{
-    Applies, Decision, Met, Outcome, RuleRef, RulesFile, Skip, Step, decide,
-    decide_with_personal_settings, evaluate,
+    Applies, Decision, Met, Outcome, RuleRef, RulesFile, Skip, Step, app_jev_statements, decide,
+    decide_with_personal_settings, evaluate, rule_jev_statements,
 };
 pub use doors::DoorKind;
 /// Reading a hand-written YAML file with errors that name their line, for the other files Slice shares.

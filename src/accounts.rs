@@ -327,19 +327,14 @@ impl Accounts {
             preferred: self.preferred,
         };
         let result = self.path.as_ref().and_then(|path| {
-            use std::io::Write;
-            std::fs::create_dir_all(path.parent()?).ok()?;
-            let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-            let mut file = std::fs::File::create_new(&temp).ok()?;
-            let write = (|| {
-                file.write_all(&serde_json::to_vec(&prefs)?)?;
-                file.sync_all()?;
-                std::fs::rename(&temp, path)
-            })();
-            if write.is_err() {
-                let _ = std::fs::remove_file(temp);
+            let bytes = serde_json::to_vec(&prefs).ok()?;
+            match crate::private_file::write(path, &bytes) {
+                Ok(()) => Some(()),
+                Err(e) => {
+                    eprintln!("Could not save Slice connections to {}: {e}", path.display());
+                    None
+                }
             }
-            write.ok()
         });
         self.warning = result
             .is_none()
@@ -602,6 +597,7 @@ pub fn sign_out(s: &mut State, tx: &mut Tx) {
     a.show(Step::GitHub);
     a.repos = Repositories::Idle;
     a.save(false);
+    crate::local::clear_last_repo(&mut s.local);
     s.settings_ui = Default::default();
     s.local.error = None;
     s.route = Route::Welcome;

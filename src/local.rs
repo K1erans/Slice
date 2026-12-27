@@ -25,6 +25,14 @@ use rune_kit::Kit;
 use std::collections::HashMap;
 pub use worktree::{Open, expand, safe_clone_url};
 
+const LAST_REPO_FILE: &str = "last_repo.json";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartupOpen {
+    Env(PathBuf),
+    Last(Location),
+}
+
 #[derive(Default)]
 pub struct Workspace {
     pub target: Option<Target>,
@@ -41,7 +49,7 @@ pub struct Workspace {
     demo: Option<Box<State>>,
     drafts: HashMap<Location, Drafts>,
     patch: Option<(String, Result<()>)>,
-    startup: Option<PathBuf>,
+    startup: Option<StartupOpen>,
     /// True when an unreadable or corrupt `repositories.json` could not be moved aside to `.bad`.
     repos_blocked: bool,
     /// Slice's config folder, where each repository's wiki is saved. `None` (no home folder, and app tests that
@@ -165,9 +173,32 @@ impl Workspace {
             for location in locations {
                 this.register(repos, &location);
             }
-            this.startup = std::env::var_os("SLICE_OPEN_REPO").map(PathBuf::from);
+            this.startup = std::env::var_os("SLICE_OPEN_REPO")
+                .filter(|v| !v.is_empty())
+                .map(|v| StartupOpen::Env(PathBuf::from(v)));
         }
         this
+    }
+
+    /// Queues the last opened repository to reopen on startup, when `SLICE_OPEN_REPO` was not
+    /// given and the saved location is still usable.
+    pub fn queue_last_repo(&mut self) {
+        if self.startup.is_some() {
+            return;
+        }
+        let Some(dir) = self.config.as_deref() else {
+            return;
+        };
+        let Some(location) = load_last_repo(&dir.join(LAST_REPO_FILE)) else {
+            return;
+        };
+        if let Location::Local(path) = &location
+            && !path.exists()
+        {
+            return;
+        }
+        self.opening = true;
+        self.startup = Some(StartupOpen::Last(location));
     }
 
     fn register(&mut self, repos: &mut Vec<Repo>, location: &Location) -> usize {
@@ -195,12 +226,12 @@ impl Workspace {
 
     pub fn set_separate(&mut self, separate: bool) {
         self.separate = separate;
-        if let Some(dir) = crate::theme::store::config_dir() {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(
-                dir.join("staging"),
-                if separate { "separate" } else { "checkboxes" },
-            );
+        if let Some(dir) = self.config.clone().or_else(crate::theme::store::config_dir) {
+            let path = dir.join("staging");
+            let value = if separate { "separate" } else { "checkboxes" };
+            if let Err(e) = crate::private_file::write(&path, value.as_bytes()) {
+                eprintln!("Could not save staging preference to {}: {e}", path.display());
+            }
         }
     }
 
@@ -339,6 +370,8 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             let api_apps = std::mem::take(&mut s.api_apps);
             let connectors = take_connectors(s);
             let profiler_ui = std::mem::take(&mut s.profiler_ui);
+            let diff_mode = s.diff_mode;
+            let sidebar_visible = s.sidebar_visible;
             *s = *demo;
             s.accounts = accounts;
             s.merge_apps = merge_apps;
@@ -346,6 +379,8 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             s.connectors = connectors;
             s.profiler_ui = profiler_ui;
             s.settings = settings;
+            s.diff_mode = diff_mode;
+            s.sidebar_visible = sidebar_visible;
             s.repos = repos;
             local.target = None;
             local.location = None;
@@ -465,6 +500,9 @@ fn activate(s: &mut State, location: Location, tx: &mut Tx) {
         {
             save_error = Some(format!("Slice couldn't save the repository list. {e}"));
         }
+    }
+    if let Some(dir) = local.config.as_deref() {
+        save_last_repo(&dir.join(LAST_REPO_FILE), &location);
     }
     local.location = Some(location);
     local.auto_fetch.reset();
@@ -870,8 +908,14 @@ fn poll_stats(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    if let Some(path) = s.local.startup.take() {
-        open(s, Open::Existing(path), tx);
+    if let Some(startup) = s.local.startup.take() {
+        match startup {
+            StartupOpen::Env(path) => open(s, Open::Existing(path), tx),
+            StartupOpen::Last(location) => {
+                let known = s.local.knows(&location);
+                start_open(s, tx, move || (load(location, known), None));
+            }
+        }
         return true;
     }
     if let Some(job) = s.local.job.as_ref() {
@@ -1034,5 +1078,33 @@ fn load_repositories(path: &Path) -> (Vec<Location>, bool) {
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
         Err(_) => (Vec::new(), true),
+    }
+}
+
+fn load_last_repo(path: &Path) -> Option<Location> {
+    let bytes = std::fs::read(path).ok()?;
+    backend::parse_location(&bytes)
+}
+
+fn save_last_repo(path: &Path, location: &Location) {
+    match backend::location_json(location)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| crate::private_file::write(path, &bytes))
+    {
+        Ok(()) => {}
+        Err(e) => eprintln!("Could not save last repository to {}: {e}", path.display()),
+    }
+}
+
+/// Forgets the last opened repository (called on Sign out).
+pub fn clear_last_repo(local: &mut Workspace) {
+    local.startup = None;
+    if let Some(dir) = local.config.as_deref() {
+        let path = dir.join(LAST_REPO_FILE);
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("Could not clear last repository at {}: {e}", path.display());
+        }
     }
 }

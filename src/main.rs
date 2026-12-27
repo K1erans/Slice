@@ -69,6 +69,9 @@ fn startup_spec() -> AppSpec<State> {
             }
             state.route = state::Route::Welcome;
             state.accounts = accounts::Accounts::restore();
+            if state.accounts.step == accounts::Step::Repository {
+                state.local.queue_last_repo();
+            }
             if std::env::args_os().any(|a| a == "--profiler")
                 || std::env::var_os("SLICE_PROFILER").is_some_and(|v| !v.is_empty() && v != "0")
             {

@@ -38,6 +38,13 @@ pub(super) fn choose(s: &mut State, id: &str) {
     ui.color = None;
     ui.theme_name = TextEdit::new(&s.settings.theme().name);
     store::save_active(id);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let icon = crate::icons::app_icon(s.settings.theme().palette.is_light());
+        if let Err(error) = rune::set_app_icon_choice(icon) {
+            eprintln!("Could not update the Slice app icon: {error}");
+        }
+    }
     if s.settings.theme().custom {
         pick_group(s, s.settings_ui.color_group);
     }

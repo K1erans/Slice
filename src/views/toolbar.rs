@@ -252,7 +252,7 @@ pub(super) fn diff_toggle(s: &State, k: &Kit) -> El {
         .shortcut(1, keys::DIFF_MODE)
         .fit()
         .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
-            s.diff_mode = if i == 0 { DiffMode::Split } else { DiffMode::Unified };
+            s.set_diff_mode(if i == 0 { DiffMode::Split } else { DiffMode::Unified });
         })
         .build(&tk)
         .key("toolbar/diff-mode")

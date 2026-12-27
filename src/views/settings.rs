@@ -169,7 +169,7 @@ fn done(s: &mut State) {
 fn set_font_size(s: &mut State, v: Option<f64>) {
     if let Some(v) = v {
         s.settings.diff_font_size = (v.round() as u32).clamp(DIFF_FONT_MIN, DIFF_FONT_MAX);
-        s.settings.save_prefs();
+        s.save_prefs();
     }
 }
 
@@ -467,7 +467,10 @@ fn layout_picker(s: &State, k: &Kit) -> El {
                 .child(rune::spacer()).children(selected.then(|| ui::icon(&icons::CHECK, m.fg))));
         cards = cards.child(ui::pressable(card, k).on_press(move |s: &mut State| {
             s.settings.layout = layout;
-            s.sidebar_visible = true;
+            if !s.sidebar_visible {
+                s.sidebar_visible = true;
+                s.save_prefs();
+            }
             s.settings.save_layout();
         }));
     }
@@ -546,7 +549,7 @@ fn appearance(s: &State, k: &Kit) -> El {
                     Some("Draws spaces as · and tabs as → in diffs."),
                     switch(k, "settings/appearance/whitespace", "Show whitespace", s.settings.show_whitespace, |s| {
                         s.settings.show_whitespace = !s.settings.show_whitespace;
-                        s.settings.save_prefs();
+                        s.save_prefs();
                     }),
                 ),
                 setting_block("settings/appearance/sample-row", "Preview", None, None, sample),
@@ -984,8 +987,19 @@ mod tests {
         // Leave Settings via Ctrl+1 / navigate() without hitting Done, Enter or blur first.
         rt.update(|s, _| s.navigate(Route::Changes));
         run(&mut rt, 0.1);
+        rt.update(|s, _| {
+            s.set_diff_mode(DiffMode::Split);
+            crate::views::sidebar::set_visible(s, false);
+            s.local.set_separate(true);
+        });
+        rt.update(|s, _| open(s, SettingsTab::Git));
+        run(&mut rt, 0.2);
+        rt.click("settings/git/confirm-discard");
+        run(&mut rt, 0.1);
         rt.update(|s, _| open(s, SettingsTab::Appearance));
         run(&mut rt, 0.2);
+        rt.click("settings/appearance/theme/slice-light");
+        run(&mut rt, 0.1);
         set_font_size(&mut rt.state, Some(15.0));
         rt.click("settings/appearance/whitespace");
         run(&mut rt, 0.1);
@@ -997,8 +1011,13 @@ mod tests {
         assert_eq!(restarted.settings.default_branch, "trunk");
         assert_eq!(restarted.settings.clone_dir, "/srv/clones");
         assert!(restarted.settings.auto_fetch);
+        assert!(!restarted.settings.confirm_discard);
         assert_eq!(restarted.settings.diff_font_size, 15);
         assert!(restarted.settings.show_whitespace);
+        assert_eq!(restarted.diff_mode, DiffMode::Split);
+        assert!(!restarted.sidebar_visible);
+        assert_eq!(restarted.settings.theme_id, "slice-light");
+        assert!(restarted.local.separate);
     }
 
     #[test]

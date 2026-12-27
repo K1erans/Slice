@@ -610,6 +610,21 @@ pub fn repositories_json<'a>(
     serde_json::to_vec(&locations.into_iter().collect::<Vec<_>>())
 }
 
+/// Parses a single remembered repository location (`last_repo.json`). Rejects remote entries
+/// whose path is not absolute.
+pub fn parse_location(bytes: &[u8]) -> Option<Location> {
+    let location = serde_json::from_slice::<Location>(bytes).ok()?;
+    match &location {
+        Location::Local(path) if !path.as_os_str().is_empty() => Some(location),
+        Location::Remote { path, .. } if path.is_absolute() => Some(location),
+        _ => None,
+    }
+}
+
+pub fn location_json(location: &Location) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(location)
+}
+
 /// A live AI job session on the repository's machine: progress, an answer per turn, another turn
 /// on request. Dropping it cancels the session.
 pub struct Conversation(Live);
@@ -727,5 +742,24 @@ mod tests {
         ));
         let devbox = Client::get(&Host::parse("devbox").unwrap());
         assert!(matches!(there.backend(), Backend::Remote(c) if Arc::ptr_eq(&c, &devbox)));
+    }
+
+    #[test]
+    fn last_location_round_trips_and_rejects_invalid_entries() {
+        let local = Location::Local("/home/me/app".into());
+        assert_eq!(parse_location(&location_json(&local).unwrap()), Some(local));
+
+        let r = remote("user@devbox", "/srv/app");
+        assert_eq!(parse_location(&location_json(&r).unwrap()), Some(r));
+
+        for bad in [
+            b"".as_slice(),
+            b"\"\"",
+            b"not json",
+            br#"{"host": "devbox", "path": "relative/path"}"#,
+            br#"{"host": "-oProxyCommand=x", "path": "/srv/app"}"#,
+        ] {
+            assert_eq!(parse_location(bad), None, "bad: {:?}", String::from_utf8_lossy(bad));
+        }
     }
 }

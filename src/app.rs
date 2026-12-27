@@ -565,7 +565,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             } else if is("mod+p") {
                 views::pull_requests::ask_push(s);
             } else if is("mod+shift+d") {
-                s.diff_mode = if s.diff_mode == DiffMode::Split { DiffMode::Unified } else { DiffMode::Split };
+                s.toggle_diff_mode();
             } else {
                 return false;
             }
@@ -593,10 +593,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     } else if is("mod+backslash") {
         views::sidebar::set_visible(s, !views::sidebar::visible(s));
     } else if is("mod+shift+d") {
-        s.diff_mode = match s.diff_mode {
-            DiffMode::Unified => DiffMode::Split,
-            DiffMode::Split => DiffMode::Unified,
-        };
+        s.toggle_diff_mode();
     } else if is("mod+t") {
         views::sidebar::open_repo_picker(s, tx);
     } else if is("mod+b") {

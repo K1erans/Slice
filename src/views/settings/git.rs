@@ -53,7 +53,7 @@ pub(super) fn flush_clone_dir(s: &mut State) {
     if s.settings.clone_dir != next {
         s.settings.clone_dir = next;
     }
-    s.settings.save_prefs();
+    s.save_prefs();
 }
 
 fn apply_clone_dir(s: &mut State, _tx: &mut Tx) {
@@ -121,7 +121,7 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_close(|s: &mut State| s.settings_ui.open_select = None)
         .on_choose(|s: &mut State, v: &str, _: &mut Tx| {
             s.settings.default_branch = v.to_owned();
-            s.settings.save_prefs();
+            s.save_prefs();
             s.settings_ui.open_select = None;
         })
         .build(k, layer);
@@ -173,7 +173,7 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                 Some(&auto_fetch_help),
                 switch(k, "settings/git/auto-fetch", "Fetch automatically", st.auto_fetch, |s| {
                     s.settings.auto_fetch = !s.settings.auto_fetch;
-                    s.settings.save_prefs();
+                    s.save_prefs();
                     crate::local::auto_fetch::toggled(s);
                 }),
             ),
@@ -192,7 +192,8 @@ pub(super) fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
                     switch_later(k, "settings/git/confirm-discard", "Always confirm local discards", true)
                 } else {
                     switch(k, "settings/git/confirm-discard", "Confirm before discarding changes", st.confirm_discard, |s| {
-                        s.settings.confirm_discard = !s.settings.confirm_discard
+                        s.settings.confirm_discard = !s.settings.confirm_discard;
+                        s.save_prefs();
                     })
                 },
             ),

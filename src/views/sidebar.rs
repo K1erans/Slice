@@ -26,8 +26,9 @@ pub fn set_visible(s: &mut State, visible: bool) {
         s.prs_ui.reader_navigation = visible;
     } else if crate::views::history::focused(s) {
         s.history_ui.navigation = visible;
-    } else {
+    } else if s.sidebar_visible != visible {
         s.sidebar_visible = visible;
+        s.save_prefs();
     }
 }
 

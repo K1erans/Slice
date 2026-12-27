@@ -1,4 +1,4 @@
-//! Install only the four bundle files our macOS workflow produces, signed with
+//! Install only the bundle files our macOS workflow produces, signed with
 //! Slice's Developer ID. The hash binds the checked bytes across the wait for
 //! Slice to quit.
 
@@ -12,11 +12,16 @@ use std::{
 };
 
 const MIB: u64 = 1024 * 1024;
-const FILES: [(&str, u64); 4] = [
+const REQUIRED_FILES: [(&str, u64); 4] = [
     ("Slice.app/Contents/Info.plist", MIB),
     ("Slice.app/Contents/MacOS/slice", 512 * MIB),
     ("Slice.app/Contents/Resources/Slice.icns", 16 * MIB),
     ("Slice.app/Contents/_CodeSignature/CodeResources", MIB),
+];
+/// Compiled asset catalog holding the light and dark app icon variants. Optional so
+/// existing 4-file installations and backups can still be validated and rotated.
+const OPTIONAL_FILES: [(&str, u64); 1] = [
+    ("Slice.app/Contents/Resources/Assets.car", 16 * MIB),
 ];
 const DIRS: [&str; 5] = [
     "Slice.app/",
@@ -63,11 +68,18 @@ pub(super) fn stage(
 // No archive path or permission is ever passed to the filesystem. Even a
 // symlink entry can only be streamed into a new regular file at a fixed path.
 fn extract(archive: &Path, stage_dir: &Path) -> Result<(), String> {
-    members(&listing(archive)?, &FILES.map(|(path, _)| path), &DIRS)?;
+    let names = listing(archive)?;
+    let required = REQUIRED_FILES.map(|(path, _)| path);
+    let optional = OPTIONAL_FILES.map(|(path, _)| path);
+    members(&names, &required, &optional, &DIRS)?;
     for dir in DIRS {
         fs::create_dir(stage_dir.join(dir)).map_err(|_| STAGING)?;
     }
-    for (path, cap) in FILES {
+    let present: std::collections::HashSet<&str> = names.lines().collect();
+    for (path, cap) in REQUIRED_FILES
+        .into_iter()
+        .chain(OPTIONAL_FILES.into_iter().filter(|(p, _)| present.contains(p)))
+    {
         let mut file = File::create_new(stage_dir.join(path)).map_err(|_| STAGING)?;
         unzip(archive, Some(path), &mut file, cap)?;
         if path.ends_with("/slice") {
@@ -84,14 +96,16 @@ fn listing(zip: &Path) -> Result<String, String> {
     String::from_utf8(names).map_err(|_| INVALID.into())
 }
 
-fn members(listing: &str, files: &[&str], dirs: &[&str]) -> Result<(), String> {
+fn members(listing: &str, required: &[&str], optional: &[&str], dirs: &[&str]) -> Result<(), String> {
     let mut seen = std::collections::HashSet::new();
     for name in listing.lines() {
-        if (!files.contains(&name) && !dirs.contains(&name)) || !seen.insert(name) {
+        if (!required.contains(&name) && !optional.contains(&name) && !dirs.contains(&name))
+            || !seen.insert(name)
+        {
             return Err(INVALID.into());
         }
     }
-    if !files.iter().all(|name| seen.contains(name)) {
+    if !required.iter().all(|name| seen.contains(name)) {
         return Err(INVALID.into());
     }
     Ok(())
@@ -129,6 +143,15 @@ fn unzip(zip: &Path, entry: Option<&str>, out: &mut impl Write, cap: u64) -> Res
 
 fn fingerprint(app: &Path) -> Result<blake3::Hash, String> {
     let mut hash = blake3::Hasher::new();
+    let mut present_optional = Vec::new();
+    for (name, limit) in OPTIONAL_FILES {
+        let path = app.join(name.strip_prefix("Slice.app/").unwrap());
+        match fs::symlink_metadata(&path) {
+            Ok(_) => present_optional.push((name, limit)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(INVALID.into()),
+        }
+    }
     // A backup gets rotated only if its tree contains exactly the expected bundle.
     // Refuse unexpected contents and links, including in the parent directories.
     for dir in DIRS {
@@ -147,14 +170,15 @@ fn fingerprint(app: &Path) -> Result<blake3::Hash, String> {
         let expected = DIRS
             .iter()
             .copied()
-            .chain(FILES.map(|(p, _)| p))
+            .chain(REQUIRED_FILES.map(|(p, _)| p))
+            .chain(present_optional.iter().map(|(p, _)| *p))
             .filter(|name| Path::new(name).parent() == Some(Path::new(dir)))
             .count();
         if fs::read_dir(path).map_err(|_| INVALID)?.count() != expected {
             return Err(INVALID.into());
         }
     }
-    for (name, limit) in FILES {
+    let hash_file = |hash: &mut blake3::Hasher, name: &str, limit: u64| -> Result<(), String> {
         let path = app.join(name.strip_prefix("Slice.app/").unwrap());
         let metadata = fs::symlink_metadata(&path).map_err(|_| INVALID)?;
         if !metadata.is_file()
@@ -168,6 +192,18 @@ fn fingerprint(app: &Path) -> Result<blake3::Hash, String> {
         hash.update(&metadata.len().to_le_bytes());
         hash.update_reader(File::open(path).map_err(|_| INVALID)?)
             .map_err(|_| INVALID)?;
+        Ok(())
+    };
+    for (name, limit) in REQUIRED_FILES {
+        hash_file(&mut hash, name, limit)?;
+    }
+    for (name, limit) in OPTIONAL_FILES {
+        if present_optional.iter().any(|(p, _)| *p == name) {
+            hash.update(&[1]);
+            hash_file(&mut hash, name, limit)?;
+        } else {
+            hash.update(&[0]);
+        }
     }
     Ok(hash.finalize())
 }

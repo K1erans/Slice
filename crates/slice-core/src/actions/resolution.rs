@@ -194,13 +194,11 @@ pub(super) fn stage(root: &Path, file: &ConflictFile) -> Result<()> {
 
 fn temp_path(path: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(
-        ".slice-{}-{}.tmp",
+    path.with_file_name(format!(
+        ".slice-resolve-{}-{}.tmp",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    path.with_file_name(name)
+    ))
 }
 
 // Never truncate the user's file in place or replace an intervening edit.

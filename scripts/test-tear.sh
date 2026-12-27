@@ -9,7 +9,7 @@ if ! command -v tear >/dev/null; then
     exit 3
 fi
 
-models=(frames history patches stale stash)
+models=(frames history patches stale stash conflicts worktree wiki_edit rules_decide bot_score)
 case "${1:-all}" in
     all) ;;
     frames|history|patches|stale|stash|conflicts|worktree|wiki_edit|rules_decide|bot_score) models=("$1") ;;

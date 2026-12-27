@@ -84,9 +84,17 @@ pub struct AddRepoUi {
     pub gitignore_open: bool,
     pub license_open: bool,
     // Open remote (Clone and Create there share the URL, name, description and templates above)
-    pub host: TextEdit,
+    pub host: Option<crate::remote::Host>,
+    /// The Add remote form shows instead of the chosen remote.
+    adding: bool,
+    remote_open: bool,
+    /// The remote whose repositories were looked for since the dialog opened.
+    looked: Option<crate::remote::Host>,
     pub remote: remote::RemoteMode,
+    /// Open's one field: filters the list, or holds a full path.
     pub remote_path: TextEdit,
+    /// The repository picked in the list.
+    picked: Option<PathBuf>,
     /// The folder on the host that Clone and Create put the new repository in.
     pub remote_dir: TextEdit,
     /// Submitted once: empty fields now say what they need.
@@ -140,16 +148,31 @@ pub fn open_tab(s: &mut State, tab: AddTab, from_welcome: bool, tx: &mut Tx) {
         return;
     }
     let clone_dir = s.settings.clone_dir.clone();
-    *ui = AddRepoUi { open: true, tab, from_welcome, ..Default::default() };
+    let host = crate::remotes::first(s);
+    crate::remotes::clear_new(s);
+    let ui = &mut s.add_repo_ui;
+    **ui = AddRepoUi { open: true, tab, from_welcome, ..Default::default() };
+    ui.host = host;
     ui.location = TextEdit::new(&clone_dir);
     ui.readme = true;
     ui.gitignore = "None".into();
     ui.license = "None".into();
-    focus_tab(tab, tx);
+    focus_tab(s, tx);
 }
 
-/// Advance a demo clone.
+/// Open the dialog on the repositories of the remote `host`.
+pub fn open_on(s: &mut State, host: crate::remote::Host, tx: &mut Tx) {
+    open_tab(s, AddTab::Remote, false, tx);
+    s.add_repo_ui.host = Some(host);
+}
+
+/// Look at the chosen remote's repositories and advance a demo clone.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    remote::look(s, tx);
+    advance(s, now, tx)
+}
+
+fn advance(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let Some(b) = s.add_repo_ui.busy.as_mut() else { return false };
     if b.hold {
         return false;
@@ -261,19 +284,19 @@ fn primary(s: &State) -> (String, bool) {
         AddTab::Clone => (if demo_clone(s) { "Clone demo" } else { "Clone" }.into(), parse_url(&ui.url.text).is_some()),
         AddTab::Local => ("Add repository".into(), !ui.local_path.text.trim().is_empty()),
         AddTab::Create => ("Create repository".into(), !create_name(ui).is_empty() && !ui.location.text.trim().is_empty()),
-        AddTab::Remote => remote::primary(ui),
+        AddTab::Remote => remote::primary(s),
     }
 }
 
 // ---------------------------------------------------------------------------
 // Actions
 
-fn focus_tab(tab: AddTab, tx: &mut Tx) {
-    let key = match tab {
+fn focus_tab(s: &State, tx: &mut Tx) {
+    let key = match s.add_repo_ui.tab {
         AddTab::Clone => "add-repo/url",
         AddTab::Local => "add-repo/path",
         AddTab::Create => "add-repo/name",
-        AddTab::Remote => "add-repo/host",
+        AddTab::Remote => remote::first_field(&s.add_repo_ui),
     };
     tx.focus(key, false);
 }
@@ -391,7 +414,7 @@ pub fn overlays(s: &State, k: &Kit, layer: &mut Vec<El>) {
             .on_pick(|s: &mut State, i: usize, tx: &mut Tx| {
                 let tab = AddTab::ALL[i];
                 s.add_repo_ui.tab = tab;
-                focus_tab(tab, tx);
+                focus_tab(s, tx);
             })
             .build(k)
             .key("add-repo/tabs")
@@ -862,10 +885,6 @@ pub fn scene_clone(s: &mut State) {
 
 pub fn scene_local(s: &mut State) {
     scene_open(s, AddTab::Local);
-}
-
-pub fn scene_remote(s: &mut State) {
-    scene_open(s, AddTab::Remote);
 }
 
 pub fn scene_local_error(s: &mut State) {

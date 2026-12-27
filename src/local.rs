@@ -366,6 +366,7 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             settings.git_email = email;
             let repos = std::mem::take(&mut s.repos);
             let accounts = std::mem::take(&mut s.accounts);
+            let remotes = std::mem::take(&mut s.remotes);
             let merge_apps = std::mem::take(&mut s.merge_apps);
             let api_apps = std::mem::take(&mut s.api_apps);
             let connectors = take_connectors(s);
@@ -373,6 +374,7 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             let diff_mode = s.diff_mode;
             let sidebar_visible = s.sidebar_visible;
             *s = *demo;
+            s.remotes = remotes;
             s.accounts = accounts;
             s.merge_apps = merge_apps;
             s.api_apps = api_apps;
@@ -448,6 +450,7 @@ fn activate(s: &mut State, location: Location, tx: &mut Tx) {
     fresh.connectors = take_connectors(s);
     fresh.profiler_ui = std::mem::take(&mut s.profiler_ui);
     fresh.settings = s.settings.clone();
+    fresh.remotes = std::mem::take(&mut s.remotes);
     fresh.diff_mode = s.diff_mode;
     fresh.sidebar_visible = s.sidebar_visible;
     fresh.repos = s.repos.clone();

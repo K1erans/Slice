@@ -43,8 +43,8 @@ fn open_through_dialog(host: &str, transport: Transport, repo: &Repo) -> Runtime
     click(&mut rt, "sidebar/repo");
     click(&mut rt, "add-repo/from-picker");
     click(&mut rt, "segments/#0/segment2");
-    assert!(shows(&rt, "Path on the host"), "segment2 is Open remote");
-    rt.state.add_repo_ui.host = rune::TextEdit::new(host);
+    assert!(shows(&rt, "Host"), "segment2 is Open remote, with no remote yet");
+    rt.state.add_repo_ui.host = Some(Host::parse(host).unwrap());
     rt.state.add_repo_ui.remote_path = rune::TextEdit::new(repo.root.to_str().unwrap());
     settle(&mut rt);
     click(&mut rt, "add-repo/submit");
@@ -64,6 +64,50 @@ fn open_through_dialog(host: &str, transport: Transport, repo: &Repo) -> Runtime
         "the sidebar names the host"
     );
     rt
+}
+
+#[test]
+fn a_host_lists_its_repositories_and_one_opens_from_the_list() {
+    let ssh = FakeSsh::new();
+    let host = "fake-find";
+    Client::register(
+        &Host::parse(host).unwrap(),
+        ssh.transport(servers(server_binary())),
+    );
+    let folder = fs::canonicalize(ssh.home()).unwrap().join("code/app");
+    fs::create_dir_all(folder.parent().unwrap()).unwrap();
+    let source = repo();
+    source.git(&["clone", "-q", ".", folder.to_str().unwrap()]);
+
+    let mut rt = App::new(crate::spec()).headless_runtime((1360., 820.), Env::new(true, 1.0));
+    settle(&mut rt);
+    click(&mut rt, "sidebar/repo");
+    click(&mut rt, "add-repo/from-picker");
+    click(&mut rt, "segments/#0/segment2");
+    rt.update(|s, _| s.remotes.new = rune::TextEdit::new(host));
+    rt.frame(0.05);
+    rt.click("add-repo/submit");
+    let path = folder.to_str().unwrap();
+    shows_within(&mut rt, |t| t == path, "the host's repository is listed");
+    rt.click("add-repo/remote-found/0");
+    rt.frame(0.05);
+    click(&mut rt, "add-repo/submit");
+    let location = Location::Remote {
+        host: Host::parse(host).unwrap(),
+        path: folder,
+    };
+    assert_eq!(rt.state.local.location(), Some(&location));
+    assert!(!rt.state.add_repo_ui.open);
+    // What Slice knows of its remotes outlives the switch, back to the demo too.
+    let known = |rt: &Runtime<State>| {
+        let host = Host::parse(host).unwrap();
+        let seen = crate::remotes::seen(&rt.state, &host).and_then(|l| l.answer.as_ref());
+        rt.state.settings.remotes == [host] && matches!(seen, Some(Ok(l)) if l.repos.len() == 1)
+    };
+    assert!(known(&rt));
+    rt.update(|s, tx| select(s, 0, tx));
+    settle(&mut rt);
+    assert!(!rt.state.is_local() && known(&rt));
 }
 
 fn dispatch_ok(rt: &mut Runtime<State>, action: Action) {
@@ -336,12 +380,13 @@ fn remote_choice(host: &str, transport: Transport, choice: usize) -> Runtime<Sta
     click(&mut rt, "sidebar/repo");
     click(&mut rt, "add-repo/from-picker");
     click(&mut rt, "segments/#0/segment2");
+    rt.update(|s, _| s.add_repo_ui.host = Some(Host::parse(host).unwrap()));
+    settle(&mut rt);
     click(&mut rt, &format!("add-repo/remote-modes/segment{choice}"));
     assert!(
         rt.find("add-repo/remote-dir").is_some(),
         "Clone or Create on the host"
     );
-    rt.state.add_repo_ui.host = rune::TextEdit::new(host);
     rt
 }
 
@@ -395,7 +440,7 @@ fn clone_on_a_host_opens_the_clone_and_refuses_an_existing_destination() {
     });
     settle(&mut rt);
     click(&mut rt, "add-repo/remote-modes/segment1");
-    rt.state.add_repo_ui.host = rune::TextEdit::new(host);
+    rt.state.add_repo_ui.host = Some(Host::parse(host).unwrap());
     typed(&mut rt);
     rt.click("add-repo/submit");
     settle(&mut rt);

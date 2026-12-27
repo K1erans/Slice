@@ -1135,6 +1135,8 @@ fn open_remote_clone_loads_the_github_list() {
     // Control: the Clone tab loads the list by itself.
     assert_eq!(rt.state.accounts.repos, Repositories::Ready(vec!["octo/repo".into()]));
     click(&mut rt, "segments/#0/segment2");
+    rt.update(|s, _| s.add_repo_ui.host = crate::remote::Host::parse("devbox").ok());
+    settle(&mut rt);
     click(&mut rt, "add-repo/remote-modes/segment1");
     assert_eq!(rt.state.add_repo_ui.tab, AddTab::Remote);
     assert_eq!(rt.state.accounts.repos, Repositories::Ready(vec!["octo/repo".into()]));

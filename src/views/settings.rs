@@ -11,6 +11,7 @@ mod account;
 mod connectors;
 mod git;
 mod guide;
+pub(crate) mod remotes;
 pub(crate) mod server_apps;
 mod theme;
 
@@ -67,6 +68,7 @@ pub struct SettingsUi {
 const TABS: &[(SettingsTab, &str, &Icon)] = &[
     (SettingsTab::Account, "Account", &icons::USER),
     (SettingsTab::Git, "Git", &icons::GIT_BRANCH),
+    (SettingsTab::Remotes, "Remotes", &icons::SERVER),
     (SettingsTab::GuidedReview, "Guided review", &icons::SPARKLES),
     (SettingsTab::Connectors, "Connectors", &icons::SEND),
     (SettingsTab::ServerApps, "Server Apps", &icons::CLOUD),
@@ -80,6 +82,7 @@ fn tab_slug(t: SettingsTab) -> &'static str {
     match t {
         SettingsTab::Account => "account",
         SettingsTab::Git => "git",
+        SettingsTab::Remotes => "remotes",
         SettingsTab::GuidedReview => "guide",
         SettingsTab::Connectors => "connectors",
         SettingsTab::ServerApps => "server-apps",
@@ -183,6 +186,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let content = match tab {
         SettingsTab::Account => account::view(s, k),
         SettingsTab::Git => git::view(s, k, layer),
+        SettingsTab::Remotes => remotes::view(s, k),
         SettingsTab::GuidedReview => guide::view(s, k, layer),
         SettingsTab::Connectors => connectors::view(s, k),
         SettingsTab::ServerApps => server_apps::view(s, k, layer),

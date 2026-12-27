@@ -52,6 +52,7 @@ pub enum Route {
 pub enum SettingsTab {
     Account,
     Git,
+    Remotes,
     GuidedReview,
     Connectors,
     ServerApps,
@@ -301,6 +302,8 @@ pub struct Settings {
     pub default_branch: String,
     /// Clone location.
     pub clone_dir: String,
+    /// The hosts added as remotes, in order.
+    pub remotes: Vec<crate::remote::Host>,
     /// Fetch in the background every few minutes.
     pub auto_fetch: bool,
     /// Confirm before discarding changes.
@@ -448,6 +451,7 @@ pub struct Toast {
 
 pub struct State {
     pub local: crate::local::Workspace,
+    pub remotes: crate::remotes::Remotes,
     pub route: Route,
     pub sidebar_visible: bool,
     pub diff_mode: DiffMode,
@@ -511,7 +515,8 @@ pub struct State {
     pub api_bot_ui: views::api_bot::ApiBotUi,
     pub conflicts_ui: views::conflicts::ConflictsUi,
     pub settings_ui: views::settings::SettingsUi,
-    pub add_repo_ui: views::add_repo::AddRepoUi,
+    /// Boxed, as `State` is moved by value and every copy takes stack.
+    pub add_repo_ui: Box<views::add_repo::AddRepoUi>,
     /// Expanded unchanged lines and gutter drags, for every diff (`views/diff.rs`).
     pub diff_ui: views::diff::DiffUi,
     /// In-app debugger & profiler drawer (`views/profiler.rs`).
@@ -570,6 +575,7 @@ impl State {
             toasts: Vec::new(),
             next_toast: 0,
             accounts: Default::default(),
+            remotes: Default::default(),
             review: None,
             stashes: crate::mock::stashes(),
             tags: crate::mock::tags(),
@@ -797,6 +803,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= step!("review_deep_read", views::review::deep_read::poll(s, now, tx));
     changed |= step!("accounts", crate::accounts::poll(s, now, tx));
     changed |= step!("add_repo", views::add_repo::poll(s, now, tx));
+    changed |= step!("remotes", crate::remotes::poll(s, now, tx));
     changed |= step!("settings", views::settings::poll(s, now, tx));
     changed |= step!("merge_app", crate::merge_app::poll(s, now, tx));
     changed |= step!("api_app", crate::api_app::poll(s, now, tx));

@@ -472,9 +472,11 @@ impl Twin {
         let rb = self.remote.root.to_str().unwrap();
         let ra = self.local.root.to_str().unwrap();
         let mut v: Value = serde_json::from_str(&text.replace(rb, ra)).unwrap();
-        // The stamp digests the index file, whose timestamps differ between two checkouts.
-        if let Some(stamp) = v.pointer_mut("/Snapshot/Ok/target/stamp") {
-            *stamp = json!("<stamp>");
+        // Both stamps digest the index file, whose timestamps differ between two checkouts.
+        for stamp in ["stamp", "local_stamp"] {
+            if let Some(stamp) = v.pointer_mut(&format!("/Snapshot/Ok/target/{stamp}")) {
+                *stamp = json!("<stamp>");
+            }
         }
         v
     }

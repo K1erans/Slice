@@ -5,6 +5,7 @@ use crate::remote::{Client, Host};
 use crate::state::{FileDiff, FileStat};
 use serde::{Deserialize, Serialize};
 use slice_core::context::RepoContext;
+use slice_core::find::Listing;
 use slice_core::harness::{self, Harness, HarnessStatus, Prompt};
 use slice_core::inbox::{Checkout, PrHead};
 use slice_core::job::{JobError, JobErrorKind, JobOutput, JobRequest};
@@ -139,6 +140,14 @@ impl Backend {
             expected: expected.clone(),
         })? {
             Response::Push(r) => r,
+            _ => Err(UNEXPECTED.into()),
+        }
+    }
+
+    /// The repositories in the home folder of this backend's machine.
+    pub fn repositories(&self) -> Result<Listing> {
+        match self.call(Request::Repositories)? {
+            Response::Repositories(r) => r,
             _ => Err(UNEXPECTED.into()),
         }
     }

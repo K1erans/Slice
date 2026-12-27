@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::remote::Host;
 use crate::state::{DiffMode, Settings, State};
 use crate::views::settings::{DIFF_FONT_MAX, DIFF_FONT_MIN};
 
@@ -28,6 +29,7 @@ pub const DEFAULT_DIFF_MODE: &str = "unified";
 pub struct Prefs {
     pub default_branch: String,
     pub clone_dir: String,
+    pub remotes: Vec<String>,
     pub auto_fetch: bool,
     pub confirm_discard: bool,
     pub diff_font_size: u32,
@@ -41,6 +43,7 @@ impl Default for Prefs {
         Self {
             default_branch: DEFAULT_BRANCH.into(),
             clone_dir: DEFAULT_CLONE_DIR.into(),
+            remotes: Vec::new(),
             auto_fetch: false,
             confirm_discard: true,
             diff_font_size: DEFAULT_DIFF_FONT_SIZE,
@@ -70,6 +73,7 @@ impl Prefs {
         Self {
             default_branch: s.settings.default_branch.clone(),
             clone_dir: s.settings.clone_dir.clone(),
+            remotes: s.settings.remotes.iter().map(|h| h.as_str().to_owned()).collect(),
             auto_fetch: s.settings.auto_fetch,
             confirm_discard: s.settings.confirm_discard,
             diff_font_size: s.settings.diff_font_size,
@@ -99,6 +103,7 @@ impl Prefs {
         Self {
             default_branch,
             clone_dir,
+            remotes: hosts(&self.remotes).iter().map(|h| h.as_str().to_owned()).collect(),
             auto_fetch: self.auto_fetch,
             confirm_discard: self.confirm_discard,
             diff_font_size: self.diff_font_size.clamp(DIFF_FONT_MIN, DIFF_FONT_MAX),
@@ -107,6 +112,17 @@ impl Prefs {
             sidebar_visible: self.sidebar_visible,
         }
     }
+}
+
+/// The saved remotes Slice can use, each once. A bad one is dropped, not the whole file.
+fn hosts(saved: &[String]) -> Vec<Host> {
+    let mut hosts = Vec::new();
+    for host in saved.iter().filter_map(|h| Host::parse(h).ok()) {
+        if !hosts.contains(&host) && hosts.len() < crate::remotes::MOST {
+            hosts.push(host);
+        }
+    }
+    hosts
 }
 
 fn path() -> Option<PathBuf> {
@@ -129,6 +145,7 @@ pub fn apply_state(state: &mut State, p: Prefs) {
 fn apply_prefs(settings: &mut Settings, p: &Prefs) {
     settings.default_branch = p.default_branch.clone();
     settings.clone_dir = p.clone_dir.clone();
+    settings.remotes = hosts(&p.remotes);
     settings.auto_fetch = p.auto_fetch;
     settings.confirm_discard = p.confirm_discard;
     settings.diff_font_size = p.diff_font_size;
@@ -168,6 +185,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("slice").join(FILE);
         (dir, path)
+    }
+
+    #[test]
+    fn remotes_round_trip_and_a_bad_one_is_dropped_alone() {
+        let (_dir, path) = file();
+        let mut st = State::new();
+        st.settings.remotes = vec![Host::parse("devbox").unwrap(), Host::parse("me@studio").unwrap()];
+        save_to(&path, &st).unwrap();
+        assert_eq!(load_from(&path).remotes, ["devbox", "me@studio"]);
+        fs::write(&path, r#"{"clone_dir":"/srv","remotes":["-oX=y","devbox","a b","devbox"]}"#).unwrap();
+        let prefs = load_from(&path);
+        assert_eq!((prefs.clone_dir.as_str(), prefs.remotes), ("/srv", vec!["devbox".to_owned()]));
     }
 
     #[test]

@@ -30,6 +30,7 @@ mod prefs;
 mod private_file;
 mod profiler;
 mod remote;
+mod remotes;
 mod slots;
 mod state;
 mod theme;

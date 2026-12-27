@@ -23,12 +23,16 @@ The host must run Linux on x86_64 or arm64 (aarch64), or macOS on Apple silicon,
 1. Make sure `ssh <host>` logs you in from Terminal without a password prompt. Any host alias from `~/.ssh/config` works.
 2. If your key has a passphrase, add it to the SSH agent with `ssh-add --apple-use-keychain ~/.ssh/id_ed25519`. Slice cannot type a passphrase for you.
 3. Connect once in Terminal with `ssh <host>` and confirm the host key fingerprint. Slice refuses a host whose key is unknown or has changed. A changed key gets its own message: check with whoever runs the host before you edit `~/.ssh/known_hosts`.
-4. In Slice, open the repository picker, choose **Add repository…** and select the **Open remote** tab. On the welcome screen, choose **Open a remote repository** instead.
-5. Enter the host as your SSH configuration names it, for example `devbox`.
+4. In Slice, open **Settings → Remotes**, enter the host as your SSH configuration names it, for example `devbox`, and choose **Add remote**. You can also add it on the **Open remote** tab in the next step.
+5. Open the repository picker, choose **Add repository…** and select the **Open remote** tab. On the welcome screen, choose **Open a remote repository** instead. Pick the remote from the dropdown.
 6. Choose what to do on the host:
-	- **Open**: enter the absolute path of the checkout on the host, for example `/home/me/project`.
+	- **Open**: pick a repository from the list. For one that isn't listed, enter the absolute path of the checkout on the host instead, for example `/home/me/project`.
 	- **Clone**: enter the repository URL and the folder on the host to clone into. The host clones with its own Git credentials.
 	- **Create**: enter the name, the location on the host and the optional README, ignore template and licence. The first branch uses the default branch from Settings.
+
+The list covers your home folder on the host, up to five folders deep, with the most recently used first. Slice reads only folder names, each repository's current branch and when it was last used. It leaves out hidden folders, `node_modules`, `target`, `vendor`, linked worktrees and submodules, and doesn't follow links. It stops looking after 8 seconds or 500 repositories and says when there may be more.
+
+To remove a remote, use **Settings → Remotes**. Nothing changes on the host. A remote that a repository in Slice is on can't be removed.
 
 Paths on the host must be absolute. Slice doesn't expand `~` on the host.
 

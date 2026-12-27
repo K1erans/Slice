@@ -1212,14 +1212,16 @@ pub fn event_timed(
     });
 }
 
-/// Measure one `state::poll` subsystem call.
+/// Start timing one `state::poll` subsystem call without adding a closure stack frame.
 #[inline]
-pub fn poll_sub(name: &'static str, f: impl FnOnce() -> bool) -> bool {
-    if !is_recording() {
-        return f();
-    }
-    let start = Instant::now();
-    let changed = f();
+pub fn poll_start() -> Option<Instant> {
+    is_recording().then(Instant::now)
+}
+
+/// Finish timing one `state::poll` subsystem call started with [`poll_start`].
+#[inline]
+pub fn poll_finish(name: &'static str, start: Option<Instant>, changed: bool) {
+    let Some(start) = start else { return };
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     with_core(|core| {
         let e = core.poll_stats.entry(name).or_default();
@@ -1245,6 +1247,15 @@ pub fn poll_sub(name: &'static str, f: impl FnOnce() -> bool) -> bool {
             });
         }
     });
+}
+
+/// Measure one `state::poll` subsystem call.
+#[inline]
+#[allow(dead_code)]
+pub fn poll_sub(name: &'static str, f: impl FnOnce() -> bool) -> bool {
+    let start = poll_start();
+    let changed = f();
+    poll_finish(name, start, changed);
     changed
 }
 

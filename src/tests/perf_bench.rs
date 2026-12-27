@@ -289,16 +289,10 @@ fn run_stashes_bench(files: &[FileDiff]) -> Report {
     let scroll_p50_ms = scroll_times[scroll_times.len() / 2];
     let scroll_max_ms = *scroll_times.last().unwrap_or(&0.0);
 
-    // 3. Switch stash while open.
-    rt.update(|s, tx| {
-        tx.instant();
-        s.stashes_ui.selected = Some(1);
-    });
+    // 3. Switch stash via the real list row click.
+    rt.click("stashes/stash/1");
     let (_, toggle_file_ms) = time_frame(&mut rt, 1.0 / 60.0);
-    rt.update(|s, tx| {
-        tx.instant();
-        s.stashes_ui.selected = Some(0);
-    });
+    rt.click("stashes/stash/0");
     time_frame(&mut rt, 1.0 / 60.0);
 
     // 4. Switch Unified -> Split.
@@ -307,11 +301,9 @@ fn run_stashes_bench(files: &[FileDiff]) -> Report {
     rt.update(|s, _| s.diff_mode = DiffMode::Unified);
     time_frame(&mut rt, 1.0 / 60.0);
 
-    // 5. Leave Stashes -> Changes.
-    rt.update(|s, tx| {
-        tx.instant();
-        s.route = Route::Changes;
-    });
+    // 5. Leave Stashes -> Changes via the real sidebar item (no test-side `tx.instant()`).
+    rt.click("sidebar/changes");
+    assert_eq!(rt.state.route, Route::Changes);
     let (close_settle_frames, close_first_ms, close_max_frame_ms, close_settle_total_ms) =
         settle_timed(&mut rt, 40);
 

@@ -583,12 +583,16 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if is("mod+1") {
+        tx.instant();
         s.navigate(Route::Changes);
     } else if is("mod+2") {
+        tx.instant();
         s.navigate(Route::History);
     } else if is("mod+3") {
+        tx.instant();
         views::pull_requests::filter(s, PrFilter::WaitingOnYou, tx);
     } else if is("mod+4") {
+        tx.instant();
         views::pull_requests::filter(s, PrFilter::Yours, tx);
     } else if is("mod+backslash") {
         views::sidebar::set_visible(s, !views::sidebar::visible(s));

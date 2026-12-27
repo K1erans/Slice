@@ -440,7 +440,7 @@ fn save_draft(s: &mut State) -> Option<String> {
 fn activate(s: &mut State, location: Location, tx: &mut Tx) {
     let unsafe_draft = save_draft(s);
     let mut local = std::mem::take(&mut s.local);
-    let mut fresh = State::new();
+    let mut fresh = State::new_boxed();
     fresh.accounts = std::mem::take(&mut s.accounts);
     // The merge Apps & API Bot Apps belong to this Slice, not the repository.
     fresh.merge_apps = std::mem::take(&mut s.merge_apps);
@@ -506,11 +506,11 @@ fn activate(s: &mut State, location: Location, tx: &mut Tx) {
     }
     local.location = Some(location);
     local.auto_fetch.reset();
-    let mut previous = std::mem::replace(s, fresh);
+    std::mem::swap(s, &mut fresh);
     if local.demo.is_none() {
-        previous.add_repo_ui = Default::default();
-        previous.sidebar_ui.repo_picker.close();
-        local.demo = Some(Box::new(previous));
+        fresh.add_repo_ui = Default::default();
+        fresh.sidebar_ui.repo_picker.close();
+        local.demo = Some(fresh);
     }
     s.local = local;
     if let Some(warning) = unsafe_draft {

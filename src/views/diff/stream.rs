@@ -112,7 +112,22 @@ pub fn stream(
     pad_bottom: f32,
     version_extra: impl std::hash::Hash,
 ) -> El {
-    let start = crate::profiler::is_recording().then(std::time::Instant::now);
+    crate::profiler::view_span("diff::stream_setup", || {
+        stream_inner(s, list_key, files, mode, pad_x, pad_top, pad_bottom, version_extra)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_inner(
+    s: &State,
+    list_key: &str,
+    files: Vec<StreamFile<'_>>,
+    mode: DiffMode,
+    pad_x: f32,
+    pad_top: f32,
+    pad_bottom: f32,
+    version_extra: impl std::hash::Hash,
+) -> El {
     let lh = line_h();
 
     let mut file_data = Vec::with_capacity(files.len());
@@ -210,7 +225,7 @@ pub fn stream(
     let build_items = Rc::clone(&items_rc);
     let build_files = Rc::clone(&files_rc);
 
-    let list = col()
+    col()
         .key(list_key.to_owned())
         .w_full()
         .min_w(0.0)
@@ -226,24 +241,7 @@ pub fn stream(
         )
         .virtual_row_heights(move |_s: &State, i: usize| height_items[i].height)
         .virtual_rows_version(version)
-        .virtual_overscan(0.75, 0.35);
-
-    if let Some(start) = start {
-        let ms = start.elapsed().as_secs_f64() * 1000.0;
-        let mode_str = match mode {
-            DiffMode::Unified => "Unified",
-            DiffMode::Split => "Split",
-        };
-        crate::profiler::record_diff_hunks(
-            list_key,
-            mode_str,
-            count,
-            files_rc.len(),
-            ms,
-            true,
-        );
-    }
-    list
+        .virtual_overscan(0.75, 0.35)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -544,6 +542,7 @@ fn build_item(s: &State, files: &[FileData], item: &StreamItem, mode: DiffMode) 
             card_body_wrap(body)
         }
         ItemKind::CtxRun { gap, lines } => {
+            let start = crate::profiler::is_recording().then(std::time::Instant::now);
             let syn = syntax::of(p);
             let inner = match mode {
                 DiffMode::Unified => {
@@ -569,9 +568,25 @@ fn build_item(s: &State, files: &[FileData], item: &StreamItem, mode: DiffMode) 
                     split_viewport(&item.key, old_els, new_els)
                 }
             };
-            card_body_wrap(inner)
+            let out = card_body_wrap(inner);
+            if let Some(start) = start {
+                let mode_str = match mode {
+                    DiffMode::Unified => "Unified",
+                    DiffMode::Split => "Split",
+                };
+                crate::profiler::record_diff_hunks(
+                    &f.path,
+                    mode_str,
+                    lines.len(),
+                    p.hunks.len(),
+                    start.elapsed().as_secs_f64() * 1000.0,
+                    true,
+                );
+            }
+            out
         }
         ItemKind::UnifiedSlice { hunk, start, end } => {
+            let t0 = crate::profiler::is_recording().then(std::time::Instant::now);
             let syn = syntax::of(p);
             let h = &p.hunks[*hunk];
             let hk = format!("{}/h{hunk}", f.body_key);
@@ -581,9 +596,21 @@ fn build_item(s: &State, files: &[FileData], item: &StreamItem, mode: DiffMode) 
                     unified_row(&format!("{hk}/l{li}"), &l, syn, sel)
                 })
                 .collect();
-            card_body_wrap(h_scroll(&item.key, col().key("lines").w_full().children(els)).w_full())
+            let out = card_body_wrap(h_scroll(&item.key, col().key("lines").w_full().children(els)).w_full());
+            if let Some(t0) = t0 {
+                crate::profiler::record_diff_hunks(
+                    &f.path,
+                    "Unified",
+                    end.saturating_sub(*start),
+                    p.hunks.len(),
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    true,
+                );
+            }
+            out
         }
         ItemKind::SplitSlice { hunk, rows, start_row } => {
+            let t0 = crate::profiler::is_recording().then(std::time::Instant::now);
             let syn = syntax::of(p);
             let h = &p.hunks[*hunk];
             let hk = format!("{}/h{hunk}", f.body_key);
@@ -597,7 +624,18 @@ fn build_item(s: &State, files: &[FileData], item: &StreamItem, mode: DiffMode) 
                 old_els.push(half(&format!("{rk}/old"), old.as_ref(), true, syn, sel));
                 new_els.push(half(&format!("{rk}/new"), new.as_ref(), false, syn, sel));
             }
-            card_body_wrap(split_viewport(&item.key, old_els, new_els))
+            let out = card_body_wrap(split_viewport(&item.key, old_els, new_els));
+            if let Some(t0) = t0 {
+                crate::profiler::record_diff_hunks(
+                    &f.path,
+                    "Split",
+                    rows.len(),
+                    p.hunks.len(),
+                    t0.elapsed().as_secs_f64() * 1000.0,
+                    true,
+                );
+            }
+            out
         }
     }
 }

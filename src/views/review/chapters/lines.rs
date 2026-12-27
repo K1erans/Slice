@@ -440,18 +440,23 @@ fn body(s: &State, fi: usize, f: &FileDiff, k: &Kit) -> El {
 /// Virtualized variant of [`body`] for large chapter files (> 400 lines), so huge files in
 /// Guided Review mount only visible chunks and run syntax highlighting lazily.
 fn virtual_body(s: &State, fi: usize, f: &FileDiff, p: Rc<model::Parsed>, k: &Kit) -> El {
+    use std::collections::HashSet;
+    use std::hash::{Hash, Hasher};
+
     enum VChunk {
         Header { hunk: usize, first: bool },
         Sep { gap: usize, hidden: u32, up: bool, down: bool, hunk: Option<usize>, first: bool },
         Ctx { gap: usize, lines: Vec<u32> },
         Unified { hunk: usize, start: usize, end: usize },
         Split { hunk: usize, rows: Vec<SplitRow>, start_row: usize },
+        StrayComments { ids: Vec<u64> },
     }
     const CHUNK: usize = 20;
     let m = colors();
     let mode = diff_mode(s);
     let rev = diff::revealed(s, p.id);
     let mut chunks: Vec<(String, VChunk)> = Vec::new();
+    let mut rendered_anchors: HashSet<(char, u32)> = HashSet::new();
     let mut ctx_gap: Option<usize> = None;
     let mut ctx_lines: Vec<u32> = Vec::new();
     let flush_ctx = |chunks: &mut Vec<(String, VChunk)>, ctx_gap: &mut Option<usize>, ctx_lines: &mut Vec<u32>| {
@@ -474,6 +479,9 @@ fn virtual_body(s: &State, fi: usize, f: &FileDiff, p: Rc<model::Parsed>, k: &Ki
                 chunks.push((format!("review/f{fi}/gap{gap}"), VChunk::Sep { gap, hidden, up, down, hunk, first }));
             }
             Seg::Ctx(l) => {
+                if let Some(a) = anchor_of(&l) {
+                    rendered_anchors.insert((side_tag(a.0), a.1));
+                }
                 let new_num = l.new.unwrap_or(0);
                 let gap = p.gaps.iter().position(|g| new_num >= g.new && new_num < g.new + g.len).unwrap_or(0);
                 if ctx_gap.is_some_and(|g| g != gap) || ctx_lines.len() >= CHUNK {
@@ -485,6 +493,11 @@ fn virtual_body(s: &State, fi: usize, f: &FileDiff, p: Rc<model::Parsed>, k: &Ki
             Seg::Hunk(hi) => {
                 flush_ctx(&mut chunks, &mut ctx_gap, &mut ctx_lines);
                 let h = &p.hunks[hi];
+                for l in &h.lines {
+                    if let Some(a) = anchor_of(&LineView::from(l)) {
+                        rendered_anchors.insert((side_tag(a.0), a.1));
+                    }
+                }
                 match mode {
                     DiffMode::Unified => {
                         let mut start = 0;
@@ -512,6 +525,19 @@ fn virtual_body(s: &State, fi: usize, f: &FileDiff, p: Rc<model::Parsed>, k: &Ki
     }
     flush_ctx(&mut chunks, &mut ctx_gap, &mut ctx_lines);
 
+    // Preserve the fallback for saved comments whose anchor is outside the shown hunks.
+    if let Some(r) = s.review.as_ref() {
+        let stray_ids: Vec<u64> = r
+            .line_comments
+            .iter()
+            .filter(|c| c.file == f.path && !rendered_anchors.contains(&(side_tag(c.side), c.end)))
+            .map(|c| c.id)
+            .collect();
+        if !stray_ids.is_empty() {
+            chunks.push((format!("review/f{fi}/stray-comments"), VChunk::StrayComments { ids: stray_ids }));
+        }
+    }
+
     let count = chunks.len();
     let chunks_rc = Rc::new(chunks);
     let key_chunks = Rc::clone(&chunks_rc);
@@ -527,12 +553,43 @@ fn virtual_body(s: &State, fi: usize, f: &FileDiff, p: Rc<model::Parsed>, k: &Ki
         .as_ref()
         .filter(|d| d.file == f.path)
         .map(|d| (side_tag(d.side), d.start, d.end, d.editing));
+    let mut ann_hasher = std::collections::hash_map::DefaultHasher::new();
+    if draft_v.is_some() {
+        s.review_ui.chapters.draft_text.text.hash(&mut ann_hasher);
+        std::mem::discriminant(&s.review_ui.chapters.draft_severity).hash(&mut ann_hasher);
+    }
+    if let Some(r) = s.review.as_ref() {
+        r.round_at.hash(&mut ann_hasher);
+        for c in r.line_comments.iter().filter(|c| c.file == f.path) {
+            (
+                c.id,
+                side_tag(c.side),
+                c.start,
+                c.end,
+                std::mem::discriminant(&c.severity),
+                c.from_last_round,
+                c.text.as_str(),
+            )
+                .hash(&mut ann_hasher);
+        }
+        for e in r.carry_over.iter().filter(|e| e.file == f.path) {
+            (
+                e.id,
+                e.line,
+                std::mem::discriminant(&e.decision),
+                std::mem::discriminant(&e.status),
+                std::mem::discriminant(&e.severity),
+                e.text.as_str(),
+            )
+                .hash(&mut ann_hasher);
+        }
+    }
     let version = (
         diff::hunks_version(s, f, mode),
         hover,
         drag,
         draft_v,
-        s.review_ui.chapters.draft_text.text.len(),
+        ann_hasher.finish(),
     );
 
     col()
@@ -603,6 +660,25 @@ fn virtual_body(s: &State, fi: usize, f: &FileDiff, p: Rc<model::Parsed>, k: &Ki
                             };
                             let (old, new) = (old.map(LineView::from), new.map(LineView::from));
                             box_el = fc.split(box_el, &format!("{hunk}/{ri}"), old.as_ref(), new.as_ref(), &mut placed, &kit_owned);
+                        }
+                        box_el
+                    }
+                    VChunk::StrayComments { ids } => {
+                        let m = colors();
+                        let mut box_el = col().w_full().min_w(0.0).child(
+                            row()
+                                .w_full()
+                                .px(12.0)
+                                .pt(8.0)
+                                .border_sides([1.0, 0.0, 0.0, 0.0], m.border)
+                                .child(text("On lines outside this diff").font(ty::META).color(m.fg_faint)),
+                        );
+                        if let Some(r) = s.review.as_ref() {
+                            for id in ids {
+                                if let Some(c) = r.line_comments.iter().find(|c| c.id == *id) {
+                                    box_el = box_el.child(comment_or_editor(s, &file_owned, c, &kit_owned));
+                                }
+                            }
                         }
                         box_el
                     }

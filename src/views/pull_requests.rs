@@ -1216,48 +1216,18 @@ fn files_inner(s: &State, p: &PullRequest, k: &Kit) -> El {
     // so offscreen files mount zero nodes and never stall open, scroll, or tab switches.
     let total_lines: usize = shown.iter().map(|(_, f)| f.unified.lines().count()).sum();
     if total_lines > 400 {
-        use std::rc::Rc;
-        let can_comment = progress::pr(s, p.number).is_none_or(|pr| writable(s, pr));
         let number = p.number;
         let stream_files = shown
             .into_iter()
             .map(|(i, f)| {
                 let key = format!("prs/{number}/file/{i}");
-                let comments = can_comment.then(|| {
-                    let path = f.path.clone();
-                    let scope = format!("prs/{number}/{path}");
-                    let draft = s
-                        .prs_ui
-                        .line_draft
-                        .as_ref()
-                        .filter(|d| d.number == number && d.file == f.path)
-                        .cloned();
-                    let composer_kit = k.clone();
-                    let (open_path, pick_path) = (path.clone(), path);
-                    super::diff::Comments {
-                        scope,
-                        open: Rc::new(move |s: &State| {
-                            s.prs_ui
-                                .line_draft
-                                .as_ref()
-                                .filter(|d| d.number == number && d.file == open_path)
-                                .map(|d| (d.side, d.start, d.end))
-                        }),
-                        commit: Rc::new(move |s: &mut State, c, tx: &mut Tx| {
-                            pick_lines(s, number, &pick_path, c, tx)
-                        }),
-                        composer: draft.map(|d| -> Rc<dyn Fn(&State) -> El> {
-                            Rc::new(move |s: &State| line_composer(s, &d, &composer_kit))
-                        }),
-                    }
-                });
                 super::diff::stream::StreamFile {
                     card_key: format!("{key}/card"),
                     body_key: format!("{key}/body"),
                     diff: f,
                     open: true,
                     on_toggle: None,
-                    comments,
+                    comments: stream_comments(s, number, f, k),
                     empty_note: f
                         .unified
                         .is_empty()
@@ -1273,13 +1243,7 @@ fn files_inner(s: &State, p: &PullRequest, k: &Kit) -> El {
             size::DETAIL_PX,
             20.0,
             20.0,
-            (
-                p.number,
-                s.prs_ui.line_draft.as_ref().map(|d| {
-                    (d.number, d.file.as_str(), d.side == crate::guide::Side::Additions, d.start, d.end)
-                }),
-                s.prs_ui.line_text.text.len(),
-            ),
+            stream_version_extra(s, p.number),
         );
     }
 
@@ -1302,6 +1266,59 @@ fn files_inner(s: &State, p: &PullRequest, k: &Kit) -> El {
         }
     }
     c
+}
+
+/// Line-comment configuration for one file inside a virtualized PR diff stream
+/// (shared between Files changed and the PR stack's own layer).
+pub(super) fn stream_comments(s: &State, number: u32, f: &FileDiff, k: &Kit) -> Option<super::diff::Comments> {
+    use std::rc::Rc;
+    let can_comment = progress::pr(s, number).is_none_or(|pr| writable(s, pr));
+    can_comment.then(|| {
+        let path = f.path.clone();
+        let scope = format!("prs/{number}/{path}");
+        let draft = s
+            .prs_ui
+            .line_draft
+            .as_ref()
+            .filter(|d| d.number == number && d.file == f.path)
+            .cloned();
+        let composer_kit = k.clone();
+        let (open_path, pick_path) = (path.clone(), path);
+        super::diff::Comments {
+            scope,
+            open: Rc::new(move |s: &State| {
+                s.prs_ui
+                    .line_draft
+                    .as_ref()
+                    .filter(|d| d.number == number && d.file == open_path)
+                    .map(|d| (d.side, d.start, d.end))
+            }),
+            commit: Rc::new(move |s: &mut State, c, tx: &mut Tx| pick_lines(s, number, &pick_path, c, tx)),
+            composer: draft.map(|d| -> Rc<dyn Fn(&State) -> El> {
+                Rc::new(move |s: &State| line_composer(s, &d, &composer_kit))
+            }),
+        }
+    })
+}
+
+/// Everything a PR diff stream's line composer and comment handlers draw from, so toggling
+/// Suggest edit, editing suggestion text, or editing comment text always updates the virtual row.
+pub(super) fn stream_version_extra(s: &State, number: u32) -> impl std::hash::Hash + '_ {
+    let can_comment = progress::pr(s, number).is_none_or(|pr| writable(s, pr));
+    let can_batch = progress::pr(s, number).is_some_and(|pr| can_review(s, pr));
+    let draft = s.prs_ui.line_draft.as_ref().filter(|d| d.number == number).map(|d| {
+        (d.number, d.file.as_str(), d.side == crate::guide::Side::Additions, d.start, d.end)
+    });
+    let has_draft = draft.is_some();
+    (
+        number,
+        can_comment,
+        can_batch,
+        s.github.live.is_some(),
+        draft,
+        has_draft.then_some(s.prs_ui.line_text.text.as_str()),
+        has_draft.then_some(s.prs_ui.suggestion.as_ref().map(|e| e.text.as_str())),
+    )
 }
 
 /// One file of the PR, via the shared renderer, framed as a card. Its line numbers

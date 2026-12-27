@@ -14,8 +14,12 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+#[cfg(not(test))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::LazyLock;
+#[cfg(not(test))]
+use std::sync::Mutex;
 use std::thread::ThreadId;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,11 +37,33 @@ const MAX_TOP_FILES: usize = 8;
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 static UI_THREAD: LazyLock<ThreadId> = LazyLock::new(|| std::thread::current().id());
-static RECORDING: AtomicBool = AtomicBool::new(!cfg!(test));
+#[cfg(not(test))]
+static RECORDING: AtomicBool = AtomicBool::new(true);
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 static SYNTHETIC_SEQ: AtomicU64 = AtomicU64::new(1_000_000);
 static FRAME_GATE: LazyLock<FrameGate> = LazyLock::new(|| FrameGate::new(!cfg!(test)));
+#[cfg(not(test))]
 static CORE: LazyLock<Mutex<Core>> = LazyLock::new(|| Mutex::new(Core::default()));
+
+#[cfg(test)]
+thread_local! {
+    /// Per-test-thread isolation so parallel tests never interfere via global profiler state.
+    static TEST_RECORDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_CORE: RefCell<Core> = RefCell::new(Core::default());
+}
+
+#[cfg(not(test))]
+#[inline]
+fn with_core<R>(f: impl FnOnce(&mut Core) -> R) -> R {
+    let mut core = CORE.lock().unwrap();
+    f(&mut core)
+}
+
+#[cfg(test)]
+#[inline]
+fn with_core<R>(f: impl FnOnce(&mut Core) -> R) -> R {
+    TEST_CORE.with(|cell| f(&mut cell.borrow_mut()))
+}
 
 /// Call once on the UI thread at startup so thread attribution (`ui` vs `bg`) is exact.
 pub fn init_ui_thread() {
@@ -52,12 +78,26 @@ pub fn frame_gate() -> FrameGate {
 
 #[inline]
 pub fn is_recording() -> bool {
-    RECORDING.load(Ordering::Relaxed)
+    #[cfg(test)]
+    {
+        TEST_RECORDING.with(|c| c.get())
+    }
+    #[cfg(not(test))]
+    {
+        RECORDING.load(Ordering::Relaxed)
+    }
 }
 
 pub fn set_recording(enabled: bool) {
-    RECORDING.store(enabled, Ordering::Relaxed);
-    FRAME_GATE.set_enabled(enabled);
+    #[cfg(test)]
+    {
+        TEST_RECORDING.with(|c| c.set(enabled));
+    }
+    #[cfg(not(test))]
+    {
+        RECORDING.store(enabled, Ordering::Relaxed);
+        FRAME_GATE.set_enabled(enabled);
+    }
 }
 
 pub fn toggle_recording() -> bool {
@@ -240,6 +280,14 @@ pub struct DiffFileSample {
     pub memoized: bool,
 }
 
+/// One observed wall-clock interval (microseconds since process start) for Perfetto/Chrome Trace.
+#[derive(Clone, Copy, Debug)]
+pub struct TraceInterval {
+    pub name: &'static str,
+    pub start_us: u64,
+    pub dur_us: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ViewReport {
     pub route: String,
@@ -247,6 +295,7 @@ pub struct ViewReport {
     pub app_view_ms: f64,
     pub profiler_ui_ms: f64,
     pub spans: Vec<SpanTiming>,
+    pub span_intervals: Vec<TraceInterval>,
     pub diff_files_rendered: usize,
     pub diff_files_unmemoized: usize,
     pub diff_lines_rendered: usize,
@@ -271,6 +320,7 @@ pub struct FrameSample {
     pub encode_ms: Option<f64>,
     pub input_to_frame_ms: Option<f64>,
     pub stages: RuneStages,
+    pub stage_intervals: Vec<TraceInterval>,
     pub cache: Option<CacheCounts>,
     pub view: Option<ViewReport>,
     pub severity: Severity,
@@ -324,6 +374,7 @@ struct InProgressFrame {
     seq: Option<u64>,
     open_stages: Vec<(FrameStage, Instant)>,
     stages: RuneStages,
+    stage_intervals: Vec<TraceInterval>,
 }
 
 #[derive(Default)]
@@ -458,53 +509,85 @@ pub fn on_observation(obs: FrameObservation<'_>) {
     }
     match obs {
         FrameObservation::Stage(ev) => {
-            let mut core = CORE.lock().unwrap();
-            let seq = ev.seq();
-            if seq.is_some() && core.in_progress.seq != seq && ev.stage() == FrameStage::Redraw && ev.boundary() == StageBoundary::Begin {
-                core.in_progress = InProgressFrame { seq, ..Default::default() };
-            }
-            match ev.boundary() {
-                StageBoundary::Begin => {
-                    core.in_progress.open_stages.push((ev.stage(), ev.at()));
+            with_core(|core| {
+                let seq = ev.seq();
+                if seq.is_some()
+                    && core.in_progress.seq != seq
+                    && ev.stage() == FrameStage::Redraw
+                    && ev.boundary() == StageBoundary::Begin
+                {
+                    core.in_progress = InProgressFrame { seq, ..Default::default() };
                 }
-                StageBoundary::End => {
-                    let pos = core
-                        .in_progress
-                        .open_stages
-                        .iter()
-                        .rposition(|(st, _)| *st == ev.stage());
-                    let Some(pos) = pos else { return };
-                    let (_, start) = core.in_progress.open_stages.remove(pos);
-                    let ms = ev.at().saturating_duration_since(start).as_secs_f64() * 1000.0;
-                    if seq.is_none() {
-                        // Out-of-frame work (startup text warm, font fallback, etc.).
-                        if ms >= 2.0 {
-                            let sev = classify(ms);
-                            core.push_event(FlowEvent {
-                                id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
-                                t_ms: elapsed_ms(),
-                                thread: "ui",
-                                category: FlowCategory::Frame,
-                                name: format!("Out-of-frame {:?}", ev.stage()),
-                                detail: "CPU work outside redraw".into(),
-                                duration_ms: Some(ms),
-                                severity: sev,
-                            });
-                        }
-                        return;
+                match ev.boundary() {
+                    StageBoundary::Begin => {
+                        core.in_progress.open_stages.push((ev.stage(), ev.at()));
                     }
-                    add_stage(&mut core.in_progress.stages, ev.stage(), ms);
+                    StageBoundary::End => {
+                        let pos = core
+                            .in_progress
+                            .open_stages
+                            .iter()
+                            .rposition(|(st, _)| *st == ev.stage());
+                        let Some(pos) = pos else { return };
+                        let (_, start) = core.in_progress.open_stages.remove(pos);
+                        let dur = ev.at().saturating_duration_since(start);
+                        let ms = dur.as_secs_f64() * 1000.0;
+                        if seq.is_none() {
+                            // Out-of-frame work (startup text warm, font fallback, etc.).
+                            if ms >= 2.0 {
+                                let sev = classify(ms);
+                                core.push_event(FlowEvent {
+                                    id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
+                                    t_ms: elapsed_ms(),
+                                    thread: "ui",
+                                    category: FlowCategory::Frame,
+                                    name: format!("Out-of-frame {:?}", ev.stage()),
+                                    detail: "CPU work outside redraw".into(),
+                                    duration_ms: Some(ms),
+                                    severity: sev,
+                                });
+                            }
+                            return;
+                        }
+                        add_stage(&mut core.in_progress.stages, ev.stage(), ms);
+                        if let Some(name) = stage_trace_name(ev.stage()) {
+                            let start_us = start.saturating_duration_since(*START).as_micros() as u64;
+                            let dur_us = dur.as_micros() as u64;
+                            if dur_us > 0 && core.in_progress.stage_intervals.len() < 64 {
+                                core.in_progress.stage_intervals.push(TraceInterval { name, start_us, dur_us });
+                            }
+                        }
+                    }
                 }
-            }
+            });
         }
         FrameObservation::Encoded(enc) => {
             record_encoded(enc);
         }
         FrameObservation::Interrupted => {
-            let mut core = CORE.lock().unwrap();
-            core.in_progress = InProgressFrame::default();
+            with_core(|core| {
+                core.in_progress = InProgressFrame::default();
+            });
         }
         _ => {}
+    }
+}
+
+fn stage_trace_name(stage: FrameStage) -> Option<&'static str> {
+    match stage {
+        FrameStage::View => Some("View (app::view)"),
+        FrameStage::Commit => Some("Commit (reconcile)"),
+        FrameStage::Layout => Some("Layout (Taffy)"),
+        FrameStage::Text => Some("Text (Parley)"),
+        FrameStage::Paint => Some("Paint (instances)"),
+        FrameStage::GlyphAtlas => Some("GlyphAtlas"),
+        FrameStage::Apply => Some("Apply (motion/scroll)"),
+        FrameStage::Upload => Some("Upload (GPU)"),
+        FrameStage::Encode => Some("Encode (GPU)"),
+        FrameStage::Submit => Some("Submit (GPU)"),
+        FrameStage::Present => Some("Present"),
+        FrameStage::SystemFontFallback => Some("FontFallback"),
+        _ => None,
     }
 }
 
@@ -531,48 +614,52 @@ fn add_stage(s: &mut RuneStages, stage: FrameStage, ms: f64) {
 }
 
 fn record_encoded(enc: &FrameEncoded) {
-    let mut core = CORE.lock().unwrap();
-    let stages = std::mem::take(&mut core.in_progress).stages;
-    let view = core.pending_view.take();
-    let outcome = match enc.outcome() {
-        FrameOutcome::Drawn => OutcomeKind::Drawn,
-        FrameOutcome::Unchanged => OutcomeKind::Unchanged,
-        FrameOutcome::Skipped => OutcomeKind::Skipped,
-        _ => OutcomeKind::Drawn,
-    };
-    let update_ms = enc.update_ms();
-    let encode_ms = enc.encode_ms();
-    let total_ms = if stages.redraw_ms > 0.0 {
-        stages.redraw_ms
-    } else {
-        update_ms.unwrap_or(0.0) + encode_ms.unwrap_or(0.0)
-    };
-    // Skip silent Unchanged frames that did < 0.5ms and had no view rebuild, so idle
-    // wake timers don't drown out real frames in the 240-frame ring buffer.
-    if outcome == OutcomeKind::Unchanged && view.is_none() && total_ms < 0.5 {
-        return;
-    }
-    let cache = enc.cache_counts().map(|c| CacheCounts {
-        memo_hits: c.memo_hits,
-        memo_misses: c.memo_misses,
-        paint_hits: c.paint_hits,
-        paint_misses: c.paint_misses,
+    with_core(|core| {
+        let in_prog = std::mem::take(&mut core.in_progress);
+        let stages = in_prog.stages;
+        let stage_intervals = in_prog.stage_intervals;
+        let view = core.pending_view.take();
+        let outcome = match enc.outcome() {
+            FrameOutcome::Drawn => OutcomeKind::Drawn,
+            FrameOutcome::Unchanged => OutcomeKind::Unchanged,
+            FrameOutcome::Skipped => OutcomeKind::Skipped,
+            _ => OutcomeKind::Drawn,
+        };
+        let update_ms = enc.update_ms();
+        let encode_ms = enc.encode_ms();
+        let total_ms = if stages.redraw_ms > 0.0 {
+            stages.redraw_ms
+        } else {
+            update_ms.unwrap_or(0.0) + encode_ms.unwrap_or(0.0)
+        };
+        // Skip silent Unchanged frames that did < 0.5ms and had no view rebuild, so idle
+        // wake timers don't drown out real frames in the 240-frame ring buffer.
+        if outcome == OutcomeKind::Unchanged && view.is_none() && total_ms < 0.5 {
+            return;
+        }
+        let cache = enc.cache_counts().map(|c| CacheCounts {
+            memo_hits: c.memo_hits,
+            memo_misses: c.memo_misses,
+            paint_hits: c.paint_hits,
+            paint_misses: c.paint_misses,
+        });
+        let severity = classify(total_ms);
+        let sample = FrameSample {
+            seq: enc.seq(),
+            t_ms: elapsed_ms(),
+            outcome,
+            total_ms,
+            update_ms,
+            encode_ms,
+            input_to_frame_ms: enc.input_to_frame().map(|d| d.as_secs_f64() * 1000.0),
+            stages,
+            stage_intervals,
+            cache,
+            view,
+            severity,
+        };
+        core.finish_frame(sample);
     });
-    let severity = classify(total_ms);
-    let sample = FrameSample {
-        seq: enc.seq(),
-        t_ms: elapsed_ms(),
-        outcome,
-        total_ms,
-        update_ms,
-        encode_ms,
-        input_to_frame_ms: enc.input_to_frame().map(|d| d.as_secs_f64() * 1000.0),
-        stages,
-        cache,
-        view,
-        severity,
-    };
-    core.finish_frame(sample);
 }
 
 // ---------------------------------------------------------------------------
@@ -584,6 +671,7 @@ struct ActiveView {
     started: Instant,
     profiler_ui_ms: f64,
     spans: Vec<SpanTiming>,
+    span_intervals: Vec<TraceInterval>,
     diff_files_rendered: usize,
     diff_files_unmemoized: usize,
     diff_lines_rendered: usize,
@@ -603,20 +691,84 @@ struct ActiveView {
 
 impl ActiveView {
     fn add_span(&mut self, name: &'static str, ms: f64) {
-        if let Some(existing) = self.spans.iter_mut().find(|s| s.name == name) {
-            existing.calls += 1;
-            existing.total_ms += ms;
-            if ms > existing.max_ms {
-                existing.max_ms = ms;
-            }
-        } else {
-            self.spans.push(SpanTiming {
-                name,
-                calls: 1,
-                total_ms: ms,
-                max_ms: ms,
-            });
+        add_span_to(&mut self.spans, name, ms);
+    }
+
+    fn add_span_interval(&mut self, name: &'static str, start: Instant, dur: std::time::Duration) {
+        let dur_us = dur.as_micros() as u64;
+        if dur_us > 0 && self.span_intervals.len() < 128 {
+            let start_us = start.saturating_duration_since(*START).as_micros() as u64;
+            self.span_intervals.push(TraceInterval { name, start_us, dur_us });
         }
+    }
+}
+
+fn add_span_to(spans: &mut Vec<SpanTiming>, name: &'static str, ms: f64) {
+    if let Some(existing) = spans.iter_mut().find(|s| s.name == name) {
+        existing.calls += 1;
+        existing.total_ms += ms;
+        if ms > existing.max_ms {
+            existing.max_ms = ms;
+        }
+    } else {
+        spans.push(SpanTiming {
+            name,
+            calls: 1,
+            total_ms: ms,
+            max_ms: ms,
+        });
+    }
+}
+
+/// Merge a file's hunk/chunk build sample into `top_files` and per-frame counts.
+/// Multiple visible virtualized chunks of the same file aggregate into one file entry.
+#[allow(clippy::too_many_arguments)]
+fn merge_diff_file(
+    top_files: &mut Vec<DiffFileSample>,
+    diff_files_rendered: &mut usize,
+    diff_files_unmemoized: &mut usize,
+    diff_lines_rendered: &mut usize,
+    path: &str,
+    mode: &'static str,
+    lines: usize,
+    hunks: usize,
+    ms: f64,
+    parse_ms: f64,
+    parse_hit: bool,
+    syntax_ms: f64,
+    syntax_hit: bool,
+    memoized: bool,
+) {
+    *diff_lines_rendered += lines;
+    if let Some(existing) = top_files.iter_mut().find(|f| f.path == path) {
+        existing.lines += lines;
+        existing.hunks = existing.hunks.max(hunks);
+        existing.render_ms += ms;
+        existing.parse_ms += parse_ms;
+        existing.parse_hit &= parse_hit;
+        existing.syntax_ms += syntax_ms;
+        existing.syntax_hit &= syntax_hit;
+        if !memoized && existing.memoized {
+            existing.memoized = false;
+            *diff_files_unmemoized += 1;
+        }
+    } else {
+        *diff_files_rendered += 1;
+        if !memoized {
+            *diff_files_unmemoized += 1;
+        }
+        top_files.push(DiffFileSample {
+            path: path.to_owned(),
+            mode,
+            lines,
+            hunks,
+            render_ms: ms,
+            parse_ms,
+            syntax_ms,
+            parse_hit,
+            syntax_hit,
+            memoized,
+        });
     }
 }
 
@@ -654,6 +806,7 @@ pub fn begin_view(route: String, diff_mode: &'static str) -> ViewGuard {
             started: Instant::now(),
             profiler_ui_ms: 0.0,
             spans: Vec::with_capacity(12),
+            span_intervals: Vec::with_capacity(16),
             diff_files_rendered: 0,
             diff_files_unmemoized: 0,
             diff_lines_rendered: 0,
@@ -691,6 +844,7 @@ impl Drop for ViewGuard {
             app_view_ms,
             profiler_ui_ms: v.profiler_ui_ms,
             spans: v.spans,
+            span_intervals: v.span_intervals,
             diff_files_rendered: v.diff_files_rendered,
             diff_files_unmemoized: v.diff_files_unmemoized,
             diff_lines_rendered: v.diff_lines_rendered,
@@ -704,26 +858,30 @@ impl Drop for ViewGuard {
             history_rows_built: v.history_rows_built,
             top_files: v.top_files,
         };
-        let mut core = CORE.lock().unwrap();
-        // If an earlier view never received an `Encoded` callback (e.g. headless test harness),
-        // flush it as a ViewOnly frame so nothing is lost.
-        if let Some(prev) = core.pending_view.replace(report) {
-            let sev = classify(prev.app_view_ms);
-            let stages = RuneStages { view_ms: prev.app_view_ms, ..Default::default() };
-            core.finish_frame(FrameSample {
-                seq: SYNTHETIC_SEQ.fetch_add(1, Ordering::Relaxed),
-                t_ms: elapsed_ms(),
-                outcome: OutcomeKind::ViewOnly,
-                total_ms: prev.app_view_ms,
-                update_ms: Some(prev.app_view_ms),
-                encode_ms: None,
-                input_to_frame_ms: None,
-                stages,
-                cache: None,
-                view: Some(prev),
-                severity: sev,
-            });
-        }
+        with_core(|core| {
+            // If an earlier view never received an `Encoded` callback (e.g. headless test harness),
+            // flush it as a ViewOnly frame so nothing is lost.
+            if let Some(mut prev) = core.pending_view.replace(report) {
+                prev.top_files.sort_by(|a, b| b.render_ms.total_cmp(&a.render_ms));
+                prev.top_files.truncate(MAX_TOP_FILES);
+                let sev = classify(prev.app_view_ms);
+                let stages = RuneStages { view_ms: prev.app_view_ms, ..Default::default() };
+                core.finish_frame(FrameSample {
+                    seq: SYNTHETIC_SEQ.fetch_add(1, Ordering::Relaxed),
+                    t_ms: elapsed_ms(),
+                    outcome: OutcomeKind::ViewOnly,
+                    total_ms: prev.app_view_ms,
+                    update_ms: Some(prev.app_view_ms),
+                    encode_ms: None,
+                    input_to_frame_ms: None,
+                    stages,
+                    stage_intervals: Vec::new(),
+                    cache: None,
+                    view: Some(prev),
+                    severity: sev,
+                });
+            }
+        });
     }
 }
 
@@ -735,10 +893,12 @@ pub fn view_span<R>(name: &'static str, f: impl FnOnce() -> R) -> R {
     }
     let start = Instant::now();
     let out = f();
-    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    let dur = start.elapsed();
+    let ms = dur.as_secs_f64() * 1000.0;
     ACTIVE_VIEW.with(|cell| {
         if let Some(v) = cell.borrow_mut().as_mut() {
             v.add_span(name, ms);
+            v.add_span_interval(name, start, dur);
         }
     });
     out
@@ -796,7 +956,7 @@ pub fn record_diff_parse(path: &str, hit: bool, ms: f64, hunks: usize, lines: us
     if !is_recording() {
         return;
     }
-    ACTIVE_VIEW.with(|cell| {
+    let in_active_view = ACTIVE_VIEW.with(|cell| {
         if let Some(v) = cell.borrow_mut().as_mut() {
             if hit {
                 v.diff_parse_hits += 1;
@@ -806,38 +966,51 @@ pub fn record_diff_parse(path: &str, hit: bool, ms: f64, hunks: usize, lines: us
                 v.add_span("diff::parse", ms);
             }
             v.file_parse.insert(path.to_owned(), (ms, hit));
+            true
+        } else {
+            false
         }
     });
-    let mut core = CORE.lock().unwrap();
-    if hit {
-        core.cache_lifetime.parse_hits += 1;
-    } else {
-        core.cache_lifetime.parse_misses += 1;
-        core.cache_lifetime.parse_total_ms += ms;
-        if ms > core.cache_lifetime.parse_max_ms {
-            core.cache_lifetime.parse_max_ms = ms;
+    with_core(|core| {
+        if !in_active_view && let Some(v) = core.pending_view.as_mut() {
+            if hit {
+                v.diff_parse_hits += 1;
+            } else {
+                v.diff_parse_misses += 1;
+                v.diff_parse_ms += ms;
+                add_span_to(&mut v.spans, "diff::parse", ms);
+            }
         }
-        if ms >= 5.0 {
-            let sev = classify(ms);
-            core.push_event(FlowEvent {
-                id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
-                t_ms: elapsed_ms(),
-                thread: current_thread_label(),
-                category: FlowCategory::Diff,
-                name: "diff::parse (cache miss)".into(),
-                detail: format!("{path} · {hunks} hunks · {lines} lines · {}", fmt_bytes(bytes)),
-                duration_ms: Some(ms),
-                severity: sev,
-            });
+        if hit {
+            core.cache_lifetime.parse_hits += 1;
+        } else {
+            core.cache_lifetime.parse_misses += 1;
+            core.cache_lifetime.parse_total_ms += ms;
+            if ms > core.cache_lifetime.parse_max_ms {
+                core.cache_lifetime.parse_max_ms = ms;
+            }
+            if ms >= 5.0 {
+                let sev = classify(ms);
+                core.push_event(FlowEvent {
+                    id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
+                    t_ms: elapsed_ms(),
+                    thread: current_thread_label(),
+                    category: FlowCategory::Diff,
+                    name: "diff::parse (cache miss)".into(),
+                    detail: format!("{path} · {hunks} hunks · {lines} lines · {}", fmt_bytes(bytes)),
+                    duration_ms: Some(ms),
+                    severity: sev,
+                });
+            }
         }
-    }
+    });
 }
 
 pub fn record_syntax_highlight(path: &str, lang: &str, hit: bool, ms: f64, lines: usize) {
     if !is_recording() {
         return;
     }
-    ACTIVE_VIEW.with(|cell| {
+    let in_active_view = ACTIVE_VIEW.with(|cell| {
         if let Some(v) = cell.borrow_mut().as_mut() {
             if hit {
                 v.syntax_hits += 1;
@@ -847,31 +1020,48 @@ pub fn record_syntax_highlight(path: &str, lang: &str, hit: bool, ms: f64, lines
                 v.add_span("diff::syntax", ms);
             }
             v.file_syntax.insert(path.to_owned(), (ms, hit));
+            true
+        } else {
+            false
         }
     });
-    let mut core = CORE.lock().unwrap();
-    if hit {
-        core.cache_lifetime.syntax_hits += 1;
-    } else {
-        core.cache_lifetime.syntax_builds += 1;
-        core.cache_lifetime.syntax_total_ms += ms;
-        if ms > core.cache_lifetime.syntax_max_ms {
-            core.cache_lifetime.syntax_max_ms = ms;
+    with_core(|core| {
+        if !in_active_view && let Some(v) = core.pending_view.as_mut() {
+            if hit {
+                v.syntax_hits += 1;
+            } else {
+                v.syntax_builds += 1;
+                v.syntax_ms += ms;
+                add_span_to(&mut v.spans, "diff::syntax", ms);
+            }
+            if let Some(sample) = v.top_files.iter_mut().find(|f| f.path == path) {
+                sample.syntax_ms += ms;
+                sample.syntax_hit &= hit;
+            }
         }
-        if ms >= 5.0 {
-            let sev = classify(ms);
-            core.push_event(FlowEvent {
-                id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
-                t_ms: elapsed_ms(),
-                thread: current_thread_label(),
-                category: FlowCategory::Diff,
-                name: format!("syntax::highlight ({lang})"),
-                detail: format!("{path} · {lines} lines"),
-                duration_ms: Some(ms),
-                severity: sev,
-            });
+        if hit {
+            core.cache_lifetime.syntax_hits += 1;
+        } else {
+            core.cache_lifetime.syntax_builds += 1;
+            core.cache_lifetime.syntax_total_ms += ms;
+            if ms > core.cache_lifetime.syntax_max_ms {
+                core.cache_lifetime.syntax_max_ms = ms;
+            }
+            if ms >= 5.0 {
+                let sev = classify(ms);
+                core.push_event(FlowEvent {
+                    id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
+                    t_ms: elapsed_ms(),
+                    thread: current_thread_label(),
+                    category: FlowCategory::Diff,
+                    name: format!("syntax::highlight ({lang})"),
+                    detail: format!("{path} · {lines} lines"),
+                    duration_ms: Some(ms),
+                    severity: sev,
+                });
+            }
         }
-    }
+    });
 }
 
 pub fn record_diff_hunks(
@@ -885,49 +1075,79 @@ pub fn record_diff_hunks(
     if !is_recording() {
         return;
     }
-    ACTIVE_VIEW.with(|cell| {
+    let in_active_view = ACTIVE_VIEW.with(|cell| {
         if let Some(v) = cell.borrow_mut().as_mut() {
-            v.diff_files_rendered += 1;
-            if !memoized {
-                v.diff_files_unmemoized += 1;
-            }
-            v.diff_lines_rendered += lines;
             v.add_span("diff::hunks", ms);
             let (parse_ms, parse_hit) = v.file_parse.get(path).copied().unwrap_or((0.0, true));
             let (syntax_ms, syntax_hit) = v.file_syntax.get(path).copied().unwrap_or((0.0, true));
-            v.top_files.push(DiffFileSample {
-                path: path.to_owned(),
+            merge_diff_file(
+                &mut v.top_files,
+                &mut v.diff_files_rendered,
+                &mut v.diff_files_unmemoized,
+                &mut v.diff_lines_rendered,
+                path,
                 mode,
                 lines,
                 hunks,
-                render_ms: ms,
+                ms,
                 parse_ms,
-                syntax_ms,
                 parse_hit,
+                syntax_ms,
                 syntax_hit,
                 memoized,
-            });
+            );
+            true
+        } else {
+            false
         }
     });
+    if !in_active_view {
+        // Lazy `El::virtual_rows` builders run during Rune's commit/layout stage after
+        // `app::view` returns, while `core.pending_view` holds the current frame's report.
+        with_core(|core| {
+            if let Some(v) = core.pending_view.as_mut() {
+                add_span_to(&mut v.spans, "diff::hunks", ms);
+                merge_diff_file(
+                    &mut v.top_files,
+                    &mut v.diff_files_rendered,
+                    &mut v.diff_files_unmemoized,
+                    &mut v.diff_lines_rendered,
+                    path,
+                    mode,
+                    lines,
+                    hunks,
+                    ms,
+                    0.0,
+                    true,
+                    0.0,
+                    true,
+                    memoized,
+                );
+                v.top_files.sort_by(|a, b| b.render_ms.total_cmp(&a.render_ms));
+                v.top_files.truncate(MAX_TOP_FILES);
+            }
+        });
+    }
 }
 
 pub fn record_cache_clear(reason: &str, evicted: usize) {
     if !is_recording() {
         return;
     }
-    let mut core = CORE.lock().unwrap();
-    core.cache_lifetime.cache_clears += 1;
-    core.cache_lifetime.cache_evicted_total += evicted as u64;
-    core.cache_lifetime.last_clear_reason = reason.to_owned();
-    core.push_event(FlowEvent {
-        id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
-        t_ms: elapsed_ms(),
-        thread: current_thread_label(),
-        category: FlowCategory::Cache,
-        name: "diff::clear_cache".into(),
-        detail: format!("{reason} · evicted {evicted} parsed files"),
-        duration_ms: None,
-        severity: if evicted > 0 { Severity::Warn } else { Severity::Info },
+    with_core(|core| {
+        core.cache_lifetime.cache_clears += 1;
+        core.cache_lifetime.cache_evicted_total += evicted as u64;
+        core.cache_lifetime.last_clear_reason = reason.to_owned();
+        core.push_event(FlowEvent {
+            id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
+            t_ms: elapsed_ms(),
+            thread: current_thread_label(),
+            category: FlowCategory::Cache,
+            name: "diff::clear_cache".into(),
+            detail: format!("{reason} · evicted {evicted} parsed files"),
+            duration_ms: None,
+            severity: if evicted > 0 { Severity::Warn } else { Severity::Info },
+        });
     });
 }
 
@@ -938,16 +1158,19 @@ pub fn event(category: FlowCategory, name: impl Into<String>, detail: impl Into<
     if !is_recording() {
         return;
     }
-    let mut core = CORE.lock().unwrap();
-    core.push_event(FlowEvent {
-        id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
-        t_ms: elapsed_ms(),
-        thread: current_thread_label(),
-        category,
-        name: name.into(),
-        detail: detail.into(),
-        duration_ms: None,
-        severity: Severity::Info,
+    let name = name.into();
+    let detail = detail.into();
+    with_core(|core| {
+        core.push_event(FlowEvent {
+            id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
+            t_ms: elapsed_ms(),
+            thread: current_thread_label(),
+            category,
+            name,
+            detail,
+            duration_ms: None,
+            severity: Severity::Info,
+        });
     });
 }
 
@@ -966,25 +1189,26 @@ pub fn event_timed(
         FlowCategory::Poll if duration_ms >= 5.0 => Severity::Warn,
         _ => classify(duration_ms),
     };
-    let mut core = CORE.lock().unwrap();
-    if matches!(category, FlowCategory::Backend | FlowCategory::Worker) {
-        let entry = core.backend_stats.entry(name.clone()).or_default();
-        entry.count += 1;
-        entry.total_ms += duration_ms;
-        if duration_ms > entry.max_ms {
-            entry.max_ms = duration_ms;
+    with_core(|core| {
+        if matches!(category, FlowCategory::Backend | FlowCategory::Worker) {
+            let entry = core.backend_stats.entry(name.clone()).or_default();
+            entry.count += 1;
+            entry.total_ms += duration_ms;
+            if duration_ms > entry.max_ms {
+                entry.max_ms = duration_ms;
+            }
+            entry.last_detail = detail.clone();
         }
-        entry.last_detail = detail.clone();
-    }
-    core.push_event(FlowEvent {
-        id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
-        t_ms: elapsed_ms(),
-        thread: current_thread_label(),
-        category,
-        name,
-        detail,
-        duration_ms: Some(duration_ms),
-        severity,
+        core.push_event(FlowEvent {
+            id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
+            t_ms: elapsed_ms(),
+            thread: current_thread_label(),
+            category,
+            name,
+            detail,
+            duration_ms: Some(duration_ms),
+            severity,
+        });
     });
 }
 
@@ -997,36 +1221,36 @@ pub fn poll_sub(name: &'static str, f: impl FnOnce() -> bool) -> bool {
     let start = Instant::now();
     let changed = f();
     let ms = start.elapsed().as_secs_f64() * 1000.0;
-    let mut core = CORE.lock().unwrap();
-    let e = core.poll_stats.entry(name).or_default();
-    e.count += 1;
-    if changed {
-        e.changed += 1;
-    }
-    e.total_ms += ms;
-    if ms > e.max_ms {
-        e.max_ms = ms;
-    }
-    if ms >= 2.0 {
-        let sev = classify(ms);
-        core.push_event(FlowEvent {
-            id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
-            t_ms: elapsed_ms(),
-            thread: "ui",
-            category: FlowCategory::Poll,
-            name: format!("poll::{name}"),
-            detail: if changed { "changed=true".into() } else { "changed=false".into() },
-            duration_ms: Some(ms),
-            severity: if sev == Severity::Info { Severity::Warn } else { sev },
-        });
-    }
+    with_core(|core| {
+        let e = core.poll_stats.entry(name).or_default();
+        e.count += 1;
+        if changed {
+            e.changed += 1;
+        }
+        e.total_ms += ms;
+        if ms > e.max_ms {
+            e.max_ms = ms;
+        }
+        if ms >= 2.0 {
+            let sev = classify(ms);
+            core.push_event(FlowEvent {
+                id: NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed),
+                t_ms: elapsed_ms(),
+                thread: "ui",
+                category: FlowCategory::Poll,
+                name: format!("poll::{name}"),
+                detail: if changed { "changed=true".into() } else { "changed=false".into() },
+                duration_ms: Some(ms),
+                severity: if sev == Severity::Info { Severity::Warn } else { sev },
+            });
+        }
+    });
     changed
 }
 
 /// Snapshot of all profiler state for rendering the UI or exporting.
 pub fn snapshot() -> Snapshot {
-    let core = CORE.lock().unwrap();
-    Snapshot {
+    with_core(|core| Snapshot {
         recording: is_recording(),
         total_frames: core.total_frames,
         slow_frames: core.slow_frames,
@@ -1039,12 +1263,13 @@ pub fn snapshot() -> Snapshot {
         poll_stats: core.poll_stats.clone(),
         cache_lifetime: core.cache_lifetime.clone(),
         file_last_render: core.file_last_render.clone(),
-    }
+    })
 }
 
 pub fn clear() {
-    let mut core = CORE.lock().unwrap();
-    *core = Core::default();
+    with_core(|core| {
+        *core = Core::default();
+    });
 }
 
 /// Human-readable byte formatting.
@@ -1089,14 +1314,40 @@ pub fn export_chrome_trace_json() -> String {
     for f in &snap.frames {
         let end_us = (f.t_ms * 1000.0) as u64;
         let dur_us = (f.total_ms * 1000.0).max(1.0) as u64;
-        let start_us = end_us.saturating_sub(dur_us);
+        let fallback_start = end_us.saturating_sub(dur_us);
+        // Derive frame bounds from real observed intervals when present so nested stages
+        // and spans always sit cleanly inside their parent frame without overflowing it.
+        let mut frame_start = fallback_start;
+        let mut frame_end = end_us;
+        if let Some(min_s) = f.stage_intervals.iter().map(|iv| iv.start_us).min() {
+            frame_start = min_s;
+        }
+        if let Some(max_e) = f.stage_intervals.iter().map(|iv| iv.start_us.saturating_add(iv.dur_us)).max() {
+            frame_end = frame_end.max(max_e);
+        }
+        if let Some(view) = &f.view {
+            if let Some(min_v) = view.span_intervals.iter().map(|iv| iv.start_us).min() {
+                frame_start = frame_start.min(min_v);
+            }
+            if let Some(max_v) = view.span_intervals.iter().map(|iv| iv.start_us.saturating_add(iv.dur_us)).max() {
+                frame_end = frame_end.max(max_v);
+            }
+        }
+        let frame_dur = frame_end.saturating_sub(frame_start).max(dur_us);
         let route = f.view.as_ref().map_or("", |v| v.route.as_str());
+        let stage_summary: serde_json::Map<String, serde_json::Value> = f
+            .stages
+            .rows()
+            .into_iter()
+            .filter(|(_, ms)| *ms > 0.01)
+            .map(|(n, ms)| (n.to_owned(), serde_json::json!(ms)))
+            .collect();
         trace_events.push(serde_json::json!({
             "name": format!("Frame #{} ({})", f.seq, f.outcome.label()),
             "cat": "frame",
             "ph": "X",
-            "ts": start_us,
-            "dur": dur_us,
+            "ts": frame_start,
+            "dur": frame_dur,
             "pid": 1,
             "tid": 1,
             "args": {
@@ -1108,43 +1359,31 @@ pub fn export_chrome_trace_json() -> String {
                 "memo_misses": f.cache.map(|c| c.memo_misses),
                 "diff_files": f.view.as_ref().map(|v| v.diff_files_rendered),
                 "diff_lines": f.view.as_ref().map(|v| v.diff_lines_rendered),
+                "stages_ms": stage_summary,
             }
         }));
-        let mut cursor = start_us;
-        for (stage_name, ms) in f.stages.rows() {
-            if ms <= 0.01 {
-                continue;
-            }
-            let s_dur = (ms * 1000.0) as u64;
+        for iv in &f.stage_intervals {
             trace_events.push(serde_json::json!({
-                "name": stage_name,
+                "name": iv.name,
                 "cat": "rune.stage",
                 "ph": "X",
-                "ts": cursor,
-                "dur": s_dur,
+                "ts": iv.start_us,
+                "dur": iv.dur_us,
                 "pid": 1,
                 "tid": 1,
             }));
-            cursor = cursor.saturating_add(s_dur);
         }
         if let Some(view) = &f.view {
-            let mut v_cursor = start_us;
-            for sp in &view.spans {
-                let s_dur = (sp.total_ms * 1000.0) as u64;
-                if s_dur == 0 {
-                    continue;
-                }
+            for iv in &view.span_intervals {
                 trace_events.push(serde_json::json!({
-                    "name": sp.name,
+                    "name": iv.name,
                     "cat": "slice.view",
                     "ph": "X",
-                    "ts": v_cursor,
-                    "dur": s_dur,
+                    "ts": iv.start_us,
+                    "dur": iv.dur_us,
                     "pid": 1,
                     "tid": 1,
-                    "args": { "calls": sp.calls, "max_ms": sp.max_ms }
                 }));
-                v_cursor = v_cursor.saturating_add(s_dur);
             }
         }
     }
@@ -1307,7 +1546,10 @@ pub fn diagnostic_summary() -> String {
 /// Seed realistic History + large PR trace data for the headless `profiler` scene.
 pub fn seed_demo_scene() {
     clear();
-    let mut core = CORE.lock().unwrap();
+    with_core(seed_demo_scene_inner);
+}
+
+fn seed_demo_scene_inner(core: &mut Core) {
     core.cache_lifetime = CacheLifetime {
         parse_hits: 312,
         parse_misses: 48,
@@ -1422,6 +1664,7 @@ pub fn seed_demo_scene() {
                     SpanTiming { name: "history::visible", calls: 2, total_ms: 1.1, max_ms: 0.6 },
                 ]
             },
+            span_intervals: Vec::new(),
             diff_files_rendered: if is_big { 48 } else { 0 },
             diff_files_unmemoized: if is_big { 48 } else { 0 },
             diff_lines_rendered: if is_big { 14_820 } else { 0 },
@@ -1485,6 +1728,7 @@ pub fn seed_demo_scene() {
             encode_ms: Some(dur * 0.08),
             input_to_frame_ms: if is_big { Some(dur + 4.2) } else { None },
             stages,
+            stage_intervals: Vec::new(),
             cache: Some(CacheCounts {
                 memo_hits: if is_big { 4 } else { 24 },
                 memo_misses: if is_big { 48 } else { 1 },
@@ -1500,10 +1744,6 @@ pub fn seed_demo_scene() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    // Profiler uses process-wide state, so serialize profiler unit tests.
-    static TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
     struct ResetGuard;
     impl Drop for ResetGuard {
@@ -1515,7 +1755,6 @@ mod tests {
 
     #[test]
     fn captures_view_spans_diff_metrics_and_chrome_trace() {
-        let _guard = TEST_LOCK.lock().unwrap();
         let _reset = ResetGuard;
         clear();
         set_recording(true);
@@ -1571,7 +1810,6 @@ mod tests {
 
     #[test]
     fn demo_scene_populates_freezes_and_events() {
-        let _guard = TEST_LOCK.lock().unwrap();
         let _reset = ResetGuard;
         seed_demo_scene();
         let snap = snapshot();

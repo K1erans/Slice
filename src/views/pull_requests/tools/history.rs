@@ -618,7 +618,7 @@ fn layers_view(s: &State, target: &ReviewTarget, page: &Page, mut body: El, k: &
                         diff: f,
                         open: true,
                         on_toggle: None,
-                        comments: None,
+                        comments: super::super::stream_comments(s, n, f, k),
                         empty_note: None,
                     })
                     .collect();
@@ -630,7 +630,7 @@ fn layers_view(s: &State, target: &ReviewTarget, page: &Page, mut body: El, k: &
                     0.0,
                     0.0,
                     0.0,
-                    n,
+                    super::super::stream_version_extra(s, n),
                 ));
             } else {
                 for (j, f) in own_files.iter().enumerate() {

@@ -32,6 +32,7 @@ pub mod prefs;
 pub mod private_file;
 pub mod profiler;
 pub mod remote;
+pub mod remotes;
 pub mod slots;
 pub mod state;
 pub mod theme;

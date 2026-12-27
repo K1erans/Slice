@@ -96,7 +96,29 @@ fn chrome() -> Chrome {
 /// The Wayland app ID and X11 WM_CLASS match the launcher in `assets/slice.desktop`.
 const APP_ID: &str = "slice";
 
+/// `path` with the standard user and Homebrew folders it lacks added at the end.
+fn full_path(
+    path: Option<&std::ffi::OsStr>,
+    home: Option<&std::path::Path>,
+) -> Option<std::ffi::OsString> {
+    let mut dirs: Vec<_> = std::env::split_paths(path.unwrap_or_default())
+        // An empty entry means the current folder.
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
+    for dir in slice_core::harness::fallback_bin_dirs(home) {
+        if !dirs.contains(&dir) { dirs.push(dir); }
+    }
+    std::env::join_paths(dirs).ok()
+}
+
 fn main() {
+    // Finder and non-interactive ssh start Slice with a minimal PATH. Git needs the full one for
+    // git-lfs, hooks and signing, and Slice for Homebrew's `gh`.
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    if let Some(path) = full_path(std::env::var_os("PATH").as_deref(), home.as_deref()) {
+        // SAFETY: the first thing `main` does, before any other thread exists.
+        unsafe { std::env::set_var("PATH", path) };
+    }
     // Slice's server mode: Slice on another computer runs `slice --slice-server-stdio` over
     // ssh to use this one as a repository host. No GUI starts.
     if std::env::args_os().skip(1).eq(["--slice-server-stdio"]) {
@@ -122,4 +144,30 @@ fn main() {
         autowiki::first::quit(s);
         autowiki::update::quit(s);
     }).run();
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::full_path;
+    use std::{ffi::OsStr, path::Path};
+
+    #[test]
+    fn a_finder_launch_gains_homebrew_after_the_folders_it_had() {
+        let path = full_path(Some(OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")), Some(Path::new("/Users/u")));
+        assert_eq!(
+            path.unwrap(),
+            "/usr/bin:/bin:/usr/sbin:/sbin:/Users/u/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+        );
+    }
+
+    #[test]
+    fn a_complete_path_keeps_its_order() {
+        let full = "/custom:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+        assert_eq!(full_path(Some(OsStr::new(full)), None).unwrap(), full);
+    }
+
+    #[test]
+    fn a_missing_path_never_means_the_current_folder() {
+        assert_eq!(full_path(None, None).unwrap(), "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+    }
 }

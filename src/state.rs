@@ -52,6 +52,7 @@ pub enum Route {
 pub enum SettingsTab {
     Account,
     Git,
+    Remotes,
     GuidedReview,
     Connectors,
     ServerApps,
@@ -301,6 +302,8 @@ pub struct Settings {
     pub default_branch: String,
     /// Clone location.
     pub clone_dir: String,
+    /// The hosts added as remotes, in order.
+    pub remotes: Vec<crate::remote::Host>,
     /// Fetch in the background every few minutes.
     pub auto_fetch: bool,
     /// Confirm before discarding changes.
@@ -452,6 +455,7 @@ pub struct Toast {
 
 pub struct State {
     pub local: crate::local::Workspace,
+    pub remotes: crate::remotes::Remotes,
     pub route: Route,
     pub sidebar_visible: bool,
     pub diff_mode: DiffMode,
@@ -546,6 +550,7 @@ impl State {
             toasts: Vec::new(),
             next_toast: 0,
             accounts: Default::default(),
+            remotes: Default::default(),
             review: None,
             stashes: crate::mock::stashes(),
             tags: crate::mock::tags(),
@@ -756,6 +761,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= views::review::deep_read::poll(s, now, tx);
     changed |= crate::accounts::poll(s, now, tx);
     changed |= views::add_repo::poll(s, now, tx);
+    changed |= crate::remotes::poll(s, now, tx);
     changed |= views::settings::poll(s, now, tx);
     changed |= crate::merge_app::poll(s, now, tx);
     changed |= crate::api_app::poll(s, now, tx);

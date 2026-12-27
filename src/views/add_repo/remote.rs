@@ -1,20 +1,22 @@
-//! The Open remote tab of the Add repository dialog: a host, then Open a path on it, or Clone
-//! or Create a repository in a folder on it, over SSH.
+//! The Open remote tab of the Add repository dialog: a remote from the dropdown, then Open one
+//! of its repositories, or Clone or Create one in a folder on it, over SSH. Without a remote it
+//! is the Add remote form.
 
 use rune::{El, Icon, ScrollSpec, TextEdit, Tx, col, row, text};
 use rune_kit::{
-    Field, IconButton, IconButtonVariant, Kit, Progress, SegmentedControl, TextInput,
+    Field, IconButton, IconButtonVariant, Kit, SegmentedControl, Select, SelectAppearance,
+    SelectOption, TextInput,
 };
 use slice_core::find::{self, Listing};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, TryRecvError};
 
 use super::{
-    AddRepoUi, clone_url, create_form, create_name, join, parse_url, submit, url_error, valid_name,
+    AddRepoUi, AddTab, clone_url, create_form, create_name, join, parse_url, submit, url_error, valid_name,
 };
 use crate::icons;
 use crate::local::{self, Location, Open};
 use crate::remote::Host;
+use crate::remotes::{self, Look};
 use crate::state::*;
 use crate::theme::{colors, size, ty};
 use crate::ui;
@@ -47,99 +49,74 @@ impl RemoteMode {
     }
 }
 
-/// The most rows the list of found repositories draws; the filter reaches the others.
+/// The most rows the list of repositories draws; the filter reaches the others.
 const ROWS: usize = 100;
+const SELECT: &str = "add-repo/remote-host";
+/// The dropdown's last item. A host can't contain a space, so this is never one.
+const ADD: &str = "add remote";
 
-/// The repositories on `host`. They show only while `host` is the typed one, so a late reply
-/// never lists one host's repositories under another's name.
-pub(super) struct Finding {
-    host: Host,
-    state: Found,
-}
-
-enum Found {
-    Looking(mpsc::Receiver<Result<Listing, String>>),
-    Listed(Listing),
-    Failed(String),
-}
-
-/// What Slice knows of the repositories on the typed host.
-fn found(ui: &AddRepoUi) -> Option<&Found> {
-    ui.found
-        .as_ref()
-        .filter(|f| f.host.as_str() == ui.host.text.trim())
-        .map(|f| &f.state)
-}
-
-/// Looks for repositories on the typed host, off the UI thread.
-fn find(s: &mut State, tx: &mut Tx) {
-    let Ok(host) = Host::parse(s.add_repo_ui.host.text.trim()) else {
+/// Looks at the chosen remote's repositories, once each time the dialog opens or it is chosen.
+pub(super) fn look(s: &mut State, tx: &mut Tx) {
+    let ui = &s.add_repo_ui;
+    if !ui.open || ui.tab != AddTab::Remote || ui.remote != RemoteMode::Open || ui.host == ui.looked {
         return;
-    };
-    let on_host = Location::Remote {
-        host: host.clone(),
-        path: PathBuf::new(),
-    };
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let backend = on_host.backend();
-        // Nobody listens once the dialog has closed or moved to another host.
-        let _ = sender.send(backend.connect().and_then(|()| backend.repositories()));
-    });
-    s.local.error = None;
-    s.add_repo_ui.remote_filter = TextEdit::default();
-    s.add_repo_ui.found = Some(Finding {
-        host,
-        state: Found::Looking(receiver),
-    });
-    tx.wake_at(tx.clock() + 0.03);
-}
-
-/// Collects a finished search.
-pub(super) fn poll(ui: &mut AddRepoUi, now: f64, tx: &mut Tx) -> bool {
-    let Some(finding) = &mut ui.found else {
-        return false;
-    };
-    let Found::Looking(receiver) = &finding.state else {
-        return false;
-    };
-    finding.state = match receiver.try_recv() {
-        Ok(Ok(listing)) => Found::Listed(listing),
-        Ok(Err(e)) => Found::Failed(e),
-        Err(TryRecvError::Disconnected) => {
-            Found::Failed("Slice couldn't finish looking. Try again.".into())
-        }
-        Err(TryRecvError::Empty) => {
-            tx.wake_at(now + 0.03);
-            return false;
-        }
-    };
-    true
-}
-
-/// The host to start with: the open repository's, or that of the last remote one added.
-pub(super) fn last_host(local: &local::Workspace) -> String {
-    let remote = |l: &Location| match l {
-        Location::Remote { host, .. } => Some(host.as_str().to_owned()),
-        Location::Local(_) => None,
-    };
-    local
-        .location()
-        .and_then(remote)
-        .or_else(|| {
-            let last = local.paths.iter().filter_map(|(i, l)| Some((i, remote(l)?)));
-            last.max_by_key(|(i, _)| *i).map(|(_, host)| host)
-        })
-        .unwrap_or_default()
-}
-
-/// Why the typed host can't be used (`None` while valid, or empty before a submit).
-fn host_error(ui: &AddRepoUi) -> Option<String> {
-    let t = ui.host.text.trim();
-    if t.is_empty() && !ui.remote_checked {
-        return None;
     }
-    Host::parse(t).err()
+    s.add_repo_ui.looked = s.add_repo_ui.host.clone();
+    if let Some(host) = s.add_repo_ui.host.clone() {
+        remotes::look(s, &host, tx);
+    }
+}
+
+fn look_again(s: &mut State, tx: &mut Tx) {
+    if let Some(host) = s.add_repo_ui.host.clone() {
+        remotes::look(s, &host, tx);
+    }
+}
+
+fn seen(s: &State) -> Option<&Look> {
+    remotes::seen(s, s.add_repo_ui.host.as_ref()?)
+}
+
+/// Whether the Add remote form shows: asked for, or there is no remote to choose.
+fn adding(ui: &AddRepoUi) -> bool {
+    ui.adding || ui.host.is_none()
+}
+
+/// The field to start in.
+pub(super) fn first_field(ui: &AddRepoUi) -> &'static str {
+    if adding(ui) { "add-repo/host" } else { ui.remote.first_field() }
+}
+
+fn choose(s: &mut State, id: &str, tx: &mut Tx) {
+    s.local.error = None;
+    let ui = &mut s.add_repo_ui;
+    ui.remote_open = false;
+    ui.adding = id == ADD;
+    if ui.adding {
+        remotes::clear_new(s);
+        return tx.focus("add-repo/host", false);
+    }
+    let Ok(host) = Host::parse(id) else { return };
+    if ui.host.as_ref() != Some(&host) {
+        ui.host = Some(host);
+        ui.remote_path = TextEdit::default();
+        ui.picked = None;
+        // Looks again even at one already seen: it may have changed.
+        ui.looked = None;
+    }
+}
+
+/// Adds the typed remote and shows its repositories.
+fn add_remote(s: &mut State, tx: &mut Tx) {
+    if let Some(host) = remotes::add(s, tx) {
+        let ui = &mut s.add_repo_ui;
+        ui.adding = false;
+        ui.looked = Some(host.clone());
+        ui.host = Some(host);
+        ui.remote_path = TextEdit::default();
+        ui.picked = None;
+        tx.focus("add-repo/remote-path", false);
+    }
 }
 
 /// Why `typed` can't be a path on the host (`empty` when it's blank after a submit). The path
@@ -158,13 +135,12 @@ fn host_path_error(typed: &str, checked: bool, empty: &'static str) -> Option<&'
     }
 }
 
-fn remote_path_error(ui: &AddRepoUi) -> Option<&'static str> {
-    host_path_error(
-        &ui.remote_path.text,
-        // An empty path isn't an error: Slice looks for repositories instead.
-        false,
-        "",
-    )
+/// The path to open: the picked repository's, or a full one that was typed.
+fn open_path(ui: &AddRepoUi) -> Option<PathBuf> {
+    ui.picked.clone().or_else(|| {
+        let typed = ui.remote_path.text.trim().trim_end_matches('/');
+        typed.starts_with('/').then(|| typed.into())
+    })
 }
 
 fn remote_dir_error(ui: &AddRepoUi) -> Option<&'static str> {
@@ -210,17 +186,24 @@ fn new_name(ui: &AddRepoUi) -> Option<String> {
     }
 }
 
-/// The primary button: (label, enabled). It enables once anything is typed, so a submit can
-/// say what's missing.
-pub(super) fn primary(ui: &AddRepoUi) -> (String, bool) {
+/// The primary button: (label, enabled). For Clone and Create it enables once anything is
+/// typed, so a submit can say what's missing.
+pub(super) fn primary(s: &State) -> (String, bool) {
+    let ui = &s.add_repo_ui;
     let typed = |e: &TextEdit| !e.text.trim().is_empty();
+    if adding(ui) {
+        return ("Add remote".into(), typed(&s.remotes.new));
+    }
     match ui.remote {
-        RemoteMode::Open if typed(&ui.remote_path) => ("Add repository".into(), true),
-        RemoteMode::Open => match found(ui) {
-            Some(Found::Looking(_)) => ("Finding repositories…".into(), false),
-            Some(Found::Listed(l)) if !l.repos.is_empty() => ("Add repository".into(), false),
-            _ => ("Find repositories".into(), typed(&ui.host)),
-        },
+        RemoteMode::Open => {
+            let path = open_path(ui).is_some();
+            let failed = seen(s).is_some_and(|l| !l.running() && matches!(l.answer, Some(Err(_))));
+            if failed && !path {
+                ("Try again".into(), true)
+            } else {
+                ("Add repository".into(), path)
+            }
+        }
         RemoteMode::Clone => ("Clone".into(), typed(&ui.url) || typed(&ui.remote_dir)),
         RemoteMode::Create => (
             "Create repository".into(),
@@ -232,7 +215,7 @@ pub(super) fn primary(ui: &AddRepoUi) -> (String, bool) {
 /// The footer preview: `host:<destination>` for Clone and Create, once the host, the folder
 /// and the name are ones a submit would use.
 pub(super) fn preview(ui: &AddRepoUi) -> Option<String> {
-    let host = Host::parse(ui.host.text.trim()).ok()?;
+    let host = ui.host.as_ref().filter(|_| !ui.adding)?;
     let name = new_name(ui)?;
     let name_error = match ui.remote {
         RemoteMode::Clone => remote_url_error(ui),
@@ -245,14 +228,11 @@ pub(super) fn preview(ui: &AddRepoUi) -> Option<String> {
 
 /// The title and stage while the host works.
 pub(super) fn opening(ui: &AddRepoUi) -> (String, Option<String>) {
-    let host = ui.host.text.trim();
+    let host = ui.host.as_ref().map_or("", Host::as_str);
     let name = new_name(ui).unwrap_or_default();
     match ui.remote {
         RemoteMode::Open => {
-            let t = ui.remote_path.text.trim();
-            let name = Path::new(t)
-                .file_name()
-                .map_or_else(|| t.to_owned(), |n| n.to_string_lossy().into_owned());
+            let name = open_path(ui).map(|p| folder(&p)).unwrap_or_default();
             (
                 format!("Opening {name}"),
                 Some(format!("Connecting to {host}…")),
@@ -272,9 +252,7 @@ fn source(s: &State) -> Option<Open> {
             .then(|| PathBuf::from(ui.remote_dir.text.trim()))
     };
     match ui.remote {
-        RemoteMode::Open => remote_path_error(ui)
-            .is_none()
-            .then(|| Open::Existing(PathBuf::from(ui.remote_path.text.trim()))),
+        RemoteMode::Open => open_path(ui).map(Open::Existing),
         RemoteMode::Clone => {
             let dir = dir();
             let name = new_name(ui).filter(|_| remote_url_error(ui).is_none())?;
@@ -291,17 +269,24 @@ fn source(s: &State) -> Option<Open> {
     }
 }
 
-/// Open, clone or create on the typed host, or show what's wrong and start nothing.
+/// Adds the typed remote, or opens, clones or creates on the chosen one. Shows what's wrong
+/// and starts nothing otherwise.
 pub(super) fn submit_remote(s: &mut State, tx: &mut Tx) {
-    s.add_repo_ui.remote_checked = true;
-    if s.add_repo_ui.remote == RemoteMode::Open && typed_path(&s.add_repo_ui).is_empty() {
-        return find(s, tx);
+    if adding(&s.add_repo_ui) {
+        return add_remote(s, tx);
     }
-    let host = Host::parse(s.add_repo_ui.host.text.trim());
-    let (Ok(host), Some(source)) = (host, source(s)) else {
-        return;
-    };
-    local::open_remote(s, host, source, tx);
+    s.add_repo_ui.remote_checked = true;
+    match (s.add_repo_ui.host.clone(), source(s)) {
+        (Some(host), Some(source)) => local::open_remote(s, host, source, tx),
+        (_, None) if s.add_repo_ui.remote == RemoteMode::Open => look_again(s, tx),
+        _ => {}
+    }
+}
+
+/// A path's last folder, or all of it when it has none.
+fn folder(path: &Path) -> String {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    name.to_string_lossy().into_owned()
 }
 
 /// A text field on the remote tab.
@@ -348,24 +333,31 @@ fn dir_field(ui: &AddRepoUi, k: &Kit, label: &str) -> El {
 
 pub(super) fn remote_tab(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let ui = &s.add_repo_ui;
-    let host_err = host_error(ui);
-    let host = Field::new()
-        .label("Host")
-        .control(
-            TextInput::new(&ui.host)
-                .label("Host")
-                .placeholder("devbox or user@devbox")
-                .text_style(ty::LABEL_MONO)
-                .height(size::ROW_H)
-                .width(None)
-                .invalid(host_err.is_some())
-                .on_edit(|s: &mut State| &mut s.add_repo_ui.host)
-                .on_submit(submit)
-                .build(k)
-                .key("add-repo/host"),
-        )
-        .error_opt(host_err)
-        .build(k);
+    let hosts = remotes::all(s);
+    let current = ui.host.as_ref().map(Host::as_str);
+    let mut options: Vec<_> = hosts
+        .iter()
+        .map(|h| SelectOption::new(h.as_str(), h.as_str()))
+        .collect();
+    options.push(SelectOption::new(ADD, "Add remote…"));
+    let select = Select::options(SELECT, &options)
+        .current(if ui.adding { Some(ADD) } else { current })
+        .label("Remote")
+        .appearance(SelectAppearance::Field)
+        .icon(&icons::SERVER)
+        .fill()
+        .match_trigger_width()
+        .open(ui.remote_open)
+        .on_toggle(|s: &mut State| s.add_repo_ui.remote_open = !s.add_repo_ui.remote_open)
+        .on_close(|s: &mut State| s.add_repo_ui.remote_open = false)
+        .on_choose(choose)
+        .build(k, layer);
+    let tab = col().key("add-repo/remote").w_full().gap(16.0);
+    if adding(ui) {
+        return tab
+            .children((!hosts.is_empty()).then_some(select))
+            .child(new_form(s, k));
+    }
     let modes = SegmentedControl::new(
         &RemoteMode::ALL.map(RemoteMode::label),
         RemoteMode::ALL.iter().position(|m| *m == ui.remote),
@@ -381,7 +373,6 @@ pub(super) fn remote_tab(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     })
     .build(k)
     .key("add-repo/remote-modes");
-    let listed = ui.remote == RemoteMode::Open && matches!(found(ui), Some(Found::Listed(_)));
     let body = match ui.remote {
         RemoteMode::Open => open_body(s, k),
         RemoteMode::Clone => clone_body(s, k),
@@ -393,24 +384,62 @@ pub(super) fn remote_tab(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
             dir_field(ui, k, "Location on the host"),
         ),
     };
+    let head = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(col().grow(1.0).shrink().min_w(0.0).child(select))
+        .child(modes);
+    tab.child(head).child(if ui.remote == RemoteMode::Open {
+        // The list scrolls in its own box, so the field above it stays in view.
+        body.grow(1.0).min_h(0.0)
+    } else {
+        // Create is taller than the fixed dialog: its fields scroll.
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(body.w_full())
+    })
+}
+
+/// The Add remote form: one host.
+fn new_form(s: &State, k: &Kit) -> El {
+    let error = remotes::new_error(s);
+    let host = Field::new()
+        .label("Host")
+        .control(
+            input(
+                &s.remotes.new,
+                "Host",
+                "devbox or user@devbox",
+                &icons::SERVER,
+                error.as_deref(),
+                |s| &mut s.remotes.new,
+            )
+            .build(k)
+            .key("add-repo/host"),
+        )
+        .error_opt(error)
+        .build(k);
     col()
-        .key("add-repo/remote")
+        .key("add-repo/remote-new")
         .w_full()
         .gap(16.0)
         .child(host)
-        .child(modes)
-        .child(if listed {
-            // The list scrolls in its own box, so the path and the filter stay in view.
-            body
-        } else {
-            // Create is taller than the fixed dialog: its fields scroll under Host.
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(body.w_full())
-        })
+        .child(
+            text("Slice connects over SSH and lists the repositories there. Any host in your SSH configuration works, including Tailscale names and Cloudflare Tunnel hosts that use a ProxyCommand.")
+                .key("add-repo/remote-hint")
+                .font(ty::META)
+                .color(colors().fg_muted)
+                .wrap(),
+        )
+        .child(
+            text("Manage your remotes in Settings → Remotes.")
+                .font(ty::META)
+                .color(colors().fg_muted),
+        )
 }
 
 fn clone_body(s: &State, k: &Kit) -> El {
@@ -450,167 +479,123 @@ fn clone_body(s: &State, k: &Kit) -> El {
         .children(connected.then(|| crate::views::welcome::github_repositories(s, k)))
 }
 
+/// Open: the remote's repositories to pick from, or a full path typed above them.
 fn open_body(s: &State, k: &Kit) -> El {
     let m = colors();
     let ui = &s.add_repo_ui;
-    let path_err = remote_path_error(ui);
-    let path = Field::new()
-        .label("Path on the host")
-        .control(
-            input(
-                &ui.remote_path,
-                "Path on the host",
-                "/home/you/project",
-                &icons::FOLDER_OPEN,
-                path_err,
-                |s| &mut s.add_repo_ui.remote_path,
-            )
-            .build(k)
-            .key("add-repo/remote-path"),
-        )
-        .error_opt(path_err)
-        .build(k);
-    let body = col().key("add-repo/remote-open").w_full().gap(16.0).child(path);
-    match found(ui) {
-        Some(Found::Looking(_)) => body.child(
-            col()
-                .key("add-repo/remote-finding")
-                .w_full()
-                .pt(24.0)
-                .center()
-                .gap(12.0)
-                .child(Progress::new(None).build(k))
-                .child(
-                    text(format!("Looking for repositories on {}…", ui.host.text.trim()))
-                        .font(ty::LABEL_MEDIUM)
-                        .color(m.fg),
-                ),
-        ),
-        Some(Found::Listed(listing)) => {
-            body.grow(1.0).min_h(0.0).child(found_list(s, listing, k))
-        }
-        Some(Found::Failed(error)) => body
-            .child(
-                text(error.clone())
-                    .key("add-repo/remote-find-error")
-                    .font(ty::META)
-                    .color(m.danger)
-                    .w_full()
-                    .wrap(),
-            )
-            .children(recent(s, k)),
-        None => body
-            .child(
-                text("Leave the path empty and Slice finds the repositories on the host. Any host in your SSH configuration works, including Tailscale names and Cloudflare Tunnel hosts that use a ProxyCommand.")
-                    .key("add-repo/remote-hint")
-                    .font(ty::META)
-                    .color(m.fg_muted)
-                    .wrap(),
-            )
-            .children(recent(s, k)),
-    }
-}
-
-/// The remote repositories Slice remembers, or `None` without any.
-fn recent(s: &State, k: &Kit) -> Option<El> {
-    let m = colors();
-    let ui = &s.add_repo_ui;
-    let (typed_host, typed_path) = (ui.host.text.trim(), typed_path(ui));
-    let mut recent = ui::pages_listbox("add-repo/remote-recent", "Recent remote repositories")
-        .w_full()
-        .gap(2.0);
-    let mut remembered = 0;
-    for i in 0..s.repos.len() {
-        let Some(Location::Remote { host, path }) = s.local.paths.get(&i) else {
-            continue;
-        };
-        remembered += 1;
-        let (h, p) = (
-            host.as_str().to_owned(),
-            path.to_string_lossy().into_owned(),
-        );
-        let label = format!("{h}:{p}");
-        let selected = typed_host == h && typed_path == p;
-        let row_el = row()
-            .key(format!("add-repo/remote-recent/{i}"))
-            .label(label.clone())
-            .w_full()
-            .h(size::ROW_H)
-            .px(8.0)
-            .gap(8.0)
-            .center_y()
-            .child(ui::icon(&icons::FOLDER_GIT_2, m.fg_muted))
-            .child(
-                text(label)
-                    .font(ty::MONO)
-                    .color(m.fg)
-                    .grow(1.0)
-                    .shrink()
-                    .truncate(),
-            )
-            .on_press(move |s: &mut State| {
-                s.add_repo_ui.host = TextEdit::new(&h);
-                s.add_repo_ui.remote_path = TextEdit::new(&p);
-            });
-        recent = recent.child(ui::pages_list_option(row_el, k, selected));
-    }
-    (remembered > 0).then(|| {
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(ui::eyebrow("Recent remote repositories"))
-            .child(recent)
-    })
-}
-
-/// The path field without the slash a user may end a folder with.
-fn typed_path(ui: &AddRepoUi) -> &str {
-    ui.remote_path.text.trim().trim_end_matches('/')
-}
-
-/// The repositories found on the host: picking one fills the path.
-fn found_list(s: &State, listing: &Listing, k: &Kit) -> El {
-    let m = colors();
-    let ui = &s.add_repo_ui;
-    let host = ui.host.text.trim();
+    let look = seen(s);
+    let running = look.is_none_or(Look::running);
+    let field = TextInput::new(&ui.remote_path)
+        .label("Filter repositories or enter a path")
+        .placeholder("Filter, or enter a full path")
+        .leading_icon(&icons::SEARCH)
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.add_repo_ui.remote_path)
+        .on_change(|s: &mut State, _: &mut Tx| s.add_repo_ui.picked = None)
+        .on_submit(submit)
+        .build(k)
+        .key("add-repo/remote-path");
     let refresh = IconButton::new(&icons::REFRESH_CW)
         .variant(IconButtonVariant::GhostMuted)
         .label("Look again")
-        .on_press(find)
+        .disabled(running)
+        .on_press(look_again)
         .build(k)
         .key("add-repo/remote-refresh");
-    let note = |t: String| text(t).font(ty::META).color(m.fg_muted).w_full().wrap();
-    let body = col().w_full().grow(1.0).min_h(0.0).gap(8.0);
-    if listing.repos.is_empty() {
-        let none = if listing.partial {
-            "Slice ran out of time before it found a repository in the home folder. Enter a path to open one."
-        } else {
-            "No repositories in the home folder. Enter a path to open one that is somewhere else."
-        };
-        return body.child(note(none.into()).key("add-repo/remote-none"));
-    }
+    let field = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(col().grow(1.0).min_w(0.0).child(field))
+        .child(refresh);
+    let note = |t: &str| {
+        text(t.to_owned())
+            .font(ty::LABEL)
+            .color(m.fg_muted)
+            .align(rune::Align::Center)
+            .wrap()
+    };
+    let centred = |key: &str, child: El| {
+        col()
+            .key(key.to_owned())
+            .w_full()
+            .grow(1.0)
+            .center()
+            .px(24.0)
+            .gap(12.0)
+            .child(child)
+    };
+    let host = ui.host.as_ref().map_or("", Host::as_str);
+    let mut more = None;
+    let content = match look.and_then(|l| l.answer.as_ref()) {
+        // A failure gives way to the try that follows it; a list stays until the new one.
+        Some(Err(e)) if !running => centred(
+            "add-repo/remote-failed",
+            note(e).color(m.danger),
+        ),
+        None | Some(Err(_)) => centred(
+            "add-repo/remote-looking",
+            note(&format!("Looking for repositories on {host}…")),
+        ),
+        Some(Ok(l)) if l.repos.is_empty() => centred(
+            "add-repo/remote-none",
+            note(if l.partial {
+                "Slice ran out of time before it found a repository. Enter a full path to open one."
+            } else {
+                "No repositories in the home folder. Enter a full path to open one from somewhere else."
+            }),
+        ),
+        Some(Ok(l)) => {
+            let (list, note) = found_list(s, l, k);
+            more = note;
+            list
+        }
+    };
+    col()
+        .key("add-repo/remote-open")
+        .w_full()
+        .gap(8.0)
+        .child(field)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(88.0)
+                .radius(size::RADIUS_LG)
+                .border(1.0, m.border)
+                .padding(4.0)
+                .scroll(ScrollSpec::default())
+                .child(content),
+        )
+        .children(more.map(|t| {
+            text(t)
+                .key("add-repo/remote-more")
+                .font(ty::META)
+                .color(m.fg_muted)
+        }))
+}
 
-    let q = ui.remote_filter.text.trim().to_lowercase();
+/// The repositories that match the field, and a line for those the list leaves out.
+fn found_list(s: &State, listing: &Listing, k: &Kit) -> (El, Option<String>) {
+    let m = colors();
+    let ui = &s.add_repo_ui;
+    let q = ui.remote_path.text.trim().to_lowercase();
     let matches: Vec<_> = listing
         .repos
         .iter()
         .enumerate()
-        .filter(|(_, r)| q.is_empty() || r.path.to_string_lossy().to_lowercase().contains(&q))
+        .filter(|(_, r)| r.path.to_string_lossy().to_lowercase().contains(&q))
         .collect();
-    let mut list = ui::pages_listbox("add-repo/remote-found", "Repositories on the host")
+    let mut list = ui::pages_listbox("add-repo/remote-found", "Repositories on the remote")
         .w_full()
         .gap(2.0);
     for (i, repo) in matches.iter().take(ROWS) {
         let path = repo.path.to_string_lossy().into_owned();
-        let name = repo
-            .path
-            .file_name()
-            .map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
-        let added = s.local.paths.values().any(
-            |l| matches!(l, Location::Remote { host: h, path: p } if h.as_str() == host && *p == repo.path),
-        );
-        let selected = typed_path(ui) == path;
+        let added = s.local.paths.values().any(|l| {
+            matches!(l, Location::Remote { host, path } if Some(host) == ui.host.as_ref() && *path == repo.path)
+        });
         let quiet = |t: &str| text(t.to_owned()).font(ty::META).color(m.fg_muted);
+        let picked = repo.path.clone();
         let row_el = row()
             .key(format!("add-repo/remote-found/{i}"))
             .label(path.clone())
@@ -625,7 +610,7 @@ fn found_list(s: &State, listing: &Listing, k: &Kit) -> El {
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0)
-                    .child(text(name).font(ty::LABEL_MEDIUM).color(m.fg).truncate())
+                    .child(text(folder(&repo.path)).font(ty::LABEL_MEDIUM).color(m.fg).truncate())
                     .child(quiet(&path).truncate()),
             )
             .children((!repo.branch.is_empty()).then(|| {
@@ -639,82 +624,57 @@ fn found_list(s: &State, listing: &Listing, k: &Kit) -> El {
             .children(added.then(|| quiet("Added")))
             .on_press(move |s: &mut State| {
                 s.local.error = None;
-                s.add_repo_ui.remote_path = TextEdit::new(&path);
+                s.add_repo_ui.picked = Some(picked.clone());
             });
+        let selected = open_path(ui).as_ref() == Some(&repo.path);
         list = list.child(ui::pages_list_option(row_el, k, selected));
     }
     if matches.is_empty() {
+        let none = if q.starts_with('/') {
+            "Not in the list. Add repository opens this path."
+        } else {
+            "No repositories match."
+        };
         list = list.child(
             row()
                 .key("add-repo/remote-found/empty")
                 .w_full()
                 .h(44.0)
                 .center()
-                .child(
-                    text("No repositories match")
-                        .font(ty::LABEL)
-                        .color(m.fg_muted),
-                ),
+                .child(text(none).font(ty::LABEL).color(m.fg_muted)),
         );
     }
     let more = if matches.len() > ROWS {
-        Some(format!(
-            "Showing {ROWS} of {}. Filter to see the rest.",
-            matches.len()
-        ))
+        Some(format!("Showing {ROWS} of {}. Filter to see the rest.", matches.len()))
     } else {
-        listing.partial.then(|| {
-            "There may be more on this host. Enter a path to open one that isn't here.".to_owned()
-        })
+        listing
+            .partial
+            .then(|| "There may be more on this remote. Enter a full path to open one.".to_owned())
     };
-    let filter = TextInput::new(&ui.remote_filter)
-        .label("Filter repositories")
-        .placeholder(format!("Filter repositories on {host}"))
-        .leading_icon(&icons::SEARCH)
-        .width(None)
-        .on_edit(|s: &mut State| &mut s.add_repo_ui.remote_filter)
-        .build(k)
-        .key("add-repo/remote-filter");
-    let filter = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(col().grow(1.0).min_w(0.0).child(filter))
-        .child(refresh);
-    body.child(filter)
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(88.0)
-                .radius(size::RADIUS_LG)
-                .border(1.0, m.border)
-                .padding(4.0)
-                .scroll(ScrollSpec::default())
-                .child(list),
-        )
-        .children(more.map(|t| note(t).key("add-repo/remote-more")))
+    (list, more)
 }
 
 // ---------------------------------------------------------------------------
 // Scenes
 
-fn scene_with(s: &mut State, state: Found) {
-    s.add_repo_ui.host = TextEdit::new("devbox");
-    s.add_repo_ui.found = Some(Finding {
-        host: Host::parse("devbox").expect("valid host"),
-        state,
-    });
+/// The dialog on the remote `devbox`, whose look gave `answer` (`None`: still looking).
+fn scene(s: &mut State, answer: Option<Result<Listing, String>>) {
+    let host = Host::parse("devbox").expect("valid host");
+    s.settings.remotes = vec![host.clone(), Host::parse("studio").expect("valid host")];
+    remotes::stage(s, &host, answer);
+    super::scene_open(s, AddTab::Remote);
+    s.add_repo_ui.looked = Some(host);
 }
 
-pub(super) fn scene_finding(s: &mut State) {
-    // Without a sender it would read as finished; a scene shows one moment.
-    let (sender, receiver) = mpsc::channel();
-    std::mem::forget(sender);
-    scene_with(s, Found::Looking(receiver));
+pub fn scene_new(s: &mut State) {
+    super::scene_open(s, AddTab::Remote);
 }
 
-pub(super) fn scene_found(s: &mut State) {
+pub fn scene_looking(s: &mut State) {
+    scene(s, None);
+}
+
+pub(crate) fn sample_listing() -> Listing {
     let repos = [
         ("/home/kk/code/payments-api", "feat/ledger-retries"),
         ("/home/kk/code/mobile-app", "main"),
@@ -728,23 +688,29 @@ pub(super) fn scene_found(s: &mut State) {
         path: path.into(),
         branch: branch.into(),
     });
-    scene_with(
-        s,
-        Found::Listed(Listing {
-            repos: repos.into(),
-            partial: false,
-        }),
-    );
-    s.add_repo_ui.remote_path = TextEdit::new("/home/kk/code/mobile-app");
+    Listing {
+        repos: repos.into(),
+        partial: false,
+    }
 }
 
-pub(super) fn scene_none(s: &mut State) {
-    scene_with(s, Found::Listed(Listing::default()));
+pub fn scene_found(s: &mut State) {
+    scene(s, Some(Ok(sample_listing())));
+    s.add_repo_ui.picked = Some("/home/kk/code/mobile-app".into());
 }
 
-pub(super) fn scene_failed(s: &mut State) {
-    let error = "Slice can't reach devbox. Check that the host is on and that `ssh devbox` works in Terminal.";
-    scene_with(s, Found::Failed(error.into()));
+pub fn scene_dropdown(s: &mut State) {
+    scene_found(s);
+    s.add_repo_ui.remote_open = true;
+}
+
+pub fn scene_none(s: &mut State) {
+    scene(s, Some(Ok(Listing::default())));
+}
+
+pub fn scene_failed(s: &mut State) {
+    let error = "Slice can't reach devbox. Check that it's on and that ssh devbox works in Terminal.";
+    scene(s, Some(Err(error.into())));
 }
 
 #[cfg(test)]
@@ -766,6 +732,16 @@ mod tests {
 
     /// The Add repository dialog on its Open remote tab, opened through the sidebar picker.
     fn remote_tab(rt: &mut Runtime<State>) {
+        rt.update(|s, _| s.settings.remotes = vec![host("devbox")]);
+        open_tab(rt);
+        assert_eq!(rt.state.add_repo_ui.host, Some(host("devbox")));
+    }
+
+    fn host(name: &str) -> Host {
+        Host::parse(name).unwrap()
+    }
+
+    fn open_tab(rt: &mut Runtime<State>) {
         rt.click("sidebar/repo");
         run(rt, 0.2);
         rt.click("add-repo/from-picker");
@@ -775,9 +751,9 @@ mod tests {
         assert_eq!(rt.state.add_repo_ui.tab, AddTab::Remote);
     }
 
-    fn type_remote(rt: &mut Runtime<State>, host: &str, path: &str) {
+    fn type_remote(rt: &mut Runtime<State>, name: &str, path: &str) {
         rt.update(|s, _| {
-            s.add_repo_ui.host = TextEdit::new(host);
+            s.add_repo_ui.host = Some(host(name));
             s.add_repo_ui.remote_path = TextEdit::new(path);
         });
         run(rt, 0.1);
@@ -795,26 +771,13 @@ mod tests {
     fn the_remote_tab_shows_host_open_clone_and_create_and_no_planned_actions() {
         let mut rt = app();
         remote_tab(&mut rt);
-        for key in [
-            "add-repo/host",
-            "add-repo/remote-modes",
-            "add-repo/remote-path",
-            "add-repo/remote-hint",
-        ] {
+        for key in ["add-repo/remote-modes", "add-repo/remote-path"] {
             assert!(rt.find(key).is_some(), "missing {key}");
         }
-        assert!(
-            rt.elements().iter().any(|e| e
-                .text
-                .as_deref()
-                .is_some_and(|t| t.contains("SSH configuration")
-                    && t.contains("Tailscale")
-                    && t.contains("Cloudflare Tunnel")))
-        );
+        assert!(shows(&rt, "devbox") && rt.find("add-repo/host").is_none());
         assert!(!shows(&rt, "Coming later") && !shows(&rt, "Clone on a repository host"));
         pick(&mut rt, RemoteMode::Clone);
         for key in [
-            "add-repo/host",
             "add-repo/remote-url",
             "add-repo/remote-dir",
         ] {
@@ -823,7 +786,6 @@ mod tests {
         assert!(shows(&rt, "Folder on the host") && rt.find("add-repo/remote-path").is_none());
         pick(&mut rt, RemoteMode::Create);
         for key in [
-            "add-repo/host",
             "add-repo/name",
             "add-repo/description",
             "add-repo/remote-dir",
@@ -887,7 +849,6 @@ mod tests {
                 "Check the repository name in the URL.",
             ),
         ] {
-            rt.state.add_repo_ui.host = TextEdit::new("devbox");
             rt.state.add_repo_ui.url = TextEdit::new(url);
             rt.state.add_repo_ui.remote_dir = TextEdit::new(dir);
             run(&mut rt, 0.1);
@@ -911,16 +872,6 @@ mod tests {
             run(&mut rt, 0.1);
             refused(&mut rt, &format!("Create {name:?} in {dir:?}"), error);
         }
-        // A bad host stops a valid Create too.
-        rt.state.add_repo_ui.host = TextEdit::new("-oProxyCommand=x");
-        rt.state.add_repo_ui.name = TextEdit::new("app");
-        rt.state.add_repo_ui.remote_dir = TextEdit::new("/srv");
-        run(&mut rt, 0.1);
-        refused(
-            &mut rt,
-            "Create on a bad host",
-            "A host can't start with “-”.",
-        );
         assert_eq!(rt.state.active_repo, active);
     }
 
@@ -932,7 +883,7 @@ mod tests {
         pick(&mut rt, RemoteMode::Clone);
         // Padded input is trimmed; `owner/repo` is GitHub shorthand.
         rt.update(|s, _| {
-            s.add_repo_ui.host = TextEdit::new(" slice-test.invalid ");
+            s.add_repo_ui.host = Some(host("slice-test.invalid"));
             s.add_repo_ui.url = TextEdit::new("  acme/app  ");
             s.add_repo_ui.remote_dir = TextEdit::new(" /srv/work/ ");
         });
@@ -978,10 +929,9 @@ mod tests {
     fn the_footer_preview_shows_only_a_valid_host_folder_and_name() {
         let mut rt = app();
         remote_tab(&mut rt);
-        let fill = |rt: &mut Runtime<State>, host: &str, field: &str, dir: &str| {
+        let fill = |rt: &mut Runtime<State>, field: &str, dir: &str| {
             rt.update(|s, _| {
                 let ui = &mut s.add_repo_ui;
-                ui.host = TextEdit::new(host);
                 ui.url = TextEdit::new(field);
                 ui.name = TextEdit::new(field);
                 ui.remote_dir = TextEdit::new(dir);
@@ -998,26 +948,18 @@ mod tests {
             } else {
                 "app"
             };
-            for (host, name, dir) in [
-                ("", field, "/srv/work"),
-                ("   ", field, "/srv/work"),
-                ("-oProxyCommand=x", field, "/srv/work"),
-                ("dev box", field, "/srv/work"),
-                ("devbox", field, "~"),
-                ("devbox", field, "~/src"),
-                ("devbox", field, "srv"),
-                ("devbox", field, ""),
-                ("devbox", "..", "/srv/work"),
-                ("devbox", "", "/srv/work"),
+            for (name, dir) in [
+                (field, "~"),
+                (field, "~/src"),
+                (field, "srv"),
+                (field, ""),
+                ("..", "/srv/work"),
+                ("", "/srv/work"),
             ] {
-                assert_eq!(
-                    fill(&mut rt, host, name, dir),
-                    None,
-                    "{mode:?} {host:?} {name:?} {dir:?}"
-                );
+                assert_eq!(fill(&mut rt, name, dir), None, "{mode:?} {name:?} {dir:?}");
             }
             assert_eq!(
-                fill(&mut rt, " devbox ", field, " /srv/work/ "),
+                fill(&mut rt, field, " /srv/work/ "),
                 Some("devbox:/srv/work/app".into()),
                 "{mode:?}"
             );
@@ -1036,7 +978,6 @@ mod tests {
         pick(&mut rt, RemoteMode::Create);
         rt.update(|s, _| {
             let ui = &mut s.add_repo_ui;
-            ui.host = TextEdit::new("devbox");
             ui.name = TextEdit::new(" my  tools ");
             ui.description = TextEdit::new("$(touch PWNED)");
             ui.remote_dir = TextEdit::new("/srv");
@@ -1082,54 +1023,71 @@ mod tests {
     }
 
     #[test]
-    fn invalid_hosts_and_paths_say_why_inline_and_start_nothing() {
-        let dir = std::env::temp_dir().join(format!("slice-remote-host-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let marker = dir.join("X");
+    fn without_a_remote_the_tab_adds_one_and_shows_its_repositories() {
         let mut rt = app();
-        let active = rt.state.active_repo;
-        remote_tab(&mut rt);
-        let injected = format!("-oProxyCommand=touch {}", marker.display());
-        for (host, path, error) in [
-            (
-                injected.as_str(),
-                "/srv/app",
-                "A host can't start with “-”.",
-            ),
-            (
-                "a b",
-                "/srv/app",
-                "A host can't contain spaces or control characters.",
-            ),
-            ("", "/srv/app", "Enter a host."),
-            (
-                "devbox",
-                "srv/app",
-                "Enter an absolute path that starts with “/”.",
-            ),
-            (
-                "devbox",
-                "~/x",
-                "Enter the full path. Slice doesn't expand “~” on the host.",
-            ),
-            ("a b", "", "A host can't contain spaces or control characters."),
+        open_tab(&mut rt);
+        assert!(rt.find("add-repo/remote-modes").is_none(), "nothing to open yet");
+        assert_eq!(super::primary(&rt.state), ("Add remote".into(), false));
+        for (typed, error) in [
+            ("-oProxyCommand=touch X", "A host can't start with “-”."),
+            ("a b", "A host can't contain spaces or control characters."),
         ] {
-            type_remote(&mut rt, host, path);
+            rt.update(|s, _| s.remotes.new = TextEdit::new(typed));
             rt.click("add-repo/submit");
-            run(&mut rt, 0.2);
-            assert!(shows(&rt, error), "{host:?} {path:?} shows {error:?}");
-            assert!(
-                !rt.state.local.busy() && !rt.state.local.opening,
-                "{host:?} {path:?} starts nothing"
-            );
-            assert!(rt.state.add_repo_ui.open && rt.state.active_repo == active);
+            run(&mut rt, 0.1);
+            assert!(shows(&rt, error), "{typed:?} shows {error:?}");
+            assert!(rt.state.settings.remotes.is_empty() && rt.state.add_repo_ui.host.is_none());
         }
-        assert!(!marker.exists(), "no ssh option ran");
-        std::fs::remove_dir_all(&dir).unwrap();
+        rt.update(|s, _| s.remotes.new = TextEdit::new(" devbox "));
+        rt.click("add-repo/submit");
+        run(&mut rt, 0.1);
+        assert_eq!(rt.state.settings.remotes, [host("devbox")]);
+        assert_eq!(rt.state.add_repo_ui.host, Some(host("devbox")));
+        assert!(rt.find("add-repo/remote-path").is_some() && rt.find("add-repo/host").is_none());
+        // Its own list, and the same host again is refused.
+        rt.update(|s, tx| super::choose(s, super::ADD, tx));
+        rt.update(|s, _| s.remotes.new = TextEdit::new("devbox"));
+        run(&mut rt, 0.1);
+        assert!(shows(&rt, "This remote is already added."));
     }
 
-    /// A host with these repositories in its home folder, as if Slice had just looked.
-    fn listed(rt: &mut Runtime<State>, host: &str, paths: &[String]) {
+    #[test]
+    fn the_dropdown_changes_the_remote_and_leaves_the_add_form() {
+        let mut rt = app();
+        remote_tab(&mut rt);
+        rt.update(|s, _| s.settings.remotes.push(host("studio")));
+        listed(&mut rt, "devbox", &["/srv/app".into()]);
+        rt.click("add-repo/remote-found/0");
+        rt.update(|s, tx| super::choose(s, super::ADD, tx));
+        run(&mut rt, 0.1);
+        assert!(rt.find("add-repo/host").is_some());
+        rt.update(|s, tx| super::choose(s, "devbox", tx));
+        run(&mut rt, 0.1);
+        assert!(rt.find("add-repo/host").is_none(), "back to the list");
+        assert!(super::primary(&rt.state).1, "the picked repository is kept");
+        rt.update(|s, tx| super::choose(s, "studio", tx));
+        run(&mut rt, 0.1);
+        assert!(!shows(&rt, "/srv/app"), "one remote's list never shows under another");
+        assert!(super::open_path(&rt.state.add_repo_ui).is_none());
+    }
+
+    #[test]
+    fn a_remote_that_cannot_be_reached_says_why_and_can_be_tried_again() {
+        let mut rt = app();
+        remote_tab(&mut rt);
+        let answer = Some(Err("No route.".to_owned()));
+        rt.update(|s, _| crate::remotes::stage(s, &host("devbox"), answer));
+        run(&mut rt, 0.1);
+        assert!(shows(&rt, "No route."));
+        assert_eq!(super::primary(&rt.state), ("Try again".into(), true));
+        // A full path can still be opened.
+        type_remote(&mut rt, "devbox", "/srv/app/");
+        assert_eq!(super::primary(&rt.state), ("Add repository".into(), true));
+        assert_eq!(super::open_path(&rt.state.add_repo_ui), Some("/srv/app".into()));
+    }
+
+    /// The remote `name` with these repositories, as if Slice had just looked.
+    fn listed(rt: &mut Runtime<State>, name: &str, paths: &[String]) {
         let repos = paths.iter().map(|p| slice_core::find::Found {
             path: p.into(),
             branch: "main".into(),
@@ -1139,41 +1097,30 @@ mod tests {
             partial: false,
         };
         rt.update(|s, _| {
-            super::scene_with(s, super::Found::Listed(listing));
-            s.add_repo_ui.found.as_mut().unwrap().host = Host::parse(host).unwrap();
-            s.add_repo_ui.host = TextEdit::new(host);
+            crate::remotes::stage(s, &host(name), Some(Ok(listing)));
+            s.add_repo_ui.host = Some(host(name));
+            s.add_repo_ui.looked = Some(host(name));
         });
         run(rt, 0.1);
     }
 
     #[test]
-    fn the_button_finds_repositories_until_there_is_a_path() {
+    fn a_picked_repository_or_a_full_path_can_be_added() {
         let mut rt = app();
         remote_tab(&mut rt);
-        let button = |rt: &Runtime<State>| super::primary(&rt.state.add_repo_ui);
-        assert_eq!(button(&rt), ("Find repositories".into(), false));
-        type_remote(&mut rt, "devbox", "");
-        assert_eq!(button(&rt), ("Find repositories".into(), true));
-        type_remote(&mut rt, "devbox", "/srv/app");
-        assert_eq!(button(&rt), ("Add repository".into(), true));
-        type_remote(&mut rt, "devbox", "");
-        listed(&mut rt, "devbox", &["/srv/app".into()]);
-        assert_eq!(button(&rt), ("Add repository".into(), false));
-        rt.click("add-repo/remote-found/0");
+        listed(&mut rt, "devbox", &["/srv/app".into(), "/srv/web".into()]);
+        assert_eq!(super::primary(&rt.state), ("Add repository".into(), false));
+        rt.click("add-repo/remote-found/1");
         run(&mut rt, 0.1);
-        assert_eq!(rt.state.add_repo_ui.remote_path.text, "/srv/app");
-        assert_eq!(button(&rt), ("Add repository".into(), true));
-    }
-
-    #[test]
-    fn one_hosts_repositories_never_show_under_another() {
-        let mut rt = app();
-        remote_tab(&mut rt);
-        listed(&mut rt, "devbox", &["/srv/app".into()]);
-        assert!(shows(&rt, "/srv/app"));
-        type_remote(&mut rt, "other", "");
-        assert!(!shows(&rt, "/srv/app") && rt.find("add-repo/remote-hint").is_some());
-        assert_eq!(super::primary(&rt.state.add_repo_ui).0, "Find repositories");
+        assert_eq!(super::open_path(&rt.state.add_repo_ui), Some("/srv/web".into()));
+        assert_eq!(super::primary(&rt.state), ("Add repository".into(), true));
+        rt.update(|s, _| s.add_repo_ui.picked = None);
+        type_remote(&mut rt, "devbox", "web");
+        assert!(shows(&rt, "/srv/web") && !shows(&rt, "/srv/app"));
+        assert!(!super::primary(&rt.state).1, "a filter isn't a path");
+        type_remote(&mut rt, "devbox", "/opt/tool");
+        assert!(shows(&rt, "Not in the list. Add repository opens this path."));
+        assert!(super::primary(&rt.state).1);
     }
 
     #[test]
@@ -1184,12 +1131,12 @@ mod tests {
         listed(&mut rt, "devbox", &paths);
         assert!(shows(&rt, "Showing 100 of 130. Filter to see the rest."));
         assert!(rt.find("add-repo/remote-found/129").is_none());
-        rt.update(|s, _| s.add_repo_ui.remote_filter = TextEdit::new("REPO-129"));
+        rt.update(|s, _| s.add_repo_ui.remote_path = TextEdit::new("REPO-129"));
         run(&mut rt, 0.1);
         assert!(shows(&rt, "/srv/repo-129") && !shows(&rt, "/srv/repo-0"));
-        rt.update(|s, _| s.add_repo_ui.remote_filter = TextEdit::new("nothing"));
+        rt.update(|s, _| s.add_repo_ui.remote_path = TextEdit::new("nothing"));
         run(&mut rt, 0.1);
-        assert!(shows(&rt, "No repositories match"));
+        assert!(shows(&rt, "No repositories match."));
     }
 
     #[test]
@@ -1220,7 +1167,7 @@ mod tests {
     }
 
     #[test]
-    fn remembered_remote_repositories_list_as_host_path_and_name_their_host_in_the_picker() {
+    fn remembered_remote_repositories_name_their_host_in_the_picker_and_make_it_a_remote() {
         let mut rt = app();
         let i = rt.state.repos.len();
         rt.update(|s, _| {
@@ -1255,16 +1202,8 @@ mod tests {
         );
         rt.click(&format!("segments/#0/segment{}", AddTab::Remote.index()));
         run(&mut rt, 0.2);
-        assert_eq!(rt.state.add_repo_ui.host.text, "devbox", "ready to look again");
-        assert!(shows(&rt, "devbox:/srv/app"));
-        rt.click(&format!("add-repo/remote-recent/{i}"));
-        run(&mut rt, 0.1);
-        assert_eq!(
-            (
-                rt.state.add_repo_ui.host.text.as_str(),
-                rt.state.add_repo_ui.remote_path.text.as_str()
-            ),
-            ("devbox", "/srv/app")
-        );
+        assert_eq!(rt.state.add_repo_ui.host, Some(host("devbox")), "its host is a remote");
+        listed(&mut rt, "devbox", &["/srv/app".into()]);
+        assert!(shows(&rt, "Added"));
     }
 }

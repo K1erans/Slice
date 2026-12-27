@@ -580,6 +580,7 @@ pub fn settings() -> Settings {
         git_email: "kk@users.noreply.github.com".into(),
         default_branch: "main".into(),
         clone_dir: "~/Code".into(),
+        remotes: Vec::new(),
         auto_fetch: false,
         confirm_discard: true,
         confirm_force_push: true,

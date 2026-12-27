@@ -29,6 +29,7 @@ mod mock_autowiki;
 mod prefs;
 mod private_file;
 mod remote;
+mod remotes;
 mod slots;
 mod state;
 mod theme;

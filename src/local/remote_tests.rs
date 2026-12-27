@@ -43,8 +43,8 @@ fn open_through_dialog(host: &str, transport: Transport, repo: &Repo) -> Runtime
     click(&mut rt, "sidebar/repo");
     click(&mut rt, "add-repo/from-picker");
     click(&mut rt, "segments/#0/segment2");
-    assert!(shows(&rt, "Path on the host"), "segment2 is Open remote");
-    rt.state.add_repo_ui.host = rune::TextEdit::new(host);
+    assert!(shows(&rt, "Host"), "segment2 is Open remote, with no remote yet");
+    rt.state.add_repo_ui.host = Some(Host::parse(host).unwrap());
     rt.state.add_repo_ui.remote_path = rune::TextEdit::new(repo.root.to_str().unwrap());
     settle(&mut rt);
     click(&mut rt, "add-repo/submit");
@@ -84,7 +84,7 @@ fn a_host_lists_its_repositories_and_one_opens_from_the_list() {
     click(&mut rt, "sidebar/repo");
     click(&mut rt, "add-repo/from-picker");
     click(&mut rt, "segments/#0/segment2");
-    rt.state.add_repo_ui.host = rune::TextEdit::new(host);
+    rt.update(|s, _| s.remotes.new = rune::TextEdit::new(host));
     rt.frame(0.05);
     rt.click("add-repo/submit");
     let path = folder.to_str().unwrap();
@@ -370,12 +370,13 @@ fn remote_choice(host: &str, transport: Transport, choice: usize) -> Runtime<Sta
     click(&mut rt, "sidebar/repo");
     click(&mut rt, "add-repo/from-picker");
     click(&mut rt, "segments/#0/segment2");
+    rt.update(|s, _| s.add_repo_ui.host = Some(Host::parse(host).unwrap()));
+    settle(&mut rt);
     click(&mut rt, &format!("add-repo/remote-modes/segment{choice}"));
     assert!(
         rt.find("add-repo/remote-dir").is_some(),
         "Clone or Create on the host"
     );
-    rt.state.add_repo_ui.host = rune::TextEdit::new(host);
     rt
 }
 
@@ -429,7 +430,7 @@ fn clone_on_a_host_opens_the_clone_and_refuses_an_existing_destination() {
     });
     settle(&mut rt);
     click(&mut rt, "add-repo/remote-modes/segment1");
-    rt.state.add_repo_ui.host = rune::TextEdit::new(host);
+    rt.state.add_repo_ui.host = Some(Host::parse(host).unwrap());
     typed(&mut rt);
     rt.click("add-repo/submit");
     settle(&mut rt);

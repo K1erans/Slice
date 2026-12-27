@@ -43,14 +43,15 @@ also type a clone URL or create a new repository in an unused folder. Creation
 can add a README, a short ignore template and an SPDX identifier in LICENSE.
 Slice makes the initial commit when Git has a configured identity. Otherwise
 it leaves the files staged. Recent local paths appear in the picker on restart.
-To work in a checkout on another computer, choose **Open a remote repository**
-and enter a host from your SSH configuration. Below **Host**, the **Open
-remote** tab offers **Open · Clone · Create** as a segmented control. **Open**
-lists the repositories in the host's home folder: with the path empty the button
-reads **Find repositories**, and picking a row fills the path. A typed absolute
-path opens any other checkout. **Clone** takes a repository URL
-and a folder on the host. **Create** mirrors the local Create tab with a
-location on the host. See [Remote repositories](REMOTE.md).
+To work in a checkout on another computer, choose **Open a remote repository**.
+Remotes (hosts from your SSH configuration) are saved once, in **Settings →
+Remotes** or on the **Open remote** tab, which is the **Add remote** form until
+there is one. After that the tab is a dropdown of remotes, ending in **Add
+remote…**, beside **Open · Clone · Create**. **Open** looks for the repositories
+in the remote's home folder as soon as it shows, with no button to press; its one
+field filters that list or takes a full path to any other checkout. **Clone**
+takes a repository URL and a folder on the remote. **Create** mirrors the local
+Create tab with a location on the remote. See [Remote repositories](REMOTE.md).
 Set `SLICE_OPEN_REPO` to start in a particular checkout.
 
 **Local repository** uses the installed Git client, including configured hooks

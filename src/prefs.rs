@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::remote::Host;
 use crate::state::Settings;
 use crate::views::settings::{DIFF_FONT_MAX, DIFF_FONT_MIN};
 
@@ -26,6 +27,7 @@ pub const DEFAULT_DIFF_FONT_SIZE: u32 = 12;
 pub struct Prefs {
     pub default_branch: String,
     pub clone_dir: String,
+    pub remotes: Vec<String>,
     pub auto_fetch: bool,
     pub diff_font_size: u32,
     pub show_whitespace: bool,
@@ -36,6 +38,7 @@ impl Default for Prefs {
         Self {
             default_branch: DEFAULT_BRANCH.into(),
             clone_dir: DEFAULT_CLONE_DIR.into(),
+            remotes: Vec::new(),
             auto_fetch: false,
             diff_font_size: DEFAULT_DIFF_FONT_SIZE,
             show_whitespace: false,
@@ -48,6 +51,7 @@ impl Prefs {
         Self {
             default_branch: s.default_branch.clone(),
             clone_dir: s.clone_dir.clone(),
+            remotes: s.remotes.iter().map(|h| h.as_str().to_owned()).collect(),
             auto_fetch: s.auto_fetch,
             diff_font_size: s.diff_font_size,
             show_whitespace: s.show_whitespace,
@@ -73,11 +77,23 @@ impl Prefs {
         Self {
             default_branch,
             clone_dir,
+            remotes: hosts(&self.remotes).iter().map(|h| h.as_str().to_owned()).collect(),
             auto_fetch: self.auto_fetch,
             diff_font_size: self.diff_font_size.clamp(DIFF_FONT_MIN, DIFF_FONT_MAX),
             show_whitespace: self.show_whitespace,
         }
     }
+}
+
+/// The saved remotes Slice can use, each once. A bad one is dropped, not the whole file.
+fn hosts(saved: &[String]) -> Vec<Host> {
+    let mut hosts = Vec::new();
+    for host in saved.iter().filter_map(|h| Host::parse(h).ok()) {
+        if !hosts.contains(&host) && hosts.len() < crate::remotes::MOST {
+            hosts.push(host);
+        }
+    }
+    hosts
 }
 
 fn path() -> Option<PathBuf> {
@@ -94,6 +110,7 @@ pub fn apply_prefs(settings: &mut Settings, p: Prefs) {
     let p = p.clean();
     settings.default_branch = p.default_branch;
     settings.clone_dir = p.clone_dir;
+    settings.remotes = hosts(&p.remotes);
     settings.auto_fetch = p.auto_fetch;
     settings.diff_font_size = p.diff_font_size;
     settings.show_whitespace = p.show_whitespace;
@@ -130,6 +147,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("slice").join(FILE);
         (dir, path)
+    }
+
+    #[test]
+    fn remotes_round_trip_and_a_bad_one_is_dropped_alone() {
+        let (_dir, path) = file();
+        let mut st = crate::mock::settings();
+        st.remotes = vec![Host::parse("devbox").unwrap(), Host::parse("me@studio").unwrap()];
+        save_to(&path, &st).unwrap();
+        assert_eq!(load_from(&path).remotes, ["devbox", "me@studio"]);
+        fs::write(&path, r#"{"clone_dir":"/srv","remotes":["-oX=y","devbox","a b","devbox"]}"#).unwrap();
+        let prefs = load_from(&path);
+        assert_eq!((prefs.clone_dir.as_str(), prefs.remotes), ("/srv", vec!["devbox".to_owned()]));
     }
 
     #[test]

@@ -33,6 +33,15 @@ enum StartupOpen {
     Last(Location),
 }
 
+/// The repository Slice reopens as it starts.
+struct Launch {
+    since: f64,
+    slow: bool,
+}
+
+/// How long a launch stays blank before it says what it is waiting for.
+const SLOW_LAUNCH: f64 = 0.4;
+
 #[derive(Default)]
 pub struct Workspace {
     pub target: Option<Target>,
@@ -50,6 +59,7 @@ pub struct Workspace {
     drafts: HashMap<Location, Drafts>,
     patch: Option<(String, Result<()>)>,
     startup: Option<StartupOpen>,
+    launch: Option<Launch>,
     /// True when an unreadable or corrupt `repositories.json` could not be moved aside to `.bad`.
     repos_blocked: bool,
     /// Slice's config folder, where each repository's wiki is saved. `None` (no home folder, and app tests that
@@ -199,6 +209,15 @@ impl Workspace {
         }
         self.opening = true;
         self.startup = Some(StartupOpen::Last(location));
+    }
+
+    /// Slice is starting straight into a repository, so Welcome must not show yet. `Some(true)`
+    /// once that takes long enough to say so.
+    pub fn launching(&self) -> Option<bool> {
+        match &self.launch {
+            Some(launch) => Some(launch.slow),
+            None => self.startup.is_some().then_some(false),
+        }
     }
 
     fn register(&mut self, repos: &mut Vec<Repo>, location: &Location) -> usize {
@@ -919,16 +938,24 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 start_open(s, tx, move || (load(location, known), None));
             }
         }
+        s.local.launch = s.local.job.is_some().then_some(Launch { since: now, slow: false });
         return true;
     }
     if let Some(job) = s.local.job.as_ref() {
         if !job.is_finished() {
             tx.wake_at(now + 0.03);
-            return false;
+            return match &mut s.local.launch {
+                Some(launch) if !launch.slow && now - launch.since >= SLOW_LAUNCH => {
+                    launch.slow = true;
+                    true
+                }
+                _ => false,
+            };
         }
         let reply = s.local.job.take().unwrap().join();
         s.local.progress = None;
         s.local.opening = false;
+        s.local.launch = None;
         let mut errors = Vec::new();
         match reply {
             Ok(Reply::Open(Ok((location, snapshot)), fetched)) => {

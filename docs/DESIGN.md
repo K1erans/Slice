@@ -145,6 +145,8 @@ The mock interactions below describe the demo workspace.
 - Workspace layout, review layout and file density persist in the Slice config directory in `layout`.
   Clone folder, default branch, diff font size, whitespace preference, automatic background fetch, diff layout (`Split` / `Unified`), sidebar visibility and discard confirmation persist in `settings.json`.
   The last opened repository persists in `last_repo.json` and reopens automatically on launch once onboarding is complete.
+  Welcome never shows on the way there: the window stays blank, then says "Opening repository…" after 0.4s.
+  <!-- 2026-12-27: "whenever I open the app it still brings me onto the onboarding even for a second" -->
   The scenes `layout-sidebar`, `layout-rail`, `layout-tabs` and `changes-compact`
   preview these options. The toolbar spans the list and detail only.
 - **Fit every page to the window from 960×600 up.** `app::view` mounts each page
@@ -190,9 +192,12 @@ Set meta words and counts in sans.
 
 Use Apricot for light themes and Blue Hour for dark themes. The in-app mark
 follows the active palette, including custom themes. On macOS the running Dock
-icon follows system appearance; Finder and the Dock after quit use the static
-`Slice.icns` bundle icon until a follow-up release ships an Icon Composer
-`Assets.car` (which the updater now accepts alongside `Slice.icns`). Linux
+icon follows system appearance. Finder, and the Dock once Slice quits, show the
+static `Slice.icns`, which is Blue Hour to match the stock theme. An
+`Assets.car` with both would not help: macOS's Default icon style shows the
+light art of a closed app even in Dark Mode.
+<!-- 2026-12-27: "the darkmode App icon keeps going to the light mode one" when Slice quits -->
+Linux
 windows update the window icon from the active Slice theme at launch and when
 switching themes. Some desktops use the launcher icon instead.
 

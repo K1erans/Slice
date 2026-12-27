@@ -19,6 +19,16 @@ use crate::ui;
 
 pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let m = colors();
+    if let Some(slow) = s.local.launching() {
+        return col()
+            .key("launch")
+            .w_full()
+            .h_full()
+            .center()
+            .fill(m.bg)
+            .window_drag()
+            .children(slow.then(|| waiting(k, "Opening repository…".into())));
+    }
     let body = if let Some(panel) = pending(s, k) {
         col()
             .w_full()

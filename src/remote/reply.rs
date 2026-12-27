@@ -6,6 +6,7 @@ use crate::state::{FileDiff, FileStat};
 use slice_core::Commit;
 use slice_core::context::RepoContext;
 use slice_core::exec::{CommandOutput, OUTPUT_CAP};
+use slice_core::find::{self, Listing};
 use slice_core::harness::HarnessStatus;
 use slice_core::inbox::Checkout;
 use slice_core::job::{JobError, JobOutput, Usage};
@@ -39,6 +40,7 @@ pub fn check(request: &Request, response: Response) -> Option<Response> {
         (Q::Checkout { .. }, A::Checkout(r)) => A::Checkout(valid(r, checkout)?),
         (Q::Push { .. }, A::Push(r)) => A::Push(valid(r, |_| true)?),
         (Q::Dirty { .. }, A::Dirty(r)) => A::Dirty(valid(r, |_| true)?),
+        (Q::Repositories, A::Repositories(r)) => A::Repositories(valid(r, listing)?),
         // The branch name is shown in a toast: one short line.
         (Q::CheckOutPr { .. }, A::CheckOutPr(r)) => A::CheckOutPr(valid(r, |b| {
             !b.is_empty() && b.len() <= 255 && !b.chars().any(char::is_control)
@@ -148,6 +150,16 @@ fn progress(line: &str) -> bool {
         c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || slice_core::job::invisible(c)
     };
     !line.trim().is_empty() && line.chars().count() <= 120 && !line.chars().any(hidden)
+}
+
+/// Within what `slice_core::find` gives: a bounded list of paths and branches Slice can show.
+fn listing(l: &Listing) -> bool {
+    l.repos.len() <= find::MOST
+        && l.repos.iter().all(|r| {
+            r.path.is_absolute()
+                && r.path.to_str().is_some_and(|p| plain(p, 4096))
+                && plain(&r.branch, 255)
+        })
 }
 
 /// Within the limits `slice_core::context` keeps, naming only files Slice asked about.

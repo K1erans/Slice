@@ -89,6 +89,9 @@ pub struct AddRepoUi {
     pub remote_path: TextEdit,
     /// The folder on the host that Clone and Create put the new repository in.
     pub remote_dir: TextEdit,
+    /// The repositories found on a host, for Open's list.
+    found: Option<remote::Finding>,
+    pub remote_filter: TextEdit,
     /// Submitted once: empty fields now say what they need.
     remote_checked: bool,
     pub busy: Option<Busy>,
@@ -140,7 +143,9 @@ pub fn open_tab(s: &mut State, tab: AddTab, from_welcome: bool, tx: &mut Tx) {
         return;
     }
     let clone_dir = s.settings.clone_dir.clone();
+    let host = remote::last_host(&s.local);
     *ui = AddRepoUi { open: true, tab, from_welcome, ..Default::default() };
+    ui.host = TextEdit::new(host);
     ui.location = TextEdit::new(&clone_dir);
     ui.readme = true;
     ui.gitignore = "None".into();
@@ -148,8 +153,13 @@ pub fn open_tab(s: &mut State, tab: AddTab, from_welcome: bool, tx: &mut Tx) {
     focus_tab(tab, tx);
 }
 
-/// Advance a demo clone.
+/// Collect a host's repositories and advance a demo clone.
 pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let found = remote::poll(&mut s.add_repo_ui, now, tx);
+    advance(s, now, tx) || found
+}
+
+fn advance(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let Some(b) = s.add_repo_ui.busy.as_mut() else { return false };
     if b.hold {
         return false;
@@ -284,6 +294,7 @@ fn close(s: &mut State) {
     }
     // Closing while a clone runs cancels it.
     s.add_repo_ui.busy = None;
+    s.add_repo_ui.found = None;
     s.add_repo_ui.open = false;
     s.add_repo_ui.gitignore_open = false;
     s.add_repo_ui.license_open = false;
@@ -866,6 +877,26 @@ pub fn scene_local(s: &mut State) {
 
 pub fn scene_remote(s: &mut State) {
     scene_open(s, AddTab::Remote);
+}
+
+pub fn scene_remote_finding(s: &mut State) {
+    scene_remote(s);
+    remote::scene_finding(s);
+}
+
+pub fn scene_remote_found(s: &mut State) {
+    scene_remote(s);
+    remote::scene_found(s);
+}
+
+pub fn scene_remote_none(s: &mut State) {
+    scene_remote(s);
+    remote::scene_none(s);
+}
+
+pub fn scene_remote_failed(s: &mut State) {
+    scene_remote(s);
+    remote::scene_failed(s);
 }
 
 pub fn scene_local_error(s: &mut State) {

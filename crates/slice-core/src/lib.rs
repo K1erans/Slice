@@ -5,6 +5,7 @@ pub mod api_bot;
 mod command;
 pub mod context;
 pub mod exec;
+pub mod find;
 pub mod fingerprint;
 #[cfg(any(test, feature = "fixture"))]
 pub mod fixture;

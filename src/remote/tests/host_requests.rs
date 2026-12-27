@@ -407,6 +407,24 @@ fn replies_to_the_new_requests_beyond_their_limits_end_the_connection() {
         command(),
         Response::RunCommand(Ok(output("é".repeat(OUTPUT_CAP + 1)))),
     );
+    let repos = |path: &str, branch: &str, n: usize| {
+        let found = slice_core::find::Found {
+            path: path.into(),
+            branch: branch.into(),
+        };
+        Response::Repositories(Ok(slice_core::find::Listing {
+            repos: vec![found; n],
+            partial: false,
+        }))
+    };
+    for (name, reply) in [
+        ("fake-repos-relative", repos("code/app", "main", 1)),
+        ("fake-repos-lines", repos("/srv/a\nb", "main", 1)),
+        ("fake-repos-branch", repos("/srv/app", &"b".repeat(256), 1)),
+        ("fake-repos-many", repos("/srv/app", "main", slice_core::find::MOST + 1)),
+    ] {
+        reply_ends_the_connection(name, Request::Repositories, reply);
+    }
     // Answers to another request.
     reply_ends_the_connection(
         "fake-turn-closed",
@@ -443,6 +461,14 @@ fn replies_to_the_new_requests_beyond_their_limits_end_the_connection() {
     assert!(matches!(
         ok("fake-session-good", session(), Response::Session(Ok(Some(id.into())))),
         Response::Session(Ok(Some(got))) if got == id
+    ));
+    assert!(matches!(
+        ok(
+            "fake-repos-full",
+            Request::Repositories,
+            repos("/srv/app", "", slice_core::find::MOST)
+        ),
+        Response::Repositories(Ok(l)) if l.repos.len() == slice_core::find::MOST
     ));
     assert!(matches!(
         ok("fake-commits-full", commits(), Response::Commits(Ok(vec![commit; 100]))),

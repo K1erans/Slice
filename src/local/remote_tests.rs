@@ -66,6 +66,40 @@ fn open_through_dialog(host: &str, transport: Transport, repo: &Repo) -> Runtime
     rt
 }
 
+#[test]
+fn a_host_lists_its_repositories_and_one_opens_from_the_list() {
+    let ssh = FakeSsh::new();
+    let host = "fake-find";
+    Client::register(
+        &Host::parse(host).unwrap(),
+        ssh.transport(servers(server_binary())),
+    );
+    let folder = fs::canonicalize(ssh.home()).unwrap().join("code/app");
+    fs::create_dir_all(folder.parent().unwrap()).unwrap();
+    let source = repo();
+    source.git(&["clone", "-q", ".", folder.to_str().unwrap()]);
+
+    let mut rt = App::new(crate::spec()).headless_runtime((1360., 820.), Env::new(true, 1.0));
+    settle(&mut rt);
+    click(&mut rt, "sidebar/repo");
+    click(&mut rt, "add-repo/from-picker");
+    click(&mut rt, "segments/#0/segment2");
+    rt.state.add_repo_ui.host = rune::TextEdit::new(host);
+    rt.frame(0.05);
+    rt.click("add-repo/submit");
+    let path = folder.to_str().unwrap();
+    shows_within(&mut rt, |t| t == path, "the host's repository is listed");
+    rt.click("add-repo/remote-found/0");
+    rt.frame(0.05);
+    click(&mut rt, "add-repo/submit");
+    let location = Location::Remote {
+        host: Host::parse(host).unwrap(),
+        path: folder,
+    };
+    assert_eq!(rt.state.local.location(), Some(&location));
+    assert!(!rt.state.add_repo_ui.open);
+}
+
 fn dispatch_ok(rt: &mut Runtime<State>, action: Action) {
     rt.update(|s, tx| dispatch(s, action, tx));
     settle(rt);

@@ -18,7 +18,7 @@ use crate::wiki::revise::{self, ReviseRequest, Revised};
 use crate::wiki::write::{self, PageRequest, WrittenPage};
 use crate::worktree::Open;
 use crate::{
-    Action, Commit, FileDiff, FileStat, Result, Snapshot, Target, context, read, worktree,
+    Action, Commit, FileDiff, FileStat, Result, Snapshot, Target, context, find, read, worktree,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Bumped whenever a request or reply changes shape.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 /// Written by the Slice server on stdout before its first frame, after a newline (see
 /// [`announce`]). The client discards whatever comes before it, up to [`MARKER_WITHIN`] bytes,
@@ -89,6 +89,8 @@ pub enum Request {
     Dirty {
         path: PathBuf,
     },
+    /// The repositories in the home folder of the machine that answers.
+    Repositories,
     /// Switches the checkout at `path` to the pull request's branch.
     CheckOutPr {
         path: PathBuf,
@@ -211,6 +213,7 @@ pub enum Response {
     Checkout(Result<Checkout>),
     Push(Result<()>),
     Dirty(Result<usize>),
+    Repositories(Result<find::Listing>),
     /// The local branch now checked out.
     CheckOutPr(Result<String>),
     Harness(Result<HarnessStatus>),
@@ -644,6 +647,7 @@ pub fn answer(request: Request) -> Response {
         Request::Checkout { path } => Response::Checkout(inbox::read(&path)),
         Request::Push { expected } => Response::Push(inbox::push(&expected)),
         Request::Dirty { path } => Response::Dirty(inbox::dirty(&path)),
+        Request::Repositories => Response::Repositories(find::repositories()),
         Request::CheckOutPr { path, head } => {
             Response::CheckOutPr(inbox::check_out_pr(&path, &head))
         }

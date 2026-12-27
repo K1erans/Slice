@@ -254,6 +254,10 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("add-repo-cloning", views::add_repo::scene_cloning),
     ("add-repo-local", views::add_repo::scene_local),
     ("add-repo-remote", views::add_repo::scene_remote),
+    ("add-repo-remote-finding", views::add_repo::scene_remote_finding),
+    ("add-repo-remote-found", views::add_repo::scene_remote_found),
+    ("add-repo-remote-none", views::add_repo::scene_remote_none),
+    ("add-repo-remote-failed", views::add_repo::scene_remote_failed),
     // --- AutoWiki (views/autowiki.rs) ---
     ("autowiki", |s| s.route = Route::AutoWiki),
     ("autowiki-edit", views::autowiki::scene_edit),

@@ -26,9 +26,11 @@ The host must run Linux on x86_64 or arm64 (aarch64), or macOS on Apple silicon,
 4. In Slice, open the repository picker, choose **Add repository…** and select the **Open remote** tab. On the welcome screen, choose **Open a remote repository** instead.
 5. Enter the host as your SSH configuration names it, for example `devbox`.
 6. Choose what to do on the host:
-	- **Open**: enter the absolute path of the checkout on the host, for example `/home/me/project`.
+	- **Open**: choose **Find repositories**, then pick one from the list. For a repository that isn't listed, enter the absolute path of the checkout on the host instead, for example `/home/me/project`.
 	- **Clone**: enter the repository URL and the folder on the host to clone into. The host clones with its own Git credentials.
 	- **Create**: enter the name, the location on the host and the optional README, ignore template and licence. The first branch uses the default branch from Settings.
+
+**Find repositories** looks in your home folder on the host, up to five folders deep, and lists the most recently used first. It reads only folder names, each repository's current branch and when it was last used. It leaves out hidden folders, `node_modules`, `target`, `vendor`, linked worktrees and submodules, and doesn't follow links. It stops after 8 seconds or 500 repositories and says when there may be more. Slice fills in the last host you added a repository from.
 
 Paths on the host must be absolute. Slice doesn't expand `~` on the host.
 

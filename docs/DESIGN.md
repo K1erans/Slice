@@ -46,7 +46,9 @@ it leaves the files staged. Recent local paths appear in the picker on restart.
 To work in a checkout on another computer, choose **Open a remote repository**
 and enter a host from your SSH configuration. Below **Host**, the **Open
 remote** tab offers **Open · Clone · Create** as a segmented control. **Open**
-takes the checkout's absolute path on the host. **Clone** takes a repository URL
+lists the repositories in the host's home folder: with the path empty the button
+reads **Find repositories**, and picking a row fills the path. A typed absolute
+path opens any other checkout. **Clone** takes a repository URL
 and a folder on the host. **Create** mirrors the local Create tab with a
 location on the host. See [Remote repositories](REMOTE.md).
 Set `SLICE_OPEN_REPO` to start in a particular checkout.

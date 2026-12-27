@@ -26,6 +26,12 @@ Builds from before notarized releases update themselves once more through GitHub
 
 Settings stay in `~/.config/slice`.
 
+## Crash logs
+
+When something in Slice crashes, it saves a log in `~/Library/Logs/Slice` with the build, the error and where in the code it happened. Open the folder from **Settings → Updates → Crash logs**. Slice keeps the newest 20 and never sends them anywhere. A log can hold a file name or a line of text from your repository, so read it before you share it.
+
+If Slice closed and left no log, look for a report that starts with `slice` in Console → Crash Reports. macOS writes those itself.
+
 ## Recover a previous build
 
 Slice verifies the installation after replacing the app and restores the previous bundle if validation fails. A successful update keeps the previous version next to the app as `.Slice-previous.app`.

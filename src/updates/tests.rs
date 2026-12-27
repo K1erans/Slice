@@ -25,6 +25,7 @@ fn updates_setting_persists_and_prevents_automatic_checks() {
     rt.click("settings/tab/updates");
     rt.frame(0.1);
     assert!(rt.find("updates/check").is_some());
+    assert!(rt.find("updates/logs/open").is_some());
     rt.click("updates/auto");
     rt.frame(0.1);
     assert!(!fixture(dir.path()).auto);

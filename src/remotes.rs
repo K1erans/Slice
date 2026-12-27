@@ -160,3 +160,149 @@ pub fn stage(s: &mut State, host: &Host, answer: Option<Result<Listing, String>>
     });
     s.remotes.looks.insert(host.clone(), Look { answer, running });
 }
+
+#[cfg(test)]
+mod tests {
+    use rune::{App, Env, Runtime};
+    use slice_core::find::Found;
+
+    use super::*;
+    use crate::state::*;
+    use crate::views::add_repo::{self, AddTab};
+
+    fn host(name: &str) -> Host {
+        Host::parse(name).unwrap()
+    }
+
+    /// What must hold on screen and in state after any step.
+    fn holds(rt: &Runtime<State>, trail: &[String]) {
+        let s = &rt.state;
+        let shows = |key: &str| rt.find(key).is_some();
+        let hosts = all(s);
+        for (i, h) in hosts.iter().enumerate() {
+            assert!(!hosts[..i].contains(h), "{h:?} twice: {trail:?}");
+        }
+        for l in s.local.paths.values() {
+            if let Location::Remote { host, .. } = l {
+                assert!(hosts.contains(host), "a used remote is gone: {trail:?}");
+            }
+        }
+        let ui = &s.add_repo_ui;
+        if !ui.open || ui.tab != AddTab::Remote || s.local.opening {
+            return;
+        }
+        // One of the two always shows, so there is always a way on.
+        let (form, list) = (shows("add-repo/host"), shows("add-repo/remote-modes"));
+        assert!(form != list, "form {form}, list {list}: {trail:?}");
+        if hosts.is_empty() {
+            assert!(form, "no remote but no form: {trail:?}");
+        }
+        if let Some(h) = ui.host.as_ref().filter(|_| list) {
+            assert!(hosts.contains(h), "{h:?} isn't a remote: {trail:?}");
+            // Every path on screen is the chosen remote's own.
+            for name in ["devbox", "studio", "me@lab"] {
+                let own = format!("/srv/{name}/");
+                let foreign = h.as_str() != name
+                    && rt.elements().iter().any(|e| {
+                        !e.exiting && e.label.as_deref().is_some_and(|l| l.starts_with(&own))
+                    });
+                assert!(!foreign, "{name}'s repositories under {h:?}: {trail:?}");
+            }
+        }
+    }
+
+    /// Random use of the dialog and Settings → Remotes, with looks that end in any order.
+    fn walk(seed: u64) {
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut pick = |n: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % n as u64) as usize
+        };
+        let names = ["devbox", "studio", "me@lab"];
+        let mut rt = App::new(crate::spec()).headless_runtime((1200.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.05);
+        let mut trail = vec![format!("seed {seed}")];
+        for _ in 0..60 {
+            let (kind, name) = (pick(14), names[pick(3)]);
+            trail.push(format!("{kind} {name}"));
+            let click = |rt: &mut Runtime<State>, key: &str| {
+                if rt.find(key).is_some() {
+                    rt.click(key);
+                }
+            };
+            match kind {
+                0 => rt.update(|s, tx| add_repo::open_tab(s, AddTab::Remote, false, tx)),
+                1 => click(&mut rt, "add-repo/cancel"),
+                2 | 3 => {
+                    let typed = ["devbox", " studio ", "me@lab", "-oX", "a b", ""][pick(6)];
+                    rt.update(|s, _| s.remotes.new = TextEdit::new(typed));
+                    rt.frame(0.02);
+                    click(&mut rt, if kind == 2 { "add-repo/submit" } else { "settings/remotes/add" });
+                }
+                4 => {
+                    if rt.state.add_repo_ui.open {
+                        click(&mut rt, "add-repo/remote-host-trigger");
+                        rt.frame(0.02);
+                        let id = if pick(3) == 0 { "add remote" } else { name };
+                        click(&mut rt, &format!("add-repo/remote-host-option-{id}"));
+                    }
+                }
+                5 | 6 | 7 => {
+                    let answer = match pick(4) {
+                        0 => Some(Err("No route.".to_owned())),
+                        1 => Some(Ok(Listing::default())),
+                        2 => None,
+                        _ => Some(Ok(Listing {
+                            repos: (0..pick(4))
+                                .map(|i| Found {
+                                    path: format!("/srv/{name}/r{i}").into(),
+                                    branch: "main".into(),
+                                })
+                                .collect(),
+                            partial: pick(2) == 0,
+                        })),
+                    };
+                    // A look ends only for a remote Slice still has.
+                    if all(&rt.state).contains(&host(name)) {
+                        rt.update(|s, _| stage(s, &host(name), answer));
+                    }
+                }
+                8 => click(&mut rt, &format!("add-repo/remote-found/{}", pick(3))),
+                9 => {
+                    let typed = ["r1", "/srv/other", "zzz", ""][pick(4)];
+                    rt.update(|s, _| s.add_repo_ui.remote_path = TextEdit::new(typed));
+                }
+                10 => rt.update(|s, _| crate::views::settings::open(s, SettingsTab::Remotes)),
+                11 => {
+                    // Settings sits behind the dialog, which takes the pointer while open.
+                    if !rt.state.add_repo_ui.open {
+                        let key = ["remove", "open", "check"][pick(3)];
+                        click(&mut rt, &format!("settings/remotes/{}/{key}", pick(3)));
+                    }
+                }
+                12 => click(&mut rt, &format!("add-repo/remote-modes/segment{}", pick(3))),
+                _ => {
+                    // A repository opened on a remote some other way.
+                    let at = 100 + names.iter().position(|n| *n == name).unwrap();
+                    let path = format!("/srv/{name}/r0").into();
+                    let used = Location::Remote { host: host(name), path };
+                    rt.update(|s, _| {
+                        s.local.paths.insert(at, used);
+                    });
+                }
+            }
+            rt.frame(0.05);
+            rt.frame(0.05);
+            holds(&rt, &trail);
+        }
+    }
+
+    #[test]
+    fn random_use_never_loses_a_remote_or_mixes_up_their_repositories() {
+        for seed in 1..=std::env::var("SLICE_WALKS").map_or(20, |n| n.parse().unwrap()) {
+            walk(seed);
+        }
+    }
+}

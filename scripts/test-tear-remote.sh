@@ -11,7 +11,7 @@ fi
 
 # test name, then the binary that serves it
 models=(
-    rp-wire:rp-wire rp-parity:rp-parity rp-prepare:rp-prepare rp-push:rp-push
+    rp-wire:rp-wire rp-parity:rp-parity rp-prepare:rp-prepare rp-push:rp-push rp-find:rp-find
     rp-install:rp-install rp-conn:rp-conn rp-reply:rp-reply rp-choice:rp-choice
     rp-harness:rp-harness rp-signin:rp-signin rp-setup:rp-setup rp-ssh:rp-ssh rp-ssh-hosts:rp-ssh
 )

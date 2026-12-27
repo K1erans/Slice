@@ -18,6 +18,7 @@ The runner builds the fixture `slice-server` and every model, starts the `rp-ssh
 | `rp-wire` | Framing, request ids, Cancel and EOF against the real `slice-server --stdio` |
 | `rp-parity` | The same actions on a local and a served repository must give the same answers |
 | `rp-prepare`, `rp-push` | Clone, Create, pull request checkout and push on the host |
+| `rp-find` | The repositories listed for random home folders: odd names, broken `.git`, links, locked folders, changes during a look |
 | `rp-harness`, `rp-signin` | Harness status and sign-in with fake CLIs |
 | `rp-install` | The install and run scripts under a temp `HOME` |
 | `rp-conn`, `rp-reply` | The client's connection and reply checks against scripted servers |

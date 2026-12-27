@@ -140,7 +140,8 @@ The mock interactions below describe the demo workspace.
 <!-- 2026-12-14: "remove this I dont like this bar … by making the logos and text smaller" -->
 - Ctrl+\ temporarily hides or shows navigation. The palette button opens Appearance.
 - Workspace layout, review layout and file density persist in the Slice config directory in `layout`.
-  Clone folder, default branch, diff font size, whitespace preference and automatic background fetch persist in `settings.json`.
+  Clone folder, default branch, diff font size, whitespace preference, automatic background fetch, diff layout (`Split` / `Unified`), sidebar visibility and discard confirmation persist in `settings.json`.
+  The last opened repository persists in `last_repo.json` and reopens automatically on launch once onboarding is complete.
   The scenes `layout-sidebar`, `layout-rail`, `layout-tabs` and `changes-compact`
   preview these options. The toolbar spans the list and detail only.
 - **Fit every page to the window from 960×600 up.** `app::view` mounts each page
@@ -186,9 +187,11 @@ Set meta words and counts in sans.
 
 Use Apricot for light themes and Blue Hour for dark themes. The in-app mark
 follows the active palette, including custom themes. On macOS the running Dock
-icon follows system appearance. Finder uses the static Apricot bundle icon.
-Linux windows request the saved theme's icon at launch. Some desktops use the
-launcher icon instead.
+icon follows system appearance; Finder and the Dock after quit use the static
+`Slice.icns` bundle icon until a follow-up release ships an Icon Composer
+`Assets.car` (which the updater now accepts alongside `Slice.icns`). Linux
+windows update the window icon from the active Slice theme at launch and when
+switching themes. Some desktops use the launcher icon instead.
 
 `assets/icons/slice.svg` contains both designs and selects one with
 `prefers-color-scheme`. To refresh the PNGs for Rune and macOS packaging, run

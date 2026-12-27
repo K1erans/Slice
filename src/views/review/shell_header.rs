@@ -399,7 +399,7 @@ fn diff_toggle(s: &State, k: &Kit) -> El {
         if i == 0 && super::frame::is_compact(s) {
             return;
         }
-        s.diff_mode = if i == 0 { DiffMode::Split } else { DiffMode::Unified };
+        s.set_diff_mode(if i == 0 { DiffMode::Split } else { DiffMode::Unified });
     })
     .build(k)
     .key("review/diff-mode")

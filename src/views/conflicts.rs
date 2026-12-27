@@ -300,7 +300,7 @@ fn file_header(s: &State, merge: &MergeInProgress, fi: usize, f: &ConflictFile, 
         .icons(&[Some(&icons::COLUMNS_2), Some(&icons::ROWS_2)])
         .fit()
         .on_pick(|s: &mut State, i: usize, _tx: &mut Tx| {
-            s.diff_mode = if i == 0 { DiffMode::Split } else { DiffMode::Unified };
+            s.set_diff_mode(if i == 0 { DiffMode::Split } else { DiffMode::Unified });
         })
         .build(k)
         .key("conflicts/layout");

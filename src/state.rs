@@ -366,10 +366,6 @@ impl Settings {
         crate::theme::store::save_layout(self.layout, self.compact_files, self.review_layout);
     }
 
-    pub fn save_prefs(&self) {
-        crate::prefs::save(self);
-    }
-
     /// The chosen theme, or the stock one when it no longer exists.
     pub fn theme(&self) -> &crate::theme::Theme {
         self.custom_themes
@@ -525,9 +521,28 @@ impl State {
         self.local.target.is_some()
     }
 
+    pub fn save_prefs(&self) {
+        crate::prefs::save(self);
+    }
+
+    pub fn set_diff_mode(&mut self, mode: DiffMode) {
+        if self.diff_mode != mode {
+            self.diff_mode = mode;
+            self.save_prefs();
+        }
+    }
+
+    pub fn toggle_diff_mode(&mut self) {
+        let next = match self.diff_mode {
+            DiffMode::Unified => DiffMode::Split,
+            DiffMode::Split => DiffMode::Unified,
+        };
+        self.set_diff_mode(next);
+    }
+
     pub fn new() -> Self {
         let mut repos = crate::mock::repos();
-        Self {
+        let mut state = Self {
             local: crate::local::Workspace::init(&mut repos),
             route: Route::Changes,
             sidebar_visible: true,
@@ -562,7 +577,6 @@ impl State {
                 if let Some(id) = crate::theme::store::load_active() {
                     st.theme_id = id;
                 }
-                crate::prefs::apply(&mut st);
                 st
             },
             connectors: crate::connectors::Connectors::load(),
@@ -584,7 +598,9 @@ impl State {
             settings_ui: Default::default(),
             add_repo_ui: Default::default(),
             diff_ui: Default::default(),
-        }
+        };
+        crate::prefs::apply(&mut state);
+        state
     }
 
     pub fn repo(&self) -> &Repo {

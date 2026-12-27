@@ -430,8 +430,10 @@ impl<'a> Draft<'a> {
                 continue;
             }
             if self.has_marker(lead) {
-                let end = text.rfind(':').unwrap_or(0);
-                self.now[lead] = Some(format!("{}.{}", &text[..end], &text[end + 1..]));
+                if !self.stays(lead) {
+                    let end = text.rfind(':').unwrap_or(0);
+                    self.now[lead] = Some(format!("{}.{}", &text[..end], &text[end + 1..]));
+                }
             } else {
                 self.drop(lead, cause);
             }

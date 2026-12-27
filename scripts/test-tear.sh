@@ -9,11 +9,11 @@ if ! command -v tear >/dev/null; then
     exit 3
 fi
 
-models=(frames history patches stale stash)
+models=(frames history patches stale stash conflicts worktree wiki_edit rules_decide bot_score)
 case "${1:-all}" in
     all) ;;
-    frames|history|patches|stale|stash) models=("$1") ;;
-    *) echo "Usage: $0 [all|frames|history|patches|stale|stash] [Tear options...]" >&2; exit 3 ;;
+    frames|history|patches|stale|stash|conflicts|worktree|wiki_edit|rules_decide|bot_score) models=("$1") ;;
+    *) echo "Usage: $0 [all|frames|history|patches|stale|stash|conflicts|worktree|wiki_edit|rules_decide|bot_score] [Tear options...]" >&2; exit 3 ;;
 esac
 if (( $# )); then shift; fi
 if (( $# == 0 )); then set -- --seed 1 --runs 12; fi
@@ -22,7 +22,8 @@ cargo build --locked --manifest-path crates/slice-core/tests/tear/Cargo.toml \
     --target-dir "$dir/build" --bins
 status=0
 for model in "${models[@]}"; do
-    tear test --host "$dir/build/debug/$model" --test "$model" "$@" || {
+    test_id="${model//_/-}"
+    tear test --host "$dir/build/debug/$model" --test "$test_id" "$@" || {
         code=$?
         if (( code > status )); then status=$code; fi
     }

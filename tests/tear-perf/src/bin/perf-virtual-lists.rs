@@ -215,7 +215,7 @@ fn row_visible(rt: &Runtime<State>, key: &str) -> bool {
 
 fn set_input_text(rt: &mut Runtime<State>, input_key: &str, value: &str) -> f64 {
     rt.click(input_key);
-    time_frame(rt, 1.0 / 60.0);
+    let (_, click_ms) = time_frame(rt, 1.0 / 60.0);
     let select_all = Mods { cmd: true, ctrl: true, ..Mods::default() };
     rt.key(KeyEvent { key: Key::Command('a'), mods: select_all });
     rt.key(KeyEvent { key: Key::Backspace, mods: Mods::default() });
@@ -223,7 +223,7 @@ fn set_input_text(rt: &mut Runtime<State>, input_key: &str, value: &str) -> f64 
         rt.key(KeyEvent { key: Key::Text(value.into()), mods: Mods::default() });
     }
     let (_, _, max_ms, _) = settle_timed(rt, 6);
-    max_ms
+    click_ms.max(max_ms)
 }
 
 fn visible_history_indices(s: &State) -> Vec<usize> {
@@ -294,6 +294,7 @@ fn nav_target(pos: usize, len: usize, key: Key) -> usize {
 struct StepOutcome {
     op_name: &'static str,
     elapsed_ms: f64,
+    frame_ms: f64,
     settle_frames: Option<usize>,
     total_elements: usize,
     mounted_history_rows: usize,
@@ -357,7 +358,8 @@ impl Host for PerfVirtualLists {
             let mut nav_check: Option<(String, Option<String>, bool)> = None;
             let mut close_check: Option<(String, Option<String>, bool, bool)> = None;
 
-            let (op_name, elapsed_ms) = match step {
+            let action_t0 = std::time::Instant::now();
+            let (op_name, frame_ms) = match step {
                 Step::ShowHistoryList => {
                     rt.update(|s, tx| {
                         tx.instant();
@@ -431,7 +433,14 @@ impl Host for PerfVirtualLists {
                         let expected_key =
                             format!("history/commit/{}", rt.state.commits[vis[expected_pos]].sha);
 
-                        rt.key(KeyEvent { key, mods: Mods::default() });
+                        // Planted fault: degrade `End` into `PageDown` so the app stops partway
+                        // down the mounted window instead of reaching the true last row.
+                        let sent_key = if planted_stale_nav && key == Key::End {
+                            Key::PageDown
+                        } else {
+                            key
+                        };
+                        rt.key(KeyEvent { key: sent_key, mods: Mods::default() });
                         let (_, _, max_ms, _) = settle_timed(rt, 10);
                         ms = max_ms;
                         let actual = focused_key(rt);
@@ -533,10 +542,14 @@ impl Host for PerfVirtualLists {
                         && let Some(c) = rt.state.commits.iter().find(|c| c.sha == sha)
                         && c.files.len() > 1
                     {
-                        let file_keys: Vec<String> = c
+                        let file_ids: Vec<String> = c
                             .files
                             .iter()
-                            .map(|f| format!("history/files/{}:{}", c.sha, f.path))
+                            .map(|f| format!("{}:{}", c.sha, f.path))
+                            .collect();
+                        let file_keys: Vec<String> = file_ids
+                            .iter()
+                            .map(|id| format!("history/files/{id}"))
                             .collect();
                         let cur_pos = focused_key(rt)
                             .and_then(|fk| file_keys.iter().position(|k| k == &fk));
@@ -548,12 +561,23 @@ impl Host for PerfVirtualLists {
                             }
                         };
                         let expected_pos = nav_target(start_pos, file_keys.len(), key.clone());
+                        let expected_id = file_ids[expected_pos].clone();
                         let expected_key = file_keys[expected_pos].clone();
+                        let expected_diff_key = format!("history/file/{expected_id}");
+                        // Collapse the target file beforehand so navigation must expand it as well
+                        // as scroll the separate diff pane to its header.
+                        let collapse_id = expected_id.clone();
+                        rt.update(move |s, _| {
+                            s.history_ui.collapsed.insert(collapse_id);
+                        });
+                        time_frame(rt, 1.0 / 60.0);
                         rt.key(KeyEvent { key, mods: Mods::default() });
                         let (_, _, max_ms, _) = settle_timed(rt, 10);
                         ms = max_ms;
                         let actual = focused_key(rt);
-                        let vis_ok = row_visible(rt, &expected_key);
+                        let expanded_ok = !rt.state.history_ui.collapsed.contains(&expected_id);
+                        let diff_vis_ok = row_visible(rt, &expected_diff_key);
+                        let vis_ok = row_visible(rt, &expected_key) && expanded_ok && diff_vis_ok;
                         nav_check = Some((expected_key, actual, vis_ok));
                     }
                     ("history-file-key-nav", ms)
@@ -590,7 +614,12 @@ impl Host for PerfVirtualLists {
                         let expected_fi = vis[expected_pos];
                         let expected_key = format!("prs/path/{expected_fi}");
 
-                        rt.key(KeyEvent { key, mods: Mods::default() });
+                        let sent_key = if planted_stale_nav && key == Key::End {
+                            Key::PageDown
+                        } else {
+                            key
+                        };
+                        rt.key(KeyEvent { key: sent_key, mods: Mods::default() });
                         let (_, _, max_ms, _) = settle_timed(rt, 10);
                         ms = max_ms;
                         let actual = focused_key(rt);
@@ -678,7 +707,12 @@ impl Host for PerfVirtualLists {
                         let expected_bi = vis[expected_pos];
                         let expected_key = format!("branch/row/{expected_bi}");
 
-                        rt.key(KeyEvent { key, mods: Mods::default() });
+                        let sent_key = if planted_stale_nav && key == Key::End {
+                            Key::PageDown
+                        } else {
+                            key
+                        };
+                        rt.key(KeyEvent { key: sent_key, mods: Mods::default() });
                         let (_, _, max_ms, _) = settle_timed(rt, 10);
                         ms = max_ms;
                         let actual = focused_key(rt);
@@ -699,13 +733,7 @@ impl Host for PerfVirtualLists {
                     ("branch-filter-clear", ms)
                 }
             };
-
-            // Planted fault: simulate stale `on_key` / unvirtualized `End` failing to reach the true target.
-            if planted_stale_nav && matches!(step, Step::BranchKeyEnd | Step::HistoryKeyEnd | Step::PrFileKeyEnd) {
-                if let Some((exp, _, _)) = &mut nav_check {
-                    nav_check = Some((exp.clone(), Some("stale/offscreen/row".into()), false));
-                }
-            }
+            let elapsed_ms = action_t0.elapsed().as_secs_f64() * 1000.0;
 
             // Inspect mounted DOM elements and verify virtualization + filter freshness invariants.
             let els = rt.elements();
@@ -779,6 +807,7 @@ impl Host for PerfVirtualLists {
             StepOutcome {
                 op_name,
                 elapsed_ms,
+                frame_ms,
                 settle_frames,
                 total_elements,
                 mounted_history_rows,
@@ -798,11 +827,14 @@ impl Host for PerfVirtualLists {
         app.detail_has_files = out.detail_has_files;
         app.oracle = out.oracle;
 
-        // Invariant 1: Latency budget.
+        // Invariant 1: Complete-action wall-clock latency budget (including focus prep, inputs, and all frames).
         ensure(
             "response-under-budget",
             out.elapsed_ms < BUDGET_MS,
-            format!("{} took {:.1} ms (budget {:.1} ms)", out.op_name, out.elapsed_ms, BUDGET_MS),
+            format!(
+                "{} took {:.1} ms total (frame diag {:.1} ms, budget {:.1} ms)",
+                out.op_name, out.elapsed_ms, out.frame_ms, BUDGET_MS
+            ),
         )?;
 
         // Invariant 2: Strict virtualization bounds across all 4 lists.

@@ -194,11 +194,11 @@ fn move_selection(s: &mut State, delta: isize, tx: &mut Tx) {
 /// offscreen commits (including `Home`, `End`, and wrap-around `Up`/`Down`) and scrolls them
 /// into view before focusing.
 pub(super) fn on_row_key(s: &mut State, sha: &str, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || s.history_ui.open.is_some() {
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt {
         return false;
     }
     let vis = visible(s);
-    if vis.is_empty() {
+    if vis.is_empty() || open_index(s, &vis).is_some() {
         return false;
     }
     let pos = vis.iter().position(|&i| s.commits[i].sha == sha).unwrap_or(0);

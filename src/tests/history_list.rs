@@ -332,3 +332,32 @@ fn the_keyboard_reaches_every_row_of_a_long_list() {
         .unwrap();
     assert!(row.visible[3] > 0.0, "and it is in view");
 }
+
+#[test]
+fn keyboard_nav_works_when_stored_open_commit_is_filtered_out() {
+    let mut rt = list(120);
+    // Store an open commit that does not match the active filter: History shows the list,
+    // so End must still reach the last matching commit instead of being blocked by `open.is_some()`.
+    rt.update(|s, _| {
+        s.commits[0].summary = "Hidden revert entry".into();
+        s.history_ui.open = Some(s.commits[0].sha.clone());
+        s.history_ui.search = rune::TextEdit::new("Commit");
+    });
+    run(&mut rt, 0.2);
+
+    let first_match = key_of(&rt, 1);
+    let last_match = key_of(&rt, 119);
+    rt.update(|_, tx| {
+        tx.scroll_into_view(first_match.clone());
+        tx.focus_when_shown(first_match.clone(), false);
+    });
+    run(&mut rt, 0.15);
+    assert_eq!(focused(&rt).as_ref(), Some(&first_match));
+
+    press(&mut rt, Key::End);
+    assert_eq!(
+        focused(&rt).as_ref(),
+        Some(&last_match),
+        "End reaches the last matching row even while a filtered-out SHA stays in history_ui.open"
+    );
+}

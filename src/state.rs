@@ -369,10 +369,6 @@ impl Settings {
         crate::theme::store::save_layout(self.layout, self.compact_files, self.review_layout);
     }
 
-    pub fn save_prefs(&self) {
-        crate::prefs::save(self);
-    }
-
     /// The chosen theme, or the stock one when it no longer exists.
     pub fn theme(&self) -> &crate::theme::Theme {
         self.custom_themes
@@ -519,7 +515,8 @@ pub struct State {
     pub api_bot_ui: views::api_bot::ApiBotUi,
     pub conflicts_ui: views::conflicts::ConflictsUi,
     pub settings_ui: views::settings::SettingsUi,
-    pub add_repo_ui: views::add_repo::AddRepoUi,
+    /// Boxed, as `State` is moved by value and every copy takes stack.
+    pub add_repo_ui: Box<views::add_repo::AddRepoUi>,
     /// Expanded unchanged lines and gutter drags, for every diff (`views/diff.rs`).
     pub diff_ui: views::diff::DiffUi,
 }
@@ -529,9 +526,28 @@ impl State {
         self.local.target.is_some()
     }
 
+    pub fn save_prefs(&self) {
+        crate::prefs::save(self);
+    }
+
+    pub fn set_diff_mode(&mut self, mode: DiffMode) {
+        if self.diff_mode != mode {
+            self.diff_mode = mode;
+            self.save_prefs();
+        }
+    }
+
+    pub fn toggle_diff_mode(&mut self) {
+        let next = match self.diff_mode {
+            DiffMode::Unified => DiffMode::Split,
+            DiffMode::Split => DiffMode::Unified,
+        };
+        self.set_diff_mode(next);
+    }
+
     pub fn new() -> Self {
         let mut repos = crate::mock::repos();
-        Self {
+        let mut state = Self {
             local: crate::local::Workspace::init(&mut repos),
             route: Route::Changes,
             sidebar_visible: true,
@@ -567,7 +583,6 @@ impl State {
                 if let Some(id) = crate::theme::store::load_active() {
                     st.theme_id = id;
                 }
-                crate::prefs::apply(&mut st);
                 st
             },
             connectors: crate::connectors::Connectors::load(),
@@ -589,7 +604,9 @@ impl State {
             settings_ui: Default::default(),
             add_repo_ui: Default::default(),
             diff_ui: Default::default(),
-        }
+        };
+        crate::prefs::apply(&mut state);
+        state
     }
 
     pub fn repo(&self) -> &Repo {

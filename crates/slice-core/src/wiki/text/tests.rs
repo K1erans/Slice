@@ -316,3 +316,23 @@ fn a_huge_page_of_one_sign_is_read_quickly() {
         assert!(start.elapsed().as_secs() < 10, "{sign:?}");
     }
 }
+
+#[test]
+fn stays_protects_a_marked_lead_in_from_colon_tidying() {
+    let body = "These rules apply [^s1]:\n\n  - Child runs [^c1].\n";
+    let mut changes = std::collections::BTreeMap::new();
+    changes.insert(
+        1,
+        Change {
+            becomes: Becomes::Gone,
+            cite: Vec::new(),
+        },
+    );
+    let edited = edit_beside(body, &changes, &[true, false]);
+    assert_eq!(
+        edited.sentences[0].as_deref(),
+        Some("These rules apply [^s1]:")
+    );
+    assert_eq!(edited.sentences[1], None);
+    assert_eq!(edited.body, "These rules apply [^s1]:\n");
+}

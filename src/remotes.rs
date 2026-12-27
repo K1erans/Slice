@@ -92,7 +92,7 @@ pub fn add(s: &mut State, tx: &mut Tx) -> Option<Host> {
     }
     let host = Host::parse(s.remotes.new.text.trim()).ok()?;
     s.settings.remotes.push(host.clone());
-    s.settings.save_prefs();
+    s.save_prefs();
     clear_new(s);
     look(s, &host, tx);
     Some(host)
@@ -106,7 +106,7 @@ pub fn clear_new(s: &mut State) {
 /// Forgets `host`. Nothing changes on it.
 pub fn remove(s: &mut State, host: &Host) {
     s.settings.remotes.retain(|h| h != host);
-    s.settings.save_prefs();
+    s.save_prefs();
     s.remotes.looks.remove(host);
 }
 

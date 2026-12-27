@@ -151,7 +151,7 @@ pub fn open_tab(s: &mut State, tab: AddTab, from_welcome: bool, tx: &mut Tx) {
     let host = crate::remotes::first(s);
     crate::remotes::clear_new(s);
     let ui = &mut s.add_repo_ui;
-    *ui = AddRepoUi { open: true, tab, from_welcome, ..Default::default() };
+    **ui = AddRepoUi { open: true, tab, from_welcome, ..Default::default() };
     ui.host = host;
     ui.location = TextEdit::new(&clone_dir);
     ui.readme = true;

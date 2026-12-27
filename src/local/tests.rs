@@ -1175,3 +1175,84 @@ fn background_fetch_rejects_discard_after_external_binary_edit_and_syncs_refresh
         "fetch for origin must not be attributed to upstream"
     );
 }
+
+#[test]
+fn last_opened_repo_reopens_on_launch_and_clears_on_sign_out() {
+    let new_rt = || {
+        let mut rt = App::new(crate::spec()).headless_runtime((1440.0, 900.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    };
+    let config = tempfile::tempdir().unwrap();
+    let repo = fixture::Repo::new();
+    let canonical = repo.root.canonicalize().unwrap();
+
+    // Opening a real repository records it in `last_repo.json`.
+    let mut rt = new_rt();
+    rt.state.local.config = Some(config.path().to_path_buf());
+    rt.update(|s, tx| open(s, Open::Existing(repo.root.clone()), tx));
+    settle(&mut rt);
+    assert_eq!(rt.state.route, Route::Changes);
+    assert_eq!(
+        load_last_repo(&config.path().join(LAST_REPO_FILE)),
+        Some(Location::Local(canonical.clone()))
+    );
+
+    // On a subsequent launch (starting from Welcome), `queue_last_repo` reopens it straight
+    // into `Route::Changes` without stopping on Welcome.
+    let mut next = new_rt();
+    next.state.route = Route::Welcome;
+    next.state.local.config = Some(config.path().to_path_buf());
+    next.state.local.queue_last_repo();
+    assert!(next.state.local.opening);
+    settle(&mut next);
+    assert_eq!(next.state.route, Route::Changes);
+    assert_eq!(
+        next.state.local.location(),
+        Some(&Location::Local(canonical.clone()))
+    );
+
+    // An explicit `SLICE_OPEN_REPO` startup target takes precedence over `last_repo.json`.
+    let other = fixture::Repo::new();
+    let mut env_launch = new_rt();
+    env_launch.state.route = Route::Welcome;
+    env_launch.state.local.config = Some(config.path().to_path_buf());
+    env_launch.state.local.startup = Some(StartupOpen::Env(other.root.clone()));
+    env_launch.state.local.queue_last_repo();
+    settle(&mut env_launch);
+    assert_eq!(
+        env_launch.state.local.location(),
+        Some(&Location::Local(other.root.canonicalize().unwrap()))
+    );
+
+    // Signing out clears `last_repo.json`, so the next launch stays on Welcome.
+    clear_last_repo(&mut next.state.local);
+    assert!(!config.path().join(LAST_REPO_FILE).exists());
+    let mut signed_out = new_rt();
+    signed_out.state.route = Route::Welcome;
+    signed_out.state.local.config = Some(config.path().to_path_buf());
+    signed_out.state.local.queue_last_repo();
+    assert!(!signed_out.state.local.opening);
+    settle(&mut signed_out);
+    assert_eq!(signed_out.state.route, Route::Welcome);
+
+    // A missing directory or corrupt `last_repo.json` falls back cleanly to Welcome.
+    save_last_repo(
+        &config.path().join(LAST_REPO_FILE),
+        &Location::Local(config.path().join("deleted-repo")),
+    );
+    let mut missing = new_rt();
+    missing.state.route = Route::Welcome;
+    missing.state.local.config = Some(config.path().to_path_buf());
+    missing.state.local.queue_last_repo();
+    assert!(!missing.state.local.opening);
+    assert_eq!(missing.state.route, Route::Welcome);
+
+    fs::write(config.path().join(LAST_REPO_FILE), b"{broken").unwrap();
+    let mut corrupt = new_rt();
+    corrupt.state.route = Route::Welcome;
+    corrupt.state.local.config = Some(config.path().to_path_buf());
+    corrupt.state.local.queue_last_repo();
+    assert!(!corrupt.state.local.opening);
+    assert_eq!(corrupt.state.route, Route::Welcome);
+}

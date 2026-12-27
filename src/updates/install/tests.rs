@@ -2,8 +2,11 @@ use super::*;
 use std::os::unix::fs::symlink;
 use tempfile::tempdir;
 
-fn archive(base: &Path) -> PathBuf {
-    for (name, limit) in FILES {
+fn archive_with(base: &Path, include_assets: bool) -> PathBuf {
+    let files = REQUIRED_FILES
+        .into_iter()
+        .chain(OPTIONAL_FILES.into_iter().filter(|_| include_assets));
+    for (name, limit) in files {
         let path = base.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, name.as_bytes()).unwrap();
@@ -11,6 +14,10 @@ fn archive(base: &Path) -> PathBuf {
     }
     zip(base, "Slice.zip", "Slice.app");
     base.join("Slice.zip")
+}
+
+fn archive(base: &Path) -> PathBuf {
+    archive_with(base, true)
 }
 
 fn zip(base: &Path, zip: &str, path: &str) {
@@ -112,8 +119,38 @@ fn duplicates_and_traversal_are_invalid() {
         "",
         "Slice.zip\nother\n",
     ] {
-        assert!(members(names, &["Slice.zip"], &[]).is_err(), "{names:?}");
+        assert!(members(names, &["Slice.zip"], &[], &[]).is_err(), "{names:?}");
     }
+}
+
+#[test]
+fn assets_catalog_is_extracted_fingerprinted_and_legacy_four_file_bundles_still_work() {
+    let full_base = tempdir().unwrap();
+    let full_out = tempdir().unwrap();
+    extract(&archive_with(full_base.path(), true), full_out.path()).unwrap();
+    let full_app = full_out.path().join("Slice.app");
+    let assets = full_app.join("Contents/Resources/Assets.car");
+    assert_eq!(
+        fs::read(&assets).unwrap(),
+        b"Slice.app/Contents/Resources/Assets.car"
+    );
+    let full_hash = fingerprint(&full_app).unwrap();
+
+    let legacy_base = tempdir().unwrap();
+    let legacy_out = tempdir().unwrap();
+    extract(&archive_with(legacy_base.path(), false), legacy_out.path()).unwrap();
+    let legacy_app = legacy_out.path().join("Slice.app");
+    assert!(!legacy_app.join("Contents/Resources/Assets.car").exists());
+    let legacy_hash = fingerprint(&legacy_app).unwrap();
+    assert_ne!(full_hash, legacy_hash);
+
+    // Symlinked or extra files in Resources are still rejected.
+    fs::remove_file(&assets).unwrap();
+    symlink("/etc/passwd", &assets).unwrap();
+    assert!(fingerprint(&full_app).is_err());
+    fs::remove_file(&assets).unwrap();
+    fs::write(full_app.join("Contents/Resources/extra.png"), b"nope").unwrap();
+    assert!(fingerprint(&full_app).is_err());
 }
 
 #[test]

@@ -69,6 +69,9 @@ fn startup_spec() -> AppSpec<State> {
             }
             state.route = state::Route::Welcome;
             state.accounts = accounts::Accounts::restore();
+            if state.accounts.step == accounts::Step::Repository {
+                state.local.queue_last_repo();
+            }
             state
         },
         ..spec()

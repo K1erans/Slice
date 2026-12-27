@@ -98,6 +98,16 @@ fn a_host_lists_its_repositories_and_one_opens_from_the_list() {
     };
     assert_eq!(rt.state.local.location(), Some(&location));
     assert!(!rt.state.add_repo_ui.open);
+    // What Slice knows of its remotes outlives the switch, back to the demo too.
+    let known = |rt: &Runtime<State>| {
+        let host = Host::parse(host).unwrap();
+        let seen = crate::remotes::seen(&rt.state, &host).and_then(|l| l.answer.as_ref());
+        rt.state.settings.remotes == [host] && matches!(seen, Some(Ok(l)) if l.repos.len() == 1)
+    };
+    assert!(known(&rt));
+    rt.update(|s, tx| select(s, 0, tx));
+    settle(&mut rt);
+    assert!(!rt.state.is_local() && known(&rt));
 }
 
 fn dispatch_ok(rt: &mut Runtime<State>, action: Action) {

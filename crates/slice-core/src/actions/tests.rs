@@ -385,3 +385,47 @@ fn unlabeled_and_longer_conflict_markers_are_still_refused() {
         );
     }
 }
+
+#[test]
+fn conflict_resolution_temp_files_do_not_collide_for_shared_stems() {
+    let long_name = format!("a.{}", "x".repeat(243));
+    let r = Repo::new();
+    fs::write(r.root.join("a.txt"), "top\nbase\n").unwrap();
+    fs::write(r.root.join("a.md"), "top\nbase\n").unwrap();
+    fs::write(r.root.join(&long_name), "top\nbase\n").unwrap();
+    r.git(&["add", "a.txt", "a.md", &long_name]);
+    r.git(&["commit", "-m", "base"]);
+    r.git(&["switch", "-c", "topic"]);
+    fs::write(r.root.join("a.txt"), "top\ntheirs\n").unwrap();
+    fs::write(r.root.join("a.md"), "top\ntheirs\n").unwrap();
+    fs::write(r.root.join(&long_name), "top\ntheirs\n").unwrap();
+    r.git(&["commit", "-am", "theirs"]);
+    r.git(&["switch", "main"]);
+    fs::write(r.root.join("a.txt"), "top\nours\n").unwrap();
+    fs::write(r.root.join("a.md"), "top\nours\n").unwrap();
+    fs::write(r.root.join(&long_name), "top\nours\n").unwrap();
+    r.git(&["commit", "-am", "ours"]);
+    assert!(act(&r, Action::Merge("topic".into())).is_err());
+
+    // Leave a pre-existing stale `.tmp` file beside `a.txt` with the old `with_extension` name
+    // and resolve shared-stem and near-255-byte filenames; none may fail or leave temp files.
+    let old_temp = r
+        .root
+        .join(format!("a.slice-{}.tmp", std::process::id()));
+    fs::write(&old_temp, "unrelated").unwrap();
+    for name in ["a.txt", "a.md", long_name.as_str()] {
+        let mut cf = conflict(&r.root, name);
+        for h in &mut cf.hunks {
+            h.resolution = Some(crate::Resolution::Ours);
+        }
+        act(&r, Action::Resolve(cf)).unwrap();
+    }
+    assert_eq!(fs::read_to_string(&old_temp).unwrap(), "unrelated");
+    for entry in fs::read_dir(&r.root).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.starts_with(".slice-resolve-"),
+            "leftover temp file {name}"
+        );
+    }
+}

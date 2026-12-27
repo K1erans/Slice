@@ -36,7 +36,7 @@ codesign --force --sign "$identity" --keychain "$keychain" --options runtime --t
 codesign --verify --deep --strict --verbose=2 \
     "-R=anchor apple generic and identifier \"io.github.K1erans.Slice\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\"" \
     "$app"
-# The updater accepts only the bundle's four files, so the app inside carries no stapled ticket.
+# The updater accepts only the bundle's known files, so the app inside carries no stapled ticket.
 # Apple's ticket for the disk image covers it, and macOS can also look it up online.
 (cd release/dmg && /usr/bin/zip -q -r -X ../Slice.zip Slice.app)
 ln -s /Applications release/dmg/Applications

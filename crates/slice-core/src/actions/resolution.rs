@@ -7,6 +7,7 @@ use std::{
     fs,
     io::{ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 pub fn conflict(root: &Path, name: &str) -> ConflictFile {
@@ -191,9 +192,20 @@ pub(super) fn stage(root: &Path, file: &ConflictFile) -> Result<()> {
     Ok(())
 }
 
+fn temp_path(path: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(
+        ".slice-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    path.with_file_name(name)
+}
+
 // Never truncate the user's file in place or replace an intervening edit.
 fn replace(path: &Path, expected: &str, replacement: &str) -> Result<()> {
-    let temp = path.with_extension(format!("slice-{}.tmp", std::process::id()));
+    let temp = temp_path(path);
     let mut file = fs::File::create_new(&temp).map_err(|e| e.to_string())?;
     let mut write = || -> Result<()> {
         let permissions = fs::metadata(path).map_err(|e| e.to_string())?.permissions();
@@ -201,6 +213,7 @@ fn replace(path: &Path, expected: &str, replacement: &str) -> Result<()> {
             .map_err(|e| e.to_string())?;
         file.write_all(replacement.as_bytes())
             .map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
         if read_text(path)? != expected {
             return Err(CHANGED.into());
         }

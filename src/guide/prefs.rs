@@ -77,8 +77,10 @@ pub fn load() -> GuideSettings {
 
 /// Saves the persisted part of `g`. A failure leaves the settings working until Slice quits.
 pub fn save(g: &GuideSettings) {
-    if let Some(p) = path() {
-        let _ = save_to(&p, g);
+    if let Some(p) = path()
+        && let Err(e) = save_to(&p, g)
+    {
+        eprintln!("Could not save guided review settings to {}: {e}", p.display());
     }
 }
 

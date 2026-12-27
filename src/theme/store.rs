@@ -58,13 +58,16 @@ pub fn load_custom() -> Vec<Theme> {
     out
 }
 
-/// Writes `t` to its file.
+/// Writes `t` to its file atomically.
 pub fn save_custom(t: &Theme) {
     let Some(dir) = themes_dir() else { return };
-    if t.id.is_empty() || std::fs::create_dir_all(&dir).is_err() {
+    if t.id.is_empty() {
         return;
     }
-    let _ = std::fs::write(dir.join(format!("{}.theme", t.id)), to_text(t));
+    let path = dir.join(format!("{}.theme", t.id));
+    if let Err(e) = crate::private_file::write(&path, to_text(t).as_bytes()) {
+        eprintln!("Could not save custom theme to {}: {e}", path.display());
+    }
 }
 
 /// Removes custom theme `id`'s file.
@@ -80,11 +83,12 @@ pub fn load_active() -> Option<String> {
     Some(id.trim().to_owned()).filter(|id| !id.is_empty())
 }
 
-/// Remembers `id` as the chosen theme.
+/// Remembers `id` as the chosen theme, atomically.
 pub fn save_active(id: &str) {
     let Some(dir) = config_dir() else { return };
-    if std::fs::create_dir_all(&dir).is_ok() {
-        let _ = std::fs::write(dir.join("theme"), format!("{id}\n"));
+    let path = dir.join("theme");
+    if let Err(e) = crate::private_file::write(&path, format!("{id}\n").as_bytes()) {
+        eprintln!("Could not save theme preference to {}: {e}", path.display());
     }
 }
 
@@ -128,8 +132,11 @@ pub fn load_layout() -> (Layout, bool, ReviewLayout) {
 
 pub fn save_layout(layout: Layout, compact: bool, review: ReviewLayout) {
     let Some(dir) = config_dir() else { return };
-    if std::fs::create_dir_all(&dir).is_ok() {
-        let density = if compact { "compact" } else { "detailed" };
-        let _ = std::fs::write(dir.join("layout"), format!("{} {density} {}\n", layout.id(), review.id()));
+    let path = dir.join("layout");
+    let density = if compact { "compact" } else { "detailed" };
+    if let Err(e) =
+        crate::private_file::write(&path, format!("{} {density} {}\n", layout.id(), review.id()).as_bytes())
+    {
+        eprintln!("Could not save layout preference to {}: {e}", path.display());
     }
 }

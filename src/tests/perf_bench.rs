@@ -510,3 +510,90 @@ fn history_500_commits_responds_fast() {
     assert!(mount_ms < 100.0, "History 500-commit initial mount exceeded budget: {:.1}ms", mount_ms);
     assert!(close_first_ms < 100.0, "History close -> 500-commit list exceeded budget: {:.1}ms", close_first_ms);
 }
+
+#[test]
+fn large_branch_list_and_pr_file_list_are_virtualized() {
+    // 1. 250 branches in Branches view.
+    let mut rt = bench_runtime();
+    let branches: Vec<crate::state::Branch> = (0..250)
+        .map(|i| crate::state::Branch {
+            name: if i == 0 {
+                "main".into()
+            } else {
+                format!("feat/subsystem-{:03}/branch-work", i)
+            },
+            ahead: i % 4,
+            behind: i % 3,
+            published: i % 2 == 0,
+            last_commit_summary: format!("Commit on branch {i}"),
+            last_commit_age: format!("{} hours ago", i + 1),
+            author: "Kieran Kearney".into(),
+            pull_request: None,
+        })
+        .collect();
+    rt.update(move |s, tx| {
+        tx.instant();
+        s.branches = branches;
+        s.current_branch = 0;
+        s.route = Route::Branch(0);
+    });
+    let (_, branch_mount_ms) = time_frame(&mut rt, 1.0 / 60.0);
+    let branch_rows_mounted = rt
+        .elements()
+        .iter()
+        .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("branch/row/")))
+        .count();
+    let branch_total_elements = rt.elements().len();
+
+    // Verify End key reaches branch #249 across the virtualized list.
+    rt.update(|_, tx| tx.focus("branch/row/0", false));
+    time_frame(&mut rt, 1.0 / 60.0);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::End,
+        mods: rune::Mods::default(),
+    });
+    settle_timed(&mut rt, 8);
+    assert_eq!(rt.state.route, Route::Branch(249), "End key reaches last branch");
+
+    // 2. 184 files in Pull Requests -> Files sidebar.
+    let (_, mut files) = load_big_patch();
+    while files.len() < 184 {
+        let idx = files.len();
+        files.push(FileDiff::new(
+            &format!("crates/slice-core/src/dir_{:02}/file_{idx:03}.rs", idx / 10),
+            "@@ -1,2 +1,3 @@\n fn a() {}\n+fn b() {}\n fn c() {}\n",
+        ));
+    }
+    let pr_num = rt.state.pull_requests[0].number;
+    rt.update(move |s, tx| {
+        tx.instant();
+        s.pull_requests[0].files = files;
+        s.selected_pr = Some(pr_num);
+        s.route = Route::PullRequests(PrFilter::All);
+        s.prs_ui.tab = PrTab::Files;
+    });
+    let (_, pr_open_1) = time_frame(&mut rt, 1.0 / 60.0);
+    let (_, pr_open_2) = time_frame(&mut rt, 1.0 / 60.0);
+    let pr_path_rows = rt
+        .elements()
+        .iter()
+        .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("prs/path/")))
+        .count();
+    let pr_total_elements = rt.elements().len();
+
+    eprintln!("\n=== Benchmark: Virtualized sidebars (250 branches / 184-file PR) ===");
+    eprintln!(
+        "  Branches (250)           : {:>7.1} ms  (mounted rows: {}, total elements: {})",
+        branch_mount_ms, branch_rows_mounted, branch_total_elements
+    );
+    eprintln!(
+        "  PR Files (184 files)     : {:>7.1} ms  (mounted file rows: {}, total elements: {})",
+        pr_open_1 + pr_open_2,
+        pr_path_rows,
+        pr_total_elements
+    );
+
+    assert!(branch_rows_mounted < 80, "Branches list not virtualized: {} rows", branch_rows_mounted);
+    assert!(pr_path_rows < 80, "PR file list not virtualized: {} rows", pr_path_rows);
+    assert!(branch_mount_ms < 100.0, "250-branch mount exceeded budget: {:.1}ms", branch_mount_ms);
+}

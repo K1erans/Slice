@@ -186,12 +186,12 @@ Set meta words and counts in sans.
 ### App icon
 
 Use Apricot for light themes and Blue Hour for dark themes. The in-app mark
-follows the active palette, including custom themes. On macOS both the running
-Dock icon and the compiled bundle asset catalog (`Assets.car`, with `Slice.icns`
-as fallback) follow system appearance, so the Dock and Finder keep the dark icon
-even after Slice quits. Linux windows update the window icon from the active
-Slice theme at launch and when switching themes. Some desktops use the launcher
-icon instead.
+follows the active palette, including custom themes. On macOS the running Dock
+icon follows system appearance; Finder and the Dock after quit use the static
+`Slice.icns` bundle icon until a follow-up release ships an Icon Composer
+`Assets.car` (which the updater now accepts alongside `Slice.icns`). Linux
+windows update the window icon from the active Slice theme at launch and when
+switching themes. Some desktops use the launcher icon instead.
 
 `assets/icons/slice.svg` contains both designs and selects one with
 `prefers-color-scheme`. To refresh the PNGs for Rune and macOS packaging, run

@@ -115,6 +115,18 @@ impl Workspace {
             .map(|(_, status)| status)
     }
 
+    pub fn stats_cached_count(&self) -> usize {
+        self.stats.len()
+    }
+
+    pub fn stats_in_flight(&self) -> Option<usize> {
+        self.stats_job.as_ref().map(|(_, shas, _)| shas.len())
+    }
+
+    pub fn loaded_patch_sha(&self) -> Option<&str> {
+        self.patch.as_ref().map(|(sha, _)| sha.as_str())
+    }
+
     /// The wikis of the repositories switched away from, with their open editors.
     pub fn parked_wikis(&mut self) -> impl Iterator<Item = (&mut Wiki, &mut views::autowiki::AutoWikiUi)> {
         self.drafts.values_mut().map(|d| (&mut d.wiki, &mut d.wiki_ui))
@@ -358,6 +370,7 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             let merge_apps = std::mem::take(&mut s.merge_apps);
             let api_apps = std::mem::take(&mut s.api_apps);
             let connectors = take_connectors(s);
+            let profiler_ui = std::mem::take(&mut s.profiler_ui);
             let diff_mode = s.diff_mode;
             let sidebar_visible = s.sidebar_visible;
             *s = *demo;
@@ -366,6 +379,7 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             s.merge_apps = merge_apps;
             s.api_apps = api_apps;
             s.connectors = connectors;
+            s.profiler_ui = profiler_ui;
             s.settings = settings;
             s.diff_mode = diff_mode;
             s.sidebar_visible = sidebar_visible;
@@ -428,12 +442,13 @@ fn save_draft(s: &mut State) -> Option<String> {
 fn activate(s: &mut State, location: Location, tx: &mut Tx) {
     let unsafe_draft = save_draft(s);
     let mut local = std::mem::take(&mut s.local);
-    let mut fresh = State::new();
+    let mut fresh = State::new_boxed();
     fresh.accounts = std::mem::take(&mut s.accounts);
     // The merge Apps & API Bot Apps belong to this Slice, not the repository.
     fresh.merge_apps = std::mem::take(&mut s.merge_apps);
     fresh.api_apps = std::mem::take(&mut s.api_apps);
     fresh.connectors = take_connectors(s);
+    fresh.profiler_ui = std::mem::take(&mut s.profiler_ui);
     fresh.settings = s.settings.clone();
     fresh.remotes = std::mem::take(&mut s.remotes);
     fresh.diff_mode = s.diff_mode;
@@ -494,11 +509,11 @@ fn activate(s: &mut State, location: Location, tx: &mut Tx) {
     }
     local.location = Some(location);
     local.auto_fetch.reset();
-    let mut previous = std::mem::replace(s, fresh);
+    std::mem::swap(s, &mut fresh);
     if local.demo.is_none() {
-        previous.add_repo_ui = Default::default();
-        previous.sidebar_ui.repo_picker.close();
-        local.demo = Some(Box::new(previous));
+        fresh.add_repo_ui = Default::default();
+        fresh.sidebar_ui.repo_picker.close();
+        local.demo = Some(fresh);
     }
     s.local = local;
     if let Some(warning) = unsafe_draft {
@@ -535,7 +550,7 @@ fn replace(s: &mut State, snap: Snapshot) {
     s.local.stats_failed = false;
     fill_stats(s);
     s.local.patch = None;
-    views::diff::model::clear_cache();
+    views::diff::model::clear_cache_with_reason("local::replace (snapshot)");
     s.stashes = snap.stashes;
     s.tags = snap.tags;
     s.merge = snap.merge;
@@ -838,18 +853,32 @@ fn poll_stats(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             return false;
         }
         let (root, shas, job) = s.local.stats_job.take().unwrap();
+        let batch_len = shas.len();
         match job.join() {
             Ok(Ok(mut found)) => {
                 // Discard a batch read from a checkout that is no longer open.
                 if s.local.stats_root.as_ref() == Some(&root) {
+                    let loaded = found.len();
                     for sha in shas {
                         let files = found.remove(&sha).unwrap_or_default();
                         s.local.stats.insert(sha, files);
                     }
                     fill_stats(s);
+                    crate::profiler::event(
+                        crate::profiler::FlowCategory::Worker,
+                        "local::stats_ready",
+                        format!("{loaded}/{batch_len} commits (total cached={})", s.local.stats.len()),
+                    );
                 }
             }
-            _ => s.local.stats_failed = true,
+            _ => {
+                s.local.stats_failed = true;
+                crate::profiler::event(
+                    crate::profiler::FlowCategory::Worker,
+                    "local::stats_failed",
+                    format!("batch {batch_len} commits"),
+                );
+            }
         }
         tx.wake_at(now + 0.03);
         return true;
@@ -871,6 +900,11 @@ fn poll_stats(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     let (backend, ids) = (location.backend(), shas.clone());
     let path = location.path().to_owned();
+    crate::profiler::event(
+        crate::profiler::FlowCategory::Worker,
+        "local::spawn_stats",
+        format!("batch {} commits", shas.len()),
+    );
     s.local.stats_job = Some((location, shas, std::thread::spawn(move || backend.stats(&path, &ids))));
     tx.wake_at(now + 0.05);
     false
@@ -974,13 +1008,22 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 {
                     commit.files.clear();
                 }
-                views::diff::model::clear_cache();
+                let short = &sha[..7.min(sha.len())];
+                views::diff::model::clear_cache_with_reason(&format!("Reply::Patch ({short})"));
                 s.local.patch = Some((
                     sha.clone(),
                     files.as_ref().map(|_| ()).map_err(Clone::clone),
                 ));
                 match files {
                     Ok(files) => {
+                        if crate::profiler::is_recording() {
+                            let (n, bytes, lines) = crate::profiler::files_summary(&files);
+                            crate::profiler::event(
+                                crate::profiler::FlowCategory::Worker,
+                                "local::patch_applied",
+                                format!("{short} · {n} files · {} · {lines} lines", crate::profiler::fmt_bytes(bytes)),
+                            );
+                        }
                         if let Some(c) = s.commits.iter_mut().find(|c| c.sha == sha) {
                             c.files = files;
                         }
@@ -1010,6 +1053,12 @@ fn poll_jobs(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         && !s.github.busy()
     {
         let path = t.root.clone();
+        let short = &sha[..7.min(sha.len())];
+        crate::profiler::event(
+            crate::profiler::FlowCategory::Worker,
+            "local::spawn_patch",
+            format!("sha={short}"),
+        );
         s.local.start("Loading commit…", tx, move || {
             Reply::Patch(sha.clone(), location.backend().patch(&path, &sha))
         });

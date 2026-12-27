@@ -43,17 +43,18 @@ pub fn repositories() -> Result<Listing> {
     // The path `git` gives for a checkout has no links in it, so neither do these.
     let home = fs::canonicalize(&home)
         .map_err(|e| format!("Slice can't read the home folder on this computer. {e}"))?;
-    Ok(scan(&home, Instant::now() + LIMIT, MOST))
+    let start = Instant::now();
+    Ok(scan(&home, || start.elapsed() >= LIMIT, MOST))
 }
 
-/// Looks level by level, so a limit drops the deepest folders. A folder that can't be read is
+/// Looks until `late`, level by level, so a limit drops the deepest folders. A folder that can't be read is
 /// skipped, and links aren't followed.
-fn scan(home: &Path, deadline: Instant, most: usize) -> Listing {
+fn scan(home: &Path, late: impl Fn() -> bool, most: usize) -> Listing {
     let mut found: Vec<(SystemTime, Found)> = Vec::new();
     let mut partial = false;
     let mut queue = VecDeque::from([(home.to_owned(), 0)]);
-    while let Some((dir, depth)) = queue.pop_front() {
-        if Instant::now() >= deadline {
+    'scan: while let Some((dir, depth)) = queue.pop_front() {
+        if late() {
             partial = true;
             break;
         }
@@ -75,6 +76,11 @@ fn scan(home: &Path, deadline: Instant, most: usize) -> Listing {
             continue;
         };
         for entry in entries.flatten() {
+            // One folder can hold any number of entries, or sit on a slow disk.
+            if late() {
+                partial = true;
+                break 'scan;
+            }
             // `file_type` doesn't follow links.
             if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
@@ -156,8 +162,8 @@ mod tests {
         }
     }
 
-    fn later() -> Instant {
-        Instant::now() + Duration::from_secs(60)
+    fn never() -> bool {
+        false
     }
 
     /// A `.git` folder in `home`/`at` on `head`, last used `age` seconds ago.
@@ -185,7 +191,7 @@ mod tests {
         checkout(home, "old", "ref: refs/heads/main\n", 300);
         checkout(home, "code/new", "ref: refs/heads/feat/list\n", 10);
         checkout(home, "go/src/host/me/deep", "0123456789\n", 100);
-        let listing = scan(home, later(), MOST);
+        let listing = scan(home, never, MOST);
         assert_eq!(names(home, &listing), ["code/new", "go/src/host/me/deep", "old"]);
         let branches: Vec<_> = listing.repos.iter().map(|r| r.branch.as_str()).collect();
         assert_eq!(branches, ["feat/list", "", "main"]);
@@ -213,7 +219,7 @@ mod tests {
         fs::create_dir_all(home.join("broken/.git")).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(home.join("app"), home.join("link")).unwrap();
-        assert_eq!(names(home, &scan(home, later(), MOST)), ["app"]);
+        assert_eq!(names(home, &scan(home, never, MOST)), ["app"]);
     }
 
     #[test]
@@ -221,7 +227,7 @@ mod tests {
         let dir = Home::new();
         checkout(dir.path(), "", "ref: refs/heads/dotfiles\n", 0);
         checkout(dir.path(), "app", "ref: refs/heads/main\n", 50);
-        assert_eq!(names(dir.path(), &scan(dir.path(), later(), MOST)), ["", "app"]);
+        assert_eq!(names(dir.path(), &scan(dir.path(), never, MOST)), ["", "app"]);
     }
 
     #[test]
@@ -230,11 +236,26 @@ mod tests {
         for name in ["a", "b", "c"] {
             checkout(dir.path(), name, "ref: refs/heads/main\n", 0);
         }
-        let capped = scan(dir.path(), later(), 2);
+        let capped = scan(dir.path(), never, 2);
         assert!(capped.partial && capped.repos.len() == 2);
-        let exact = scan(dir.path(), later(), 3);
+        let exact = scan(dir.path(), never, 3);
         assert!(!exact.partial && exact.repos.len() == 3);
-        let late = scan(dir.path(), Instant::now(), MOST);
+        let late = scan(dir.path(), || true, MOST);
         assert!(late.partial && late.repos.is_empty());
+    }
+
+    #[test]
+    fn time_runs_out_inside_one_large_folder_too() {
+        let dir = Home::new();
+        for i in 0..50 {
+            fs::create_dir(dir.path().join(format!("folder-{i}"))).unwrap();
+        }
+        let asked = std::cell::Cell::new(0);
+        let late = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 10
+        };
+        assert!(scan(dir.path(), late, MOST).partial);
+        assert_eq!(asked.get(), 11, "it stops at once, with the folder half read");
     }
 }

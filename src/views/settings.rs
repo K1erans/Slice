@@ -601,7 +601,7 @@ pub const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("Cancel editing, or back to the page", keys::AUTOWIKI_CANCEL),
         ],
     ),
-    ("General", &[("Quit Slice", "Ctrl Q")]),
+    ("General", &[("Toggle profiler", keys::PROFILER), ("Quit Slice", "Ctrl Q")]),
 ];
 
 fn shortcuts(s:&State,k: &Kit) -> El {

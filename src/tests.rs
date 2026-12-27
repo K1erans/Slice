@@ -540,6 +540,7 @@ mod ai_rereview;
 pub(crate) mod ai_ui;
 mod history_ui;
 mod history_list;
+mod perf_bench;
 mod automations_conditions;
 pub(crate) mod autowiki_first;
 pub(crate) mod autowiki_update;
@@ -611,4 +612,69 @@ fn history_search_matches_file_paths() {
         assert!(!c.summary.to_lowercase().contains("metrics.ts"));
         assert!(c.file_stats().unwrap().iter().any(|f| f.path.contains("metrics.ts")));
     }
+}
+
+#[test]
+fn profiler_toggles_and_traces_history_commits() {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::profiler::set_recording(false);
+            crate::profiler::clear();
+        }
+    }
+    let _restore = Restore;
+
+    let mut rt = App::new(crate::spec()).headless_runtime((960.0, 600.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(!rt.state.profiler_ui.open);
+
+    // Toggle profiler on with Ctrl+Shift+I.
+    ctrl(&mut rt, 'i', true);
+    assert!(rt.state.profiler_ui.open, "Ctrl+Shift+I opens the profiler drawer");
+    assert!(rt.find("profiler/drawer").is_some());
+
+    // Navigate to History and open the tip commit while profiler is recording.
+    ctrl(&mut rt, '2', false);
+    assert_eq!(rt.state.route, Route::History);
+    let sha = rt.state.commits[rt.state.history()[0]].sha.clone();
+    rt.click(&format!("history/commit/{sha}"));
+    run(&mut rt, 0.15);
+
+    // Every mounted profiler element must fit inside the 960×600 window.
+    for el in rt.elements() {
+        if el.key.as_deref().is_some_and(|k| k.starts_with("profiler/")) {
+            let right = el.rect[0] + el.rect[2];
+            assert!(
+                right <= 960.5,
+                "profiler element {:?} overflowed 960px window: right={right}",
+                el.key
+            );
+        }
+    }
+
+    // Verify profiler recorded History open + diff rendering.
+    let snap = crate::profiler::snapshot();
+    assert!(
+        snap.events.iter().any(|e| e.name == "history::open"),
+        "expected history::open event in profiler timeline"
+    );
+
+    // Cycle through every profiler tab cleanly.
+    for tab in [
+        crate::views::profiler::ProfilerTab::Flow,
+        crate::views::profiler::ProfilerTab::HistoryDiff,
+        crate::views::profiler::ProfilerTab::Hotspots,
+        crate::views::profiler::ProfilerTab::Frames,
+    ] {
+        rt.state.profiler_ui.tab = tab;
+        run(&mut rt, 0.05);
+        assert!(rt.find("profiler/drawer").is_some());
+    }
+
+    // Close via the drawer's close button.
+    rt.click("profiler/close");
+    run(&mut rt, 0.05);
+    assert!(!rt.state.profiler_ui.open);
+    assert!(rt.find("profiler/drawer").is_none());
 }

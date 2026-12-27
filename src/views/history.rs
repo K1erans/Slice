@@ -59,12 +59,22 @@ fn matches(c: &Commit, q: &str) -> bool {
 /// Indices into `s.commits` of the checked-out branch's history that pass the filters,
 /// newest first.
 fn visible(s: &State) -> Vec<usize> {
+    let start = crate::profiler::is_recording().then(std::time::Instant::now);
     let q = s.history_ui.query();
     let unpushed_only = s.history_ui.unpushed_only;
-    s.history()
+    let out: Vec<usize> = s
+        .history()
         .into_iter()
         .filter(|&i| matches(&s.commits[i], &q) && (!unpushed_only || s.is_unpushed(&s.commits[i])))
-        .collect()
+        .collect();
+    if let Some(start) = start {
+        crate::profiler::record_history_visible(
+            s.commits.len(),
+            out.len(),
+            start.elapsed().as_secs_f64() * 1000.0,
+        );
+    }
+    out
 }
 
 /// Index into `s.commits` of the highlighted card, falling back to the first visible one.
@@ -107,6 +117,23 @@ fn open(s: &mut State, sha: String) {
     if s.history_ui.open.as_ref() != Some(&sha) {
         s.history_ui.full_message = false;
     }
+    if crate::profiler::is_recording() {
+        let info = s.commits.iter().find(|c| c.sha == sha).map(|c| {
+            let stats_files = c.file_stats().as_deref().map_or(0, <[FileStat]>::len);
+            format!(
+                "{} · {} (loaded_files={}, stats_files={})",
+                c.short_sha(),
+                c.summary,
+                c.files.len(),
+                stats_files
+            )
+        });
+        crate::profiler::event(
+            crate::profiler::FlowCategory::Action,
+            "history::open",
+            info.unwrap_or_else(|| sha.clone()),
+        );
+    }
     s.history_ui.selected = Some(sha.clone());
     s.history_ui.open = Some(sha);
 }
@@ -114,18 +141,30 @@ fn open(s: &mut State, sha: String) {
 /// Back to the list, with the card just shown highlighted and in view.
 fn close(s: &mut State, tx: &mut Tx) {
     if let Some(sha) = s.history_ui.open.take() {
+        if crate::profiler::is_recording() {
+            let files = s.commits.iter().find(|c| c.sha == sha).map_or(0, |c| c.files.len());
+            let short = &sha[..7.min(sha.len())];
+            crate::profiler::event(
+                crate::profiler::FlowCategory::Action,
+                "history::close",
+                format!("{short} (had {files} files open)"),
+            );
+        }
+        // Drop the open commit's subtree immediately instead of keeping it alive for exit frames.
+        tx.instant();
         tx.scroll_into_view(row_key(&sha));
         tx.focus(row_key(&sha), false);
     }
 }
 
 /// Show the next (`delta` 1, older) or previous (-1, newer) commit in the list.
-fn step(s: &mut State, delta: isize) {
+fn step(s: &mut State, delta: isize, tx: &mut Tx) {
     let vis = visible(s);
     let Some(pos) = open_index(s, &vis).and_then(|i| vis.iter().position(|&v| v == i)) else { return };
     let next = pos as isize + delta;
     if (0..vis.len() as isize).contains(&next) {
         let sha = s.commits[vis[next as usize]].sha.clone();
+        tx.instant();
         open(s, sha);
     }
 }
@@ -156,7 +195,10 @@ fn on_search_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Up => move_selection(s, -1, tx),
         Key::Down => move_selection(s, 1, tx),
         Key::Enter => match selected_index(s, &visible(s)) {
-            Some(i) => open(s, s.commits[i].sha.clone()),
+            Some(i) => {
+                tx.instant();
+                open(s, s.commits[i].sha.clone());
+            }
             None => return false,
         },
         _ => return false,
@@ -172,8 +214,8 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     match &ev.key {
         Key::Escape => close(s, tx),
-        Key::Text(t) if t.eq_ignore_ascii_case("j") => step(s, 1),
-        Key::Text(t) if t.eq_ignore_ascii_case("k") => step(s, -1),
+        Key::Text(t) if t.eq_ignore_ascii_case("j") => step(s, 1, tx),
+        Key::Text(t) if t.eq_ignore_ascii_case("k") => step(s, -1, tx),
         _ => return false,
     }
     true
@@ -183,8 +225,12 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     let vis = visible(s);
     let page = col().key("history").grow(1.0).min_w(0.0).h_full().min_h(0.0).fill(colors().bg);
     match open_index(s, &vis) {
-        Some(i) => page.child(detail::view(s, &s.commits[i], k, layer)),
-        None => page.child(search_bar(s, k)).child(list(s, &vis, k)),
+        Some(i) => page.child(crate::profiler::view_span("history::detail", || {
+            detail::view(s, &s.commits[i], k, layer)
+        })),
+        None => page
+            .child(search_bar(s, k))
+            .child(crate::profiler::view_span("history::list", || list(s, &vis, k))),
     }
 }
 
@@ -320,7 +366,7 @@ pub fn toolbar_steps(s: &State, k: &Kit) -> Option<El> {
             .label(label)
             .shortcut(shortcut)
             .disabled(!enabled)
-            .on_press(move |s: &mut State| step(s, delta))
+            .on_press(move |s: &mut State, tx: &mut Tx| step(s, delta, tx))
             .build(k)
             .key(key.to_owned())
     };

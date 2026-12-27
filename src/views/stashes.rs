@@ -100,7 +100,10 @@ fn stash_row(st: &Stash, selected: bool, k: &Kit) -> El {
         .child(spacer())
         .child(text(st.age.clone()).font(ty::META).color(m.fg_muted).nowrap());
     ui::list_option(format!("stashes/stash/{index}"), stash_title(st), selected, k)
-        .on_press(move |s: &mut State| s.stashes_ui.selected = Some(index))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            tx.instant();
+            s.stashes_ui.selected = Some(index);
+        })
         .child(text(stash_title(st).to_owned()).font(ty::LABEL_MEDIUM).color(m.fg).truncate().w_full())
         .child(bottom)
 }
@@ -147,17 +150,45 @@ fn detail(s: &State, st: &Stash, k: &Kit) -> El {
                 .child(spacer())
                 .children((!st.files.is_empty()).then(|| diff::stats(adds, dels))),
         );
-    for (i, f) in st.files.iter().enumerate() {
-        body = body.child(
-            col()
-                .key(format!("stashes/file/{i}"))
-                .w_full()
-                .radius(size::RADIUS_LG)
-                .border(1.0, m.border)
-                .fill(m.surface)
-                .clip_rounded(size::RADIUS_LG)
-                .child(diff::file_diff(s, &format!("stashes/file/{i}/diff"), f, s.diff_mode, k)),
-        );
+    let total_lines: usize = st.files.iter().map(|f| f.unified.lines().count()).sum();
+    if total_lines > 400 {
+        let stream_files = st
+            .files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| diff::stream::StreamFile {
+                card_key: format!("stashes/file/{i}"),
+                body_key: format!("stashes/file/{i}/diff/body"),
+                diff: f,
+                open: true,
+                on_toggle: None,
+                comments: None,
+                empty_note: None,
+            })
+            .collect();
+        body = body.child(diff::stream::stream(
+            s,
+            &format!("stashes/detail/{}/stream", st.index),
+            stream_files,
+            s.diff_mode,
+            0.0,
+            0.0,
+            0.0,
+            st.index,
+        ));
+    } else {
+        for (i, f) in st.files.iter().enumerate() {
+            body = body.child(
+                col()
+                    .key(format!("stashes/file/{i}"))
+                    .w_full()
+                    .radius(size::RADIUS_LG)
+                    .border(1.0, m.border)
+                    .fill(m.surface)
+                    .clip_rounded(size::RADIUS_LG)
+                    .child(diff::file_diff_virtual(s, &format!("stashes/file/{i}/diff"), f, s.diff_mode, k)),
+            );
+        }
     }
     col()
         .key("stashes/detail")

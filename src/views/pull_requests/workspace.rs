@@ -90,9 +90,29 @@ impl Live {
         let repo = self.repo.clone();
         let row = self.prs.iter().find(|p| p.number == n && !p.head_sha.is_empty());
         let row = row.map(|p| (p.head_sha.clone(), p.base.clone()));
-        move || match row {
-            Some((head, base)) => repo.detail_listed(n, &head, &base),
-            None => repo.detail(n),
+        move || {
+            let start = crate::profiler::is_recording().then(std::time::Instant::now);
+            let res = match row {
+                Some((head, base)) => repo.detail_listed(n, &head, &base),
+                None => repo.detail(n),
+            };
+            if let Some(start) = start {
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                let detail = match &res {
+                    Ok((pr, _)) => {
+                        let (fc, bytes, lines) = crate::profiler::files_summary(&pr.files);
+                        format!(
+                            "PR #{n} · {fc} files · {} · {lines} lines · {} comments · {} threads",
+                            crate::profiler::fmt_bytes(bytes),
+                            pr.comments.len(),
+                            pr.threads.len()
+                        )
+                    }
+                    Err(e) => format!("PR #{n} err: {e}"),
+                };
+                crate::profiler::event_timed(crate::profiler::FlowCategory::Backend, "github::detail", detail, ms);
+            }
+            res
         }
     }
 }
@@ -213,6 +233,17 @@ pub fn disconnect(s: &mut State) {
 }
 
 pub fn select(s: &mut State, n: Option<u32>, tx: &mut Tx) {
+    if s.prs_ui.tab == PrTab::Files {
+        tx.instant();
+    }
+    crate::profiler::event(
+        crate::profiler::FlowCategory::Action,
+        "github::select_pr",
+        match n {
+            Some(num) => format!("PR #{num} (busy={})", s.github.busy()),
+            None => "None".into(),
+        },
+    );
     let g = &mut s.github;
     if g.busy() {
         let Some(reading) = g.opening else { return };
@@ -392,6 +423,14 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         Ok(Reply::Detail(pr, sha)) => {
             let n = pr.number;
+            if crate::profiler::is_recording() {
+                let (fc, bytes, lines) = crate::profiler::files_summary(&pr.files);
+                crate::profiler::event(
+                    crate::profiler::FlowCategory::Worker,
+                    "github::detail_applied",
+                    format!("PR #{n} · {fc} files · {} · {lines} lines", crate::profiler::fmt_bytes(bytes)),
+                );
+            }
             apply_detail(s, pr, sha);
             let live = s.github.live.as_ref();
             s.github.recheck = live.is_some_and(|l| unsettled(l, n)).then_some((n, now + RECHECK_SECS));

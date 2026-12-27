@@ -2,8 +2,10 @@
 //! changed files beside their diffs, and the revert confirmation dialog. The title, Back and
 //! newer / older sit in the toolbar (`history::toolbar_lead`).
 
-use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Collapsible, ControlSize, CopyButton, Kit};
+use std::rc::Rc;
+
+use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, CopyButton, Kit};
 
 use super::{ask_revert, revert, undo};
 use crate::icons;
@@ -47,9 +49,58 @@ pub fn view(s: &State, c: &Commit, k: &Kit, layer: &mut Vec<El>) -> El {
     } else if c.files.is_empty() {
         empty("No file changes", "This commit records no changes to files.")
     } else {
-        let sections = c.files.iter().map(|f| file_section(s, c, f, k));
+        let stream_files: Vec<diff::stream::StreamFile<'_>> = c
+            .files
+            .iter()
+            .map(|f| {
+                let id = section_id(c, f);
+                let key = format!("history/file/{id}");
+                let open = !s.history_ui.collapsed.contains(&id);
+                let toggle_id = id;
+                let on_toggle: Rc<dyn Fn(&mut State)> = Rc::new(move |s: &mut State| {
+                    let expanded = s.history_ui.collapsed.remove(&toggle_id);
+                    if !expanded {
+                        s.history_ui.collapsed.insert(toggle_id.clone());
+                    }
+                    crate::profiler::event(
+                        crate::profiler::FlowCategory::Action,
+                        "history::toggle_file",
+                        format!("{toggle_id} -> {}", if expanded { "expanded" } else { "collapsed" }),
+                    );
+                });
+                diff::stream::StreamFile {
+                    card_key: key.clone(),
+                    body_key: format!("{key}/diff"),
+                    diff: f,
+                    open,
+                    on_toggle: Some(on_toggle),
+                    comments: None,
+                    empty_note: None,
+                }
+            })
+            .collect();
+        let sections = crate::profiler::view_span("history::file_sections", || {
+            diff::stream::stream(
+                s,
+                &format!("history/files-stream/{}", c.sha),
+                stream_files,
+                s.diff_mode,
+                16.0,
+                12.0,
+                32.0,
+                &c.sha,
+            )
+        });
         // One file needs no list beside it: its diff keeps the width.
-        let files = (c.files.len() > 1).then(|| files_pane(c, k));
+        let files = (c.files.len() > 1).then(|| {
+            crate::profiler::view_span("history::files_pane", || {
+                rune::memo(
+                    "history/files",
+                    (&c.sha, c.files.len(), crate::theme::generation()),
+                    || files_pane(c, k),
+                )
+            })
+        });
         row().key("history/detail-body").w_full().grow(1.0).min_h(0.0).children(files).child(
             col()
                 .key("history/detail-scroll")
@@ -58,10 +109,16 @@ pub fn view(s: &State, c: &Commit, k: &Kit, layer: &mut Vec<El>) -> El {
                 .h_full()
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
-                .child(col().w_full().px(16.0).pt(12.0).pb(32.0).gap(12.0).children(sections)),
+                .child(sections),
         )
     };
-    col().key("history/detail").w_full().grow(1.0).min_h(0.0).child(strip(s, c, k)).child(body)
+    col()
+        .key("history/detail")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(crate::profiler::view_span("history::strip", || strip(s, c, k)))
+        .child(body)
 }
 
 /// "N changed files  +a −d" over one row per file; a row scrolls to its diff.
@@ -210,46 +267,6 @@ fn actions(c: &Commit, can_undo: bool, k: &Kit) -> El {
             .build(k)
             .key("history/revert"),
     )
-}
-
-/// One collapsible file section (bordered card) rendering the shared diff's hunks.
-fn file_section(s: &State, c: &Commit, f: &FileDiff, k: &Kit) -> El {
-    let m = colors();
-    let id = section_id(c, f);
-    let key = format!("history/file/{id}");
-    let open = !s.history_ui.collapsed.contains(&id);
-    let path = f.path.clone();
-    let toggle_id = id.clone();
-    let mut section = Collapsible::new(f.path.clone(), open)
-        .arrow_always()
-        .control_size(ControlSize::ExtraLarge)
-        .leading(el().w(4.0))
-        .leading(ui::icon(&icons::FILE, m.fg_muted))
-        .title_with(move |_, _| diff::path_label(&path))
-        .trailing(diff::stats(f.additions(), f.deletions()))
-        .trailing(el().w(4.0))
-        .on_toggle(move |s: &mut State| {
-            if !s.history_ui.collapsed.remove(&toggle_id) {
-                s.history_ui.collapsed.insert(toggle_id.clone());
-            }
-        });
-    if open {
-        section = section.child(
-            col()
-                .w_full()
-                .border_sides([1.0, 0.0, 0.0, 0.0], m.border)
-                .child(diff::hunks(s, &format!("{key}/diff"), f, s.diff_mode, k)),
-        );
-    }
-    col()
-        .key(key)
-        .w_full()
-        .radius(size::RADIUS_LG)
-        .padding(1.0)
-        .border(1.0, m.border)
-        .fill(m.surface)
-        .clip_rounded(size::RADIUS_LG)
-        .child(section.build(k))
 }
 
 /// Confirmation before reverting a commit.

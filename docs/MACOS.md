@@ -1,35 +1,47 @@
 # Install Slice on an Apple Silicon Mac
 
-Use macOS 14 or later and an account with read access to the private Slice repository on GitHub. Slice arrives ready to run. You do not need Rust or the full Xcode app.
+You need macOS 14 or later.
 
-**Moving from a build with the previous bundle identifier?** Quit the app and install the new build manually once. Move any existing `Slice.app` and hidden `.Slice-previous.app` backup out of `~/Applications` first. The new updater only accepts bundles with the `io.github.K1erans.Slice` identifier.
+1. Download [Slice.dmg](https://github.com/K1erans/Slice/releases/latest/download/Slice.dmg).
+2. Open it and drag **Slice** to **Applications**.
+3. Open Slice.
 
-**Updates stopped with "GitHub returned incomplete or unexpected build information"?** Builds 4 and earlier check the repository's old name, so they cannot update since the rename to Slice. Install build 6 or later manually once. Later builds identify the repository by its ID and keep updating after a rename.
-
-Settings now live in `~/.config/slice` by default. To keep your preferences, copy the contents of your previous configuration directory into the new folder before first launch. Select your theme again in Settings → Appearance and check your automatic update preference in Settings → Updates.
-
-## Install once
-
-1. In Terminal, run `git --version`. If macOS prompts you to install Command Line Tools, complete that step for local Git.
-2. Install [GitHub CLI](https://cli.github.com/) in the default Homebrew location with `brew install gh`. If you already have it, run `gh auth status`. To sign in, run `gh auth login --hostname github.com` and use an account with access to the repository and its Actions artifacts.
-3. In the repository’s **Actions** tab, open the latest successful **Slice for Mac** run on `main`. Download **Slice-macOS-arm64**. Expand the downloaded ZIP and then **Slice.zip** to get **Slice.app**.
-4. In Finder, choose **Go → Home**. Create an **Applications** folder there if needed. Move **Slice.app** into that folder. The updater expects `~/Applications/Slice.app` with that exact name.
-5. Open Slice. These private builds are ad-hoc signed and lack Apple notarization. If macOS asks you to confirm the developer, verify the build came from this repository. Follow [Apple’s instructions](https://support.apple.com/en-us/102445) for opening a trusted app in **System Settings → Privacy & Security**. Leave Gatekeeper enabled.
+Releases are signed with a Developer ID and notarized by Apple, so macOS opens them without a security warning. Local Git needs Apple's Command Line Tools: run `git --version` in Terminal and accept the prompt if there is one. Pull requests and API Bot also need [GitHub CLI](https://cli.github.com/), signed in with `gh auth login`.
 
 ## Get updates
 
 Open **Settings → Updates** to see the build number and commit. Slice checks on launch and hourly, with retries after failures. **Check now** starts a manual check and downloads an available update even when automatic checks are paused. Keep Slice open until the new build shows as ready. Quit normally and reopen it. Slice waits for you to quit.
 
-Only successful pushes to `main` from this repository’s macOS workflow qualify. Slice compares GitHub’s authenticated SHA-256 digest with the download, then checks the app identity, version, commit, architecture, and code signature. Anyone able to change this workflow on `main` can distribute updates. The GitHub CLI handles authentication independently of the pull request inbox.
+Updates work when Slice is `/Applications/Slice.app` or `~/Applications/Slice.app`, with that exact name. They need no GitHub sign-in, because the repository and its releases are public. If the repository becomes private, installed copies stop updating.
 
-When offline, keep using the installed version. If the check fails, verify that `gh auth status` shows the right GitHub.com account. Ensure GitHub CLI is in `/opt/homebrew/bin`, `/usr/local/bin`, or `/usr/bin`. Then choose **Check now**. If the latest artifact expired, the next push to `main` that changes more than documentation produces a new build.
+Every push to `main` that changes more than documentation publishes a release. Slice compares GitHub's SHA-256 digest with the download, then checks the app identity, version, commit, architecture, and that it carries Slice's Developer ID signature.
+
+## Move from an older private build
+
+Builds from before notarized releases update themselves once more through GitHub CLI, using the workflow's artifact. The update after that is the first notarized one. To skip ahead, or to move from `~/Applications` to `/Applications`:
+
+1. Quit Slice.
+2. Move `~/Applications/Slice.app` and the hidden `~/Applications/.Slice-previous.app` to the Trash.
+3. Install from the disk image as above.
+
+Settings stay in `~/.config/slice`.
 
 ## Recover a previous build
 
-Slice verifies the installation after replacing the app and restores the previous bundle if validation fails. A successful update keeps the previous version in the same folder as the app.
+Slice verifies the installation after replacing the app and restores the previous bundle if validation fails. A successful update keeps the previous version next to the app as `.Slice-previous.app`.
 
-| Installed app | Backup |
+To restore it, quit all copies of Slice. In the Applications folder, press **Command + Shift + .** to show hidden files. Move the current app aside and rename the backup to `Slice.app`. Pause automatic updates in Settings until the next fix. You can also reinstall any earlier build from the [releases](https://github.com/K1erans/Slice/releases).
+
+## How a release is made
+
+The [Mac workflow](../.github/workflows/macos.yml) builds and tests an ad-hoc signed app on every pull request and push. On `main`, a separate `release` job runs [release.sh](../scripts/macos/release.sh), which signs that app, builds `Slice.dmg`, has Apple notarize it and publishes both files. It compiles and runs no project code while it holds the keys.
+
+The keys are secrets of the `release` environment, which only `main` can use:
+
+| Secret | What it is |
 | --- | --- |
-| `~/Applications/Slice.app` | `.Slice-previous.app` |
+| `APPLE_CERTIFICATE_P12` | The Developer ID Application certificate and key, base64. Expires 3 January 2028. |
+| `APPLE_CERTIFICATE_PASSWORD` | The password of that file |
+| `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER_ID` | The App Store Connect team key used for notarization |
 
-To restore a backup, quit all copies of Slice. In the Applications folder under Home, press **Command + Shift + .** to show hidden files. Move the current app aside and rename the matching backup to the original app filename. Pause automatic updates in Settings until the next fix. You can also reinstall from a known good build. Neither operation requires removing repositories or app settings.
+A renewed certificate must stay on team `LM9GGH782W`. The updater refuses any other team.

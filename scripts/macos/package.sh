@@ -34,6 +34,7 @@ cat > "$contents/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>$SLICE_BUILD_NUMBER</string>
 <key>SliceCommit</key><string>$SLICE_BUILD_SHA</string>
 <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
@@ -43,5 +44,3 @@ lipo Slice.app/Contents/MacOS/slice -verify_arch arm64
 codesign --force --sign - --timestamp=none Slice.app
 codesign --verify --strict --deep --verbose=2 Slice.app
 /usr/bin/zip -q -r -X Slice.zip Slice.app
-# Mirror the single-file GitHub Actions wrapper for the installer test.
-/usr/bin/zip -q -0 -X artifact.zip Slice.zip

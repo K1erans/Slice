@@ -24,7 +24,7 @@ The first coding tool you connect becomes your preferred provider. You can chang
 
 Slice saves your onboarding choice, account labels and preference in `connections.json` in its configuration directory. The tools manage credentials. On restart, Slice checks your saved sessions. If you quit during provider setup, Slice resumes that step. Once you reach the repository picker, later launches go straight there. If a tool reports a different identity, reconnect to confirm it.
 
-**Disconnect** forgets one connection. **Sign out** forgets all Slice connections and returns to Welcome. Both leave your tools signed in and preserve your repositories and Git identity. The [Mac updater](MACOS.md) uses GitHub CLI independently.
+**Disconnect** forgets one connection. **Sign out** forgets all Slice connections and returns to Welcome. Both leave your tools signed in and preserve your repositories and Git identity. The [Mac updater](MACOS.md) needs no sign-in.
 
 ## Check a live connection
 

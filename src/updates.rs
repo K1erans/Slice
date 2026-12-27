@@ -213,9 +213,9 @@ pub fn info() -> Option<Info> {
         let u = u.as_ref()?;
         let message = match &u.status {
             _ if u.directory.is_none() => {
-                "Move Slice.app to ~/Applications and reopen it to enable updates.".into()
+                "Move Slice to your Applications folder and reopen it to enable updates.".into()
             }
-            Status::Checking(_) => "Checking private builds on GitHub…".into(),
+            Status::Checking(_) => "Checking for updates…".into(),
             Status::Current => "Slice is up to date.".into(),
             Status::Idle if !u.auto => "Automatic updates are paused.".into(),
             Status::Idle => "Ready to check for updates.".into(),

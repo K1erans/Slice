@@ -10,8 +10,7 @@ fn archive(base: &Path) -> PathBuf {
         assert!(name.len() < limit as usize);
     }
     zip(base, "Slice.zip", "Slice.app");
-    zip(base, "outer.zip", "Slice.zip");
-    base.join("outer.zip")
+    base.join("Slice.zip")
 }
 
 fn zip(base: &Path, zip: &str, path: &str) {
@@ -62,51 +61,45 @@ fn only_known_bundle_members_are_written_and_modes_are_restored() {
 fn reject_corruption_and_unexpected_members_before_installing() {
     let base = tempdir().unwrap();
     let out = tempdir().unwrap();
-    let outer = archive(base.path());
+    let archive_path = archive(base.path());
     let build = Build {
         number: 3,
         sha: "a".repeat(40),
     };
     assert!(
-        stage(&outer, out.path(), &build).is_err(),
+        stage(&archive_path, out.path(), &build, None).is_err(),
         "not a signed arm64 app"
     );
     let fresh = tempdir().unwrap();
     fs::write(base.path().join("unexpected"), b"file").unwrap();
-    zip(base.path(), "outer.zip", "unexpected");
-    assert!(extract(&outer, fresh.path()).is_err());
-    fs::write(&outer, b"not an archive").unwrap();
-    assert!(extract(&outer, fresh.path()).is_err());
+    zip(base.path(), "Slice.zip", "unexpected");
+    assert!(extract(&archive_path, fresh.path()).is_err());
+    fs::write(&archive_path, b"not an archive").unwrap();
+    assert!(extract(&archive_path, fresh.path()).is_err());
     assert!(!fresh.path().join("Slice.app").exists());
 }
 
 #[test]
 fn do_not_extract_archive_supplied_paths_or_overwrite_existing_content() {
     let base = tempdir().unwrap();
-    let outer = archive(base.path());
+    let archive_path = archive(base.path());
     let out = tempdir().unwrap();
     symlink(base.path().join("Slice.app"), out.path().join("Slice.app")).unwrap();
-    assert!(extract(&outer, out.path()).is_err());
+    assert!(extract(&archive_path, out.path()).is_err());
     let fresh = tempdir().unwrap();
     symlink("../../unrelated", base.path().join("Slice.app/link")).unwrap();
     zip(base.path(), "Slice.zip", "Slice.app");
-    zip(base.path(), "outer.zip", "Slice.zip");
-    assert!(extract(&outer, fresh.path()).is_err());
+    assert!(extract(&archive_path, fresh.path()).is_err());
     assert!(!fresh.path().join("Slice.app/link").is_symlink());
 }
 
 #[test]
-fn reject_renamed_archive_and_bundle_even_with_valid_contents() {
+fn reject_a_renamed_bundle_even_with_valid_contents() {
     let base = tempdir().unwrap();
     let out = tempdir().unwrap();
     archive(base.path());
-    fs::rename(base.path().join("Slice.zip"), base.path().join("Other.zip")).unwrap();
-    zip(base.path(), "legacy.zip", "Other.zip");
-    assert!(extract(&base.path().join("legacy.zip"), out.path()).is_err());
-
     fs::rename(base.path().join("Slice.app"), base.path().join("Other.app")).unwrap();
-    zip(base.path(), "Slice.zip", "Other.app");
-    zip(base.path(), "mixed.zip", "Slice.zip");
+    zip(base.path(), "mixed.zip", "Other.app");
     assert!(extract(&base.path().join("mixed.zip"), out.path()).is_err());
 }
 

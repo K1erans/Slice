@@ -1,6 +1,6 @@
-//! Install only the four bundle files our macOS workflow produces. The feed
-//! authenticates the archive. Ad-hoc code signing alone cannot bind its bytes
-//! to that download across the wait for Slice to quit.
+//! Install only the four bundle files our macOS workflow produces, signed with
+//! Slice's Developer ID. The hash binds the checked bytes across the wait for
+//! Slice to quit.
 
 use super::Build;
 use std::{
@@ -27,7 +27,14 @@ const DIRS: [&str; 5] = [
 ];
 const INVALID: &str = "The Slice update is incomplete or damaged.";
 const STAGING: &str = "Could not prepare the update. Check available space and permissions.";
-const BLOCKED: &str = "Could not replace Slice. Check the app and its backup in ~/Applications.";
+const BLOCKED: &str = "Could not replace Slice. Check the app and its backup in the Applications folder.";
+/// What a release must be signed with: a Developer ID Application certificate from Apple for
+/// Slice's team. An ad-hoc signature or another developer's never passes.
+pub(super) const DEVELOPER_ID: &str = "anchor apple generic \
+    and identifier \"io.github.K1erans.Slice\" \
+    and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+    and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
+    and certificate leaf[subject.OU] = \"LM9GGH782W\"";
 
 #[derive(Debug)]
 pub(super) struct Staged {
@@ -35,30 +42,34 @@ pub(super) struct Staged {
     hash: blake3::Hash,
 }
 
-pub(super) fn stage(outer: &Path, stage_dir: &Path, build: &Build) -> Result<Staged, String> {
-    extract(outer, stage_dir)?;
+/// Unpacks `archive` and checks it is `build` and, when given, meets the code signing
+/// `requirement`. Only tests of an unsigned package pass none.
+pub(super) fn stage(
+    archive: &Path,
+    stage_dir: &Path,
+    build: &Build,
+    requirement: Option<&str>,
+) -> Result<Staged, String> {
+    extract(archive, stage_dir)?;
     let path = stage_dir.join("Slice.app");
     let hash = fingerprint(&path)?;
     validate(&path, Some(build))?;
+    if let Some(requirement) = requirement {
+        signature(&path, Some(requirement))?;
+    }
     Ok(Staged { path, hash })
 }
 
 // No archive path or permission is ever passed to the filesystem. Even a
 // symlink entry can only be streamed into a new regular file at a fixed path.
-fn extract(outer: &Path, stage_dir: &Path) -> Result<(), String> {
-    members(&listing(outer)?, &["Slice.zip"], &[])?;
-    let mut inner = tempfile::Builder::new()
-        .suffix(".zip")
-        .tempfile_in(stage_dir)
-        .map_err(|_| STAGING)?;
-    unzip(outer, Some("Slice.zip"), inner.as_file_mut(), 512 * MIB)?;
-    members(&listing(inner.path())?, &FILES.map(|(path, _)| path), &DIRS)?;
+fn extract(archive: &Path, stage_dir: &Path) -> Result<(), String> {
+    members(&listing(archive)?, &FILES.map(|(path, _)| path), &DIRS)?;
     for dir in DIRS {
         fs::create_dir(stage_dir.join(dir)).map_err(|_| STAGING)?;
     }
     for (path, cap) in FILES {
         let mut file = File::create_new(stage_dir.join(path)).map_err(|_| STAGING)?;
-        unzip(inner.path(), Some(path), &mut file, cap)?;
+        unzip(archive, Some(path), &mut file, cap)?;
         if path.ends_with("/slice") {
             file.set_permissions(fs::Permissions::from_mode(0o755))
                 .map_err(|_| STAGING)?;
@@ -195,9 +206,16 @@ fn validate(app: &Path, expected: Option<&Build>) -> Result<(), String> {
     {
         return Err(INVALID.into());
     }
-    let signature = Command::new("/usr/bin/codesign")
-        .env_clear()
-        .args(["--verify", "--deep", "--strict"])
+    signature(app, None)
+}
+
+fn signature(app: &Path, requirement: Option<&str>) -> Result<(), String> {
+    let mut command = Command::new("/usr/bin/codesign");
+    command.env_clear().args(["--verify", "--deep", "--strict"]);
+    if let Some(requirement) = requirement {
+        command.arg(format!("-R={requirement}"));
+    }
+    let signature = command
         .arg(app)
         .stdout(Stdio::null())
         .stderr(Stdio::null())

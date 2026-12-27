@@ -5,21 +5,12 @@ use std::os::unix::fs::PermissionsExt;
 const SHA: &str = "9e41c6ce52368ddaca5f692e1a58fd1314216f16";
 const DIGEST: &str = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
-fn runs() -> Value {
-    let repo = json!({"id": 1494298391, "full_name":"K1erans/slice"});
-    json!({"total_count": 10, "workflow_runs": [{
-        "id": 700, "run_number": 10, "event": "push", "status":"completed",
-        "conclusion":"success", "path": ".github/workflows/macos.yml",
-        "head_branch":"main", "head_sha": SHA, "repository":repo, "head_repository":repo
-    }]})
-}
-
-fn artifacts() -> Value {
-    json!({"total_count": 1, "artifacts":[{
-        "id":123, "name":"Slice-macOS-arm64","expired":false, "digest":DIGEST, "size_in_bytes":3,
-        "workflow_run":{"id":700,"head_branch":"main","head_sha":SHA,
-            "repository_id":1494298391,"head_repository_id":1494298391}
-    }]})
+fn release() -> Value {
+    json!({"tag_name": "build-10", "target_commitish": SHA, "draft": false, "prerelease": false,
+        "assets": [
+            {"id": 122, "name": "Slice.dmg", "state": "uploaded", "size": 9, "digest": DIGEST},
+            {"id": 123, "name": "Slice.zip", "state": "uploaded", "size": 3, "digest": DIGEST},
+        ]})
 }
 
 fn installed() -> Build {
@@ -30,137 +21,104 @@ fn installed() -> Build {
 }
 
 #[test]
-fn only_a_newer_main_push_from_the_packaging_workflow_is_eligible() {
+fn only_a_newer_published_release_with_one_intact_archive_is_eligible() {
     let select = |v: Value| eligible(&installed(), v.to_string().as_bytes());
-    assert_eq!(select(runs()).unwrap().unwrap().id, 700);
+    let (build, file) = select(release()).unwrap().unwrap();
+    assert_eq!((build.number, build.sha.as_str(), file.id), (10, SHA, 123));
     for number in [8, 9] {
-        let mut old = runs();
-        old["workflow_runs"][0]["run_number"] = json!(number);
-        old["workflow_runs"][0]["head_sha"] = json!(installed().sha);
+        let mut old = release();
+        old["tag_name"] = json!(format!("build-{number}"));
+        old["target_commitish"] = json!(installed().sha);
         assert!(select(old).unwrap().is_none());
     }
     for (pointer, bad) in [
-        ("/event", json!("pull_request")),
-        ("/head_branch", json!("main ")),
-        ("/run_number", json!(0)),
-        ("/run_number", json!(9)),
-        ("/id", json!(0)),
-        ("/head_sha", json!("")),
-        ("/head_sha", json!("x".repeat(40))),
-        ("/path", json!(".github/workflows/test.yml")),
-        ("/repository/id", json!(909)),
-        ("/head_repository/id", json!(77)),
-        ("/status", json!("waiting")),
-        ("/conclusion", json!("failure")),
-        ("/conclusion", Value::Null),
+        ("/tag_name", json!("build-9")),
+        ("/tag_name", json!("build-0")),
+        ("/tag_name", json!("build-010")),
+        ("/tag_name", json!("build-+10")),
+        ("/tag_name", json!("build-")),
+        ("/tag_name", json!("v10")),
+        ("/target_commitish", json!("main")),
+        ("/target_commitish", json!("x".repeat(40))),
+        ("/target_commitish", json!("0".repeat(40))),
+        ("/draft", json!(true)),
+        ("/prerelease", json!(true)),
+        ("/assets", json!([])),
+        ("/assets/0/name", json!("Slice.zip")),
+        ("/assets/1/name", json!("Slice.zip ")),
+        ("/assets/1/id", json!(0)),
+        ("/assets/1/state", json!("starter")),
+        ("/assets/1/size", json!(0)),
+        ("/assets/1/size", json!(u64::MAX)),
+        ("/assets/1/digest", Value::Null),
+        ("/assets/1/digest", json!("sha256:abc")),
     ] {
-        let mut input = runs();
-        *input["workflow_runs"][0].pointer_mut(pointer).unwrap() = bad;
-        assert!(select(input).is_err(), "{pointer}");
+        let mut input = release();
+        *input.pointer_mut(pointer).unwrap() = bad.clone();
+        assert!(select(input).is_err(), "{pointer} {bad}");
     }
-    let mut duplicate = runs();
-    duplicate["workflow_runs"]
-        .as_array_mut()
-        .unwrap()
-        .push(runs()["workflow_runs"][0].clone());
-    assert!(select(duplicate).is_err());
+}
+
+fn fake_curl(dir: &Path, body: &str) -> std::path::PathBuf {
+    let curl = dir.join("fake curl");
+    std::fs::write(&curl, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+    std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o700)).unwrap();
+    curl
 }
 
 #[test]
-fn download_rejects_ambiguous_expired_or_unrelated_artifacts() {
-    let run = eligible(&installed(), runs().to_string().as_bytes())
-        .unwrap()
-        .unwrap();
-    let select = |v: Value| artifact(&run, v.to_string().as_bytes());
-    assert_eq!(select(artifacts()).unwrap().id, 123);
-    for (pointer, bad) in [
-        ("/id", json!(0)),
-        ("/name", json!("Slice-macOS-arm64 ")),
-        ("/name", json!("Other-macOS-arm64")),
-        ("/expired", json!(true)),
-        ("/digest", Value::Null),
-        ("/digest", json!("sha256:abc")),
-        ("/size_in_bytes", json!(0)),
-        ("/size_in_bytes", json!(u64::MAX)),
-        ("/workflow_run/id", json!(777)),
-        ("/workflow_run/head_sha", json!("b".repeat(40))),
-        ("/workflow_run/head_branch", json!("test")),
-        ("/workflow_run/repository_id", json!(700)),
-        ("/workflow_run/head_repository_id", json!(700)),
-    ] {
-        let mut input = artifacts();
-        *input["artifacts"][0].pointer_mut(pointer).unwrap() = bad;
-        assert!(select(input).is_err(), "{pointer}");
-    }
-    let mut dup = artifacts();
-    dup["total_count"] = json!(2);
-    assert!(select(dup.clone()).is_err());
-    dup["artifacts"]
-        .as_array_mut()
-        .unwrap()
-        .push(artifacts()["artifacts"][0].clone());
-    assert!(select(dup).is_err());
-}
-
-fn fake_gh(dir: &Path, body: &str) -> std::path::PathBuf {
-    let gh = dir.join("fake gh");
-    std::fs::write(&gh, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o700)).unwrap();
-    gh
-}
-
-#[test]
-fn checks_authenticated_digest_before_publishing_any_bytes() {
+fn checks_the_release_digest_before_publishing_any_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    std::fs::write(root.join("runs"), runs().to_string()).unwrap();
-    std::fs::write(root.join("artifacts"), artifacts().to_string()).unwrap();
-    let gh = fake_gh(
+    std::fs::write(root.join("release"), release().to_string()).unwrap();
+    let curl = fake_curl(
         root,
         r#"
+PATH=/usr/bin:/bin
 test "$PWD" = /
-test "$1 $2 $3" = 'api --hostname github.com'
-test -z "${GH_TOKEN-}${GH_HOST-}${GH_REPO-}${GIT_DIR-}"
-case "$4" in
-    repositories/1494298391/actions/workflows/macos.yml/runs\?*) cat "${0%/*}/runs" ;;
-    repositories/1494298391/actions/runs/700/artifacts\?name=Slice-macOS-arm64\&per_page=2) cat "${0%/*}/artifacts" ;;
-    repositories/1494298391/actions/artifacts/123/zip) cat "${0%/*}/payload" ;;
+test "$1" = --disable
+test -z "${HOME-}${HTTPS_PROXY-}"
+for url; do :; done
+case "$*" in *"Accept: application/octet-stream"*) kind=bytes ;; *) kind=json ;; esac
+case "$kind $url" in
+    "json https://api.github.com/repositories/1494298391/releases/latest") cat "${0%/*}/release" ;;
+    "bytes https://api.github.com/repositories/1494298391/releases/assets/123") cat "${0%/*}/payload" ;;
     *) exit 4 ;;
 esac
 "#,
     );
-    let output = root.join("outer.zip");
+    let output = root.join("Slice.zip");
     let current = Build {
         number: 10,
         sha: SHA.into(),
     };
-    assert_eq!(fetch(&gh, &current, &output).unwrap(), None);
+    assert_eq!(fetch(&curl, &current, &output).unwrap(), None);
     assert!(!output.exists());
     for payload in ["abd", "ab", "abcd"] {
         std::fs::write(root.join("payload"), payload).unwrap();
-        assert!(fetch(&gh, &installed(), &output).is_err());
+        assert!(fetch(&curl, &installed(), &output).is_err());
         assert!(!output.exists());
     }
     std::fs::write(root.join("payload"), "abc").unwrap();
-    let got = fetch(&gh, &installed(), &output).unwrap().unwrap();
+    let got = fetch(&curl, &installed(), &output).unwrap().unwrap();
     assert_eq!(got, current);
     assert_eq!(std::fs::read(&output).unwrap(), b"abc");
     std::fs::write(&output, b"existing").unwrap();
-    assert!(fetch(&gh, &installed(), &output).is_err());
+    assert!(fetch(&curl, &installed(), &output).is_err());
     assert_eq!(std::fs::read(&output).unwrap(), b"existing");
 }
 
 #[test]
-fn timeouts_and_failed_auth_do_not_leak_child_output() {
+fn timeouts_and_failed_requests_do_not_leak_child_output() {
     let dir = tempfile::tempdir().unwrap();
-    let gh = fake_gh(
+    let curl = fake_curl(
         dir.path(),
         "echo private-message >&2; echo private-message; exit 1",
     );
-    let error = fetch(&gh, &installed(), &dir.path().join("outer.zip")).unwrap_err();
+    let error = fetch(&curl, &installed(), &dir.path().join("Slice.zip")).unwrap_err();
     assert!(!error.contains("private-message"));
-    assert!(error.contains("gh auth login"));
-    let gh = fake_gh(dir.path(), "exec /bin/sleep 20");
-    let err = request(&gh, "irrelevant", Vec::new(), 5, Duration::from_millis(100)).unwrap_err();
+    assert!(error.contains("Check your connection"));
+    let curl = fake_curl(dir.path(), "exec /bin/sleep 20");
+    let err = request(&curl, "irrelevant", "text/plain", Vec::new(), 5, Duration::from_millis(100)).unwrap_err();
     assert!(err.contains("timed out"));
 }

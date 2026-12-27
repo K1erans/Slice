@@ -46,21 +46,6 @@ impl AddTab {
     }
 }
 
-/// A demo clone in flight.
-#[derive(Clone, Debug)]
-pub struct Busy {
-    pub tab: AddTab,
-    pub repo: Repo,
-    /// Where it lands on disk.
-    pub path: String,
-    pub start: f64,
-    pub due: f64,
-    /// 0..1, advanced by `poll`.
-    pub frac: f32,
-    /// Scenes freeze the progress.
-    pub hold: bool,
-}
-
 /// View-local state of the dialog (embedded in `State`).
 #[derive(Default)]
 pub struct AddRepoUi {
@@ -70,8 +55,6 @@ pub struct AddRepoUi {
     pub from_welcome: bool,
     // Clone
     pub url: TextEdit,
-    sample: Option<String>,
-    pub filter: TextEdit,
     // Open local
     pub local_path: TextEdit,
     // Create
@@ -99,33 +82,17 @@ pub struct AddRepoUi {
     pub remote_dir: TextEdit,
     /// Submitted once: empty fields now say what they need.
     remote_checked: bool,
-    pub busy: Option<Busy>,
 }
 
 impl AddRepoUi {
     pub(crate) fn select_github_repo(&mut self, full: &str) {
-        // A real selection can have the exact same URL as a demo example.
-        self.sample = None;
         self.url = TextEdit::new(format!("https://github.com/{full}"));
     }
 }
 
 /// "Your repositories" on github.com (mock): owner, name, description, private.
-const YOUR_REPOS: &[(&str, &str, &str, bool)] = &[
-    ("kk", "dotfiles", "Hyprland, Neovim and shell config", false),
-    ("kk", "advent-of-code", "Solutions in Rust, 2019–2026", false),
-    ("acme", "infra-terraform", "Terraform for the payments platform", true),
-    ("acme", "mobile-app", "The Acme Pay app for iOS and Android", true),
-    ("slice-team", "website", "Website for Slice", false),
-    ("kk", "rune-playground", "Small experiments with Rune", false),
-    ("acme", "payments-api", "Payments API and ledger client", true),
-];
-
 const GITIGNORES: &[&str] = &["None", "Rust", "Node", "Python", "Go", "C++"];
 const LICENSES: &[&str] = &["None", "MIT", "Apache-2.0", "GPL-3.0", "BSD-3-Clause", "Unlicense"];
-
-/// Seconds the fake operations take.
-const CLONE_SECS: f64 = 2.4;
 
 /// The dialog keeps one height on every tab and state, so nothing jumps under the pointer
 /// (capped by the window, so it still fits at 960×600).
@@ -142,11 +109,6 @@ pub fn open(s: &mut State, tx: &mut Tx) {
 /// Open the dialog on `tab`. `from_welcome` makes finishing also complete onboarding.
 pub fn open_tab(s: &mut State, tab: AddTab, from_welcome: bool, tx: &mut Tx) {
     s.local.error = None;
-    let ui = &mut s.add_repo_ui;
-    if ui.busy.is_some() {
-        ui.open = true;
-        return;
-    }
     let clone_dir = s.settings.clone_dir.clone();
     let host = crate::remotes::first(s);
     crate::remotes::clear_new(s);
@@ -166,27 +128,9 @@ pub fn open_on(s: &mut State, host: crate::remote::Host, tx: &mut Tx) {
     s.add_repo_ui.host = Some(host);
 }
 
-/// Look at the chosen remote's repositories and advance a demo clone.
-pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
+/// Look at the chosen remote's repositories.
+pub fn poll(s: &mut State, tx: &mut Tx) {
     remote::look(s, tx);
-    advance(s, now, tx)
-}
-
-fn advance(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let Some(b) = s.add_repo_ui.busy.as_mut() else { return false };
-    if b.hold {
-        return false;
-    }
-    if now >= b.due {
-        let b = s.add_repo_ui.busy.take().expect("busy");
-        finish(s, b, tx);
-        return true;
-    }
-    let frac = ((now - b.start) / (b.due - b.start)).clamp(0.0, 1.0) as f32;
-    let changed = (frac - b.frac).abs() > 0.001;
-    b.frac = frac;
-    tx.wake_at((now + 0.1).min(b.due));
-    changed
 }
 
 /// Footer row for the sidebar's repository picker: "Add repository…".
@@ -264,15 +208,10 @@ fn create_name(ui: &AddRepoUi) -> String {
     ui.name.text.split_whitespace().collect::<Vec<_>>().join("-")
 }
 
-fn demo_clone(s: &State) -> bool {
-    let ui = &s.add_repo_ui;
-    !ui.from_welcome && !s.is_local() && ui.sample.as_deref() == Some(ui.url.text.as_str())
-}
-
 /// What the primary button would do now: (label, enabled).
 fn primary(s: &State) -> (String, bool) {
     let ui = &s.add_repo_ui;
-    if s.local.opening || ui.busy.is_some() {
+    if s.local.opening {
         let l = match (ui.tab, ui.remote) {
             (AddTab::Clone, _) | (AddTab::Remote, remote::RemoteMode::Clone) => "Cloning…",
             (AddTab::Create, _) | (AddTab::Remote, remote::RemoteMode::Create) => "Creating…",
@@ -281,7 +220,7 @@ fn primary(s: &State) -> (String, bool) {
         return (l.into(), false);
     }
     match ui.tab {
-        AddTab::Clone => (if demo_clone(s) { "Clone demo" } else { "Clone" }.into(), parse_url(&ui.url.text).is_some()),
+        AddTab::Clone => ("Clone".into(), parse_url(&ui.url.text).is_some()),
         AddTab::Local => ("Add repository".into(), !ui.local_path.text.trim().is_empty()),
         AddTab::Create => ("Create repository".into(), !create_name(ui).is_empty() && !ui.location.text.trim().is_empty()),
         AddTab::Remote => remote::primary(s),
@@ -305,22 +244,9 @@ fn close(s: &mut State) {
     if s.local.opening {
         return;
     }
-    // Closing while a clone runs cancels it.
-    s.add_repo_ui.busy = None;
     s.add_repo_ui.open = false;
     s.add_repo_ui.gitignore_open = false;
     s.add_repo_ui.license_open = false;
-}
-
-/// Cancel while busy: stop the clone / open / create and go back to the form.
-fn cancel_busy(s: &mut State, tx: &mut Tx) {
-    let Some(b) = s.add_repo_ui.busy.take() else { return };
-    let what = match b.tab {
-        AddTab::Clone => "Clone",
-        AddTab::Local | AddTab::Remote => "Opening",
-        AddTab::Create => "Creating",
-    };
-    s.toast(format!("{what} of {} cancelled", b.repo.full_name()), false, tx);
 }
 
 /// Why the typed clone URL can't be used (`None` while empty or valid).
@@ -333,14 +259,13 @@ fn url_error(ui: &AddRepoUi) -> Option<&'static str> {
         .then_some("Use https://github.com/owner/repo, git@github.com:owner/repo or owner/repo")
 }
 
-/// Example clones remain isolated. All typed paths and URLs go to Git.
+/// Hand the typed path or URL to Git.
 pub fn submit(s: &mut State, tx: &mut Tx) {
     if !primary(s).1 {
         return;
     }
     let ui = &s.add_repo_ui;
-    let tab = ui.tab;
-    let (repo, path) = match ui.tab {
+    match ui.tab {
         AddTab::Local => return local::open(s, Open::Existing(expand(&ui.local_path.text)), tx),
         AddTab::Remote => return remote::submit_remote(s, tx),
         AddTab::Create => match create_source(s, expand(&ui.location.text)) {
@@ -351,46 +276,19 @@ pub fn submit(s: &mut State, tx: &mut Tx) {
             }
         },
         AddTab::Clone => {
-            let (owner, name) = parse_url(&ui.url.text).expect("valid url");
+            let (_, name) = parse_url(&ui.url.text).expect("valid url");
             if !valid_name(&name) || s.settings.clone_dir.trim().is_empty() {
                 s.local.error = Some("Check the repository name and clone folder in Settings → Git.".into());
                 return;
             }
-            if !demo_clone(s) {
-                let mut url = clone_url(&ui.url.text);
-                if url.starts_with("~/") {
-                    url = expand(&url).display().to_string();
-                }
-                let dest = expand(&s.settings.clone_dir).join(name);
-                return local::open(s, Open::Clone { url, dest }, tx);
+            let mut url = clone_url(&ui.url.text);
+            if url.starts_with("~/") {
+                url = expand(&url).display().to_string();
             }
-            let path = join(&s.settings.clone_dir, &name);
-            (Repo { owner, name, host: "github.com".into() }, path)
+            let dest = expand(&s.settings.clone_dir).join(name);
+            local::open(s, Open::Clone { url, dest }, tx)
         }
-    };
-    let secs = CLONE_SECS;
-    if let Some(i) = s.repos.iter().position(|r| r.full_name() == repo.full_name() && r.host == repo.host) {
-        s.active_repo = i;
-        s.add_repo_ui.open = false;
-        s.toast(format!("{} is already added; switched to it", repo.full_name()), false, tx);
-        return;
     }
-    let start = tx.clock();
-    s.add_repo_ui.busy = Some(Busy { tab, repo, path, start, due: start + secs, frac: 0.0, hold: false });
-    tx.wake_at(start + 0.1);
-}
-
-fn finish(s: &mut State, b: Busy, tx: &mut Tx) {
-    s.repos.push(b.repo.clone());
-    s.active_repo = s.repos.len() - 1;
-    s.add_repo_ui.open = false;
-    let verb = match b.tab {
-        AddTab::Clone => "Cloned",
-        AddTab::Local | AddTab::Remote => "Added",
-        AddTab::Create => "Created",
-    };
-    let on = if b.tab == AddTab::Create { format!(" on {}", s.settings.default_branch) } else { String::new() };
-    s.toast(format!("{verb} {} in {}{on}", b.repo.full_name(), b.path), false, tx);
 }
 
 // ---------------------------------------------------------------------------
@@ -403,10 +301,9 @@ pub fn overlays(s: &State, k: &Kit, layer: &mut Vec<El>) {
         return;
     }
     let m = colors();
-    let busy = ui.busy.is_some() || s.local.opening;
 
-    // Hidden while busy: the tabs can't do anything then.
-    let tabs = (!busy).then(|| {
+    // Hidden while opening: the tabs can't do anything then.
+    let tabs = (!s.local.opening).then(|| {
         SegmentedControl::new(&AddTab::ALL.map(AddTab::label), Some(ui.tab.index()))
             .label("Add repository")
             .as_tabs()
@@ -434,8 +331,6 @@ pub fn overlays(s: &State, k: &Kit, layer: &mut Vec<El>) {
             .child(Progress::new(None).build(k))
             .child(text(title).font(ty::LABEL_MEDIUM).color(m.fg))
             .children(stage.map(|t| text(t).font(ty::META).color(m.fg_muted)))
-    } else if let Some(b) = &ui.busy {
-        progress(b, k)
     } else {
         match ui.tab {
             AddTab::Clone => clone_tab(s, k),
@@ -446,12 +341,11 @@ pub fn overlays(s: &State, k: &Kit, layer: &mut Vec<El>) {
     };
 
     let (label, enabled) = primary(s);
-    let preview = match (&ui.busy, ui.tab) {
-        (Some(b), _) => Some(b.path.clone()),
-        (None, AddTab::Clone) => parse_url(&ui.url.text).map(|(_, n)| join(&s.settings.clone_dir, &n)),
-        (None, AddTab::Local) => None,
-        (None, AddTab::Remote) => remote::preview(ui),
-        (None, AddTab::Create) => {
+    let preview = match ui.tab {
+        AddTab::Clone => parse_url(&ui.url.text).map(|(_, n)| join(&s.settings.clone_dir, &n)),
+        AddTab::Local => None,
+        AddTab::Remote => remote::preview(ui),
+        AddTab::Create => {
             let n = create_name(ui);
             (!n.is_empty()).then(|| join(&ui.location.text, &n))
         }
@@ -473,16 +367,6 @@ pub fn overlays(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(rune::spacer())
         .child(if s.local.opening {
             rune::spacer()
-        } else if busy {
-            // Never disabled during long work: this stops it.
-            Button::new(match ui.busy.as_ref().map(|b| b.tab) {
-                Some(AddTab::Clone) => "Cancel clone",
-                _ => "Cancel",
-            })
-            .variant(ButtonVariant::Ghost)
-            .on_press(cancel_busy)
-            .build(k)
-            .key("add-repo/cancel")
         } else {
             Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(close).build(k).key("add-repo/cancel")
         })
@@ -547,7 +431,6 @@ fn clone_tab(s: &State, k: &Kit) -> El {
                 .width(None)
                 .invalid(err.is_some())
                 .on_edit(|s: &mut State| &mut s.add_repo_ui.url)
-                .on_change(|s: &mut State, _: &mut Tx| s.add_repo_ui.sample = None)
                 .on_submit(submit)
                 .build(k)
                 .key("add-repo/url"),
@@ -556,106 +439,12 @@ fn clone_tab(s: &State, k: &Kit) -> El {
         .build(k);
 
     let connected = s.accounts.connected(crate::accounts::Provider::GitHub).is_some();
-    if ui.from_welcome || s.is_local() || connected {
-        return col()
-            .w_full()
-            .gap(16.0)
-            .child(url)
-            .child(text("Slice uses your configured Git credentials.").font(ty::META).color(m.fg_muted))
-            .children((connected && !ui.from_welcome).then(|| crate::views::welcome::github_repositories(s, k)));
-    }
-    let q = ui.filter.text.trim().to_lowercase();
-    let picked = parse_url(&ui.url.text);
-    let mut list = ui::pages_listbox("add-repo/your-repos", "Your repositories").w_full().gap(2.0);
-    let mut shown = 0;
-    for (i, (owner, name, desc, private)) in YOUR_REPOS.iter().enumerate() {
-        let full = format!("{owner}/{name}");
-        if !q.is_empty() && !full.to_lowercase().contains(&q) && !desc.to_lowercase().contains(&q) {
-            continue;
-        }
-        shown += 1;
-        let selected = picked.as_ref().is_some_and(|(o, n)| o == owner && n == name);
-        let added = s.repos.iter().any(|r| r.owner == *owner && r.name == *name);
-        let mut trail = row().gap(6.0).center_y();
-        if *private {
-            trail = trail.child(text("Private").font(ty::META).color(m.fg_muted));
-        }
-        if added {
-            trail = trail.child(text("Added").font(ty::META).color(m.fg_muted));
-        }
-        let url = format!("https://github.com/{full}");
-        let row_el = row()
-            .key(format!("add-repo/your-repo/{i}"))
-            .label(full.clone())
-            .w_full()
-            .h(44.0)
-            .px(8.0)
-            .gap(12.0)
-            .center_y()
-            .on_press(move |s: &mut State| {
-                s.add_repo_ui.sample = Some(url.clone());
-                s.add_repo_ui.url = TextEdit::new(&url);
-            })
-            // On a selected (muted) row the tile steps up so its letter stays visible.
-            .child(ui::avatar(&name[..1].to_uppercase(), 24.0, false).fill(if selected { m.border_strong } else { m.muted }))
-            .child(
-                col()
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .child(text(full).font(ty::LABEL_MEDIUM).color(m.fg).truncate())
-                    .child(text(*desc).font(ty::META).color(m.fg_muted).truncate()),
-            )
-            .child(trail);
-        list = list.child(ui::pages_list_option(row_el, k, selected));
-    }
-    if shown == 0 {
-        list = list.child(
-            row()
-                .key("add-repo/your-repos/empty")
-                .w_full()
-                .h(44.0)
-                .center()
-                .child(text("No repositories match").font(ty::LABEL).color(m.fg_muted)),
-        );
-    }
-
-    let filter = TextInput::new(&ui.filter)
-        .label("Filter your repositories")
-        .placeholder("Filter your repositories")
-        .leading_icon(&icons::SEARCH)
-        .width(None)
-        .on_edit(|s: &mut State| &mut s.add_repo_ui.filter)
-        .build(k)
-        .key("add-repo/filter");
-
-    col().key("add-repo/clone").w_full().gap(16.0).child(url).child(
-        col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .justify_between()
-                    .center_y()
-                    .child(ui::eyebrow("Demo examples · simulated"))
-                    .child(text("Offline").font(ty::META).color(m.fg_muted)),
-            )
-            .child(filter)
-            .child(
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(88.0)
-                    .radius(size::RADIUS_LG)
-                    .border(1.0, m.border)
-                    .padding(4.0)
-                    .scroll(ScrollSpec::default())
-                    .child(list),
-            ),
-    )
+    col()
+        .w_full()
+        .gap(16.0)
+        .child(url)
+        .child(text("Slice uses your configured Git credentials.").font(ty::META).color(m.fg_muted))
+        .children((connected && !ui.from_welcome).then(|| crate::views::welcome::github_repositories(s, k)))
 }
 
 fn local_tab(s: &State, k: &Kit) -> El {
@@ -832,43 +621,6 @@ fn create_form(s: &State, k: &Kit, layer: &mut Vec<El>, name_error: Option<&str>
 }
 
 /// Body while a fake operation runs.
-fn progress(b: &Busy, k: &Kit) -> El {
-    let m = colors();
-    let pct = (b.frac * 100.0).round() as u32;
-    let (title, stage) = match b.tab {
-        AddTab::Clone => (
-            format!("Cloning {}", b.repo.full_name()),
-            match pct {
-                0..=14 => "Counting objects…".to_owned(),
-                15..=79 => "Receiving objects…".to_owned(),
-                80..=92 => "Resolving deltas…".to_owned(),
-                _ => "Checking out files…".to_owned(),
-            },
-        ),
-        AddTab::Local | AddTab::Remote => (format!("Opening {}", b.repo.name), "Reading the repository…".to_owned()),
-        AddTab::Create => (
-            format!("Creating {}", b.repo.name),
-            if pct < 50 { "Initializing the repository…".to_owned() } else { "Writing the first commit…".to_owned() },
-        ),
-    };
-    // One percentage (the header's); the destination is in the footer already.
-    col()
-        .key("add-repo/progress")
-        .w_full()
-        .justify_center()
-        .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .center_y()
-                .child(text(title).font(ty::LABEL_MEDIUM).color(m.fg))
-                .child(text(format!("{pct}%")).font(ty::COUNT).color(m.fg_muted)),
-        )
-        .child(Progress::new(Some(b.frac)).build(k).key("add-repo/progress-bar"))
-        .child(text(stage).font(ty::META).color(m.fg_muted))
-}
-
 // ---------------------------------------------------------------------------
 // Scenes
 
@@ -880,7 +632,6 @@ fn scene_open(s: &mut State, tab: AddTab) {
 pub fn scene_clone(s: &mut State) {
     scene_open(s, AddTab::Clone);
     s.add_repo_ui.url = TextEdit::new("https://github.com/acme/mobile-app");
-    s.add_repo_ui.sample = Some(s.add_repo_ui.url.text.clone());
 }
 
 pub fn scene_local(s: &mut State) {
@@ -903,20 +654,12 @@ pub fn scene_create(s: &mut State) {
 
 pub fn scene_cloning(s: &mut State) {
     scene_clone(s);
-    s.add_repo_ui.busy = Some(Busy {
-        tab: AddTab::Clone,
-        repo: Repo { owner: "acme".into(), name: "mobile-app".into(), host: "github.com".into() },
-        path: join(&s.settings.clone_dir, "mobile-app"),
-        start: 0.0,
-        due: 1.0,
-        frac: 0.46,
-        hold: true,
-    });
+    s.local.opening = true;
 }
 
 #[cfg(test)]
 mod tests {
-    use rune::{App, Env, Runtime, Tx};
+    use rune::{App, Env, Runtime};
 
     use super::*;
 
@@ -932,12 +675,6 @@ mod tests {
         }
     }
 
-    /// Drive the poll directly too, in case `state::poll` does not call it yet.
-    fn settle(rt: &mut Runtime<State>) {
-        let mut tx = Tx::default();
-        poll(&mut rt.state, 1.0e6, &mut tx);
-    }
-
     #[test]
     fn parses_clone_urls() {
         let p = |u: &str| parse_url(u);
@@ -948,42 +685,9 @@ mod tests {
     }
 
     #[test]
-    fn cloning_adds_a_repo_and_switches_to_it() {
+    fn bad_clone_urls_say_why() {
         let mut rt = app();
-        let mut tx = Tx::default();
-        open(&mut rt.state, &mut tx);
-        run(&mut rt, 0.3);
-        let repos = rt.state.repos.len();
-
-        rt.click("add-repo/your-repo/3"); // acme/mobile-app
-        run(&mut rt, 0.1);
-        assert_eq!(rt.state.add_repo_ui.url.text, "https://github.com/acme/mobile-app");
-        rt.click("add-repo/submit");
-        run(&mut rt, 0.2);
-        assert!(rt.state.add_repo_ui.busy.is_some(), "cloning is in flight");
-        assert_eq!(rt.state.repos.len(), repos);
-
-        run(&mut rt, CLONE_SECS + 0.3);
-        settle(&mut rt);
-        let s = &rt.state;
-        assert_eq!(s.repos.len(), repos + 1, "a repo was added");
-        assert_eq!(s.repo().full_name(), "acme/mobile-app");
-        assert!(!s.add_repo_ui.open, "the dialog closed");
-        assert!(s.toasts.iter().any(|t| t.message.starts_with("Cloned")), "a toast confirms it");
-    }
-
-    #[test]
-    fn a_clone_can_be_cancelled_and_bad_urls_say_why() {
-        let mut rt = app();
-        scene_cloning(&mut rt.state);
-        run(&mut rt, 0.3);
-        let repos = rt.state.repos.len();
-        rt.click("add-repo/cancel");
-        run(&mut rt, 0.2);
-        assert!(rt.state.add_repo_ui.busy.is_none(), "Cancel clone stops it");
-        assert!(rt.state.add_repo_ui.open, "and goes back to the form");
-        assert_eq!(rt.state.repos.len(), repos);
-
+        scene_clone(&mut rt.state);
         rt.state.add_repo_ui.url = TextEdit::new("not a url");
         assert!(url_error(&rt.state.add_repo_ui).is_some());
         rt.state.add_repo_ui.url = TextEdit::new("kk/dotfiles");

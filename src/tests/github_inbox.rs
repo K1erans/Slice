@@ -672,8 +672,8 @@ fn local_create_stops_at_confirmation() {
 }
 
 #[test]
-fn connectors_survive_a_switch_to_the_demo() {
-    variant(module_path!(), "connectors_survive_a_switch_to_the_demo", false, |_| {
+fn connectors_survive_a_switch_of_repository() {
+    variant(module_path!(), "connectors_survive_a_switch_of_repository", false, |_| {
         use crate::state::{Route, SettingsTab};
         let saved = || -> Vec<String> {
             let list: Value = serde_json::from_slice(&fs::read("connectors.json").unwrap()).unwrap();
@@ -687,9 +687,7 @@ fn connectors_survive_a_switch_to_the_demo() {
         rt.click("settings/connectors/template/0");
         settle(&mut rt);
         assert_eq!(saved(), ["Claude Code"], "setup: saved");
-        rt.update(|s, tx| crate::local::select(s, 0, tx));
-        settle(&mut rt);
-        assert!(!rt.state.is_local());
+        crate::local::tests::switch_to(&mut rt, &crate::local::fixture::Repo::new());
         let shown: Vec<String> = rt.state.connectors.list.iter().map(|c| c.name.clone()).collect();
         rt.update(|s, _| s.navigate(Route::Settings(SettingsTab::Connectors)));
         settle(&mut rt);
@@ -698,7 +696,7 @@ fn connectors_survive_a_switch_to_the_demo() {
         assert_eq!(
             (shown, saved()),
             (vec!["Claude Code".to_owned()], vec!["Claude Code".to_owned(), "Codex".to_owned()]),
-            "in the demo, then on disk after adding Codex there"
+            "in the other repository, then on disk after adding Codex there"
         );
     });
 }

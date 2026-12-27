@@ -38,6 +38,13 @@ pub(crate) fn settle(rt: &mut Runtime<State>) {
         rt.frame(0.05);
     }
 }
+/// Opens `r` in place of the open repository.
+pub(crate) fn switch_to(rt: &mut Runtime<State>, r: &Repo) {
+    let root = r.root.clone();
+    rt.update(|s, tx| open(s, Open::Existing(root), tx));
+    settle(rt);
+    assert_eq!(rt.state.local.location(), Some(&Location::Local(r.root.canonicalize().unwrap())));
+}
 pub(crate) fn click(rt: &mut Runtime<State>, key: &str) {
     assert!(rt.find(key).is_some(), "missing {key}");
     rt.click(key);
@@ -128,15 +135,14 @@ fn changes_clicks_share_the_index_preserve_partial_edits_and_restore_demo_drafts
     assert_eq!(repo.git(&["show", ":changes.txt"]), "first");
     rt.state.changes_ui.summary = rune::TextEdit::new("Local draft");
     let index = rt.state.active_repo;
-    select(&mut rt.state, 0, &mut Tx::default());
-    assert!(!rt.state.is_local());
-    assert_eq!(rt.state.changes_ui.summary.text, "Demo draft");
+    switch_to(&mut rt, &Repo::new());
+    assert_eq!(rt.state.changes_ui.summary.text, "");
     select(&mut rt.state, index, &mut Tx::default());
     settle(&mut rt);
     assert_eq!(rt.state.changes_ui.summary.text, "Local draft");
 }
 
-/// The merge Apps' state belongs to this Slice, not a repository: opening one and going back to the demo keeps it,
+/// The merge Apps' state belongs to this Slice, not a repository: opening another keeps it,
 /// with a setup, upgrade or removal in progress and its kept code.
 #[test]
 fn switching_repositories_keeps_the_merge_apps_state() {
@@ -150,8 +156,7 @@ fn switching_repositories_keeps_the_merge_apps_state() {
         "also kept".into(),
     ));
     let index = rt.state.active_repo;
-    select(&mut rt.state, 0, &mut Tx::default());
-    assert!(!rt.state.is_local());
+    switch_to(&mut rt, &Repo::new());
     assert_eq!(rt.state.merge_apps.send_error.as_deref(), Some("kept"));
     assert!(rt.state.merge_apps.remove_error.is_some());
     select(&mut rt.state, index, &mut Tx::default());
@@ -479,16 +484,19 @@ fn fetching_does_not_prune_unpublished_tags_even_if_configured() {
 }
 
 #[test]
-fn grouped_navigation_survives_switching_between_real_and_demo_repositories() {
+fn grouped_navigation_survives_switching_repositories() {
     let repo = Repo::new();
     fs::write(repo.root.join("notes.txt"), "Review this change").unwrap();
     let mut rt = open_local(&repo);
     rt.set_viewport((960., 600.), 1.);
-    let local = rt.state.active_repo;
-    for index in [0, local] {
+    let first = rt.state.active_repo;
+    let other = Repo::new();
+    fs::write(other.root.join("notes.txt"), "Review this too").unwrap();
+    switch_to(&mut rt, &other);
+    for index in [first, rt.state.active_repo] {
         select(&mut rt.state, index, &mut Tx::default());
         settle(&mut rt);
-        assert_eq!(rt.state.is_local(), index == local);
+        assert_eq!(rt.state.active_repo, index);
         for key in [
             "sidebar/changes",
             "sidebar/history",
@@ -553,8 +561,8 @@ fn local_navigation_restores_wiki_bot_and_the_review_shortcut() {
         }
     }
     let index = rt.state.active_repo;
-    select(&mut rt.state, 0, &mut Tx::default());
-    assert_ne!(rt.state.autowiki.pages.len(), 1);
+    switch_to(&mut rt, &Repo::new());
+    assert!(rt.state.autowiki.pages.is_empty());
     select(&mut rt.state, index, &mut Tx::default());
     settle(&mut rt);
     assert_eq!(rt.state.autowiki.pages[0].body(), "Fixture notes\n");
@@ -562,7 +570,7 @@ fn local_navigation_restores_wiki_bot_and_the_review_shortcut() {
 }
 
 #[test]
-fn local_pr_controls_and_queue_preview_do_not_send_or_merge() {
+fn local_pr_controls_send_nothing_and_no_sample_queue_shows() {
     let r = Repo::new();
     r.git(&["commit", "--allow-empty", "-m", "Base"]);
     r.git(&["switch", "-c", "topic"]);
@@ -574,7 +582,6 @@ fn local_pr_controls_and_queue_preview_do_not_send_or_merge() {
     for key in [
         "prs/connect",
         "prs/push",
-        "prs/auto-merge",
         "prs/local-review",
         "prs/filters",
     ] {
@@ -585,20 +592,12 @@ fn local_pr_controls_and_queue_preview_do_not_send_or_merge() {
     assert!(!rt.state.github.busy());
     click(&mut rt, "prs/confirm/cancel");
     click(&mut rt, "sidebar/auto-merge");
-    assert!(rt.find("queue").is_some());
-    click(&mut rt, "queue/row/1471");
-    assert!(rt.find("queue/details/1471").is_some());
-    click(&mut rt, "prs/auto-merge");
-    click(&mut rt, "prs/auto/confirm");
-    assert!(rt.find("queue/row/1471").is_some());
+    assert!(rt.find("queue/disconnected").is_some() && rt.find("prs/connect").is_some());
+    assert!(rt.find("queue/row/1471").is_none() && rt.find("prs/auto-merge").is_none());
     assert!(rt.state.pull_requests.is_empty());
     assert!(rt.state.github.live.is_none() && !rt.state.github.busy());
     assert_eq!(r.git(&["rev-parse", "HEAD"]), head);
     assert_eq!(r.git(&["status", "--porcelain"]), "");
-    click(&mut rt, "queue/open/1471");
-    assert!(!rt.state.is_local());
-    assert_eq!(rt.state.selected_pr, Some(1471));
-    assert!(rt.find("prs/guided-review").is_some());
 }
 
 #[test]
@@ -682,8 +681,8 @@ fn a_remote_location_registers_as_a_remote_repository_on_its_host() {
     assert_eq!(local.register(&mut repos, &Location::Local("/home/me/app".into())), 0);
     assert_eq!(local.register(&mut repos, &there), 1);
     assert_eq!(local.register(&mut repos, &there), 1);
-    assert_eq!((repos[1].name.as_str(), repos[1].owner.as_str(), repos[1].host.as_str()), ("app", "Remote repository", "user@devbox"));
-    assert_eq!((repos[0].owner.as_str(), repos[0].host.as_str()), ("Local repository", "local"));
+    assert_eq!((repos[1].name.as_str(), repos[1].owner.as_str()), ("app", "Remote repository"));
+    assert_eq!(repos[0].owner, "Local repository");
 }
 
 #[test]
@@ -1092,15 +1091,14 @@ fn background_fetch_rejects_discard_after_external_binary_edit_and_syncs_refresh
     assert_eq!(rt.state.local.error, None);
     assert_eq!(rt.state.branch().behind, 2, "refresh waited for in-flight fetch");
 
-    // 3. Switching away to demo and back while a fetch is running keeps tracking the worker
+    // 3. Switching away and back while a fetch is running keeps tracking the worker
     // instead of dropping it, and reopening waits for it cleanly.
     fs::write(peer.root.join("notes.txt"), "remote v4\n").unwrap();
     peer.git(&["commit", "-am", "remote v4"]);
     peer.git(&["push", "origin", "main"]);
     let repo_index = rt.state.active_repo;
     start_auto_fetch(&mut rt);
-    select(&mut rt.state, 0, &mut Tx::default());
-    assert!(!rt.state.is_local());
+    switch_to(&mut rt, &Repo::new());
     select(&mut rt.state, repo_index, &mut Tx::default());
     settle(&mut rt);
     assert_eq!(rt.state.local.error, None);
@@ -1290,4 +1288,22 @@ fn a_slow_launch_says_so_and_a_failed_one_falls_back_to_welcome() {
     settle(&mut rt);
     assert!(rt.find("launch").is_none());
     assert!(rt.find("welcome/local-error").is_some());
+}
+
+#[test]
+fn sample_repositories_are_never_offered_or_opened() {
+    let r = Repo::new();
+    let mut rt = open_local(&r);
+    let mine = rt.state.active_repo;
+    rt.click("sidebar/repo");
+    settle(&mut rt);
+    let sample = crate::mock::repos();
+    assert!(!rt.elements().iter().filter_map(|e| e.text.as_deref()).any(|t| {
+        t.contains("Demo") || sample.iter().any(|repo| t.contains(&repo.full_name()))
+    }));
+    for index in 0..sample.len() {
+        rt.update(|s, tx| select(s, index, tx));
+        settle(&mut rt);
+        assert!(rt.state.is_local() && rt.state.active_repo == mine);
+    }
 }

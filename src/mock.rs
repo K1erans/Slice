@@ -12,10 +12,10 @@ pub fn account() -> Account {
 
 pub fn repos() -> Vec<Repo> {
     vec![
-        Repo { owner: "acme".into(), name: "payments-api".into(), host: "github.com".into() },
-        Repo { owner: "acme".into(), name: "web-dashboard".into(), host: "github.com".into() },
-        Repo { owner: "acme".into(), name: "ledger-service".into(), host: "github.com".into() },
-        Repo { owner: "slice-team".into(), name: "slice".into(), host: "github.com".into() },
+        Repo { owner: "acme".into(), name: "payments-api".into() },
+        Repo { owner: "acme".into(), name: "web-dashboard".into() },
+        Repo { owner: "acme".into(), name: "ledger-service".into() },
+        Repo { owner: "slice-team".into(), name: "slice".into() },
     ]
 }
 

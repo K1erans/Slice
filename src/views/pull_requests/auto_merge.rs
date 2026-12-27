@@ -193,7 +193,6 @@ impl Evaluation {
 
 fn evaluate(s: &State, p: &PullRequest, r: &Rules) -> Evaluation {
     let n = p.number;
-    let s = s.local.demo().unwrap_or(s);
     let evidence = sample(p);
     let verdict = s.prs_ui.auto_merge.decisions.get(&(s.active_repo, n)).copied();
     let approved = verdict == Some(ReviewAction::Approve) || evidence.is_some_and(|e| e.approved);
@@ -251,8 +250,7 @@ pub(super) fn poll(s: &mut State, tx: &mut Tx) -> bool {
 }
 
 fn candidates(s: &State) -> impl Iterator<Item = &PullRequest> {
-    // Preview the parked demo by reference. Its PRs never enter the local inbox.
-    s.local.demo().unwrap_or(s).pull_requests.iter().filter(|p| matches!(p.state, PrState::Open | PrState::Draft))
+    s.pull_requests.iter().filter(|p| matches!(p.state, PrState::Open | PrState::Draft))
 }
 
 fn open(s: &mut State) {
@@ -280,10 +278,10 @@ fn open(s: &mut State) {
 
 pub(crate) fn button(s: &State, k: &Kit) -> El {
     let setup = s.route == crate::state::Route::AutoMerge && active_rules(s).is_none();
-    let label = if s.is_local() { "Preview rules" } else if setup { "Set up auto-merge" } else { "Merge rules" };
+    let label = if setup { "Set up auto-merge" } else { "Merge rules" };
     Button::new(label)
         .icon(&icons::SETTINGS)
-        .help(if s.is_local() { "Try merge rules on sample pull requests" } else { "Manage auto-merge for all pull requests in this repository" })
+        .help("Manage auto-merge for all pull requests in this repository")
         .on_press(open)
         .build(k)
         .key("prs/auto-merge")
@@ -538,23 +536,19 @@ pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             text(if auto.editor.unfinished() {
                 "Finish your custom rule to save changes."
             } else {
-                "Demo only · Sample scores out of 5. All selected rules must pass."
+                "Scores are out of 5. All selected rules must pass."
             })
             .font(ty::META)
             .color(m.fg_muted),
         );
     let mut d = ui::confirm_dialog(
         "prs/auto",
-        format!("Auto-merge · {}", s.local.demo().unwrap_or(s).repo().full_name()),
-        if s.is_local() { "Update preview" } else if active { "Save rules" } else { "Enable auto-merge" },
+        format!("Auto-merge · {}", s.repo().full_name()),
+        if active { "Save rules" } else { "Enable auto-merge" },
         ui::ConfirmTone::Primary,
     )
     .width(858.0)
-    .description(if s.is_local() {
-        "Preview these rules on sample pull requests. No pull requests will be merged."
-    } else {
-        "One set of rules for all current and future pull requests. Drafts wait until ready for review."
-    })
+    .description("One set of rules for all current and future pull requests. Drafts wait until ready for review.")
     .child(row().w_full().gap(18.0).child(previews(s, k)).child(editor))
     .enabled(!auto.editor.unfinished());
     if active {
@@ -577,13 +571,8 @@ pub(super) fn dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             return;
         }
         let rules = std::mem::take(&mut s.prs_ui.auto_merge.draft);
-        let enabled = !s.is_local();
-        s.prs_ui.auto_merge.policies.insert(s.active_repo, Policy { enabled, rules });
+        s.prs_ui.auto_merge.policies.insert(s.active_repo, Policy { enabled: true, rules });
         s.github.dialog = None;
-        if !enabled {
-            queue::show(s);
-            return;
-        }
         s.toast("Auto-merge enabled for all PRs", false, tx);
         poll(s, tx);
     })

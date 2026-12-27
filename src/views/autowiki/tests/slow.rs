@@ -305,9 +305,9 @@ fn switching_repository_during_a_save_waits_for_it_and_still_says_so() {
     save_keys(&mut rt);
     type_on(&mut rt, " Later.");
     soon(slow);
-    // The demo opens at once.
-    rt.update(|s, tx| crate::local::select(s, 0, tx));
-    frames(&mut rt, 0.05);
+    let root = two.root.clone();
+    rt.update(|s, tx| crate::local::open(s, crate::local::Open::Existing(root), tx));
+    crate::local::tests::settle(&mut rt);
     assert!(toasted(&rt, "Saved Home"));
     rt.update(|s, tx| crate::local::select(s, first, tx));
     crate::local::tests::settle(&mut rt);

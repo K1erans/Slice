@@ -123,7 +123,6 @@ impl FileDiffExt for FileDiff {
 pub struct Repo {
     pub owner: String,
     pub name: String,
-    pub host: String,
 }
 
 impl Repo {
@@ -802,7 +801,7 @@ pub fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= step!("review_dialogs", views::review::dialogs::poll(s, now, tx));
     changed |= step!("review_deep_read", views::review::deep_read::poll(s, now, tx));
     changed |= step!("accounts", crate::accounts::poll(s, now, tx));
-    changed |= step!("add_repo", views::add_repo::poll(s, now, tx));
+    views::add_repo::poll(s, tx);
     changed |= step!("remotes", crate::remotes::poll(s, now, tx));
     changed |= step!("settings", views::settings::poll(s, now, tx));
     changed |= step!("merge_app", crate::merge_app::poll(s, now, tx));

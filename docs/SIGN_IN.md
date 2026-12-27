@@ -4,7 +4,7 @@ On first launch, Slice walks you through three steps. You can use Git without co
 
 1. **GitHub**. Sign in to browse your GitHub repositories or choose **Continue without signing in**.
 2. **Providers**. Connect Codex with ChatGPT, Claude Code, or both. With both connected, choose your **Preferred provider**. Select **Continue** or **Skip for now**.
-3. **Repository**. Open a local checkout, clone a repository, create one, or select **Try the demo workspace** for sample data.
+3. **Repository**. Open a local checkout, clone a repository or create one.
 
 Use **Back** or select a step in the header to revisit a choice. During sign-in, use **Cancel** to return to that step.
 
@@ -20,7 +20,7 @@ If the browser fails to open, cancel the attempt. Run the matching command in yo
 
 ## Manage your connections
 
-The first coding tool you connect becomes your preferred provider. You can change this during setup or use **Set as preferred** in **Settings → Account**. Signing in never starts a review or sends source code. The demo review tools still use sample results.
+The first coding tool you connect becomes your preferred provider. You can change this during setup or use **Set as preferred** in **Settings → Account**. Signing in never starts a review or sends source code.
 
 Slice saves your onboarding choice, account labels and preference in `connections.json` in its configuration directory. The tools manage credentials. On restart, Slice checks your saved sessions. If you quit during provider setup, Slice resumes that step. After that, launches go straight to the repository you had open last, or to the repository picker if there isn't one or it can't open. If a tool reports a different identity, reconnect to confirm it.
 

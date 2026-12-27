@@ -1,4 +1,4 @@
-//! Slice — a git desktop client. Local Git, demo workspace and opt-in GitHub inbox.
+//! Slice — a git desktop client. Local Git and opt-in GitHub inbox.
 //!
 //! Headless checks (debug builds): `target/debug/slice --list-scenes`,
 //! `target/debug/slice --snap out.png --scene history --settle`,
@@ -46,7 +46,7 @@ use state::State;
 #[cfg(test)]
 mod tests;
 
-/// Base app for explicitly selected scenes and demo interaction tests.
+/// Base app for explicitly selected scenes and interaction tests.
 fn spec() -> AppSpec<State> {
     AppSpec::<State> {
         min_size: Some((960.0, 600.0)),
@@ -59,19 +59,14 @@ fn spec() -> AppSpec<State> {
     }
 }
 
-/// Start real launches in Welcome. Named scenes supply their own initial route.
+/// A real launch. Named scenes supply their own initial route.
 fn startup_spec() -> AppSpec<State> {
     AppSpec {
         init: || {
-            let mut state = State::new();
+            let mut state = app::launch();
             let icon = icons::app_icon(state.settings.theme().palette.is_light());
             if let Err(error) = rune::set_app_icon_choice(icon) {
                 eprintln!("Could not set the Slice app icon: {error}");
-            }
-            state.route = state::Route::Welcome;
-            state.accounts = accounts::Accounts::restore();
-            if state.accounts.step == accounts::Step::Repository {
-                state.local.queue_last_repo();
             }
             if std::env::args_os().any(|a| a == "--profiler")
                 || std::env::var_os("SLICE_PROFILER").is_some_and(|v| !v.is_empty() && v != "0")

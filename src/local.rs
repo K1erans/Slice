@@ -55,7 +55,6 @@ pub struct Workspace {
     /// Where `target` lives; set with it when a repository opens.
     location: Option<Location>,
     job: Option<JoinHandle<Reply>>,
-    demo: Option<Box<State>>,
     drafts: HashMap<Location, Drafts>,
     patch: Option<(String, Result<()>)>,
     startup: Option<StartupOpen>,
@@ -114,10 +113,6 @@ fn join_bg_fetch(
 }
 
 impl Workspace {
-    pub(crate) fn demo(&self) -> Option<&State> {
-        self.demo.as_deref()
-    }
-
     pub fn patch_status(&self, sha: &str) -> Option<&Result<()>> {
         self.patch
             .as_ref()
@@ -225,9 +220,9 @@ impl Workspace {
             return i;
         }
         let i = repos.len();
-        let (owner, host) = match location {
-            Location::Local(_) => ("Local repository", "local"),
-            Location::Remote { host, .. } => ("Remote repository", host.as_str()),
+        let owner = match location {
+            Location::Local(_) => "Local repository",
+            Location::Remote { .. } => "Remote repository",
         };
         repos.push(Repo {
             name: location
@@ -237,7 +232,6 @@ impl Workspace {
                 .to_string_lossy()
                 .into_owned(),
             owner: owner.into(),
-            host: host.into(),
         });
         self.paths.insert(i, location.clone());
         i
@@ -372,55 +366,6 @@ pub fn select(s: &mut State, i: usize, tx: &mut Tx) {
             let fetched = join_bg_fetch(prev_bg_fetch);
             (load(location, true), fetched)
         });
-    } else {
-        let unsafe_draft = save_draft(s);
-        if let Some(demo) = s.local.demo.take() {
-            let mut local = std::mem::take(&mut s.local);
-            let (name, email) = (
-                demo.settings.git_name.clone(),
-                demo.settings.git_email.clone(),
-            );
-            let mut settings = s.settings.clone();
-            settings.git_name = name;
-            settings.git_email = email;
-            let repos = std::mem::take(&mut s.repos);
-            let accounts = std::mem::take(&mut s.accounts);
-            let remotes = std::mem::take(&mut s.remotes);
-            let merge_apps = std::mem::take(&mut s.merge_apps);
-            let api_apps = std::mem::take(&mut s.api_apps);
-            let connectors = take_connectors(s);
-            let profiler_ui = std::mem::take(&mut s.profiler_ui);
-            let diff_mode = s.diff_mode;
-            let sidebar_visible = s.sidebar_visible;
-            *s = *demo;
-            s.remotes = remotes;
-            s.accounts = accounts;
-            s.merge_apps = merge_apps;
-            s.api_apps = api_apps;
-            s.connectors = connectors;
-            s.profiler_ui = profiler_ui;
-            s.settings = settings;
-            s.diff_mode = diff_mode;
-            s.sidebar_visible = sidebar_visible;
-            s.repos = repos;
-            local.target = None;
-            local.location = None;
-            local.entries.clear();
-            local.error = None;
-            local.runs += 1;
-            local.auto_fetch.reset();
-            s.local = local;
-        }
-        s.active_repo = i;
-        s.route = Route::Changes;
-        s.toast(
-            format!("Switched to demo · {}", s.repo().full_name()),
-            false,
-            tx,
-        );
-        if let Some(warning) = unsafe_draft {
-            s.toast(warning, true, tx);
-        }
     }
 }
 
@@ -529,11 +474,6 @@ fn activate(s: &mut State, location: Location, tx: &mut Tx) {
     local.location = Some(location);
     local.auto_fetch.reset();
     std::mem::swap(s, &mut fresh);
-    if local.demo.is_none() {
-        fresh.add_repo_ui = Default::default();
-        fresh.sidebar_ui.repo_picker.close();
-        local.demo = Some(fresh);
-    }
     s.local = local;
     if let Some(warning) = unsafe_draft {
         s.toast(warning, true, tx);

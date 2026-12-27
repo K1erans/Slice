@@ -70,11 +70,14 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     if s.route == Route::AutoMerge {
         return bar
             .child(text("Auto-merge").font(ty::H2).color(m.fg))
-            .children(demo_label(s, nav))
             .child(row().w(1.0).h(18.0).fill(m.border_strong))
-            .child(text(s.local.demo().unwrap_or(s).repo().full_name()).font(ty::LABEL_MEDIUM).color(m.fg_muted).shrink().truncate().min_w(0.0))
+            .child(text(s.repo().full_name()).font(ty::LABEL_MEDIUM).color(m.fg_muted).shrink().truncate().min_w(0.0))
             .child(rune::spacer())
-            .child(crate::views::pull_requests::auto_merge::button(s, k));
+            .child(if s.is_local() {
+                crate::views::pull_requests::connect_button(s, k)
+            } else {
+                crate::views::pull_requests::auto_merge::button(s, k)
+            });
     }
     let title = match s.route {
         Route::Changes => "Changes",
@@ -94,7 +97,6 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
         bar = bar.child(lead);
     } else {
         bar = bar.child(text(title).font(ty::H2).color(m.fg))
-            .children(demo_label(s, nav).filter(|_| !matches!(s.route, Route::PullRequests(_))))
             .child(row().w(1.0).h(18.0).fill(m.border_strong))
             .child(branch_switcher(s, k, layer).min_w(0.0).shrink());
     }
@@ -116,8 +118,7 @@ pub fn view(s: &State, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     if matches!(s.route, Route::PullRequests(_)) {
         return bar
-            .child(crate::views::pull_requests::auto_merge::button(s, k))
-            .children((!s.is_local()).then(|| text("Demo").font(ty::META).color(m.fg_muted)))
+            .children((!s.is_local()).then(|| crate::views::pull_requests::auto_merge::button(s, k)))
             .child(crate::views::pull_requests::connect_button(s,k));
     }
     if !s.local.busy() && let Some(t)=&s.local.target {
@@ -554,11 +555,4 @@ pub fn scene_fetch_failed(s: &mut State) {
             retry_at: Some(120.0),
         },
     );
-}
-
-/// "Demo" after the page title, when the repository is a demo and the sidebar's picker
-/// subtitle that already says so is hidden.
-fn demo_label(s: &State, nav: bool) -> Option<El> {
-    (!s.is_local() && (!nav || s.settings.layout != Layout::Sidebar))
-        .then(|| text("Demo").font(ty::META).color(colors().fg_muted))
 }

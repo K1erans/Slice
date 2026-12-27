@@ -61,12 +61,24 @@ pub struct UiHandle {
 
 impl UiHandle {
     pub fn spawn() -> Self {
+        Self::spawn_with(runtime)
+    }
+
+    /// Slice as a real launch starts it, before its first frame.
+    pub fn launch() -> Self {
+        Self::spawn_with(|| {
+            let spec = AppSpec { init: app::launch, ..spec() };
+            App::new(spec).headless_runtime((1440.0, 900.0), Env::new(true, 1.0))
+        })
+    }
+
+    fn spawn_with(make: fn() -> Runtime<State>) -> Self {
         let (tx, rx) = mpsc::channel::<UiJob>();
         let join = thread::Builder::new()
             .name("slice-tear-ui".into())
             .spawn(move || {
                 crate::profiler::init_ui_thread();
-                let mut rt = runtime();
+                let mut rt = make();
                 while let Ok(job) = rx.recv() {
                     job(&mut rt);
                 }

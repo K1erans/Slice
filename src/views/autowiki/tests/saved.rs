@@ -242,27 +242,6 @@ fn two_repositories_keep_their_own_wiki_and_draft() {
 }
 
 #[test]
-fn the_demo_never_writes() {
-    let (repo, config) = (Repo::new(), tempfile::tempdir().unwrap());
-    let mut rt = window(&repo, config.path());
-    rt.update(|s, tx| crate::local::select(s, 0, tx));
-    settle(&mut rt);
-    rt.update(|s, _| s.navigate(Route::AutoWiki));
-    settle(&mut rt);
-    create(&mut rt, "Scratch", "Demo");
-    type_into_page(&mut rt, "more");
-    run(&mut rt, 1.5);
-    assert!(
-        find(&rt.state, "Contributing").is_some(),
-        "the sample pages"
-    );
-    assert_eq!(
-        files(&config.path().join("wiki"), ""),
-        Vec::<std::path::PathBuf>::new()
-    );
-}
-
-#[test]
 fn the_second_window_to_save_keeps_its_text_and_says_why() {
     let (repo, config) = (Repo::new(), tempfile::tempdir().unwrap());
     let mut one = window(&repo, config.path());

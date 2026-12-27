@@ -12,7 +12,7 @@ Releases are signed with a Developer ID and notarized by Apple, so macOS opens t
 
 Open **Settings → Updates** to see the build number and commit. Slice checks on launch and hourly, with retries after failures. **Check now** starts a manual check and downloads an available update even when automatic checks are paused. Keep Slice open until the new build shows as ready. Quit normally and reopen it. Slice waits for you to quit.
 
-Updates work when Slice is `/Applications/Slice.app` or `~/Applications/Slice.app`, with that exact name. They need no GitHub sign-in, because the repository and its releases are public. If the repository becomes private, installed copies stop updating.
+Updates work when Slice is `/Applications/Slice.app` or `~/Applications/Slice.app`, with that exact name. If several accounts on the Mac share a copy, only the account that installed it updates it. They need no GitHub sign-in, because the repository and its releases are public. If the repository becomes private, installed copies stop updating.
 
 Every push to `main` that changes more than documentation publishes a release. Slice compares GitHub's SHA-256 digest with the download, then checks the app identity, version, commit, architecture, and that it carries Slice's Developer ID signature.
 

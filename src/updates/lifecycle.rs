@@ -4,7 +4,7 @@ use super::{Build, feed, install};
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{ChildStdin, Command, Stdio},
     sync::OnceLock,
@@ -15,13 +15,16 @@ const FAILED: &str = "The updater stopped. Check the installation and try again.
 const STORAGE: &str = "Slice needs write access to your Applications folder.";
 static RUNNING: OnceLock<File> = OnceLock::new();
 
-/// The Slice.app `executable` runs from, if it is in one of the `applications` folders.
-fn installed_app(applications: &[PathBuf], executable: &Path) -> Option<PathBuf> {
+/// The Slice.app `executable` runs from, if it is in one of the `applications` folders
+/// and belongs to `owner`. The update locks are per account, so when accounts share a copy in
+/// /Applications only the one that installed it may replace it.
+fn installed_app(applications: &[PathBuf], executable: &Path, owner: u32) -> Option<PathBuf> {
     let installed = applications
         .iter()
         .map(|dir| dir.join(super::APP_NAME))
         .find(|app| app.join("Contents/MacOS/slice") == executable)?;
-    (executable.canonicalize().ok()? == executable).then_some(installed)
+    let owned = fs::symlink_metadata(&installed).ok()?.uid() == owner;
+    (owned && executable.canonicalize().ok()? == executable).then_some(installed)
 }
 
 pub(super) fn paths() -> Option<(PathBuf, PathBuf)> {
@@ -29,6 +32,7 @@ pub(super) fn paths() -> Option<(PathBuf, PathBuf)> {
     let installed = installed_app(
         &["/Applications".into(), home.join("Applications")],
         &std::env::current_exe().ok()?,
+        fs::metadata(&home).ok()?.uid(),
     )?;
     let dir = home
         .join("Library/Application Support")
@@ -214,6 +218,7 @@ mod tests {
     fn only_exact_canonical_install_locations_enable_updates() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().canonicalize().unwrap();
+        let owner = fs::metadata(&home).unwrap().uid();
         let folders = [home.join("System"), home.join("Applications")];
         for (path, accepted) in [
             ("System/Slice.app", true),
@@ -227,10 +232,11 @@ mod tests {
             let exe = app.join("Contents/MacOS/slice");
             fs::create_dir_all(exe.parent().unwrap()).unwrap();
             fs::write(&exe, []).unwrap();
-            assert_eq!(installed_app(&folders, &exe), accepted.then_some(app));
+            assert_eq!(installed_app(&folders, &exe, owner), accepted.then_some(app));
+            assert!(installed_app(&folders, &exe, owner + 1).is_none(), "another account's copy");
             fs::remove_file(&exe).unwrap();
             std::os::unix::fs::symlink("/bin/sh", &exe).unwrap();
-            assert!(installed_app(&folders, &exe).is_none());
+            assert!(installed_app(&folders, &exe, owner).is_none());
         }
     }
 

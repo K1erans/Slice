@@ -183,3 +183,100 @@ fn staged_unstaged_and_a_refresh_update_a_local_diff() {
     updates(&mut rt, "leaving the local repository", |rt| rt.update(|s, _| s.local.target = None));
     assert!(shows(&rt, "No textual changes"));
 }
+
+#[test]
+fn long_code_wraps_and_split_pairs_stay_aligned_after_resize() {
+    let mut rt = client();
+    let token = "a".repeat(180);
+    let patch = format!("@@ -1,2 +1,2 @@\n-short\n+{token}\n after\n");
+    rt.update(|s, _| {
+        let f = &mut s.changes[1];
+        f.diff = FileDiff::new(&f.path, &patch);
+    });
+    for mode in [DiffMode::Unified, DiffMode::Split] {
+        rt.update(|s, _| s.diff_mode = mode);
+        let mut prev = 0.0;
+        for width in [1440.0, 1080.0] {
+            rt.set_viewport((width, 900.0), 1.0);
+            run(&mut rt, 0.2);
+            let elements = rt.elements();
+            let lines = |label: &str| elements.iter()
+                .filter(|e| within(e, BODY) && e.text.as_deref() == Some(label))
+                .map(|e| e.rect)
+                .collect::<Vec<_>>();
+            let [x, y, w, h] = lines(&token)[0];
+            assert!(x + w <= width, "code stays inside the pane");
+            assert!(h > prev && h > lines("short")[0][3], "long tokens reflow at {width}");
+            prev = h;
+            let after = lines("after");
+            assert_eq!(after.len(), if mode == DiffMode::Split { 2 } else { 1 });
+            for rect in after {
+                assert!(rect[1] >= y + h - 1.0, "next line overlaps wrapped code");
+                assert!((rect[1] - y - h).abs() <= 1.0, "unexpected gap after wrapped code");
+            }
+        }
+    }
+}
+
+#[test]
+fn wrapped_context_and_changes_scroll_across_chunks_after_resize() {
+    // 25 expanded lines and a 50-line hunk both cross the 24-line chunk boundary.
+    let lines: Vec<_> = (0..75).map(|i| format!("row{i:02}_{}", "x".repeat(130))).collect();
+    let patch = format!("@@ -26,1 +26,50 @@\n {}\n+{}\n", lines[25], lines[26..].join("\n+"));
+    for mode in [DiffMode::Unified, DiffMode::Split] {
+        let mut rt = client();
+        rt.update(|s, _| {
+            s.diff_mode = mode;
+            let f = &mut s.changes[1];
+            f.diff = FileDiff::new(&f.path, &patch);
+            f.diff.head = Some(lines.join("\n").into());
+        });
+        run(&mut rt, 0.1);
+        rt.click(&format!("{BODY}/gap0/all"));
+        run(&mut rt, 0.1);
+        assert!(shows(&rt, &lines[0]));
+
+        for width in [1440.0, 1080.0] {
+            rt.set_viewport((width, 900.0), 1.0);
+            run(&mut rt, 0.1);
+            let mut reached_end = false;
+            let mut seen = vec![false; lines.len()];
+            for _ in 0..40 {
+                let elements = rt.elements();
+                let [_, top, _, height] = elements.iter()
+                    .find(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("changes/diff-scroll/")))
+                    .unwrap().rect;
+                // Split context appears twice at the same height. Keep one rect per line.
+                let rects: std::collections::HashMap<_, _> = elements.iter()
+                    .filter_map(|e| Some((e.text.as_deref()?, e)))
+                    .filter(|(_, e)| within(e, BODY))
+                    .map(|(text, e)| (text, e.rect))
+                    .collect();
+                let mut previous: Option<(usize, f32)> = None;
+                for (i, line) in lines.iter().enumerate() {
+                    let Some(&[x, y, w, h]) = rects.get(line.as_str()) else { continue };
+                    if y >= top + height || y + h <= top {
+                        continue;
+                    }
+                    assert!(x + w <= width && h > 22.0, "line {i} should wrap");
+                    if let Some((last, bottom)) = previous {
+                        assert_eq!(i, last + 1);
+                        assert!((y - bottom).abs() <= 1.0, "{mode:?} at {width}, gap or overlap before line {i}");
+                    }
+                    seen[i] = true;
+                    previous = Some((i, y + h));
+                    reached_end = i == lines.len() - 1 && y + h <= top + height + 1.0;
+                }
+                if reached_end {
+                    break;
+                }
+                rt.wheel(width - 100.0, 450.0, -400.0);
+                run(&mut rt, 0.1);
+            }
+            if width == 1440.0 {
+                assert!(seen.iter().all(|&visible| visible), "initial scroll skipped a line");
+            }
+            assert!(reached_end, "{mode:?} at {width} should reach the last wrapped line");
+        }
+    }
+}

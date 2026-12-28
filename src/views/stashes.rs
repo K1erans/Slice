@@ -160,6 +160,7 @@ fn detail(s: &State, st: &Stash, k: &Kit) -> El {
                 card_key: format!("stashes/file/{i}"),
                 body_key: format!("stashes/file/{i}/diff/body"),
                 diff: f,
+                counts: Some((f.additions(), f.deletions())),
                 open: true,
                 on_toggle: None,
                 comments: None,

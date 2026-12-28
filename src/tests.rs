@@ -26,11 +26,11 @@ fn type_text(rt: &mut Runtime<State>, s: &str) {
     run(rt, 0.1);
 }
 
-/// Ctrl+<c> (the platform's primary modifier off macOS).
+/// The platform's primary shortcut (Command on macOS, Ctrl elsewhere).
 fn ctrl(rt: &mut Runtime<State>, c: char, shift: bool) {
     let mods = Mods {
         cmd: true,
-        ctrl: true,
+        ctrl: !cfg!(target_os = "macos"),
         shift,
         ..Mods::default()
     };

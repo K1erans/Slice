@@ -23,7 +23,7 @@ pub mod stream;
 pub mod syntax;
 mod virtual_hunks;
 
-pub use virtual_hunks::hunks_virtual_with;
+use virtual_hunks::hunks_virtual_with;
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -156,12 +156,12 @@ pub fn file_diff_virtual(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, 
         .w_full()
         .min_w(0.0)
         .child(file_header(&format!("{key}/header"), diff, k))
-        .child(hunks_virtual(s, &format!("{key}/body"), diff, mode, k))
+        .child(hunks_virtual_with(s, &format!("{key}/body"), diff, mode, None, false))
 }
 
-/// Virtualized [`hunks`] for callers inside a vertical `.scroll(..)` viewport.
-pub fn hunks_virtual(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, k: &Kit) -> El {
-    hunks_virtual_with(s, key, diff, mode, None, k)
+/// Changes has a single vertical viewport, even for lines wider than the pane.
+pub fn wrapped_hunks(s: &State, key: &str, diff: &FileDiff, mode: DiffMode) -> El {
+    hunks_virtual_with(s, key, diff, mode, None, true)
 }
 
 /// [`file_diff`] with line comments.

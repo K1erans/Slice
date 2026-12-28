@@ -1211,6 +1211,7 @@ fn files_inner(s: &State, p: &PullRequest, k: &Kit) -> El {
                     card_key: format!("{key}/card"),
                     body_key: format!("{key}/body"),
                     diff: f,
+                    counts: Some((f.additions(), f.deletions())),
                     open: true,
                     on_toggle: None,
                     comments: stream_comments(s, number, f, k),

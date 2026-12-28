@@ -27,6 +27,113 @@ impl From<String> for Failed {
     }
 }
 
+/// App-specific inputs for the common lifecycle commands. Other commands are
+/// parsed before touching the filesystem, then run with the selected config.
+pub struct AppCli<C> {
+    pub spec: &'static AppSpec,
+    pub usage: &'static str,
+    pub version: &'static str,
+    pub build: Option<Build>,
+    pub form_page: fn(&Owner, &str, &str) -> String,
+    pub parse_meta: fn(&str) -> Result<ConfigMeta, String>,
+    pub load: fn(&std::path::Path) -> Result<C, String>,
+    pub meta: fn(C) -> ConfigMeta,
+}
+
+impl<C> AppCli<C> {
+    pub fn run<T>(
+        self,
+        args: Vec<String>,
+        peers: &[&AppSpec],
+        parse: fn(&[String]) -> Result<T, String>,
+        execute: fn(T, C) -> Result<(), String>,
+    ) -> ExitCode {
+        finish(
+            self.spec,
+            self.spec.label,
+            self.dispatch(args, peers, parse, execute),
+        )
+    }
+
+    fn dispatch<T>(
+        self,
+        mut args: Vec<String>,
+        peers: &[&AppSpec],
+        parse: fn(&[String]) -> Result<T, String>,
+        execute: fn(T, C) -> Result<(), String>,
+    ) -> Result<(), Failed> {
+        let spec = self.spec;
+        let (explicit, app) = strip_selector(&mut args, self.usage)?;
+        let selected = explicit.is_some() || app.is_some();
+        let config_path = || -> Result<PathBuf, Failed> {
+            if let Some(name) = &app
+                && !paths::app_dir(spec, name).join("config.json").is_file()
+            {
+                return Err(Failed::NoSuchApp(name.clone()));
+            }
+            Ok(paths::config_path(spec, explicit.as_deref(), app.as_ref())?)
+        };
+        let (name, rest) = args.split_first().ok_or_else(|| self.usage.to_owned())?;
+        match (name.as_str(), rest) {
+            ("install" | "apps", _) if selected => Err(self.usage.to_owned().into()),
+            ("install", []) => run_install(spec, peers, self.parse_meta, self.version, self.build),
+            ("setup", rest) => {
+                let (port, owner) = parse_setup_args(rest, self.usage)?;
+                if selected {
+                    return Err(self.usage.to_owned().into());
+                }
+                Ok(crate::setup::run_with_peers(
+                    spec,
+                    peers,
+                    port,
+                    owner,
+                    self.form_page,
+                    self.parse_meta,
+                    self.version,
+                    self.build,
+                )?)
+            }
+            ("apps", []) => {
+                print_apps(spec);
+                Ok(())
+            }
+            ("uninstall", []) => {
+                let name = app.as_ref().ok_or_else(|| self.usage.to_owned())?;
+                run_uninstall(spec, name)
+            }
+            ("upgrade", []) => run_upgrade(
+                spec,
+                peers,
+                app.as_ref(),
+                (self.load)(&config_path()?).map(self.meta),
+                self.version,
+                self.build,
+            ),
+            ("status", flags) => {
+                let json = match flags {
+                    [] => false,
+                    [flag] if flag == "--json" => true,
+                    _ => return Err(self.usage.to_owned().into()),
+                };
+                let meta = (self.meta)((self.load)(&config_path()?)?);
+                Ok(print_status(
+                    spec,
+                    self.spec.label,
+                    &meta,
+                    self.version,
+                    self.build,
+                    crate::now(),
+                    json,
+                )?)
+            }
+            _ => {
+                let command = parse(&args)?;
+                Ok(execute(command, (self.load)(&config_path()?)?)?)
+            }
+        }
+    }
+}
+
 /// Formats `result` to stderr and returns the corresponding [`ExitCode`].
 pub fn finish(spec: &AppSpec, label: &str, result: Result<(), Failed>) -> ExitCode {
     match result {

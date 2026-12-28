@@ -1212,16 +1212,18 @@ pub fn event_timed(
     });
 }
 
-/// Start timing one `state::poll` subsystem call without adding a closure stack frame.
-#[inline]
-pub fn poll_start() -> Option<Instant> {
-    is_recording().then(Instant::now)
+/// Measure one `state::poll` subsystem call.
+#[inline(always)]
+pub fn poll_sub(name: &'static str, f: impl FnOnce() -> bool) -> bool {
+    let start = is_recording().then(Instant::now);
+    let changed = f();
+    if let Some(start) = start {
+        poll_finish(name, start, changed);
+    }
+    changed
 }
 
-/// Finish timing one `state::poll` subsystem call started with [`poll_start`].
-#[inline]
-pub fn poll_finish(name: &'static str, start: Option<Instant>, changed: bool) {
-    let Some(start) = start else { return };
+fn poll_finish(name: &'static str, start: Instant, changed: bool) {
     let ms = start.elapsed().as_secs_f64() * 1000.0;
     with_core(|core| {
         let e = core.poll_stats.entry(name).or_default();
@@ -1247,16 +1249,6 @@ pub fn poll_finish(name: &'static str, start: Option<Instant>, changed: bool) {
             });
         }
     });
-}
-
-/// Measure one `state::poll` subsystem call.
-#[inline]
-#[allow(dead_code)]
-pub fn poll_sub(name: &'static str, f: impl FnOnce() -> bool) -> bool {
-    let start = poll_start();
-    let changed = f();
-    poll_finish(name, start, changed);
-    changed
 }
 
 /// Snapshot of all profiler state for rendering the UI or exporting.
@@ -1762,6 +1754,22 @@ mod tests {
             set_recording(false);
             clear();
         }
+    }
+
+    #[test]
+    fn polling_preserves_results_and_counts_changes_only_while_recording() {
+        let _reset = ResetGuard;
+        clear();
+        set_recording(false);
+        assert!(poll_sub("local", || true));
+        assert!(snapshot().poll_stats.is_empty());
+
+        set_recording(true);
+        assert!(!poll_sub("local", || false));
+        assert!(poll_sub("local", || true));
+        let snap = snapshot();
+        let stat = &snap.poll_stats["local"];
+        assert_eq!((stat.count, stat.changed), (2, 1));
     }
 
     #[test]

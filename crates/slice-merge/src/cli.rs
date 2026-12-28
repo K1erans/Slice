@@ -1,26 +1,30 @@
 //! `slice-app merge`: the merge App's command line.
 
-use crate::{SPEC, auth, build, config, install, now, poll, setup, state};
+use crate::{SPEC, auth, build, config, install, now, poll, state};
 use slice_app_kit::AppSpec;
-use slice_app_kit::cli::{self, Failed};
+use slice_app_kit::cli::AppCli;
 use std::path::Path;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: slice-app merge [--config <path> | --app <name>] <run | check | status [--json] | pause [<owner/name> | --all] [--by <name>] [--keep-updating-branches] | resume [<owner/name> | --all] [--by <name>] | log [<owner/name>] | upgrade> | slice-app merge --app <name> uninstall | slice-app merge install | slice-app merge apps | slice-app merge setup [--port <n>] [--owner <login> [--org]]";
 
 pub fn run_cli(args: Vec<String>, all_specs: &[&AppSpec]) -> ExitCode {
-    cli::finish(&SPEC, "merge App", run(args, all_specs))
+    AppCli {
+        spec: &SPEC,
+        usage: USAGE,
+        version: env!("CARGO_PKG_VERSION"),
+        build: build(),
+        form_page: slice_core::merge_app::form_page,
+        parse_meta,
+        load: config::load,
+        meta: meta_of,
+    }
+    .run(args, all_specs, parse, run_command)
 }
 
 enum Command {
     Run,
     Check,
-    Status { json: bool },
-    Install,
-    Setup {
-        port: u16,
-        owner: Option<slice_core::merge_app::Owner>,
-    },
     Pause {
         target: Option<String>,
         by: String,
@@ -31,67 +35,6 @@ enum Command {
         by: String,
     },
     Log(Option<String>),
-    Upgrade,
-    Uninstall,
-    Apps,
-}
-
-fn run(mut args: Vec<String>, all_specs: &[&AppSpec]) -> Result<(), Failed> {
-    let (explicit, app) = cli::strip_selector(&mut args, USAGE)?;
-    let command = parse(&args)?;
-    match command {
-        Command::Install if explicit.is_none() && app.is_none() => {
-            return cli::run_install(
-                &SPEC,
-                all_specs,
-                parse_meta,
-                env!("CARGO_PKG_VERSION"),
-                build(),
-            );
-        }
-        Command::Setup { port, owner } if explicit.is_none() && app.is_none() => {
-            return Ok(setup::run_with_peers(
-                &SPEC,
-                all_specs,
-                port,
-                owner,
-                slice_core::merge_app::form_page,
-                parse_meta,
-                env!("CARGO_PKG_VERSION"),
-                build(),
-            )?);
-        }
-        Command::Apps if explicit.is_none() && app.is_none() => {
-            cli::print_apps(&SPEC);
-            return Ok(());
-        }
-        Command::Install | Command::Setup { .. } | Command::Apps => {
-            return Err(Failed::Error(USAGE.into()));
-        }
-        Command::Uninstall => {
-            let app = app.ok_or_else(|| Failed::Error(USAGE.into()))?;
-            return cli::run_uninstall(&SPEC, &app);
-        }
-        _ => {}
-    }
-    if let Some(app) = app
-        .as_ref()
-        .filter(|app| !config::app_dir(app).join("config.json").is_file())
-    {
-        return Err(Failed::NoSuchApp(app.clone()));
-    }
-    let config = config::load(&config::path(explicit.as_deref(), app.as_ref())?);
-    if let Command::Upgrade = command {
-        return cli::run_upgrade(
-            &SPEC,
-            all_specs,
-            app.as_ref(),
-            config.map(meta_of),
-            env!("CARGO_PKG_VERSION"),
-            build(),
-        );
-    }
-    Ok(run_command(command, config?)?)
 }
 
 fn meta_of(c: config::Config) -> install::ConfigMeta {
@@ -108,21 +51,7 @@ fn parse_meta(text: &str) -> Result<install::ConfigMeta, String> {
 
 fn run_command(command: Command, config: config::Config) -> Result<(), String> {
     match command {
-        Command::Install
-        | Command::Setup { .. }
-        | Command::Upgrade
-        | Command::Uninstall
-        | Command::Apps => unreachable!("handled above"),
         Command::Run => poll::Poller::new(config)?.run(),
-        Command::Status { json } => cli::print_status(
-            &SPEC,
-            "merge App",
-            &meta_of(config),
-            env!("CARGO_PKG_VERSION"),
-            build(),
-            now(),
-            json,
-        ),
         Command::Check => {
             print!(
                 "{}",
@@ -172,16 +101,6 @@ fn parse(args: &[String]) -> Result<Command, String> {
     match (command.as_str(), rest) {
         ("run", []) => Ok(Command::Run),
         ("check", []) => Ok(Command::Check),
-        ("status", []) => Ok(Command::Status { json: false }),
-        ("status", [flag]) if flag == "--json" => Ok(Command::Status { json: true }),
-        ("install", []) => Ok(Command::Install),
-        ("upgrade", []) => Ok(Command::Upgrade),
-        ("uninstall", []) => Ok(Command::Uninstall),
-        ("apps", []) => Ok(Command::Apps),
-        ("setup", rest) => {
-            let (port, owner) = cli::parse_setup_args(rest, USAGE)?;
-            Ok(Command::Setup { port, owner })
-        }
         ("pause", rest) => {
             let keep = |a: &&String| *a == "--keep-updating-branches";
             let flags = rest.iter().filter(keep).count();

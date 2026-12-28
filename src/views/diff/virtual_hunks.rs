@@ -25,13 +25,13 @@ use crate::theme::{colors, ty};
 /// keeping total virtual chunk count tiny (~30 chunks for a 700-line file).
 const CHUNK_LINES: usize = 24;
 
-struct Chunk {
-    key: String,
-    height: Option<f32>,
-    kind: ChunkKind,
+pub(super) struct Chunk {
+    pub(super) key: String,
+    pub(super) height: Option<f32>,
+    pub(super) kind: ChunkKind,
 }
 
-enum ChunkKind {
+pub(super) enum ChunkKind {
     Header {
         hunk: usize,
         first: bool,
@@ -111,7 +111,9 @@ pub fn hunks_virtual_with(
         None
     };
 
-    let chunks = Rc::new(build_chunks(key, &p, revealed(s, p.id), mode, lh, composer_anchor));
+    let mut chunks = Vec::new();
+    emit_chunks(key, &p, revealed(s, p.id), mode, lh, composer_anchor, |chunk| chunks.push(chunk));
+    let chunks = Rc::new(chunks);
     let count = chunks.len();
     let version = (
         super::hunks_version(s, diff, mode),
@@ -143,7 +145,17 @@ pub fn hunks_virtual_with(
             lh * 12.0,
             move |_s: &State, i: usize| Cow::Owned(key_chunks[i].key.clone()),
             move |s: &State, i: usize| {
-                build_chunk(s, &root_key, &build_parsed, &build_chunks_rc[i], mode, comments_rc.as_deref())
+                let chunk = &build_chunks_rc[i];
+                let body = build_chunk(
+                    s, &root_key, &build_parsed, &chunk.key, &chunk.kind, mode, comments_rc.as_deref(),
+                );
+                // Preserve the composer's own key when virtual_rows assigns the row key.
+                // In the multi-file stream the card already provides this wrapper.
+                if matches!(chunk.kind, ChunkKind::Composer) {
+                    col().w_full().min_w(0.0).child(body)
+                } else {
+                    body
+                }
             },
         )
         .virtual_row_heights(move |_s: &State, i: usize| height_chunks[i].height)
@@ -168,21 +180,22 @@ pub fn hunks_virtual_with(
     out
 }
 
-fn build_chunks(
+/// Emit into either a single-file list or the flat stream without an intermediate list.
+pub(super) fn emit_chunks(
     key: &str,
     p: &Parsed,
     rev: &[model::Revealed],
     mode: DiffMode,
     lh: f32,
     composer_anchor: Option<(Side, u32)>,
-) -> Vec<Chunk> {
-    let mut chunks = Vec::new();
+    mut emit: impl FnMut(Chunk),
+) {
     let mut composer_placed = false;
     let mut piece = 0usize;
 
     let mut ctx_gap: Option<usize> = None;
     let mut ctx_lines: Vec<u32> = Vec::new();
-    let flush_ctx = |chunks: &mut Vec<Chunk>, ctx_gap: &mut Option<usize>, ctx_lines: &mut Vec<u32>, piece: &mut usize| {
+    let flush_ctx = |emit: &mut dyn FnMut(Chunk), ctx_gap: &mut Option<usize>, ctx_lines: &mut Vec<u32>, piece: &mut usize| {
         if let Some(gap) = ctx_gap.take()
             && !ctx_lines.is_empty()
         {
@@ -190,7 +203,7 @@ fn build_chunks(
             let h = lines.len() as f32 * lh;
             let k = format!("{key}/p{}/x{gap}_{}", *piece, lines[0]);
             *piece += 1;
-            chunks.push(Chunk {
+            emit(Chunk {
                 key: k,
                 height: Some(h),
                 kind: ChunkKind::CtxRun { gap, lines },
@@ -202,16 +215,16 @@ fn build_chunks(
         let first = si == 0;
         match seg {
             Seg::Header(h) => {
-                flush_ctx(&mut chunks, &mut ctx_gap, &mut ctx_lines, &mut piece);
-                chunks.push(Chunk {
+                flush_ctx(&mut emit, &mut ctx_gap, &mut ctx_lines, &mut piece);
+                emit(Chunk {
                     key: format!("{key}/h{h}"),
                     height: Some(lh + 6.0),
                     kind: ChunkKind::Header { hunk: h, first },
                 });
             }
             Seg::Sep { gap, hidden, up, down, hunk } => {
-                flush_ctx(&mut chunks, &mut ctx_gap, &mut ctx_lines, &mut piece);
-                chunks.push(Chunk {
+                flush_ctx(&mut emit, &mut ctx_gap, &mut ctx_lines, &mut piece);
+                emit(Chunk {
                     key: format!("{key}/gap{gap}"),
                     height: Some(lh + 6.0),
                     kind: ChunkKind::Sep { gap, hidden, up, down, hunk, first },
@@ -226,13 +239,13 @@ fn build_chunks(
                     .position(|g| new_num >= g.new && new_num < g.new + g.len)
                     .unwrap_or(0);
                 if ctx_gap.is_some_and(|g| g != gap) || ctx_lines.len() >= CHUNK_LINES {
-                    flush_ctx(&mut chunks, &mut ctx_gap, &mut ctx_lines, &mut piece);
+                    flush_ctx(&mut emit, &mut ctx_gap, &mut ctx_lines, &mut piece);
                 }
                 ctx_gap = Some(gap);
                 ctx_lines.push(new_num);
                 if !composer_placed && composer_anchor.is_some() && anchor_of(&l) == composer_anchor {
-                    flush_ctx(&mut chunks, &mut ctx_gap, &mut ctx_lines, &mut piece);
-                    chunks.push(Chunk {
+                    flush_ctx(&mut emit, &mut ctx_gap, &mut ctx_lines, &mut piece);
+                    emit(Chunk {
                         key: format!("{key}/composer"),
                         height: None,
                         kind: ChunkKind::Composer,
@@ -241,7 +254,7 @@ fn build_chunks(
                 }
             }
             Seg::Hunk(h) => {
-                flush_ctx(&mut chunks, &mut ctx_gap, &mut ctx_lines, &mut piece);
+                flush_ctx(&mut emit, &mut ctx_gap, &mut ctx_lines, &mut piece);
                 let hunk = &p.hunks[h];
                 match mode {
                     DiffMode::Unified => {
@@ -261,13 +274,13 @@ fn build_chunks(
                             }
                             let k = format!("{key}/p{}/h{h}/u{start}", piece);
                             piece += 1;
-                            chunks.push(Chunk {
+                            emit(Chunk {
                                 key: k,
                                 height: Some((end - start) as f32 * lh),
                                 kind: ChunkKind::UnifiedSlice { hunk: h, start, end },
                             });
                             if hit_composer {
-                                chunks.push(Chunk {
+                                emit(Chunk {
                                     key: format!("{key}/composer"),
                                     height: None,
                                     kind: ChunkKind::Composer,
@@ -299,7 +312,7 @@ fn build_chunks(
                             let slice = all_rows[start..end].to_vec();
                             let k = format!("{key}/p{}/h{h}/s{start}", piece);
                             piece += 1;
-                            chunks.push(Chunk {
+                            emit(Chunk {
                                 key: k,
                                 height: Some(slice.len() as f32 * lh),
                                 kind: ChunkKind::SplitSlice {
@@ -309,7 +322,7 @@ fn build_chunks(
                                 },
                             });
                             if hit_composer {
-                                chunks.push(Chunk {
+                                emit(Chunk {
                                     key: format!("{key}/composer"),
                                     height: None,
                                     kind: ChunkKind::Composer,
@@ -323,8 +336,7 @@ fn build_chunks(
             }
         }
     }
-    flush_ctx(&mut chunks, &mut ctx_gap, &mut ctx_lines, &mut piece);
-    chunks
+    flush_ctx(&mut emit, &mut ctx_gap, &mut ctx_lines, &mut piece);
 }
 
 fn split_pair_lines(
@@ -344,11 +356,12 @@ fn split_pair_lines(
     }
 }
 
-fn build_chunk(
+pub(super) fn build_chunk(
     s: &State,
     root_key: &str,
     p: &Parsed,
-    chunk: &Chunk,
+    key: &str,
+    kind: &ChunkKind,
     mode: DiffMode,
     comments: Option<&Comments>,
 ) -> El {
@@ -360,14 +373,14 @@ fn build_chunk(
     let open = comments.and_then(|c| (c.open)(s));
     let sel = comments.map(|c| SelCx { s, c, open });
 
-    match &chunk.kind {
+    match kind {
         ChunkKind::Header { hunk, first } => {
-            hunk_header(&chunk.key, &p.hunks[*hunk].header(), *first)
+            hunk_header(key, &p.hunks[*hunk].header(), *first)
         }
         ChunkKind::Sep { gap, hidden, up, down, hunk, first } => {
             let header = hunk.map(|h| p.hunks[h].header());
             expander(
-                &chunk.key,
+                key,
                 p,
                 *gap,
                 *hidden,
@@ -379,15 +392,10 @@ fn build_chunk(
                 gutter_w,
             )
         }
-        ChunkKind::Composer => {
-            // Wrap in a container so `virtual_rows` applies the chunk key to the wrapper
-            // and preserves the composer's own `"prs/line-composer"` key inside.
-            let inner = comments
-                .and_then(|c| c.composer.as_ref())
-                .map(|build| build(s))
-                .unwrap_or_else(|| row().key(chunk.key.clone()));
-            col().w_full().min_w(0.0).child(inner)
-        }
+        ChunkKind::Composer => comments
+            .and_then(|c| c.composer.as_ref())
+            .map(|build| build(s))
+            .unwrap_or_else(rune::el),
         ChunkKind::CtxRun { gap, lines } => {
             // Syntax highlighting runs lazily ONLY for chunks that actually mount.
             let syn = syntax::of(p);
@@ -400,7 +408,7 @@ fn build_chunk(
                             Some(unified_row(&format!("{root_key}/x{new_num}"), &l, syn, sel))
                         })
                         .collect();
-                    h_scroll(&chunk.key, col().key("lines").w_full().children(els)).w_full()
+                    h_scroll(key, col().key("lines").w_full().children(els)).w_full()
                 }
                 DiffMode::Split => {
                     let mut old_els = Vec::with_capacity(lines.len());
@@ -412,7 +420,7 @@ fn build_chunk(
                             new_els.push(half(&format!("{k}/new"), Some(&l), false, syn, sel));
                         }
                     }
-                    split_viewport(&chunk.key, old_els, new_els)
+                    split_viewport(key, old_els, new_els)
                 }
             }
         }
@@ -426,7 +434,7 @@ fn build_chunk(
                     unified_row(&format!("{hk}/l{li}"), &l, syn, sel)
                 })
                 .collect();
-            h_scroll(&chunk.key, col().key("lines").w_full().children(els)).w_full()
+            h_scroll(key, col().key("lines").w_full().children(els)).w_full()
         }
         ChunkKind::SplitSlice { hunk, rows, start_row } => {
             let syn = syntax::of(p);
@@ -442,7 +450,7 @@ fn build_chunk(
                 old_els.push(half(&format!("{rk}/old"), old.as_ref(), true, syn, sel));
                 new_els.push(half(&format!("{rk}/new"), new.as_ref(), false, syn, sel));
             }
-            split_viewport(&chunk.key, old_els, new_els)
+            split_viewport(key, old_els, new_els)
         }
     }
 }
@@ -462,4 +470,27 @@ fn split_viewport(key: &str, old_els: Vec<El>, new_els: Vec<El>) -> El {
             h_scroll(&format!("{key}/new"), col().key("lines").w_full().children(new_els))
                 .w_frac(0.5),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composer_splits_the_second_chunk_after_its_anchor_in_both_modes() {
+        let patch = format!("@@ -0,0 +1,30 @@\n{}", "+added\n".repeat(30));
+        let parsed = model::parsed(&FileDiff::new("file.txt", &patch));
+        for mode in [DiffMode::Unified, DiffMode::Split] {
+            let mut body = Vec::new();
+            emit_chunks("file", &parsed, &[], mode, 10.0, Some((Side::Additions, 26)), |chunk| {
+                match chunk.kind {
+                    ChunkKind::Header { .. } => return,
+                    ChunkKind::Composer => assert_eq!(chunk.key, "file/composer"),
+                    _ => {}
+                }
+                body.push(chunk.height);
+            });
+            assert_eq!(body, [Some(240.0), Some(20.0), None, Some(40.0)]);
+        }
+    }
 }

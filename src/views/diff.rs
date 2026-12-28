@@ -210,13 +210,7 @@ pub fn stat_bar(adds: usize, dels: usize) -> El {
     bar
 }
 
-/// Just the hunks of [`file_diff`], without the header.
-#[allow(dead_code)]
-pub fn hunks(s: &State, key: &str, diff: &FileDiff, mode: DiffMode, k: &Kit) -> El {
-    hunks_with(s, key, diff, mode, None, k)
-}
-
-/// Everything [`hunks`] draws from, as the version of a `rune::memo` around it. Anything
+/// Everything [`hunks_with`] draws from, as the version of a `rune::memo` around it. Anything
 /// new it reads must join this, or the page keeps showing the old diff.
 pub fn hunks_version(s: &State, diff: &FileDiff, mode: DiffMode) -> impl Hash {
     let id = model::file_id(diff);

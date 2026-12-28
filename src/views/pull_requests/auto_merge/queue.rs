@@ -108,7 +108,7 @@ fn filters(queue: &Queue, entries: &[Entry], k: &Kit) -> El {
     tabs
 }
 
-fn item(e: &Entry, expanded: bool, preview: bool, k: &Kit) -> El {
+fn item(e: &Entry, expanded: bool, k: &Kit) -> El {
     let m = colors();
     let p = e.pr;
     let n = p.number;
@@ -177,16 +177,12 @@ fn item(e: &Entry, expanded: bool, preview: bool, k: &Kit) -> El {
     let toggle = ui::pressable(toggle, k).on_press(move |s: &mut State| {
         s.prs_ui.auto_merge.queue.expanded = (!expanded).then_some(n);
     });
-    let open = Button::new(if preview { "Demo PR" } else { "Open PR" })
+    let open = Button::new("Open PR")
         .variant(ButtonVariant::Ghost)
-        .help(if preview { "Switch to the demo and open this PR" } else { "Open this PR" })
+        .help("Open this PR")
         .on_press(move |s: &mut State, tx: &mut Tx| {
-            if s.is_local() {
-                prs::open_demo_inbox(s, Some(n), tx);
-            } else {
-                prs::filter(s, PrFilter::All, tx);
-                prs::select(s, n);
-            }
+            prs::filter(s, PrFilter::All, tx);
+            prs::select(s, n);
         })
         .build(k)
         .key(format!("queue/open/{n}"));
@@ -232,16 +228,24 @@ fn item(e: &Entry, expanded: bool, preview: bool, k: &Kit) -> El {
 }
 
 pub(crate) fn view(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
+    if s.is_local() {
+        return ui::empty_state(
+            "queue/disconnected",
+            ui::EmptyKind::Detail,
+            &icons::GIT_MERGE,
+            "Merge pull requests automatically",
+            "Connect GitHub to see this repository's merge queue.",
+            None,
+        );
+    }
     let m = colors();
     let queue = &s.prs_ui.auto_merge.queue;
     let default = Rules::default();
     let rules = policy(s).map_or(&default, |p| &p.rules);
     let enabled = active_rules(s).is_some();
     let entries: Vec<_> = candidates(s).map(|p| entry(s, p, rules)).collect();
-    let (mode, variant, hint) = if s.is_local() {
-        ("Preview", BadgeVariant::Neutral, "Sample pull requests only. Rules here never merge changes. Demo PR opens the demo workspace.")
-    } else if enabled {
-        ("On", BadgeVariant::Success, "Eligible pull requests merge automatically in this demo.")
+    let (mode, variant, hint) = if enabled {
+        ("On", BadgeVariant::Success, "Eligible pull requests merge automatically.")
     } else {
         (
             "Off",
@@ -285,7 +289,7 @@ pub(crate) fn view(s: &State, k: &Kit, _layer: &mut Vec<El>) -> El {
     for entry in &entries {
         if queue.filter == Filter::All || queue.filter == entry.status {
             empty = false;
-            list = list.child(item(entry, queue.expanded == Some(entry.pr.number), s.is_local(), k));
+            list = list.child(item(entry, queue.expanded == Some(entry.pr.number), k));
         }
     }
     if empty {

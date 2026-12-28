@@ -481,11 +481,8 @@ pub fn view(s: &State, filter: PrFilter, k: &Kit, _layer: &mut Vec<El>) -> El {
             ui::EmptyKind::Detail,
             &icons::GIT_PULL_REQUEST,
             "Review pull requests",
-            "Connect GitHub to open the inbox for this checkout, or switch to the demo to explore sample reviews.",
-            Some(Button::new("Open demo inbox")
-                .disabled(s.local.busy())
-                .on_press(|s: &mut State, tx: &mut Tx| open_demo_inbox(s, None, tx))
-                .build(k).key("prs/demo")),
+            "Connect GitHub to open the inbox for this checkout.",
+            None,
         ))
     } else if live.is_some_and(|l| l.sha.is_none()) && current.is_some() {
         let message = s.github.progress.unwrap_or("Refresh to reload this pull request.");
@@ -588,17 +585,6 @@ pub fn shows_diff(s: &State, filter: PrFilter) -> bool {
                 _ => true,
             }
     })
-}
-
-pub(super) fn open_demo_inbox(s: &mut State, number: Option<u32>, tx: &mut Tx) {
-    let Some(repo) = s.local.demo().map(|demo| demo.active_repo) else { return };
-    crate::local::select(s, repo, tx);
-    if !s.is_local() {
-        filter(s, PrFilter::All, tx);
-        if let Some(number) = number {
-            select(s, number);
-        }
-    }
 }
 
 // ----- Middle list
@@ -1454,7 +1440,7 @@ fn line_composer(s: &State, d: &LineDraft, k: &Kit) -> El {
                         .key("prs/line-composer/cancel"),
                 )
                 .child(
-                    Button::new(if s.github.live.is_some() { "Post now" } else { "Post in demo" })
+                    Button::new(if s.github.live.is_some() { "Post now" } else { "Post" })
                         .disabled(empty)
                         .on_press(add_line_comment)
                         .build(k)
@@ -1704,7 +1690,7 @@ mod remote_tests {
         settle(&mut rt);
         rt.update(|s, _| {
             let i = s.repos.len();
-            s.repos.push(Repo { name: "app".into(), owner: "Remote repository".into(), host: "devbox".into() });
+            s.repos.push(Repo { name: "app".into(), owner: "Remote repository".into() });
             let location = Location::Remote { host: Host::parse("devbox").unwrap(), path: "/srv/app".into() };
             s.local.paths.insert(i, location.clone());
             s.local.set_location(Some(location));

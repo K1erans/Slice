@@ -39,7 +39,12 @@ fn fresh_launch_requires_an_explicit_choice() {
     rt.click("welcome/clone");
     rt.frame(0.1);
     assert!(rt.find("add-repo/url").is_some());
-    assert!(rt.find("add-repo/your-repo/0").is_none());
+}
+
+/// Goes on to the sample data, as if a repository had opened.
+fn leave_welcome(rt: &mut Runtime<State>) {
+    rt.update(|s, _| s.navigate(Route::Changes));
+    settle(rt);
 }
 
 fn settle(rt: &mut Runtime<State>) {
@@ -76,10 +81,8 @@ fn local_choice_survives_restart_and_sign_out_restores_start() {
     rt.click("welcome/continue");
     settle(&mut rt);
     let mut next = isolated(&dir);
-    assert!(next.find("welcome/demo").is_some());
-    next.click("welcome/demo");
-    settle(&mut next);
-    assert_eq!(next.state.route, Route::Changes);
+    assert!(next.find("welcome/add-local").is_some());
+    leave_welcome(&mut next);
     next.click("sidebar/settings");
     settle(&mut next);
     next.click("settings/account/sign-out");
@@ -145,7 +148,6 @@ fn confirmed_github_lists_real_clone_targets_and_rechecks_account() {
         rt.state.add_repo_ui.url.text,
         "https://github.com/octo/repo"
     );
-    assert!(rt.find("add-repo/your-repo/0").is_none());
     tool(&dir, "gh", r#"echo '{"login":"another"}'"#);
     let rt = isolated(&dir);
     assert!(matches!(
@@ -154,59 +156,6 @@ fn confirmed_github_lists_real_clone_targets_and_rechecks_account() {
     ));
     assert!(rt.find("welcome/github/0").is_none());
     assert!(rt.find("welcome/add-local").is_some());
-}
-
-#[cfg(unix)]
-#[test]
-fn live_selection_replaces_a_sample_even_when_the_urls_match() {
-    for full in ["octo/repo", "kk/dotfiles"] {
-        let dir = TempDir::new().unwrap();
-        tool(&dir, "gh", &LOGGED_IN.replace("octo/repo", full));
-        let mut rt = isolated(&dir);
-        click(&mut rt, "welcome/local-only");
-        click(&mut rt, "welcome/continue");
-        click(&mut rt, "welcome/demo");
-        click(&mut rt, "sidebar/settings");
-        rt.state
-            .accounts
-            .statuses
-            .insert(Provider::GitHub, Status::Checking);
-        click(&mut rt, "settings/account/add-repo");
-        click(&mut rt, "add-repo/your-repo/0");
-        let demo_label = |rt: &Runtime<State>| {
-            rt.elements()
-                .iter()
-                .any(|e| !e.exiting && e.text.as_deref() == Some("Clone demo"))
-        };
-        assert!(demo_label(&rt));
-        // Finish verification with the sample still selected in the open dialog.
-        rt.update(|s, _| {
-            s.accounts.start(Task::Verify(Provider::GitHub), |_, _, _| {
-                Ok(Reply::Verified(Status::Connected("octo".into())))
-            });
-        });
-        settle(&mut rt);
-        assert!(demo_label(&rt));
-        click(&mut rt, "welcome/github/0");
-        assert_eq!(
-            rt.state.add_repo_ui.url.text,
-            format!("https://github.com/{full}")
-        );
-        assert!(!demo_label(&rt));
-
-        // Stop the real clone at the destination check, before spawning Git.
-        rt.state.settings.clone_dir = dir.path().display().to_string();
-        std::fs::create_dir(dir.path().join(full.split_once('/').unwrap().1)).unwrap();
-        click(&mut rt, "add-repo/submit");
-        assert!(
-            rt.state
-                .local
-                .error
-                .as_deref()
-                .unwrap_or_default()
-                .contains("Destination already exists")
-        );
-    }
 }
 
 #[cfg(unix)]
@@ -287,7 +236,7 @@ exec /bin/sleep 60
     click(&mut rt, "welcome/local-only");
     assert_eq!(rt.state.accounts.connected(Provider::GitHub), None);
     click(&mut rt, "welcome/continue");
-    assert!(rt.find("welcome/demo").is_some());
+    assert!(rt.find("welcome/add-local").is_some());
     assert!(
         !std::fs::read_to_string(dir.path().join("connections.json"))
             .unwrap()
@@ -385,14 +334,12 @@ fi
     );
     click(&mut rt, "settings/account/claude/prefer");
     assert_eq!(rt.state.accounts.preferred, Some(Provider::Claude));
-    rt.update(|s, tx| crate::local::select(s, 0, tx));
-    settle(&mut rt);
-    assert!(!rt.state.is_local());
+    crate::local::tests::switch_to(&mut rt, &crate::local::fixture::Repo::new());
     assert_eq!(rt.state.accounts.preferred, Some(Provider::Claude));
     let mut next = isolated(&dir);
     assert_eq!(next.state.accounts.preferred, Some(Provider::Claude));
     assert_eq!(next.state.accounts.connected(Provider::GitHub), None);
-    click(&mut next, "welcome/demo");
+    leave_welcome(&mut next);
     click(&mut next, "sidebar/settings");
     click(&mut next, "settings/account/claude/disconnect");
     assert_eq!(next.state.accounts.preferred, Some(Provider::Codex));
@@ -430,7 +377,7 @@ fn settings_connection_supplies_clone_targets_without_losing_workspace() {
     let mut rt = isolated(&dir);
     click(&mut rt, "welcome/local-only");
     click(&mut rt, "welcome/continue");
-    click(&mut rt, "welcome/demo");
+    leave_welcome(&mut rt);
     click(&mut rt, "sidebar/settings");
     click(&mut rt, "settings/account/github/connect");
     click(&mut rt, "welcome/confirm");
@@ -576,14 +523,14 @@ fn shows(rt: &Runtime<State>, text: &str) -> bool {
         .any(|e| !e.exiting && e.text.as_deref() == Some(text))
 }
 
-/// Settings → Account in the demo, with a remote repository on `host` open and, unless
+/// Settings → Account over the sample data, with a remote repository on `host` open and, unless
 /// `statuses` is None, the host already checked.
 fn on_host(dir: &TempDir, host: &str, statuses: Option<[HostStatus; 2]>) -> (Runtime<State>, Host) {
     let host = Host::parse(host).unwrap();
     let mut rt = isolated(dir);
     click(&mut rt, "welcome/local-only");
     click(&mut rt, "welcome/continue");
-    click(&mut rt, "welcome/demo");
+    leave_welcome(&mut rt);
     click(&mut rt, "sidebar/settings");
     rt.update(|s, _| {
         s.local.set_location(Some(crate::local::Location::Remote {
@@ -1127,7 +1074,7 @@ fn open_remote_clone_loads_the_github_list() {
     let mut rt = isolated(&dir);
     click(&mut rt, "welcome/local-only");
     click(&mut rt, "welcome/continue");
-    click(&mut rt, "welcome/demo");
+    leave_welcome(&mut rt);
     click(&mut rt, "sidebar/settings");
     click(&mut rt, "settings/account/github/connect");
     click(&mut rt, "welcome/confirm");

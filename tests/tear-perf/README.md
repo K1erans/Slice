@@ -38,9 +38,21 @@ Running `perf-diff-stream` reproduced and shrunk a real stale-cache bug in `src/
 - **Fix**: Hash each file's `parsed.id` and `revealed(s, parsed.id)` slices into `virtual_rows_version`.
 - **Replay token**: `tpbt1_VFBCVAEBsxiADk5zZUMCAAcKAAAAAAAGCgAAAADOUoKK` (passes with `--twice`).
 
+## Launch model
+
+[`launch`](src/bin/launch.rs) starts Slice the way `main` does, with a config folder and three real
+Git repositories, and watches every frame. It opens, switches, signs out, quits mid-launch and
+mid-open, and moves repositories away or breaks them. A launch that reopens a repository never
+draws onboarding, lands on the last one opened, and no page or picker shows sample data.
+
+```sh
+scripts/test-tear-perf.sh launch --seed 1 --runs 400
+scripts/test-tear-perf.sh launch --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMCAAcoAAAAAAACKAAAAABHnce0
+```
+
 ## Planted-bug verification
 
-All three models fail with exit code 1 under `--plant-bug` and pass with `--fixed --twice` on their shrunk replays:
+The three diff and profiler models fail with exit code 1 under `--plant-bug` and pass with `--fixed --twice` on their shrunk replays:
 
 ```sh
 scripts/test-tear-perf.sh perf-diff-nav --plant-bug --replay tpbt1_VFBCVAEBsxiADk5zZUMCAAAGAAAAAAAECgAAAADMRQzD

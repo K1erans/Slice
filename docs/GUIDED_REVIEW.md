@@ -179,8 +179,8 @@ Letters work with Caps Lock on. Keys route through `app::on_key` → `review::on
   - Appearance includes navigation layout, compact file rows, built-in and
     custom themes, diff font size and whitespace.
   - Shortcuts: the table from `app::keys`.
-- **Welcome** offers [sign-in and local access](SIGN_IN.md). Choose a repository or try the demo workspace.
-- **Add repository** can clone a URL, open a local checkout or create a new repository. Only demo examples simulate cloning.
+- **Welcome** offers [sign-in and local access](SIGN_IN.md). Then choose a repository.
+- **Add repository** can clone a URL, open a local checkout or create a new repository.
 - **Stashes** (`Route::Stashes`): list (`stash@{n}`, message, branch, age) + detail (files with diffs). Actions: Apply, Pop, Drop (confirm), and "Stash changes" from the Changes page (moves `s.changes` into a new stash).
 - **Tags** (`Route::Tags`): list + detail (commit, message, tagger, pushed or not). Actions: Create tag (dialog: name, target commit, message), Push tag, Delete (confirm), Copy name.
 - **Conflicts** (`Route::Conflicts`, `s.merge`): a banner "Merging origin/main into kk/…" with a count; per file, each conflict block shows Ours and Theirs with **Use ours / Use theirs / Use both**; Mark resolved; **Continue merge** (use the accent once all conflicts are resolved, then commit the merge and clear `s.merge`) and **Abort merge**. Trigger: a "Simulate conflicting pull" or the toolbar Pull when the branch is behind. Keep the trigger in your own file and expose `conflicts::start(s, tx)`; the lead wires it.

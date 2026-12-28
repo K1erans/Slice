@@ -125,19 +125,7 @@ pub(super) fn view(s: &State, k: &Kit) -> El {
                 .child(hint(summary)),
         )
         .child(chooser)
-        .child(
-            row()
-                .w_full()
-                .justify_between()
-                .child(back_button(k))
-                .child(
-                    Button::new("Try the demo workspace")
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|s: &mut State, tx: &mut Tx| crate::local::select(s, 0, tx))
-                        .build(k)
-                        .key("welcome/demo"),
-                ),
-        )
+        .child(row().w_full().child(back_button(k)))
 }
 
 fn section(label: &str, list: El, count: usize, height: f32) -> El {

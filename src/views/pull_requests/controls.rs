@@ -108,7 +108,7 @@ pub(super) fn toolbar(s: &State, k: &Kit) -> El {
             .key("prs/refresh"),
     )
     .child(
-        Button::new(if s.is_local() { "Back to repository" } else { "Back to demo" })
+        Button::new("Back to repository")
             .variant(ButtonVariant::Ghost)
             .disabled(s.github.busy())
             .on_press(workspace::disconnect)
@@ -278,7 +278,7 @@ pub(crate) fn dialogs(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let Some(dialog) = g.dialog else { return };
     let live = g.live.as_ref();
     let repo = live.map_or_else(
-        || format!("Demo · {}", s.repo().full_name()),
+        || s.repo().full_name(),
         |l| format!("{} · @{}", l.repo.name, l.repo.login),
     );
     let mut d = match dialog {

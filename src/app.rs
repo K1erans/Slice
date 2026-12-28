@@ -424,6 +424,17 @@ fn with_profiler(s: &State, window_w: f32, k: &rune_kit::Kit, shell: El) -> El {
         .child(views::profiler::view(s, window_w, k))
 }
 
+/// The state a real launch starts from: the last repository once onboarding is done, else Welcome.
+pub fn launch() -> State {
+    let mut state = State::new();
+    state.route = Route::Welcome;
+    state.accounts = crate::accounts::Accounts::restore();
+    if state.accounts.step == crate::accounts::Step::Repository {
+        state.local.queue_last_repo();
+    }
+    state
+}
+
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let diff_mode = match s.diff_mode {
         DiffMode::Unified => "Unified",
@@ -584,7 +595,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.local.confirmation.is_some() || s.add_repo_ui.open {
         return false;
     }
-    // The merge preview shows a demo repository. Never sync the real checkout from there.
+    // The Auto-merge page is about GitHub's pull requests: syncing the checkout waits for Changes.
     if s.is_local() && s.route == Route::AutoMerge && (is("mod+p") || is("mod+shift+p") || is("mod+shift+t")) {
         s.toast("Open Changes to sync the local repository.", false, tx);
         return true;

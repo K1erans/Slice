@@ -823,7 +823,7 @@ fn other_repository(opened: Opened) {
     assert_eq!(queued(&rt), ["**Blocking:** Name it fresh"]);
 
     // The inbox is switched to another repository whose PR #42 has its own pending review
-    // (Back to demo, then Connect with that repository's folder); the guide stays open.
+    // (Back to repository, then Connect with that repository's folder); the guide stays open.
     fs::copy(
         "rest/repos_test_project_pulls_42_files_per_page_100.json",
         "rest/repos_test_other_pulls_42_files_per_page_100.json",

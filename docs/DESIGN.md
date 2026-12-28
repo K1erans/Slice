@@ -14,13 +14,17 @@ This spec is the "UI mixture" chosen for v1 of the frontend.
 | Paper file "Guided Review — Desktop concepts" (00 · Overview) | Structure: three panes "like Mail", GitHub Desktop parity and naming, sizes, type scale, dark grey palette, Geist fonts, radii, button anatomy, "one sync button", "Briefing" overview order, "next action" rule |
 | Jade Coast palette | Teal marks the next action and active selection. Use at most one primary button per screen, and none when no action is ready. |
 | Linux / Hyprland | No macOS traffic lights. Shortcuts use **Ctrl** where the design shows ⌘ (`actions.rs`). Window is tiled by the compositor, so no custom titlebar |
-| Guided review | The demo uses sample chapters. Local and connected reviews use real patches. See [Guided review](GUIDED_REVIEW.md). |
+| Guided review | Scenes and tests use sample chapters. Local and connected reviews use real patches. See [Guided review](GUIDED_REVIEW.md). |
 
 ## Workspaces
 
+**Show people only their own repositories.** Slice has no demo repositories. The
+sample data in `src/mock*.rs` feeds `--scene` snapshots and tests, and "demo"
+below means that data. No page, picker or button may lead to it.
+<!-- 2026-12-27: "Can we also remove the demo repos?" -->
+
 **Keep approved pages and actions reachable when connecting a real repository.**
-Changing the data source should preserve the workflow people learned in the
-demo. Keep Review in Changes, Review branch in Branches and the repository
+Keep Review in Changes, Review branch in Branches and the repository
 tools in their existing groups. Label previews and explain any required connection.
 <!-- 2026-12-13: "YOu should follow the design we have chosen" and "Can you add back the pages / buttons that you removed" -->
 
@@ -36,8 +40,7 @@ computer. For a remote repository, **Settings → Account** and the Providers
 step show the host's Codex and Claude Code status, for example **On devbox**.
 GitHub stays this computer's connection.
 The repository picker offers remembered local paths and GitHub repositories
-for a connected GitHub account. **Try the demo workspace** opens sample data.
-Example clones in the demo run offline. To use a real checkout, choose
+for a connected GitHub account. To use a checkout, choose
 **Open a local repository** and enter a trusted checkout path. You can
 also type a clone URL or create a new repository in an unused folder. Creation
 can add a README, a short ignore template and an SPDX identifier in LICENSE.
@@ -57,8 +60,7 @@ Set `SLICE_OPEN_REPO` to start in a particular checkout.
 **Local repository** uses the installed Git client, including configured hooks
 and credential helpers. The toolbar refresh button or Ctrl+R reloads changes
 made in another tool. Slice refreshes after operations and rejects a write
-if the reviewed repository state has changed. Switching back to the demo
-restores its drafts. Local commit drafts stay separate by checkout for the
+if the reviewed repository state has changed. Local commit drafts stay separate by checkout for the
 current session.
 
 - **Default to the simpler view and put advanced alternatives in Settings.**
@@ -94,14 +96,13 @@ current session.
 checkout. Connecting is optional. GitHub credentials stay with Git and the
 GitHub CLI. **Create PR** in the inbox or branch briefing opens the connection
 dialog first. After connecting, review the title, description and base branch
-before submitting. **Open demo inbox** switches to the sample workspace.
+before submitting.
 
 **Review** in Changes walks through real staged and unstaged patches. **Review
 branch** uses the changes since the branch split from its base, with an
 upstream comparison or the latest commit when no default branch is available.
 The header identifies the source. Select **Change source** to pick another.
-The optional Guided review shortcut opens the picker directly. The demo keeps
-its generated example chapters. The connected inbox retains its real patch
+The optional Guided review shortcut opens the picker directly. The connected inbox retains its real patch
 walkthrough. In local repositories Ctrl+Enter commits only in Changes.
 
 **Keep planned features discoverable.** Give unfinished pages a labelled
@@ -116,9 +117,7 @@ reopens. **API Bot** (`Route::ApiBot`, see [API Bot spec](API_BOT.md)) is a thre
 (**Alerts | APIs | Org**) for tracking external API breaking changes, deprecations, verified call
 sites, and org-wide blast radius, paired with **Settings → Server Apps** for the optional 24/7
 self-hosted `slice-api` server App. **Auto-merge** shows the live merge queue while a
-GitHub inbox is connected. With a local repository open it previews rules
-against sample pull requests, and updating the preview never merges a PR.
-**Demo PR** switches to the demo workspace to open a sample review.
+GitHub inbox is connected. Until then it offers **Connect GitHub**.
 The mock interactions below describe the demo workspace.
 
 ## Window layout (1440×900 reference, min 960×600)
@@ -251,7 +250,7 @@ rsvg-convert -s <(echo '#apricot { display: none !important } #blue-hour { displ
 - Pull requests shows all open PRs. Review requests (Ctrl+3) shows direct
   requests and My pull requests (Ctrl+4) shows your work. Pending reviews
   lists PRs with unpublished inline comments. Ctrl+R opens the selected guide
-  in the demo PR workspace and connected inbox. In a local checkout it refreshes Git.
+  in the connected inbox. In a local checkout it refreshes Git.
 - Review local work opens the demo source picker or resumes a local review.
 
 ### Toolbar (52px, border-bottom, spans list + detail)
@@ -363,7 +362,7 @@ the diff gets nearly the whole window.
   People need to see what is waiting and why, even when their inbox is filtered.
   **Collaboration → Auto-merge** lists every open PR and draft, independent of
   inbox search or filters. A connected repository gets the live queue (below);
-  the demo and local checkouts show a labelled preview.
+  a local checkout without a connected inbox shows Connect GitHub.
   <!-- 2026-12-13: "I want a dedicated Auto-merge tab where I can see every PR and what’s blocking it." -->
   Filter by Ready, Blocked or Drafts. Each blocked PR lists its unmet
   requirements. Expand a row for the full checks or use Open PR to review it.

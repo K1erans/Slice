@@ -825,7 +825,7 @@ fn diffs_tab(s: &State, snap: &Snapshot, _k: &Kit) -> El {
     let workspace = match s.local.location() {
         Some(crate::local::Location::Local(_)) => "Local Git",
         Some(crate::local::Location::Remote { host, .. }) => host.as_str(),
-        None => "Demo workspace",
+        None => "No repository",
     };
 
     let mut state_card = card("Live pipeline state", Some(&format!("{workspace} · {mode} diff")));

@@ -1140,7 +1140,7 @@ mod tests {
     }
 
     #[test]
-    fn a_valid_host_and_path_start_opening_and_a_failure_keeps_the_demo() {
+    fn a_valid_host_and_path_start_opening_and_a_failure_keeps_the_open_repository() {
         let mut rt = app();
         let (active, repos) = (rt.state.active_repo, rt.state.repos.len());
         remote_tab(&mut rt);
@@ -1161,7 +1161,7 @@ mod tests {
         assert!(s.local.error.is_some(), "the failure is reported");
         assert!(
             !s.is_local() && s.active_repo == active && s.repos.len() == repos,
-            "the demo stays open"
+            "what was open stays"
         );
         assert!(s.add_repo_ui.open, "the dialog stays for another try");
     }
@@ -1174,7 +1174,6 @@ mod tests {
             s.repos.push(Repo {
                 name: "app".into(),
                 owner: "Remote repository".into(),
-                host: "devbox".into(),
             });
             s.local.paths.insert(
                 i,

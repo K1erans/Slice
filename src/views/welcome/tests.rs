@@ -53,7 +53,6 @@ fn github_then_optional_providers_then_repository() {
         "welcome/add-local",
         "welcome/clone",
         "welcome/create",
-        "welcome/demo",
     ] {
         assert!(rt.find(key).is_some(), "{key}");
     }
@@ -61,15 +60,7 @@ fn github_then_optional_providers_then_repository() {
         rt.find("welcome/repo/0").is_none(),
         "No examples among real repositories"
     );
-    rt.click("welcome/demo");
-    settle(&mut rt);
-    assert_eq!(rt.state.route, Route::Changes);
-    assert!(!rt.state.is_local());
-    assert!(
-        rt.elements()
-            .iter()
-            .any(|e| !e.exiting && e.text.as_deref() == Some("Slice"))
-    );
+    assert!(rt.find("welcome/demo").is_none());
 }
 
 #[test]
@@ -101,7 +92,7 @@ fn failed_sign_in_is_recoverable_without_a_login() {
 }
 
 #[test]
-fn long_checkout_list_keeps_the_first_path_and_demo_reachable() {
+fn long_checkout_list_keeps_the_first_path_reachable() {
     let mut rt = welcome(scene_choose_repo);
     let first = rt.state.repos.len();
     rt.update(|s, _| {
@@ -113,7 +104,6 @@ fn long_checkout_list_keeps_the_first_path_and_demo_reachable() {
             s.repos.push(crate::state::Repo {
                 owner: "Local".into(),
                 name,
-                host: "local".into(),
             });
         }
     });
@@ -124,7 +114,4 @@ fn long_checkout_list_keeps_the_first_path_and_demo_reachable() {
         start > 0.0 && end > start + 40.0,
         "rows cannot collapse in a long list"
     );
-    rt.click("welcome/demo");
-    settle(&mut rt);
-    assert_eq!(rt.state.route, Route::Changes);
 }

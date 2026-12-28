@@ -20,7 +20,7 @@ The helper program Slice installs and runs on a **repository host** to read and 
 _Avoid_: Agent, daemon
 
 **Demo workspace**:
-Slice's sample repository where Git actions change only the example data.
+The sample repository behind scenes and tests, where Git actions change only the example data. People using Slice never see it.
 
 **Connected inbox**:
 Slice's view of GitHub pull requests for a **local repository** or a **remote repository**. It uses the user's GitHub account for reviews and other pull request actions.

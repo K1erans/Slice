@@ -8,12 +8,14 @@ contents="$dest/Slice.app/Contents"
 mkdir "$dest"
 mkdir -p "$contents/MacOS" "$contents/Resources" "$dest/Slice.iconset"
 install -m 755 target/release/slice "$contents/MacOS/slice"
+# macOS shows this icon while Slice is closed. The Default icon style shows light art even in
+# Dark Mode, so the one static icon is the dark one, matching the stock theme.
 for size in 16 32 128 256 512; do
     for scale in 1 2; do
         suffix=""
         if [[ $scale == 2 ]]; then suffix="@2x"; fi
         pixels=$((size * scale))
-        sips -z "$pixels" "$pixels" assets/icons/slice.png \
+        sips -z "$pixels" "$pixels" assets/icons/slice-dark.png \
             --out "$dest/Slice.iconset/icon_${size}x${size}$suffix.png" >/dev/null
     done
 done

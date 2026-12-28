@@ -1205,7 +1205,13 @@ fn last_opened_repo_reopens_on_launch_and_clears_on_sign_out() {
     next.state.local.config = Some(config.path().to_path_buf());
     next.state.local.queue_last_repo();
     assert!(next.state.local.opening);
+    // Onboarding never draws on the way there, and only a slow launch says what it waits for.
+    next.frame(0.0);
+    assert!(next.find("launch").is_some());
+    assert!(next.find("welcome").is_none());
+    assert!(next.find("welcome/waiting-row").is_none());
     settle(&mut next);
+    assert!(next.find("launch").is_none());
     assert_eq!(next.state.route, Route::Changes);
     assert_eq!(
         next.state.local.location(),
@@ -1255,4 +1261,33 @@ fn last_opened_repo_reopens_on_launch_and_clears_on_sign_out() {
     corrupt.state.local.queue_last_repo();
     assert!(!corrupt.state.local.opening);
     assert_eq!(corrupt.state.route, Route::Welcome);
+}
+
+#[test]
+fn a_slow_launch_says_so_and_a_failed_one_falls_back_to_welcome() {
+    let mut rt = App::new(crate::spec()).headless_runtime((1440.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    rt.state.route = Route::Welcome;
+    rt.state.accounts.step = crate::accounts::Step::Repository;
+    rt.update(|s, tx| {
+        s.local.launch = Some(Launch { since: tx.clock(), slow: false });
+        start_open(s, tx, move || {
+            let _ = wait.recv();
+            (Err("The host is unreachable".into()), None)
+        });
+    });
+    rt.frame(0.05);
+    assert!(rt.find("launch").is_some());
+    assert!(rt.find("welcome/waiting-row").is_none());
+    for _ in 0..12 {
+        rt.frame(0.05);
+    }
+    assert!(rt.find("welcome/waiting-row").is_some());
+    assert!(rt.find("welcome").is_none());
+
+    release.send(()).unwrap();
+    settle(&mut rt);
+    assert!(rt.find("launch").is_none());
+    assert!(rt.find("welcome/local-error").is_some());
 }

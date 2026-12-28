@@ -290,7 +290,9 @@ rsvg-convert -s <(echo '#apricot { display: none !important } #blue-hour { displ
   Keep the button neutral until a commit is ready.
 - Detail: file diff via `diff::DiffView` (owned here: unified AND split modes,
   line numbers, +/- tints, hunk headers, fixed file header with path,
-  +adds/−dels counts, mono 12/22). Empty state when no changes: "No local
+  +adds/−dels counts, mono 12/22). In Changes, wrap code to the pane width,
+  including long tokens and expanded context. In Split, keep each pair of
+  lines aligned and show line numbers only once. Empty state when no changes: "No local
   changes" with a hint to switch branch or fetch.
 
 ### History (Route::History)

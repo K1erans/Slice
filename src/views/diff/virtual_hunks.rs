@@ -1,6 +1,6 @@
 //! Virtualized diff body (`hunks_virtual_with`) backed by Rune's `El::virtual_rows`.
 //!
-//! Splits a file's diff into fixed-height chunks (at most `CHUNK_LINES` lines per chunk, plus
+//! Splits a file's diff into chunks (at most `CHUNK_LINES` lines per chunk, plus
 //! hunk headers, gap expanders, and any open line-comment composer). Only chunks intersecting
 //! the nearest ancestor `.scroll(..)` viewport (+ overscan) are built, laid out, syntax-
 //! highlighted, or painted. Offscreen files in a large commit or PR mount zero line elements.
@@ -9,7 +9,6 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::{El, GrowthSpec, col, row, text};
-use rune_kit::Kit;
 use rune_kit::diff::{LineKind, SplitRow};
 
 use super::model::{self, LineView, Parsed, Seg};
@@ -68,7 +67,7 @@ pub fn hunks_virtual_with(
     diff: &FileDiff,
     mode: DiffMode,
     comments: Option<Comments>,
-    _k: &Kit,
+    wrap: bool,
 ) -> El {
     let start = crate::profiler::is_recording().then(std::time::Instant::now);
     let m = colors();
@@ -117,6 +116,7 @@ pub fn hunks_virtual_with(
     let count = chunks.len();
     let version = (
         super::hunks_version(s, diff, mode),
+        wrap,
         comments.is_some(),
         open.map(|(side, a, b)| (side == Side::Additions, a, b)),
         has_composer,
@@ -146,6 +146,9 @@ pub fn hunks_virtual_with(
             move |_s: &State, i: usize| Cow::Owned(key_chunks[i].key.clone()),
             move |s: &State, i: usize| {
                 let chunk = &build_chunks_rc[i];
+                if wrap && let Some(body) = wrapped_chunk(&root_key, &build_parsed, &chunk.kind, mode) {
+                    return body;
+                }
                 let body = build_chunk(
                     s, &root_key, &build_parsed, &chunk.key, &chunk.kind, mode, comments_rc.as_deref(),
                 );
@@ -158,7 +161,15 @@ pub fn hunks_virtual_with(
                 }
             },
         )
-        .virtual_row_heights(move |_s: &State, i: usize| height_chunks[i].height)
+        .virtual_row_heights(move |_s: &State, i: usize| {
+            let chunk = &height_chunks[i];
+            // Rune measures wrapped chunks at the viewport width. Only headers stay fixed.
+            match chunk.kind {
+                ChunkKind::Header { .. } | ChunkKind::Sep { .. } => chunk.height,
+                _ if wrap => None,
+                _ => chunk.height,
+            }
+        })
         .virtual_rows_version(version)
         .virtual_overscan(1.25, 0.45);
 
@@ -470,6 +481,78 @@ fn split_viewport(key: &str, old_els: Vec<El>, new_els: Vec<El>) -> El {
             h_scroll(&format!("{key}/new"), col().key("lines").w_full().children(new_els))
                 .w_frac(0.5),
         )
+}
+
+/// Changes wraps code while retaining shared headers, gap controls and chunk boundaries.
+fn wrapped_chunk(root_key: &str, p: &Parsed, kind: &ChunkKind, mode: DiffMode) -> Option<El> {
+    Some(match kind {
+        ChunkKind::CtxRun { gap, lines } => {
+            let syn = syntax::of(p);
+            col().w_full().min_w(0.0).children(lines.iter().filter_map(|&n| {
+                let l = p.gap_line(*gap, n)?;
+                let key = format!("{root_key}/x{n}");
+                Some(match mode {
+                    DiffMode::Unified => wrapped_line(&key, Some(&l), None, syn),
+                    DiffMode::Split => wrapped_pair(&key, Some(&l), Some(&l), syn),
+                })
+            }))
+        }
+        ChunkKind::UnifiedSlice { hunk, start, end } => {
+            let syn = syntax::of(p);
+            col().w_full().min_w(0.0).children((*start..*end).map(|i| {
+                let l = LineView::from(&p.hunks[*hunk].lines[i]);
+                wrapped_line(&format!("{root_key}/h{hunk}/l{i}"), Some(&l), None, syn)
+            }))
+        }
+        ChunkKind::SplitSlice { hunk, rows, start_row } => {
+            let syn = syntax::of(p);
+            col().w_full().min_w(0.0).children(rows.iter().enumerate().map(|(offset, &r)| {
+                let (old, new) = split_pair_lines(&p.hunks[*hunk], r);
+                wrapped_pair(
+                    &format!("{root_key}/h{hunk}/r{}", start_row + offset),
+                    old.map(LineView::from).as_ref(),
+                    new.map(LineView::from).as_ref(),
+                    syn,
+                )
+            }))
+        }
+        ChunkKind::Header { .. } | ChunkKind::Sep { .. } | ChunkKind::Composer => return None,
+    })
+}
+
+/// Both sides stretch to the taller line, keeping the next pair aligned.
+fn wrapped_pair(key: &str, old: Option<&LineView>, new: Option<&LineView>, syn: Option<&syntax::FileSyntax>) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .items_stretch()
+        .child(wrapped_line(&format!("{key}/old"), old, Some(Side::Deletions), syn)
+            .border_sides([0.0, 1.0, 0.0, 0.0], colors().border))
+        .child(wrapped_line(&format!("{key}/new"), new, Some(Side::Additions), syn))
+}
+
+fn wrapped_line(key: &str, line: Option<&LineView>, side: Option<Side>, syn: Option<&syntax::FileSyntax>) -> El {
+    let base = row().key(key).min_w(0.0).min_h(line_h()).items_start();
+    let base = if side.is_some() { base.w_frac(0.5) } else { base.w_full() };
+    let Some(l) = line else { return base.fill(colors().pane) };
+    let t = super::tint(l.kind);
+    let numbers = [l.old, l.new];
+    let gutter = match side {
+        Some(Side::Deletions) => &numbers[..1],
+        Some(Side::Additions) => &numbers[1..],
+        None => &numbers[..],
+    };
+    let code = super::code_text(l, t.as_ref(), syn, super::mono())
+        .wrap_anywhere()
+        .selectable(true)
+        .w_full()
+        .min_w(0.0);
+    let line = base
+        .child(super::gutter(l, gutter, t.as_ref(), None))
+        .child(super::sign(l.kind, t.as_ref()))
+        .child(col().grow(1.0).min_w(0.0).pr(16.0).child(code));
+    super::row_fill(line, l, t.as_ref(), None)
 }
 
 #[cfg(test)]

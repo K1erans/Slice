@@ -183,3 +183,37 @@ fn staged_unstaged_and_a_refresh_update_a_local_diff() {
     updates(&mut rt, "leaving the local repository", |rt| rt.update(|s, _| s.local.target = None));
     assert!(shows(&rt, "No textual changes"));
 }
+
+#[test]
+fn long_code_wraps_and_split_pairs_stay_aligned_after_resize() {
+    let mut rt = client();
+    let token = "a".repeat(180);
+    let patch = format!("@@ -1,2 +1,2 @@\n-short\n+{token}\n after\n");
+    rt.update(|s, _| {
+        let f = &mut s.changes[1];
+        f.diff = FileDiff::new(&f.path, &patch);
+    });
+    for mode in [DiffMode::Unified, DiffMode::Split] {
+        rt.update(|s, _| s.diff_mode = mode);
+        let mut prev = 0.0;
+        for width in [1440.0, 1080.0] {
+            rt.set_viewport((width, 900.0), 1.0);
+            run(&mut rt, 0.2);
+            let elements = rt.elements();
+            let lines = |label: &str| elements.iter()
+                .filter(|e| within(e, BODY) && e.text.as_deref() == Some(label))
+                .map(|e| e.rect)
+                .collect::<Vec<_>>();
+            let [x, y, w, h] = lines(&token)[0];
+            assert!(x + w <= width, "code stays inside the pane");
+            assert!(h > prev && h > lines("short")[0][3], "long tokens reflow at {width}");
+            prev = h;
+            let after = lines("after");
+            assert_eq!(after.len(), if mode == DiffMode::Split { 2 } else { 1 });
+            for rect in after {
+                assert!(rect[1] >= y + h - 1.0, "next line overlaps wrapped code");
+                assert!((rect[1] - y - h).abs() <= 1.0, "unexpected gap after wrapped code");
+            }
+        }
+    }
+}

@@ -497,7 +497,7 @@ fn detail(s: &State, k: &Kit) -> El {
             .scroll(ScrollSpec::default())
             // Kept between frames, so typing a commit message doesn't build every line again.
             .child(rune::memo("changes/diff/body", diff::hunks_version(s, patch, s.diff_mode), || {
-                crate::profiler::in_diff_memo(|| diff::hunks_virtual(s, "changes/diff/body", patch, s.diff_mode, k))
+                crate::profiler::in_diff_memo(|| diff::wrapped_hunks(s, "changes/diff/body", patch, s.diff_mode))
             })),
     )
 }

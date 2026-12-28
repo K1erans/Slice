@@ -3,6 +3,7 @@
 //! newer / older sit in the toolbar (`history::toolbar_lead`).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::{El, GrowthSpec, Key, KeyEvent, ScrollSpec, Tx, col, row, spacer, text};
@@ -50,6 +51,15 @@ pub fn view(s: &State, c: &Commit, k: &Kit, layer: &mut Vec<El>) -> El {
     } else if c.files.is_empty() {
         empty("No file changes", "This commit records no changes to files.")
     } else {
+        // Match Git's numstat by destination path, independent of patch order.
+        let stats: HashMap<_, _> = c.stats.iter().flatten()
+            .map(|f| (f.path.as_str(), (f.additions, f.deletions)))
+            .collect();
+        let counts = |f: &FileDiff| {
+            stats.get(f.path.as_str()).copied().or_else(|| {
+                (!s.is_local()).then(|| (f.additions(), f.deletions()))
+            })
+        };
         let stream_files: Vec<diff::stream::StreamFile<'_>> = c
             .files
             .iter()
@@ -73,6 +83,7 @@ pub fn view(s: &State, c: &Commit, k: &Kit, layer: &mut Vec<El>) -> El {
                     card_key: key.clone(),
                     body_key: format!("{key}/diff"),
                     diff: f,
+                    counts: counts(f),
                     open,
                     on_toggle: Some(on_toggle),
                     comments: None,
@@ -97,8 +108,8 @@ pub fn view(s: &State, c: &Commit, k: &Kit, layer: &mut Vec<El>) -> El {
             crate::profiler::view_span("history::files_pane", || {
                 rune::memo(
                     "history/files",
-                    (&c.sha, c.files.len(), crate::theme::generation()),
-                    || files_pane(c, k),
+                    (&c.sha, c.files.len(), c.stats.is_some(), crate::theme::generation()),
+                    || files_pane(s, c, k, counts),
                 )
             })
         });
@@ -123,26 +134,29 @@ pub fn view(s: &State, c: &Commit, k: &Kit, layer: &mut Vec<El>) -> El {
 }
 
 /// "N changed files  +a −d" over one virtualized row per file; a row scrolls to its diff.
-fn files_pane(c: &Commit, k: &Kit) -> El {
+fn files_pane(
+    s: &State,
+    c: &Commit,
+    k: &Kit,
+    counts: impl Fn(&FileDiff) -> Option<(usize, usize)>,
+) -> El {
     struct FileRow {
         id: String,
         key: String,
         path: String,
         name: String,
         dir: String,
-        adds: usize,
-        dels: usize,
+        counts: Option<(usize, usize)>,
     }
 
     const FILE_ROW_H: f32 = 54.0;
     let m = colors();
     let n = c.files.len();
-    let adds: usize = c.files.iter().map(FileDiff::additions).sum();
-    let dels: usize = c.files.iter().map(FileDiff::deletions).sum();
-    let head = ui::list_header("history/files-head")
-        .child(ui::eyebrow(&format!("{n} changed {}", if n == 1 { "file" } else { "files" })))
-        .child(spacer())
-        .child(diff::stats(adds, dels));
+    let head = ui::list_header("history/files-head").child(
+        col()
+            .child(ui::eyebrow(&format!("{n} changed {}", if n == 1 { "file" } else { "files" })))
+            .children(super::rows::totals(s, c).map(|(adds, dels, _)| diff::stats(adds, dels))),
+    );
     let items: Rc<Vec<FileRow>> = Rc::new(
         c.files
             .iter()
@@ -156,8 +170,7 @@ fn files_pane(c: &Commit, k: &Kit) -> El {
                     path: f.path.clone(),
                     name: name.to_owned(),
                     dir: dir.to_owned(),
-                    adds: f.additions(),
-                    dels: f.deletions(),
+                    counts: counts(f),
                 }
             })
             .collect(),
@@ -166,7 +179,7 @@ fn files_pane(c: &Commit, k: &Kit) -> El {
     let build_items = Rc::clone(&items);
     let nav_items = Rc::clone(&items);
     let kit = k.clone();
-    let version = (c.sha.clone(), n, crate::theme::generation());
+    let version = (c.sha.clone(), n, c.stats.is_some(), crate::theme::generation());
     let body = ui::pages_listbox("history/file-list", "Changed files")
         .w_full()
         .grow(1.0)
@@ -203,7 +216,7 @@ fn files_pane(c: &Commit, k: &Kit) -> El {
                                     .gap(8.0)
                                     .center_y()
                                     .child(names)
-                                    .child(diff::stats(item.adds, item.dels)),
+                                    .children(item.counts.map(|(adds, dels)| diff::stats(adds, dels))),
                             )
                             .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
                                 if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || nav.is_empty() {

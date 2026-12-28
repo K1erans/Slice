@@ -31,6 +31,8 @@ pub struct StreamFile<'a> {
     /// Prefix for this file's diff body row keys (e.g. `history/file/<id>/diff` or `prs/<n>/file/<i>/body`).
     pub body_key: String,
     pub diff: &'a FileDiff,
+    /// Full line counts, absent while Git stats are loading for a limited preview.
+    pub counts: Option<(usize, usize)>,
     /// Whether this file is currently expanded (`true`) or collapsed (`false`).
     pub open: bool,
     /// Optional click handler to toggle collapse/expand (History cards are collapsible; PR cards aren't).
@@ -45,8 +47,7 @@ struct FileData {
     card_key: String,
     body_key: String,
     path: String,
-    adds: usize,
-    dels: usize,
+    counts: Option<(usize, usize)>,
     open: bool,
     on_toggle: Option<Rc<dyn Fn(&mut State)>>,
     comments: Option<Comments>,
@@ -109,7 +110,7 @@ fn stream_inner(
         let rev = revealed(s, parsed.id);
         parsed.id.hash(&mut revealed_hasher);
         rev.hash(&mut revealed_hasher);
-        file_ids.push((parsed.id, f.open, f.comments.is_some()));
+        file_ids.push((parsed.id, f.open, f.comments.is_some(), f.counts));
         let empty_text = if let Some(note) = f.empty_note {
             note
         } else if s.is_local() && !f.diff.unified.is_empty() {
@@ -169,8 +170,7 @@ fn stream_inner(
             card_key: f.card_key,
             body_key: f.body_key,
             path: f.diff.path.clone(),
-            adds: f.diff.additions(),
-            dels: f.diff.deletions(),
+            counts: f.counts,
             open: f.open,
             on_toggle: f.on_toggle,
             comments: f.comments,
@@ -263,7 +263,7 @@ fn build_item(s: &State, files: &[FileData], item: &StreamItem, mode: DiffMode) 
                 .child(ui::icon(&icons::FILE, m.fg_muted))
                 .child(path_label(&f.path).shrink().min_w(0.0).selectable(true))
                 .child(spacer())
-                .child(stats(f.adds, f.dels));
+                .children(f.counts.map(|(adds, dels)| stats(adds, dels)));
 
             if f.open {
                 col().key(f.card_key.clone()).w_full().min_w(0.0).child(bar)

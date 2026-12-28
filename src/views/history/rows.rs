@@ -27,11 +27,15 @@ const SHA_W: f32 = 60.0;
 pub fn version(s: &State, c: &Commit, selected: bool) -> impl Hash {
     let text = (&c.sha, &c.summary, &c.description, &c.author, &c.author_initials, &c.age, &c.tags);
     // `generation` stands for the colours and the kit.
-    (text, s.is_unpushed(c), totals(c), selected, crate::theme::generation())
+    (text, s.is_unpushed(c), totals(s, c), selected, crate::theme::generation())
 }
 
 /// Lines added, lines deleted and files changed, once they load.
-fn totals(c: &Commit) -> Option<(usize, usize, usize)> {
+pub(super) fn totals(s: &State, c: &Commit) -> Option<(usize, usize, usize)> {
+    // Real patches are size-limited previews. Only Git knows their full counts.
+    if s.is_local() && c.stats.is_none() {
+        return None;
+    }
     let files = c.file_stats()?;
     Some((files.iter().map(|f| f.additions).sum(), files.iter().map(|f| f.deletions).sum(), files.len()))
 }
@@ -63,7 +67,7 @@ pub fn view(s: &State, c: &Commit, selected: bool, k: &Kit) -> El {
         .child(summary)
         .child(text(meta).font(ty::META).color(m.fg_muted).truncate());
 
-    let (stats, count) = match totals(c) {
+    let (stats, count) = match totals(s, c) {
         Some((adds, dels, n)) => (
             Some(row().gap(6.0).center_y().child(diff::stats(adds, dels)).child(diff::stat_bar(adds, dels))),
             Some(text(if n == 1 { "1 file".to_owned() } else { format!("{n} files") }).font(ty::COUNT).color(m.fg_muted)),

@@ -361,3 +361,54 @@ fn keyboard_nav_works_when_stored_open_commit_is_filtered_out() {
         "End reaches the last matching row even while a filtered-out SHA stays in history_ui.open"
     );
 }
+
+#[test]
+fn open_commit_uses_late_git_counts_even_when_previews_are_limited() {
+    let mut rt = list(1);
+    rt.update(|s, _| {
+        let c = &mut s.commits[0];
+        c.stats = None;
+        c.files = (0..322)
+            .map(|i| crate::state::FileDiff::new(&format!("{i}.rs"), "Patch exceeds the preview limit."))
+            .collect();
+        s.local.target = Some(crate::local::Target {
+            root: "repo".into(),
+            branch: "main".into(),
+            head: c.sha.clone(),
+            remote: None,
+            upstream: None,
+            stamp: String::new(),
+            local_stamp: String::new(),
+            detached: false,
+        });
+        s.history_ui.open = Some(c.sha.clone());
+    });
+    run(&mut rt, 0.2);
+    assert!(rt.find("history/files-head").is_some());
+    assert!(!rt.elements().iter().any(|e| !e.exiting && e.text.as_deref() == Some("+0")));
+
+    rt.update(|s, _| {
+        let c = &mut s.commits[0];
+        let mut stats: Vec<_> = c.files.iter().map(|f| FileStat {
+            path: f.path.clone(),
+            additions: 0,
+            deletions: 0,
+        }).collect();
+        stats[0].additions = 47107;
+        stats[1].additions = 22598;
+        stats[1].deletions = 1767;
+        stats.reverse();
+        c.stats = Some(stats);
+    });
+    run(&mut rt, 0.2);
+    let elements = rt.elements();
+    let header = elements.iter().find(|e| e.key.as_deref() == Some("history/files-head")).unwrap();
+    for label in ["322 CHANGED FILES", "+69705", "−1767"] {
+        let item = elements.iter().find(|e| {
+            !e.exiting && e.path.starts_with(&header.path) && e.text.as_deref() == Some(label)
+        }).unwrap_or_else(|| panic!("missing {label} in header"));
+        assert!(item.rect[0] + item.rect[2] <= header.rect[0] + header.rect[2], "{label} overflows");
+    }
+    let count = elements.iter().filter(|e| !e.exiting && e.text.as_deref() == Some("+47107")).count();
+    assert_eq!(count, 2, "the first sidebar row and diff card both use the file's Git counts");
+}
